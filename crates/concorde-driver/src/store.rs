@@ -119,6 +119,7 @@ pub struct StoreStats {
     pub world_count: u64,
     pub type_world_count: u64,
     pub std_pack_count: u64,
+    pub pm_host_count: u64,
     pub total_bytes: u64,
 }
 
@@ -170,25 +171,31 @@ impl Store {
         self.root.join("std")
     }
 
+    /// Directory inside the store holding immutable proc-macro host binaries (`<root>/pm/`).
+    pub fn pm_dir(&self) -> PathBuf {
+        self.root.join("pm")
+    }
+
     /// Returns a [`WorldStore`] rooted at `self.root` (`<root>/world/v1/<hh>/<hex>.ccw`).
     pub fn front_world_store(&self) -> WorldStore {
         WorldStore::open_dir(&self.root)
     }
 
-    /// Inspects store disk usage and object counts across `world/`, `tw/` / `typeworld/`, and `std/`.
+    /// Inspects store disk usage and object counts across `world/`, `tw/` / `typeworld/`, `std/`, and `pm/`.
     pub fn stats(&self) -> StoreStats {
         let mut st = StoreStats { root: self.root.clone(), ..Default::default() };
         walk_dir_stats(&self.root.join("world"), &mut st.world_count, &mut st.total_bytes);
         walk_dir_stats(&self.root.join("tw"), &mut st.type_world_count, &mut st.total_bytes);
         walk_dir_stats(&self.root.join("typeworld"), &mut st.type_world_count, &mut st.total_bytes);
         walk_dir_stats(&self.std_dir(), &mut st.std_pack_count, &mut st.total_bytes);
+        walk_dir_stats(&self.pm_dir(), &mut st.pm_host_count, &mut st.total_bytes);
         st
     }
 
-    /// Removes all cached artifacts (`world`, `tw`, `typeworld`, `std`) under `self.root`, returning bytes reclaimed.
+    /// Removes all cached artifacts (`world`, `tw`, `typeworld`, `std`, `pm`) under `self.root`, returning freed bytes.
     pub fn clear(&self) -> Result<u64, String> {
         let before = self.stats().total_bytes;
-        for sub in ["world", "tw", "typeworld", "std"] {
+        for sub in ["world", "tw", "typeworld", "std", "pm"] {
             let p = self.root.join(sub);
             if p.exists() {
                 std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -335,6 +342,10 @@ fn collect_crate_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Deterministically hashes a crate's source tree (`root` file or directory) with parallel BLAKE3-256 over all
 /// `.rs` files (sorted by relative path), returning `(tree_hash, file_count)`.
 pub fn hash_crate_tree(root: &Path) -> Result<([u8; 32], usize), String> {
+    hash_crate_tree_inner(root, true)
+}
+
+fn hash_crate_tree_inner(root: &Path, allow_parallel: bool) -> Result<([u8; 32], usize), String> {
     let base_dir = if root.is_dir() {
         root.to_path_buf()
     } else {
@@ -350,7 +361,7 @@ pub fn hash_crate_tree(root: &Path) -> Result<([u8; 32], usize), String> {
     if files.is_empty() {
         return Err(format!("no Rust source files found under `{}`", root.display()));
     }
-    let file_hashes: Vec<[u8; 32]> = if files.len() < 16 {
+    let file_hashes: Vec<[u8; 32]> = if !allow_parallel || files.len() < 16 {
         let mut out = Vec::with_capacity(files.len());
         for f in &files {
             let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -455,6 +466,368 @@ pub fn compute_crate_keys(cfg: &Cfg, graph: &Graph) -> Vec<Option<StoreKey>> {
     keys
 }
 
+/// Partitioned immutable registry prefix (`graph.libs[0..len]`) ready for `.ccw` World Store lookup/capture.
+#[derive(Clone, Debug, Default)]
+pub struct ImmutablePrefix {
+    pub len: usize,
+    pub crate_keys: Vec<FrontStoreKey>,
+}
+
+fn collect_dir_files_depth(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() {
+            out.push(p);
+        } else if ft.is_dir() && depth < 2 {
+            collect_dir_files_depth(&p, depth + 1, out);
+        }
+    }
+}
+
+/// Deterministically hashes all files under `dir` (up to depth 2, sorted by relative path) with BLAKE3-256.
+/// Missing or empty directories yield a fixed canonical empty-dir digest.
+pub(crate) fn hash_dir_contents(dir: &Path) -> [u8; 32] {
+    let mut files = Vec::new();
+    if dir.is_dir() {
+        collect_dir_files_depth(dir, 0, &mut files);
+    }
+    files.sort();
+    files.dedup();
+    let mut h = Blake3Hasher::new();
+    h.update(b"concorde-dir-contents-v1");
+    h.update_u64(files.len() as u64);
+    for f in &files {
+        let rel = f.strip_prefix(dir).unwrap_or(f);
+        h.update_len_bytes(rel.to_string_lossy().as_bytes());
+        match std::fs::read(f) {
+            Ok(bytes) => {
+                h.update_u8(1);
+                h.update(&blake3_256(&bytes));
+            }
+            Err(_) => {
+                h.update_u8(0);
+            }
+        }
+    }
+    h.finalize()
+}
+
+/// Sanitizes a prefix crate's Cargo environment for content-addressed global store keys so `CARGO_TARGET_DIR`
+/// changes (`ctgt2` -> `ctgt3`) hit the global store while any 1-byte change in generated `OUT_DIR` files invalidates.
+pub(crate) fn sanitize_prefix_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(env.len());
+    for (k, v) in env {
+        if k == "OUT_DIR" {
+            let digest = hash_dir_contents(Path::new(v));
+            out.push(("OUT_DIR_CONTENT_BLAKE3".into(), hex_encode(&digest)));
+        } else if k.starts_with("CARGO_TARGET_") {
+            continue;
+        } else if k.starts_with("DEP_") && v.contains("/build/") {
+            let p = Path::new(v);
+            if p.is_dir() {
+                let digest = hash_dir_contents(p);
+                out.push((k.clone(), format!("dir_blake3:{}", hex_encode(&digest))));
+            } else if p.is_file() {
+                let digest = std::fs::read(p).map(|b| blake3_256(&b)).unwrap_or([0u8; 32]);
+                out.push((k.clone(), format!("file_blake3:{}", hex_encode(&digest))));
+            } else {
+                out.push((k.clone(), v.clone()));
+            }
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+/// Returns `true` if `graph` contains at least one immutable registry crate eligible for prefix caching.
+pub(crate) fn has_immutable_registry_libs(graph: &Graph) -> bool {
+    graph
+        .libs
+        .iter()
+        .any(|m| is_immutable_crate(&m.root) && !crate::inc::is_sysroot_crate_name(&m.name))
+}
+
+/// Captures content-addressed [`StoreKey`]s for immutable proc-macro crates in `pms` BEFORE `pm::prepare`
+/// replaces their `m.root` with ephemeral `/tmp/concorde-pm-*/stub_N.rs` files.
+pub(crate) fn capture_orig_pm_keys(
+    cfg: &Cfg,
+    graph: &Graph,
+    pms: &[usize],
+) -> concorde_cpu::FxMap<PathBuf, StoreKey> {
+    let mut out = concorde_cpu::FxMap::default();
+    if pms.is_empty() || Store::is_disabled() {
+        return out;
+    }
+    let all_keys = compute_crate_keys(cfg, graph);
+    for &idx in pms {
+        if let Some(key) = all_keys.get(idx).copied().flatten()
+            && let Some(path) = graph.paths.get(idx)
+            && !path.as_os_str().is_empty()
+        {
+            out.insert(path.clone(), key);
+        }
+    }
+    out
+}
+
+/// Hashes all candidate immutable crate source trees in `graph` in parallel (`shared_pool` when `>= 4` crates).
+fn hash_immutable_trees_parallel(graph: &Graph) -> Vec<Option<[u8; 32]>> {
+    let n = graph.libs.len();
+    let candidates: Vec<usize> = (0..n)
+        .filter(|&i| {
+            let m = &graph.libs[i];
+            !crate::pm::is_pm(m) && is_immutable_crate(&m.root) && !crate::inc::is_sysroot_crate_name(&m.name)
+        })
+        .collect();
+    let mut out = vec![None; n];
+    if candidates.len() < 4 {
+        for &i in &candidates {
+            out[i] = hash_crate_tree(&graph.libs[i].root).ok().map(|(h, _)| h);
+        }
+        return out;
+    }
+    let slots: Vec<std::sync::OnceLock<Option<[u8; 32]>>> =
+        (0..candidates.len()).map(|_| std::sync::OnceLock::new()).collect();
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+    concorde_cpu::shared_pool().for_each_claimed(candidates.len(), workers, |ci| {
+        let idx = candidates[ci];
+        // NEVER re-enter `shared_pool()` inside an outer `for_each_claimed` worker (`job_lock` is non-reentrant!).
+        let h = hash_crate_tree_inner(&graph.libs[idx].root, false).ok().map(|(h, _)| h);
+        let _ = slots[ci].set(h);
+    });
+    for (ci, slot) in slots.into_iter().enumerate() {
+        out[candidates[ci]] = slot.into_inner().flatten();
+    }
+    out
+}
+
+/// Partitions `graph` in place so all immutable registry crates (including stubs of immutable proc-macro crates)
+/// whose transitive dependencies are also immutable sit at `0..prefix.len` in strict topological order, remapping
+/// `graph.deps`, `graph.user`, and `pm_crates` consistently.
+pub(crate) fn partition_immutable_prefix(
+    cfg: &Cfg,
+    graph: &mut Graph,
+    orig_pm_keys: &concorde_cpu::FxMap<PathBuf, StoreKey>,
+    pm_crates: &mut [(usize, Vec<concorde_expand::procmacro::PmDecl>)],
+) -> ImmutablePrefix {
+    let n = graph.libs.len();
+    if n == 0 {
+        return ImmutablePrefix::default();
+    }
+    let tree_hashes = hash_immutable_trees_parallel(graph);
+    let compiler_id = crate::inc::compiler_exe_id();
+    let mut keys: Vec<Option<StoreKey>> = vec![None; n];
+    let mut visited: Vec<u8> = vec![0; n];
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        idx: usize,
+        cfg: &Cfg,
+        graph: &Graph,
+        tree_hashes: &[Option<[u8; 32]>],
+        orig_pm_keys: &concorde_cpu::FxMap<PathBuf, StoreKey>,
+        compiler_id: u64,
+        keys: &mut [Option<StoreKey>],
+        visited: &mut [u8],
+    ) -> Option<StoreKey> {
+        if visited[idx] == 2 {
+            return keys[idx];
+        }
+        if visited[idx] == 1 {
+            return None;
+        }
+        visited[idx] = 1;
+        let m = &graph.libs[idx];
+        if crate::inc::is_sysroot_crate_name(&m.name) {
+            visited[idx] = 2;
+            return None;
+        }
+        let mut dep_keys = Vec::with_capacity(graph.deps.get(idx).map_or(0, Vec::len));
+        let mut all_deps_immutable = true;
+        if let Some(deps) = graph.deps.get(idx) {
+            for (ext_name, dep_idx) in deps {
+                if let Some(dk) = visit(*dep_idx, cfg, graph, tree_hashes, orig_pm_keys, compiler_id, keys, visited) {
+                    dep_keys.push((ext_name.clone(), dk));
+                } else {
+                    all_deps_immutable = false;
+                }
+            }
+        }
+        let key = if !all_deps_immutable {
+            None
+        } else if crate::pm::is_pm(m) {
+            graph
+                .paths
+                .get(idx)
+                .and_then(|p| orig_pm_keys.get(p))
+                .and_then(|orig_key| {
+                    let stub_bytes = std::fs::read(&m.root).ok()?;
+                    let mut h = Blake3Hasher::new();
+                    h.update(b"concorde-pm-stub-v1");
+                    h.update(&orig_key.0);
+                    h.update(&blake3_256(&stub_bytes));
+                    Some(
+                        StoreKeyInput {
+                            abi_version: STORE_ABI_VERSION,
+                            compiler_id,
+                            target_triple: cfg.target.triple.to_string(),
+                            opt_mode: 0,
+                            panic_abort: false,
+                            crate_name: m.name.clone(),
+                            edition: m.edition,
+                            source_tree_hash: h.finalize(),
+                            cfgs: m.cfgs.clone(),
+                            dep_keys,
+                        }
+                        .compute(),
+                    )
+                })
+        } else if let Some(tree_hash) = tree_hashes[idx] {
+            Some(
+                StoreKeyInput {
+                    abi_version: STORE_ABI_VERSION,
+                    compiler_id,
+                    target_triple: cfg.target.triple.to_string(),
+                    opt_mode: 0,
+                    panic_abort: false,
+                    crate_name: m.name.clone(),
+                    edition: m.edition,
+                    source_tree_hash: tree_hash,
+                    cfgs: m.cfgs.clone(),
+                    dep_keys,
+                }
+                .compute(),
+            )
+        } else {
+            None
+        };
+        keys[idx] = key;
+        visited[idx] = 2;
+        key
+    }
+
+    for i in 0..n {
+        visit(i, cfg, graph, &tree_hashes, orig_pm_keys, compiler_id, &mut keys, &mut visited);
+    }
+
+    // Build deterministic topological order for all prefix-eligible crates (`keys[i].is_some()`).
+    let mut prefix_order: Vec<usize> = Vec::with_capacity(n);
+    let mut placed = vec![false; n];
+    fn topo_place(i: usize, graph: &Graph, keys: &[Option<StoreKey>], placed: &mut [bool], out: &mut Vec<usize>) {
+        if placed[i] || keys[i].is_none() {
+            return;
+        }
+        placed[i] = true;
+        if let Some(deps) = graph.deps.get(i) {
+            for &(_, d) in deps {
+                topo_place(d, graph, keys, placed, out);
+            }
+        }
+        out.push(i);
+    }
+    for i in 0..n {
+        if keys[i].is_some() {
+            topo_place(i, graph, &keys, &mut placed, &mut prefix_order);
+        }
+    }
+    let prefix_len = prefix_order.len();
+    if prefix_len == 0 {
+        return ImmutablePrefix::default();
+    }
+
+    let mut new_order = Vec::with_capacity(n);
+    new_order.extend_from_slice(&prefix_order);
+    for i in 0..n {
+        if !placed[i] {
+            new_order.push(i);
+        }
+    }
+    let mut old_to_new = vec![0usize; n];
+    for (new_idx, &old_idx) in new_order.iter().enumerate() {
+        old_to_new[old_idx] = new_idx;
+    }
+
+    let old = std::mem::take(graph);
+    graph.libs.reserve(n);
+    graph.deps.reserve(n);
+    graph.paths.reserve(n);
+    for &old_idx in &new_order {
+        graph.libs.push(old.libs[old_idx].clone());
+        let remapped_deps: Vec<(String, usize)> = old
+            .deps
+            .get(old_idx)
+            .map(|ds| ds.iter().map(|(name, d)| (name.clone(), old_to_new[*d])).collect())
+            .unwrap_or_default();
+        graph.deps.push(remapped_deps);
+        if let Some(p) = old.paths.get(old_idx) {
+            graph.paths.push(p.clone());
+        }
+    }
+    graph.user = old.user.into_iter().map(|(name, d)| (name, old_to_new[d])).collect();
+    for (idx, _) in pm_crates.iter_mut() {
+        if *idx < old_to_new.len() {
+            *idx = old_to_new[*idx];
+        }
+    }
+
+    let crate_keys: Vec<FrontStoreKey> =
+        prefix_order.iter().map(|&old_idx| keys[old_idx].unwrap().as_front_key()).collect();
+    ImmutablePrefix { len: prefix_len, crate_keys }
+}
+
+/// Computes the canonical `std + immutable registry` prefix `.ccw` [`FrontStoreKey`] for `opts.libs[0..P]`
+/// using sanitized `OUT_DIR` content hashes so fresh `CARGO_TARGET_DIR`s hit the global store.
+pub(crate) fn registry_prefix_world_key(
+    opts: &concorde_front::Options,
+    prefix_crate_keys: &[FrontStoreKey],
+) -> FrontStoreKey {
+    let sysroot_h128 = crate::inc::std_sysroot_source_hash(&opts.library);
+    let mut sh = Blake3Hasher::new();
+    sh.update(b"concorde-std-sysroot-v1");
+    sh.update_len_bytes(crate::rustc::compiler_version_str().as_bytes());
+    sh.update(&sysroot_h128.to_le_bytes());
+    let std_sysroot_hash = sh.finalize();
+
+    let p = prefix_crate_keys.len().min(opts.libs.len());
+    let sanitized_envs: Vec<Vec<(String, String)>> =
+        opts.libs[..p].iter().map(|lib| sanitize_prefix_env(&lib.env)).collect();
+    let stamps: Vec<concorde_front::world_store::RegistryCrateStamp<'_>> = opts.libs[..p]
+        .iter()
+        .zip(prefix_crate_keys)
+        .zip(&sanitized_envs)
+        .map(|((lib, &store_key), env)| concorde_front::world_store::RegistryCrateStamp {
+            name: lib.krate.name.as_str(),
+            edition: lib.krate.edition,
+            store_key,
+            env: env.as_slice(),
+            externs: lib.externs.as_slice(),
+        })
+        .collect();
+    FrontStoreKey::for_registry_prefix(&concorde_front::world_store::RegistryPrefixKeyInputs {
+        abi_ver: concorde_front::world_store::WORLD_STORE_ABI_VERSION,
+        compiler_id: crate::inc::compiler_exe_id(),
+        target: opts.target.triple,
+        std_sysroot_hash,
+        std_tier: opts.std_tier,
+        bodies: opts.bodies,
+        lazy_std_bodies: opts.lazy_std_bodies,
+        test: opts.test,
+        proc_macro: opts.proc_macro,
+        lazy: opts.lazy,
+        crates: &stamps,
+    })
+}
+
 /// Optional diagnostic hook logging immutable crate store keys when `CONCORDE_STORE_DEBUG=1` is set (0 ns when unset).
 pub(crate) fn debug_log_crate_keys(cfg: &Cfg, graph: &Graph) {
     if std::env::var_os("CONCORDE_STORE_DEBUG").is_none() || graph.libs.is_empty() {
@@ -479,11 +852,13 @@ pub fn run_store_cli(args: &[String]) -> Result<(), String> {
                  \x20 world (.ccw):   {}\n\
                  \x20 type (.cctw):   {}\n\
                  \x20 std packs:      {}\n\
+                 \x20 pm hosts:       {}\n\
                  \x20 size:           {:.2} MiB ({} bytes)",
                 st.root.display(),
                 st.world_count,
                 st.type_world_count,
                 st.std_pack_count,
+                st.pm_host_count,
                 (st.total_bytes as f64) / (1024.0 * 1024.0),
                 st.total_bytes
             );
@@ -703,6 +1078,143 @@ mod tests {
         let keys2 = compute_crate_keys(&cfg, &graph);
         assert_ne!(keys[0], keys2[0]);
         assert_ne!(keys[1], keys2[1]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partition_immutable_prefix_reorders_topologically_and_remaps_pm_stubs() {
+        let base = std::env::temp_dir().join(format!("concorde-store-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let local_a = base.join("workspace/local_a/src/lib.rs");
+        let reg_leaf = base.join("registry/src/index/leaf-1.0.0/src/lib.rs");
+        let reg_mid = base.join("registry/src/index/mid-1.0.0/src/lib.rs");
+        let stub_rs = base.join("pm_tmp/stub_0.rs");
+        let pm_manifest = base.join("tgt/libserde_derive-123.dylib");
+        for (p, src) in [
+            (&local_a, "pub fn l() -> u32 { 1 }\n"),
+            (&reg_leaf, "pub fn f() -> u32 { 2 }\n"),
+            (&reg_mid, "pub fn m() -> u32 { leaf::f() }\n"),
+            (&stub_rs, "pub macro Serialize() {}\n"),
+            (&pm_manifest, "manifest"),
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        }
+        let mk = |name: &str, ct: &str, root: &Path| Manifest {
+            name: name.into(),
+            crate_type: ct.into(),
+            edition: 2021,
+            root: root.to_path_buf(),
+            ..Default::default()
+        };
+        // Intentionally interleave local crate at 0, dependent reg_mid at 1 BEFORE its deps at 2 & 3!
+        let mut graph = Graph {
+            libs: vec![
+                mk("local_a", "lib", &local_a),
+                mk("mid", "lib", &reg_mid),
+                mk("serde_derive", "proc-macro", &stub_rs),
+                mk("leaf", "lib", &reg_leaf),
+            ],
+            deps: vec![
+                vec![("mid".into(), 1)],
+                vec![("leaf".into(), 3), ("serde_derive".into(), 2)],
+                vec![],
+                vec![],
+            ],
+            user: vec![("local_a".into(), 0), ("mid".into(), 1)],
+            paths: vec![
+                base.join("tgt/local_a.rmeta"),
+                base.join("tgt/mid.rmeta"),
+                pm_manifest.clone(),
+                base.join("tgt/leaf.rmeta"),
+            ],
+        };
+        let mut orig_pm_keys = concorde_cpu::FxMap::default();
+        orig_pm_keys.insert(pm_manifest, StoreKey(blake3_256(b"orig-serde-derive-1.0")));
+        let mut pm_crates = vec![(2usize, vec![])];
+        let cfg = Cfg::default();
+        let pref = partition_immutable_prefix(&cfg, &mut graph, &orig_pm_keys, &mut pm_crates);
+        assert_eq!(pref.len, 3, "leaf + serde_derive stub + mid must form immutable prefix");
+        assert_eq!(pref.crate_keys.len(), 3);
+        assert_eq!(graph.libs[3].name, "local_a", "mutable workspace crate must move after prefix");
+        // Verify strict topological order inside prefix `0..3`: every dep idx < crate idx.
+        for i in 0..pref.len {
+            for &(_, d) in &graph.deps[i] {
+                assert!(d < i, "prefix crate {i} ({}) depends on {d} >= {i}", graph.libs[i].name);
+            }
+        }
+        // Verify `pm_crates` remapped to the new index of `serde_derive`.
+        assert_eq!(graph.libs[pm_crates[0].0].name, "serde_derive");
+        // Verify `graph.user` remapped cleanly.
+        assert_eq!(graph.libs[graph.user[0].1].name, "local_a");
+        assert_eq!(graph.libs[graph.user[1].1].name, "mid");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_prefix_env_is_target_dir_independent_and_content_sensitive() {
+        let base = std::env::temp_dir().join(format!("concorde-store-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let od1 = base.join("ctgt2/debug/build/serde-aaa/out");
+        let od2 = base.join("ctgt3/debug/build/serde-bbb/out");
+        std::fs::create_dir_all(&od1).unwrap();
+        std::fs::create_dir_all(&od2).unwrap();
+        std::fs::write(od1.join("gen.rs"), "pub const X: u32 = 1;\n").unwrap();
+        std::fs::write(od2.join("gen.rs"), "pub const X: u32 = 1;\n").unwrap();
+
+        let e1 = vec![
+            ("CARGO_PKG_VERSION".into(), "1.0.210".into()),
+            ("OUT_DIR".into(), od1.to_string_lossy().into_owned()),
+            ("CARGO_TARGET_DIR".into(), "/tmp/ctgt2".into()),
+        ];
+        let e2 = vec![
+            ("CARGO_PKG_VERSION".into(), "1.0.210".into()),
+            ("OUT_DIR".into(), od2.to_string_lossy().into_owned()),
+            ("CARGO_TARGET_DIR".into(), "/tmp/ctgt3".into()),
+        ];
+        assert_eq!(sanitize_prefix_env(&e1), sanitize_prefix_env(&e2));
+
+        // 1-byte edit to generated file in OUT_DIR must change sanitized env immediately.
+        std::fs::write(od2.join("gen.rs"), "pub const X: u32 = 2;\n").unwrap();
+        assert_ne!(sanitize_prefix_env(&e1), sanitize_prefix_env(&e2));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partition_immutable_prefix_parallel_many_files_does_not_deadlock() {
+        let base = std::env::temp_dir().join(format!("concorde-store-nodeadlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // 6 immutable crates (`>= 4` triggers outer `shared_pool()`) where crate #0 has 24 `.rs` files
+        // (`>= 16` would have triggered nested `shared_pool()` deadlock before `hash_crate_tree_inner(..., false)`).
+        let mut libs = Vec::new();
+        let mut deps = Vec::new();
+        let mut paths = Vec::new();
+        for ci in 0..6usize {
+            let crate_dir = base.join(format!("registry/src/index/crate_{ci}-1.0.0/src"));
+            std::fs::create_dir_all(&crate_dir).unwrap();
+            let lib_rs = crate_dir.join("lib.rs");
+            std::fs::write(&lib_rs, format!("pub fn f_{ci}() -> u32 {{ {ci} }}\n")).unwrap();
+            if ci == 0 {
+                for fi in 0..24usize {
+                    std::fs::write(crate_dir.join(format!("m_{fi}.rs")), format!("pub const C_{fi}: u32 = {fi};\n"))
+                        .unwrap();
+                }
+            }
+            libs.push(Manifest {
+                name: format!("crate_{ci}"),
+                crate_type: "lib".into(),
+                edition: 2021,
+                root: lib_rs,
+                ..Default::default()
+            });
+            deps.push(Vec::new());
+            paths.push(base.join(format!("tgt/crate_{ci}.rmeta")));
+        }
+        let mut graph = Graph { libs, deps, user: vec![], paths };
+        let cfg = Cfg::default();
+        let pref = partition_immutable_prefix(&cfg, &mut graph, &concorde_cpu::FxMap::default(), &mut []);
+        assert_eq!(pref.len, 6);
+        assert_eq!(pref.crate_keys.len(), 6);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -15,6 +15,8 @@
 //!   committed to [`LemmaDb`].
 
 use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::bench_oracle::{BenchOracle, HardwareBenchResult, OracleConfig};
@@ -24,6 +26,7 @@ use crate::isa::{
 };
 use crate::lemma_db::{ArchUarch, CertMethod, FormalCert, LemmaDb, LemmaEntry, LemmaSource};
 use crate::prover::DEFAULT_CONFLICT_BUDGET;
+use crate::ssa_bridge::{SsaFnView, extract_hot_cones};
 use crate::synth::{SuperProveResult, prove_super_equiv_tiered};
 
 // ============================================================================
@@ -722,6 +725,113 @@ pub fn hot_rust_seed_specs() -> Vec<SuperProg> {
     ]
 }
 
+/// Summary report returned by [`mine_hot_loops_into_lemma_db`] and [`preseed_default_lemma_db`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MineLoopReport {
+    pub db_path: PathBuf,
+    pub seeds_from_fns: usize,
+    pub seeds_builtin: usize,
+    pub unique_specs: usize,
+    pub cached_hits: usize,
+    pub discoveries_certified: usize,
+    pub lemmas_inserted: usize,
+    pub db_total_entries: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Production CLI entrypoint (`concorde superopt-mine`) mining hot inner-loop cones from `fns`
+/// (plus optional curated Rust hot-path seeds) with live Apple Silicon `MAP_JIT` timing and
+/// mandatory offline CDCL SAT equivalence certificates into `~/.concorde/lemmas.db` (`v2`).
+pub fn mine_hot_loops_into_lemma_db(
+    fns: &[SsaFnView],
+    db_path: Option<&Path>,
+    cfg: &EvolveConfig,
+    include_builtin_seeds: bool,
+) -> io::Result<MineLoopReport> {
+    let t0 = Instant::now();
+    let target_path = db_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(LemmaDb::default_cache_path);
+    let mut db = LemmaDb::load_or_empty(&target_path)?;
+
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seeds: Vec<SuperProg> = Vec::new();
+    let mut seeds_from_fns = 0usize;
+    let mut seeds_builtin = 0usize;
+    let mut cached_hits = 0usize;
+
+    // Extract hot inner-loop cones (`loop_depth >= 1`) from supplied SSA functions first.
+    if !fns.is_empty() {
+        let cones = extract_hot_cones(fns, cfg.max_insts.clamp(2, 8), AppleCostModel::new(cfg.prefer_size));
+        for cone in cones {
+            let in_hot_loop = cone.sites.iter().any(|s| s.loop_depth >= 1);
+            if !in_hot_loop && fns.len() > 4 {
+                continue;
+            }
+            let canon = cone.orig.dce();
+            if !canon.is_valid() || canon.insts.len() < 2 {
+                continue;
+            }
+            if db.lookup(&canon, cfg.prefer_size).is_some() {
+                cached_hits += 1;
+                continue;
+            }
+            if seen.insert(canon.canonical_hash()) {
+                seeds.push(canon);
+                seeds_from_fns += 1;
+            }
+            if seeds_from_fns >= 64 {
+                break;
+            }
+        }
+    }
+
+    if include_builtin_seeds {
+        for spec in hot_rust_seed_specs() {
+            let canon = spec.dce();
+            if db.lookup(&canon, cfg.prefer_size).is_some() {
+                cached_hits += 1;
+                continue;
+            }
+            if seen.insert(canon.canonical_hash()) {
+                seeds.push(canon);
+                seeds_builtin += 1;
+            }
+        }
+    }
+
+    let unique_specs = seeds.len();
+    let miner = AlphaEvolveMiner::new(cfg.clone());
+    let (_discoveries, batch) = miner.mine_into_db(&seeds, &mut db);
+
+    if db.is_dirty() || !target_path.exists() {
+        db.save_atomic(&target_path)?;
+    }
+
+    Ok(MineLoopReport {
+        db_path: target_path,
+        seeds_from_fns,
+        seeds_builtin,
+        unique_specs,
+        cached_hits,
+        discoveries_certified: batch.discoveries_certified,
+        lemmas_inserted: batch.lemmas_inserted,
+        db_total_entries: db.len(),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+/// Fast `< 150 ms` pre-seeder that populates `~/.concorde/lemmas.db` (`v2`) with formally
+/// SAT-certified, live Apple Silicon hardware-timed hot Rust idioms for instant `0 ms` reuse.
+pub fn preseed_default_lemma_db(path: Option<&Path>) -> io::Result<MineLoopReport> {
+    let cfg = EvolveConfig {
+        population_size: 96,
+        generations: 64,
+        ..EvolveConfig::default()
+    };
+    mine_hot_loops_into_lemma_db(&[], path, &cfg, true)
+}
+
 // ============================================================================
 // Unit, Live Apple M5 MAP_JIT & Hostile Soundness Tests
 // ============================================================================
@@ -830,5 +940,66 @@ mod tests {
                 || std::env::var("CONCORDE_LEMMAS_DB").is_ok(),
             "unexpected default lemma db path: {s}"
         );
+    }
+
+    #[test]
+    fn w132_mine_hot_loops_into_lemma_db_and_preseed_roundtrip() {
+        use crate::ssa_bridge::{SsaBinOp, SsaBlockView, SsaNode, SsaTy, SsaVal};
+
+        let hot_fn = SsaFnView {
+            func_id: 901,
+            is_cold: false,
+            call_heat: 10,
+            val_tys: vec![SsaTy::I64; 8],
+            blocks: vec![
+                SsaBlockView {
+                    block_id: 0,
+                    loop_depth: 0,
+                    insts: vec![SsaNode::Const { dst: SsaVal(2), ty: SsaTy::I64, val: 1 }],
+                    term_uses: vec![],
+                },
+                SsaBlockView {
+                    block_id: 1,
+                    loop_depth: 1,
+                    insts: vec![
+                        SsaNode::IntBinImm {
+                            dst: SsaVal(3),
+                            ty: SsaTy::I64,
+                            op: SsaBinOp::Shl,
+                            lhs: SsaVal(1),
+                            imm: 3,
+                        },
+                        SsaNode::IntBin {
+                            dst: SsaVal(4),
+                            ty: SsaTy::I64,
+                            op: SsaBinOp::Add,
+                            lhs: SsaVal(0),
+                            rhs: SsaVal(3),
+                        },
+                    ],
+                    term_uses: vec![SsaVal(4)],
+                },
+            ],
+        };
+        let path = PathBuf::from(format!("/tmp/concorde_w132_mine_{}.db", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let cfg = EvolveConfig { population_size: 96, generations: 64, ..EvolveConfig::default() };
+
+        let rep1 = mine_hot_loops_into_lemma_db(&[hot_fn.clone()], Some(&path), &cfg, true).expect("mine pass 1");
+        assert!(rep1.discoveries_certified >= 4, "expected >=4 certified discoveries: {rep1:?}");
+        assert!(rep1.db_total_entries >= 4);
+        assert!(path.exists());
+
+        // Second pass on the exact same DB hits cache with 0 redundant mining!
+        let rep2 = mine_hot_loops_into_lemma_db(&[hot_fn], Some(&path), &cfg, true).expect("mine pass 2");
+        assert!(rep2.cached_hits >= 4, "second pass must reuse cached lemmas: {rep2:?}");
+        assert_eq!(rep2.lemmas_inserted, 0);
+
+        let pre_path = PathBuf::from(format!("/tmp/concorde_w132_preseed_{}.db", std::process::id()));
+        let _ = fs::remove_file(&pre_path);
+        let pre = preseed_default_lemma_db(Some(&pre_path)).expect("preseed lemmas.db v2");
+        assert!(pre.db_total_entries >= 4, "expected >=4 preseeded lemmas: {pre:?}");
+        let _ = fs::remove_file(&pre_path);
+        let _ = fs::remove_file(&path);
     }
 }

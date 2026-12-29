@@ -49,7 +49,9 @@ fn cached_args() -> &'static Result<Vec<String>, String> {
     ARGS.get_or_init(|| {
         let raw: Vec<String> = std::env::args().collect();
         if raw.len() <= 1
-            || raw.get(1).is_some_and(|a| matches!(a.as_str(), "cargo" | "store" | "pgo-sample"))
+            || raw
+                .get(1)
+                .is_some_and(|a| matches!(a.as_str(), "cargo" | "store" | "pgo-sample" | "superopt-mine"))
             || chip_test::is_requested(&raw)
             || cli::is_help_request(&raw)
         {
@@ -67,7 +69,9 @@ fn wants_gpu() -> bool {
         return false;
     };
     if args.len() <= 1
-        || args.get(1).is_some_and(|a| matches!(a.as_str(), "cargo" | "store" | "pgo-sample"))
+        || args
+            .get(1)
+            .is_some_and(|a| matches!(a.as_str(), "cargo" | "store" | "pgo-sample" | "superopt-mine"))
         || chip_test::is_requested(args)
         || cli::is_help_request(args)
         || cli::is_rustdoc_test(args)
@@ -348,6 +352,7 @@ fn main() {
                     | "watch"
                     | "store"
                     | "pgo-sample"
+                    | "superopt-mine"
             )
         });
         println!("{}", cli::usage_for(sub));
@@ -362,6 +367,13 @@ fn main() {
     }
     if args.get(1).is_some_and(|a| a == "pgo-sample") {
         if let Err(e) = pgo::run_pgo_sample_cli(&args[2..]) {
+            eprintln!("concorde: error: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    if args.get(1).is_some_and(|a| a == "superopt-mine") {
+        if let Err(e) = superopt_ssa::run_superopt_mine_cli(&args[2..]) {
             eprintln!("concorde: error: {e}");
             std::process::exit(1);
         }

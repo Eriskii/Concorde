@@ -449,12 +449,22 @@ impl Chk<'_> {
                     }
                 }
             }
+            if self.phase >= 2 && self.is_unresolved_var(l) {
+                // Flush any queued same-round equalities (e.g. an upstream `let t = (s << 1) + q` binop that just
+                // fired and unified `t` with its fresh `PROJ` output var or resolved `t` to `BigUint`) before
+                // checking `decided_upstream` or falling back to `unify(l, r)` (`num-bigint-0.4.8`).
+                self.inf.drain_own(&mut self.s.tcx);
+                if self.head(l).is_some() {
+                    return self.fire_binop(i);
+                }
+            }
             let sl_ = self.shallow(l);
             let decided_upstream = self.is_unresolved_var(sl_)
                 && self.has_live_pend(p.body, |s, j, q| {
                     j != i
                         && ((q.kind == pk::PROJ && s.shallow(q.b) == sl_)
-                            || (matches!(q.kind, pk::BINOP | pk::UNOP | pk::INDEX | pk::CALL | pk::METHOD)
+                            || (q.kind == pk::COERCE && s.shallow(q.b) == sl_ && s.shallow(q.a) != sl_)
+                            || (matches!(q.kind, pk::BINOP | pk::UNOP | pk::INDEX | pk::CALL | pk::METHOD | pk::PAT)
                                 && q.node != NONE
                                 && s.shallow(s.ty[q.node as usize]) == sl_))
                 });

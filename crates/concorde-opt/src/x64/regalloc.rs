@@ -768,17 +768,20 @@ fn is_sink_barrier(inst: &X64Inst) -> bool {
 fn sink_pure_defs_to_first_use(mf: &mut X64Func) {
     for blk in &mut mf.blocks {
         let n = blk.insts.len();
-        if n < 3 || n > 512 {
+        if n < 3 || n > 4096 {
             continue;
         }
         // Backward scan so sinking consumers exposes later first-use positions for their producers too!
         for i in (0..n.saturating_sub(1)).rev() {
-            let is_v128_load = matches!(
+            let is_mem_load = matches!(
                 blk.insts[i],
-                X64Inst::Load { dst, size: X64MemSize::V128, mem: X64Mem::BaseDisp { .. } | X64Mem::Sib { .. } }
-                    if !dst.is_phys() && dst.is_valid()
+                X64Inst::Load {
+                    dst,
+                    size: X64MemSize::U32 | X64MemSize::U64 | X64MemSize::V128,
+                    mem: X64Mem::BaseDisp { .. } | X64Mem::Sib { .. },
+                } if !dst.is_phys() && dst.is_valid()
             );
-            let is_pure_flagless = is_v128_load
+            let is_pure_flagless = is_mem_load
                 || matches!(
                     blk.insts[i],
                     X64Inst::Lea { dst, .. }
@@ -813,18 +816,22 @@ fn sink_pure_defs_to_first_use(mf: &mut X64Func) {
                 continue;
             }
 
-            // Find the earliest legal sink position up to the first use of `dst` in this block.
+            // Find the earliest legal sink position up to the first use of `dst` in this block (bounded O(1) window).
             let mut target = i;
-            for j in (i + 1)..n {
+            let j_lim = (i + 128).min(n);
+            for j in (i + 1)..j_lim {
                 let inst = &blk.insts[j];
-                // Never cross terminators, calls, or `ParCopy` (and `V128` loads never cross memory writes/fences).
+                // Never cross terminators, calls, or `ParCopy` (and loads never cross memory writes/fences).
                 if inst.is_terminator() || inst.is_call_like() || matches!(inst, X64Inst::ParCopy(_)) {
                     break;
                 }
-                if is_v128_load
+                if is_mem_load
                     && matches!(
                         inst,
                         X64Inst::Store { .. }
+                            | X64Inst::StoreImm { .. }
+                            | X64Inst::AluToMem { .. }
+                            | X64Inst::AluToMemImm { .. }
                             | X64Inst::SlotCopy { .. }
                             | X64Inst::MemCpy { .. }
                             | X64Inst::AtomicStore { .. }
@@ -1671,7 +1678,7 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
         let w_factor = if is_cold_blk {
             0.01
         } else {
-            16.0f64.powi(loop_depths[bi].min(4) as i32)
+            64.0f64.powi(loop_depths[bi].min(4) as i32)
         };
 
         // Forward pass: weights, def_count, remat candidates, fixed-reg forbidden masks, and flag-consumer uses.
@@ -1984,7 +1991,7 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
                 // Keep loop-invariant constants (especially 10-byte `movabs` 64-bit hash/SWAR constants) in a
                 // register across inner loops instead of letting depth-0 temps evict them, while still yielding
                 // to real same-depth loop variables (`>= 12.5 * 10^(d-1)`)!
-                let scale = 16.0f64.powi((use_d.min(4) - 1) as i32);
+                let scale = 64.0f64.powi((use_d.min(4) - 1) as i32);
                 match rd {
                     RematDef::MovImm { is64, val } if !is_small_imm32(val, is64) => 10.0 * scale,
                     RematDef::VecConst128 { .. } => 6.0 * scale,
@@ -2146,7 +2153,7 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
             iv_weight[v]
         } else {
             let span = e.saturating_sub(s).max(1) as f64;
-            let base = iv_weight[v] / (1.0 + 0.004 * span);
+            let base = iv_weight[v] / (4.0 + 0.25 * span);
             if used_in_hot[v] { base } else { base * 0.15 }
         };
         let (range_off, range_len) = range_slice[v];
@@ -2959,6 +2966,7 @@ struct RewriteCx<'a> {
     emer: &'a mut EmerState,
     avoid_gpr_mask: u16,
     avoid_xmm_mask: u16,
+    avoid_scratch_gpr: bool,
     scratch_gpr_free: bool,
     scratch_xmm_free: bool,
     emer_gpr_cnt: u32,
@@ -3033,6 +3041,7 @@ impl<'a> RewriteCx<'a> {
             emer,
             avoid_gpr_mask,
             avoid_xmm_mask,
+            avoid_scratch_gpr,
             scratch_gpr_free: !avoid_scratch_gpr,
             scratch_xmm_free: !avoid_scratch_xmm,
             emer_gpr_cnt: 0,
@@ -3236,6 +3245,27 @@ impl<'a> RewriteCx<'a> {
                 X64Reg::phys(tr)
             }
         }
+    }
+
+    /// Like [`Self::w`], for single-result instructions (`Load`, `Lea`, `Extend`, `ImulImm`, `ImulMemImm`)
+    /// whose x86_64 encoding reads all inputs BEFORE writing `dst` and never touches `SCRATCH_GPR` internally:
+    /// reuses `SCRATCH_GPR` directly for spilled `dst` even when `SCRATCH_GPR` held a reloaded input,
+    /// eliminating emergency temp save/restore spills!
+    fn w_reuse_scratch(&mut self, v: X64Reg) -> X64Reg {
+        if let Loc::Spill(off) = loc_of(v, self.alloc)
+            && self.class_of(v) == X64RegClass::Gpr
+            && !self.avoid_scratch_gpr
+        {
+            self.scratch_gpr_free = false;
+            let phys = X64Reg::phys(SCRATCH_GPR);
+            self.post_store.push(X64Inst::Store {
+                src: phys,
+                size: X64MemSize::U64,
+                mem: X64Mem::Spill { off },
+            });
+            return phys;
+        }
+        self.w(v)
     }
 
     /// Prepares a 2-address tied pair `(dst, tied_src)` where `other_phys_conflict` is `true` iff `dst`'s
@@ -3465,7 +3495,7 @@ fn rewrite_inst(
         X64Inst::Mov { .. } | X64Inst::ParCopy(_) => unreachable!(),
         X64Inst::Lea { dst, mem } => {
             let m = cx.r_mem(mem);
-            X64Inst::Lea { dst: cx.w(dst), mem: m }
+            X64Inst::Lea { dst: cx.w_reuse_scratch(dst), mem: m }
         }
         X64Inst::GlobalAddr { dst, kind } => X64Inst::GlobalAddr { dst: cx.w(dst), kind },
         X64Inst::TlsAddr { dst, tlv } => X64Inst::TlsAddr { dst: cx.w(dst), tlv },
@@ -3522,15 +3552,15 @@ fn rewrite_inst(
         }
         X64Inst::ImulImm { dst, is64, src, imm } => {
             if let Loc::Spill(src_off) = loc_of(src, alloc) {
-                X64Inst::ImulMemImm { dst: cx.w(dst), is64, mem: X64Mem::Spill { off: src_off }, imm }
+                X64Inst::ImulMemImm { dst: cx.w_reuse_scratch(dst), is64, mem: X64Mem::Spill { off: src_off }, imm }
             } else {
                 let s = cx.r(src);
-                X64Inst::ImulImm { dst: cx.w(dst), is64, src: s, imm }
+                X64Inst::ImulImm { dst: cx.w_reuse_scratch(dst), is64, src: s, imm }
             }
         }
         X64Inst::ImulMemImm { dst, is64, mem, imm } => {
             let m = cx.r_mem(mem);
-            X64Inst::ImulMemImm { dst: cx.w(dst), is64, mem: m, imm }
+            X64Inst::ImulMemImm { dst: cx.w_reuse_scratch(dst), is64, mem: m, imm }
         }
         X64Inst::MulHi { is64, signed, rhs } => X64Inst::MulHi { is64, signed, rhs: cx.r(rhs) },
         X64Inst::Mulx { dst_hi, dst_lo, is64, rhs } => {
@@ -3583,7 +3613,7 @@ fn rewrite_inst(
         }
         X64Inst::Extend { dst, dst_64, src_bits, signed, src } => {
             let s = cx.r(src);
-            X64Inst::Extend { dst: cx.w(dst), dst_64, src_bits, signed, src: s }
+            X64Inst::Extend { dst: cx.w_reuse_scratch(dst), dst_64, src_bits, signed, src: s }
         }
         X64Inst::AdcSbb { dst, is64, is_sub, mut lhs, mut rhs } => {
             if !is_sub && loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
@@ -3821,7 +3851,7 @@ fn rewrite_inst(
         // ---- Memory ----
         X64Inst::Load { dst, size, mem } => {
             let m = cx.r_mem(mem);
-            X64Inst::Load { dst: cx.w(dst), size, mem: m }
+            X64Inst::Load { dst: cx.w_reuse_scratch(dst), size, mem: m }
         }
         X64Inst::Store { src, size, mem } => {
             if matches!(size, X64MemSize::U8 | X64MemSize::U16 | X64MemSize::U32 | X64MemSize::U64)

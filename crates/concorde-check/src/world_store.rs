@@ -21,21 +21,30 @@
 //! - Section 9 (`WORLD_BODY`): encoded [`World`] for full materialization when requested.
 //! - Section 10 (`FACTS_BODY`): encoded [`Facts`] for full materialization when requested.
 
+use crate::exec::Verdict;
 use crate::facts::Facts;
 use crate::inc_pack::codec;
 use crate::inc_pack::{CheckedEntry, CheckedPack, CrateStamp};
+use crate::remap::{DefMap, Remap};
+use crate::typed::TypedBody;
 use concorde_load::MappedFile;
 use concorde_load::elastic_hash::{Blake3Hasher, MmapElasticTable, crc32c, crc32c_update};
+use concorde_ty::consts::UNSET;
 use concorde_ty::interner::TyView;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Tcx, World};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// Binary magic bytes identifying a Concorde² `TypeWorld` store image (`.cctw`).
 pub const WORLD_STORE_MAGIC: [u8; 8] = *b"CCTW\x00\x01\x00\x00";
 /// Binary schema version for `.cctw` images.
 pub const WORLD_STORE_VERSION: u32 = 1;
+/// Header flag: slim immutable-registry prefix image storing ONLY `META` (with optional synthetic
+/// opaque pairs), `TCX_ENTS`, `TCX_POOL`, `ENTRY_IDX`, and `ENTRIES_BLOB` (omitting `DEF_TY_OF`,
+/// `DEF_META`, `DEF_PATH_IDX`, `SYM_IDX`, `WORLD_BODY`, and `FACTS_BODY`).
+pub const FLAG_PREFIX_ENTRIES_ONLY: u32 = 1 << 0;
 /// Target load factor for embedded [`MmapElasticTable`] indices (`>= 95%` density).
 pub const ELASTIC_LOAD_FACTOR: f64 = 0.96;
 
@@ -194,6 +203,19 @@ pub struct WorldStoreStats {
     pub entry_load_factor: f64,
 }
 
+/// Result of lazily decoding and remapping cached immutable-prefix bodies into a build's live
+/// [`Tcx`] and [`World`] via [`MmapCheckedWorld::import_entries_into`].
+pub struct ImportedPrefixEntries {
+    pub typed: Vec<TypedBody>,
+    pub verdicts: Vec<Verdict>,
+    /// Remapped `(closure_def, (owner_def, closure_node))` pairs for all closures in `typed`.
+    pub closures: Vec<(u32, (u32, u32))>,
+    /// Number of requested prefix defs satisfied from the store.
+    pub reused: usize,
+    pub decode_ms: f64,
+    pub remap_ms: f64,
+}
+
 enum Backing {
     Mmap(MappedFile),
     Owned(Vec<u8>),
@@ -211,6 +233,7 @@ impl Backing {
 
 #[derive(Clone, Copy, Debug)]
 struct Header {
+    flags: u32,
     prefix_defs: u32,
     next_closure_def: u32,
     n_tcx_ents: u32,
@@ -233,6 +256,7 @@ pub struct MmapCheckedWorld {
     hdr: Header,
     target: String,
     crates: Vec<CrateStamp>,
+    synth_opaques: Vec<(u32, u32)>,
 }
 
 #[inline]
@@ -298,8 +322,9 @@ fn extend_ents_le_slice(dst: &mut Vec<u8>, s: &[[u32; 4]]) {
     }
 }
 
-fn encode_meta(target: &str, crates: &[CrateStamp]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(16 + target.len() + crates.len() * 32);
+fn encode_meta(target: &str, crates: &[CrateStamp], synth_opaques: Option<&[(u32, u32)]>) -> Vec<u8> {
+    let extra = synth_opaques.map_or(0, |s| 4 + s.len() * 8);
+    let mut buf = Vec::with_capacity(16 + target.len() + crates.len() * 32 + extra);
     buf.extend_from_slice(&(target.len() as u32).to_le_bytes());
     buf.extend_from_slice(target.as_bytes());
     buf.extend_from_slice(&(crates.len() as u32).to_le_bytes());
@@ -310,10 +335,17 @@ fn encode_meta(target: &str, crates: &[CrateStamp]) -> Vec<u8> {
         buf.extend_from_slice(&c.edition.to_le_bytes());
         buf.extend_from_slice(&c.fingerprint.to_le_bytes());
     }
+    if let Some(synth) = synth_opaques {
+        buf.extend_from_slice(&(synth.len() as u32).to_le_bytes());
+        for &(owner, node) in synth {
+            buf.extend_from_slice(&owner.to_le_bytes());
+            buf.extend_from_slice(&node.to_le_bytes());
+        }
+    }
     buf
 }
 
-fn decode_meta(bytes: &[u8]) -> Result<(String, Vec<CrateStamp>), String> {
+fn decode_meta(bytes: &[u8], with_synth: bool) -> Result<(String, Vec<CrateStamp>, Vec<(u32, u32)>), String> {
     let mut pos = 0usize;
     let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
         let end = pos.checked_add(n).ok_or("TypeWorld: meta overflow")?;
@@ -340,10 +372,17 @@ fn decode_meta(bytes: &[u8]) -> Result<(String, Vec<CrateStamp>), String> {
         let fingerprint = le_u64(take(&mut pos, 8)?);
         crates.push(CrateStamp { krate, name, edition, fingerprint });
     }
+    let synth = if with_synth {
+        let n_synth = le_u32(take(&mut pos, 4)?) as usize;
+        let raw = take(&mut pos, n_synth.checked_mul(8).ok_or("TypeWorld: synth_opaques overflow")?)?;
+        raw.chunks_exact(8).map(|c| (le_u32(c), le_u32(&c[4..]))).collect()
+    } else {
+        Vec::new()
+    };
     if pos != bytes.len() {
         return Err("TypeWorld: trailing bytes in meta section".into());
     }
-    Ok((target, crates))
+    Ok((target, crates, synth))
 }
 
 fn parse_header(bytes: &[u8], verify_crc: bool) -> Result<Header, String> {
@@ -357,6 +396,11 @@ fn parse_header(bytes: &[u8], verify_crc: bool) -> Result<Header, String> {
     if ver != WORLD_STORE_VERSION {
         return Err(format!("TypeWorld: unsupported version {ver} (expected {WORLD_STORE_VERSION})"));
     }
+    let flags = le_u32(&bytes[12..16]);
+    if flags & !FLAG_PREFIX_ENTRIES_ONLY != 0 {
+        return Err(format!("TypeWorld: unsupported flags {flags:#010x}"));
+    }
+    let prefix_only = flags & FLAG_PREFIX_ENTRIES_ONLY != 0;
     let prefix_defs = le_u32(&bytes[16..20]);
     let next_closure_def = le_u32(&bytes[20..24]);
     let n_tcx_ents = le_u32(&bytes[24..28]);
@@ -383,20 +427,24 @@ fn parse_header(bytes: &[u8], verify_crc: bool) -> Result<Header, String> {
         let off = le_u64(&bytes[base..base + 8]);
         let len = le_u64(&bytes[base + 8..base + 16]);
         let end = off.checked_add(len).ok_or("TypeWorld: section offset overflow")?;
-        if (off as usize) < HEADER_BYTES || (end as usize) > bytes.len() {
+        if len > 0 && ((off as usize) < HEADER_BYTES || (end as usize) > bytes.len()) {
             return Err(format!("TypeWorld: section {i} out of bounds ({off}..{end} > {})", bytes.len()));
         }
         *slot = (off, len);
     }
 
     // Validate POD section alignment and exact byte lengths.
-    for (sec, expected) in [
-        (SEC_TCX_ENTS, (n_tcx_ents as u64).checked_mul(16)),
-        (SEC_TCX_POOL, (n_tcx_pool as u64).checked_mul(4)),
-        (SEC_DEF_TY_OF, (n_defs as u64).checked_mul(4)),
-        (SEC_DEF_META, (n_defs as u64).checked_mul(12)),
-    ] {
+    let pod_checks = [
+        (SEC_TCX_ENTS, (n_tcx_ents as u64).checked_mul(16), true),
+        (SEC_TCX_POOL, (n_tcx_pool as u64).checked_mul(4), true),
+        (SEC_DEF_TY_OF, (n_defs as u64).checked_mul(4), !prefix_only),
+        (SEC_DEF_META, (n_defs as u64).checked_mul(12), !prefix_only),
+    ];
+    for (sec, expected, required) in pod_checks {
         let (off, len) = sections[sec];
+        if !required && len == 0 {
+            continue;
+        }
         if off & 7 != 0 {
             return Err(format!("TypeWorld: POD section {sec} is not 8-byte aligned (off={off})"));
         }
@@ -415,6 +463,7 @@ fn parse_header(bytes: &[u8], verify_crc: bool) -> Result<Header, String> {
     }
 
     Ok(Header {
+        flags,
         prefix_defs,
         next_closure_def,
         n_tcx_ents,
@@ -426,6 +475,40 @@ fn parse_header(bytes: &[u8], verify_crc: bool) -> Result<Header, String> {
         payload_crc,
         sections,
     })
+}
+
+fn encode_entries_parallel<T: Sync>(
+    items: &[T],
+    encode_one: impl Fn(&T) -> (u32, Vec<u8>) + Sync,
+) -> (Vec<u8>, Vec<u8>) {
+    let encoded: Vec<(u32, Vec<u8>)> = if items.len() < 256 {
+        items.iter().map(&encode_one).collect()
+    } else {
+        let slots: Vec<std::sync::OnceLock<(u32, Vec<u8>)>> =
+            (0..items.len()).map(|_| std::sync::OnceLock::new()).collect();
+        const CHUNK: usize = 32;
+        let n_chunks = items.len().div_ceil(CHUNK);
+        let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+        concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
+            let lo = ci * CHUNK;
+            let hi = (lo + CHUNK).min(items.len());
+            for i in lo..hi {
+                let _ = slots[i].set(encode_one(&items[i]));
+            }
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+    };
+    let total_blob: usize = encoded.iter().map(|(_, b)| b.len()).sum();
+    let mut blob = Vec::with_capacity(total_blob);
+    let mut idx_pairs: Vec<(u64, (u32, u32))> = Vec::with_capacity(encoded.len());
+    for (def, enc) in encoded {
+        let off = blob.len() as u32;
+        let len = enc.len() as u32;
+        blob.extend_from_slice(&enc);
+        idx_pairs.push((def as u64, (off, len)));
+    }
+    let idx_bytes = MmapElasticTable::build_pairs(&idx_pairs, ELASTIC_LOAD_FACTOR);
+    (idx_bytes, blob)
 }
 
 impl MmapCheckedWorld {
@@ -449,7 +532,7 @@ impl MmapCheckedWorld {
         let prefix_defs = n_defs as u32;
 
         // Build sections in parallel when the world is non-trivial.
-        let build_meta = || encode_meta(target, crates);
+        let build_meta = || encode_meta(target, crates, None);
         let build_def_path_idx = || {
             let (_, seg, _, hashes) = facts.paths.raw_parts();
             let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(hashes.len());
@@ -470,19 +553,7 @@ impl MmapCheckedWorld {
                 .collect();
             MmapElasticTable::build(&pairs, ELASTIC_LOAD_FACTOR)
         };
-        let build_entries = || {
-            let mut blob = Vec::with_capacity(entries.len() * 512);
-            let mut idx_pairs: Vec<(u64, (u32, u32))> = Vec::with_capacity(entries.len());
-            for ent in entries {
-                let off = blob.len() as u32;
-                let enc = codec::encode_single_entry(ent);
-                let len = enc.len() as u32;
-                blob.extend_from_slice(&enc);
-                idx_pairs.push((ent.def as u64, (off, len)));
-            }
-            let idx_bytes = MmapElasticTable::build_pairs(&idx_pairs, ELASTIC_LOAD_FACTOR);
-            (idx_bytes, blob)
-        };
+        let build_entries = || encode_entries_parallel(entries, |ent| (ent.def, codec::encode_single_entry(ent)));
 
         let (sec_meta, sec_def_path_idx, sec_sym_idx, (sec_entry_idx, sec_entries_blob), sec_world, sec_facts) =
             if n_defs >= 4096 {
@@ -673,14 +744,221 @@ impl MmapCheckedWorld {
         Ok(n)
     }
 
+    fn finish_prefix_only_image(
+        key: &TypeWorldKey,
+        target: &str,
+        crates: &[CrateStamp],
+        prefix_n_real: u32,
+        prefix_n_defs: u32,
+        next_closure_def: u32,
+        tcx: &Tcx,
+        n_entries: usize,
+        sec_entry_idx: Vec<u8>,
+        sec_entries_blob: Vec<u8>,
+        synth_opaques: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let tcx_view = tcx.view();
+        let n_tcx_ents = tcx_view.base_ents.len() + tcx_view.own_ents.len();
+        let n_tcx_pool = tcx_view.base_pool.len() + tcx_view.own_pool.len();
+        let sec_meta = encode_meta(target, crates, Some(synth_opaques));
+
+        let est_total = HEADER_BYTES
+            + align8(sec_meta.len())
+            + align8(n_tcx_ents * 16)
+            + align8(n_tcx_pool * 4)
+            + align8(sec_entry_idx.len())
+            + align8(sec_entries_blob.len());
+
+        let mut out = Vec::with_capacity(est_total);
+        out.resize(HEADER_BYTES, 0);
+        let mut sections = [(0u64, 0u64); NUM_SECTIONS];
+
+        let push_sec = |out: &mut Vec<u8>, sections: &mut [(u64, u64); NUM_SECTIONS], idx: usize, data: &[u8]| {
+            pad_to_8(out);
+            let off = out.len() as u64;
+            out.extend_from_slice(data);
+            sections[idx] = (off, data.len() as u64);
+        };
+
+        push_sec(&mut out, &mut sections, SEC_META, &sec_meta);
+
+        pad_to_8(&mut out);
+        let ents_off = out.len() as u64;
+        extend_ents_le_slice(&mut out, tcx_view.base_ents);
+        extend_ents_le_slice(&mut out, tcx_view.own_ents);
+        sections[SEC_TCX_ENTS] = (ents_off, (n_tcx_ents * 16) as u64);
+
+        pad_to_8(&mut out);
+        let pool_off = out.len() as u64;
+        extend_u32_le_slice(&mut out, tcx_view.base_pool);
+        extend_u32_le_slice(&mut out, tcx_view.own_pool);
+        sections[SEC_TCX_POOL] = (pool_off, (n_tcx_pool * 4) as u64);
+
+        push_sec(&mut out, &mut sections, SEC_ENTRY_IDX, &sec_entry_idx);
+        push_sec(&mut out, &mut sections, SEC_ENTRIES_BLOB, &sec_entries_blob);
+
+        let payload_crc = crc32c(&out[HEADER_BYTES..]);
+
+        out[0..8].copy_from_slice(&WORLD_STORE_MAGIC);
+        out[8..12].copy_from_slice(&WORLD_STORE_VERSION.to_le_bytes());
+        out[12..16].copy_from_slice(&FLAG_PREFIX_ENTRIES_ONLY.to_le_bytes());
+        out[16..20].copy_from_slice(&prefix_n_real.to_le_bytes());
+        out[20..24].copy_from_slice(&next_closure_def.to_le_bytes());
+        out[24..28].copy_from_slice(&(n_tcx_ents as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&(n_tcx_pool as u32).to_le_bytes());
+        out[32..36].copy_from_slice(&prefix_n_defs.to_le_bytes());
+        out[36..40].copy_from_slice(&(n_entries as u32).to_le_bytes());
+        out[40..72].copy_from_slice(&key.0);
+        out[76..80].copy_from_slice(&payload_crc.to_le_bytes());
+        for (i, &(off, len)) in sections.iter().enumerate() {
+            let base = 80 + i * 16;
+            out[base..base + 8].copy_from_slice(&off.to_le_bytes());
+            out[base + 8..base + 16].copy_from_slice(&len.to_le_bytes());
+        }
+        let hc = crc32c_update(!0u32, &out[0..72]);
+        let header_crc = !crc32c_update(hc, &out[80..HEADER_BYTES]);
+        out[72..76].copy_from_slice(&header_crc.to_le_bytes());
+        out
+    }
+
+    /// Encodes a slim immutable-registry prefix `.cctw` image (`FLAG_PREFIX_ENTRIES_ONLY`) from
+    /// borrowed `(&TypedBody, &Verdict)` pairs with zero body cloning and parallel encoding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_prefix_typed(
+        key: &TypeWorldKey,
+        target: &str,
+        crates: &[CrateStamp],
+        prefix_n_real: u32,
+        prefix_n_defs: u32,
+        next_closure_def: u32,
+        tcx: &Tcx,
+        typed: &[(&TypedBody, &Verdict)],
+        synth_opaques: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let (sec_entry_idx, sec_entries_blob) =
+            encode_entries_parallel(typed, |&(tb, v)| (tb.def, codec::encode_single_entry_ref(tb.def, v, tb)));
+        Self::finish_prefix_only_image(
+            key,
+            target,
+            crates,
+            prefix_n_real,
+            prefix_n_defs,
+            next_closure_def,
+            tcx,
+            typed.len(),
+            sec_entry_idx,
+            sec_entries_blob,
+            synth_opaques,
+        )
+    }
+
+    /// Atomically publishes a slim immutable-registry prefix `.cctw` image from borrowed
+    /// `(&TypedBody, &Verdict)` pairs (zero cloning, parallel encoding, temp + `rename(2)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_prefix_typed(
+        path: impl AsRef<Path>,
+        key: &TypeWorldKey,
+        target: &str,
+        crates: &[CrateStamp],
+        prefix_n_real: u32,
+        prefix_n_defs: u32,
+        next_closure_def: u32,
+        tcx: &Tcx,
+        typed: &[(&TypedBody, &Verdict)],
+        synth_opaques: &[(u32, u32)],
+    ) -> Result<usize, String> {
+        let bytes = Self::encode_prefix_typed(
+            key,
+            target,
+            crates,
+            prefix_n_real,
+            prefix_n_defs,
+            next_closure_def,
+            tcx,
+            typed,
+            synth_opaques,
+        );
+        let n = bytes.len();
+        Self::write_atomic(path.as_ref(), &bytes)?;
+        Ok(n)
+    }
+
+    /// Encodes a slim immutable-registry prefix `.cctw` image from owned [`CheckedEntry`] slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_prefix_entries(
+        key: &TypeWorldKey,
+        target: &str,
+        crates: &[CrateStamp],
+        prefix_n_real: u32,
+        prefix_n_defs: u32,
+        next_closure_def: u32,
+        tcx: &Tcx,
+        entries: &[CheckedEntry],
+        synth_opaques: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let (sec_entry_idx, sec_entries_blob) =
+            encode_entries_parallel(entries, |ent| (ent.def, codec::encode_single_entry(ent)));
+        Self::finish_prefix_only_image(
+            key,
+            target,
+            crates,
+            prefix_n_real,
+            prefix_n_defs,
+            next_closure_def,
+            tcx,
+            entries.len(),
+            sec_entry_idx,
+            sec_entries_blob,
+            synth_opaques,
+        )
+    }
+
+    /// Atomically publishes a slim immutable-registry prefix `.cctw` image from [`CheckedEntry`]s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_prefix_entries(
+        path: impl AsRef<Path>,
+        key: &TypeWorldKey,
+        target: &str,
+        crates: &[CrateStamp],
+        prefix_n_real: u32,
+        prefix_n_defs: u32,
+        next_closure_def: u32,
+        tcx: &Tcx,
+        entries: &[CheckedEntry],
+        synth_opaques: &[(u32, u32)],
+    ) -> Result<usize, String> {
+        let bytes = Self::encode_prefix_entries(
+            key,
+            target,
+            crates,
+            prefix_n_real,
+            prefix_n_defs,
+            next_closure_def,
+            tcx,
+            entries,
+            synth_opaques,
+        );
+        let n = bytes.len();
+        Self::write_atomic(path.as_ref(), &bytes)?;
+        Ok(n)
+    }
+
     fn mount(backing: Backing, verify_crc: bool) -> Result<Self, String> {
         let bytes = backing.as_slice();
         let hdr = parse_header(bytes, verify_crc)?;
+        let prefix_only = hdr.flags & FLAG_PREFIX_ENTRIES_ONLY != 0;
         let (off, len) = hdr.sections[SEC_META];
-        let (target, crates) = decode_meta(&bytes[off as usize..(off + len) as usize])?;
+        let (target, crates, synth_opaques) =
+            decode_meta(&bytes[off as usize..(off + len) as usize], prefix_only)?;
         // Validate embedded MmapElasticTable headers eagerly (O(1), zero copy).
         for sec in [SEC_DEF_PATH_IDX, SEC_SYM_IDX, SEC_ENTRY_IDX] {
             let (so, sl) = hdr.sections[sec];
+            if sl == 0 {
+                if sec == SEC_ENTRY_IDX || !prefix_only {
+                    return Err(format!("TypeWorld: missing required index section {sec}"));
+                }
+                continue;
+            }
             let slice = &bytes[so as usize..(so + sl) as usize];
             if verify_crc {
                 MmapElasticTable::from_bytes(slice)?;
@@ -688,7 +966,7 @@ impl MmapCheckedWorld {
                 MmapElasticTable::from_bytes_unchecked(slice)?;
             }
         }
-        Ok(Self { backing, hdr, target, crates })
+        Ok(Self { backing, hdr, target, crates, synth_opaques })
     }
 
     /// Zero-copy mounts a `.cctw` image via `mmap` and validates all CRC32C checksums.
@@ -731,8 +1009,28 @@ impl MmapCheckedWorld {
     }
 
     #[inline]
+    pub fn is_prefix_entries_only(&self) -> bool {
+        self.hdr.flags & FLAG_PREFIX_ENTRIES_ONLY != 0
+    }
+
+    #[inline]
     pub fn prefix_defs(&self) -> u32 {
         self.hdr.prefix_defs
+    }
+
+    #[inline]
+    pub fn prefix_n_real(&self) -> u32 {
+        self.hdr.prefix_defs
+    }
+
+    #[inline]
+    pub fn prefix_n_defs(&self) -> u32 {
+        self.hdr.n_defs
+    }
+
+    #[inline]
+    pub fn synth_opaques(&self) -> &[(u32, u32)] {
+        &self.synth_opaques
     }
 
     #[inline]
@@ -809,7 +1107,11 @@ impl MmapCheckedWorld {
     #[cfg(target_endian = "little")]
     #[inline]
     pub fn ty_of_slice(&self) -> &[u32] {
-        Self::u32_subslice(self.section(SEC_DEF_TY_OF), 0, self.hdr.n_defs as usize)
+        let raw = self.section(SEC_DEF_TY_OF);
+        if raw.is_empty() {
+            return &[];
+        }
+        Self::u32_subslice(raw, 0, self.hdr.n_defs as usize)
     }
 
     /// Zero-copy O(1) lookup of a def's type ID (`World::ty_of[def]`).
@@ -821,8 +1123,9 @@ impl MmapCheckedWorld {
         }
         #[cfg(not(target_endian = "little"))]
         {
+            let raw = self.section(SEC_DEF_TY_OF);
             let i = def as usize;
-            (i < self.hdr.n_defs as usize).then(|| le_u32(&self.section(SEC_DEF_TY_OF)[i * 4..]))
+            (!raw.is_empty() && i < self.hdr.n_defs as usize).then(|| le_u32(&raw[i * 4..]))
         }
     }
 
@@ -830,37 +1133,57 @@ impl MmapCheckedWorld {
     #[cfg(target_endian = "little")]
     #[inline]
     pub fn gen_total_slice(&self) -> &[u32] {
-        Self::u32_subslice(self.section(SEC_DEF_META), 0, self.hdr.n_defs as usize)
+        let raw = self.section(SEC_DEF_META);
+        if raw.is_empty() {
+            return &[];
+        }
+        Self::u32_subslice(raw, 0, self.hdr.n_defs as usize)
     }
 
     /// Zero-copy `mmap` slice of `World::gen_own`.
     #[cfg(target_endian = "little")]
     #[inline]
     pub fn gen_own_slice(&self) -> &[u32] {
+        let raw = self.section(SEC_DEF_META);
+        if raw.is_empty() {
+            return &[];
+        }
         let n = self.hdr.n_defs as usize;
-        Self::u32_subslice(self.section(SEC_DEF_META), n, n)
+        Self::u32_subslice(raw, n, n)
     }
 
     /// Zero-copy `mmap` slice of `World::dflags`.
     #[cfg(target_endian = "little")]
     #[inline]
     pub fn dflags_slice(&self) -> &[u32] {
+        let raw = self.section(SEC_DEF_META);
+        if raw.is_empty() {
+            return &[];
+        }
         let n = self.hdr.n_defs as usize;
-        Self::u32_subslice(self.section(SEC_DEF_META), n * 2, n)
+        Self::u32_subslice(raw, n * 2, n)
     }
 
     /// Zero-copy O(1) lookup of a def ID by its full path string via the embedded 96%-density
     /// [`MmapElasticTable`].
     #[inline]
     pub fn lookup_def_by_path(&self, path: &str) -> Option<u32> {
-        let tbl = MmapElasticTable::from_bytes_unchecked(self.section(SEC_DEF_PATH_IDX)).ok()?;
+        let raw = self.section(SEC_DEF_PATH_IDX);
+        if raw.is_empty() {
+            return None;
+        }
+        let tbl = MmapElasticTable::from_bytes_unchecked(raw).ok()?;
         tbl.get(fnv1a_64(path.as_bytes())).map(|v| v as u32)
     }
 
     /// Zero-copy O(1) lookup of a symbol ID by name via the embedded 96%-density [`MmapElasticTable`].
     #[inline]
     pub fn lookup_sym(&self, name: &str) -> Option<u32> {
-        let tbl = MmapElasticTable::from_bytes_unchecked(self.section(SEC_SYM_IDX)).ok()?;
+        let raw = self.section(SEC_SYM_IDX);
+        if raw.is_empty() {
+            return None;
+        }
+        let tbl = MmapElasticTable::from_bytes_unchecked(raw).ok()?;
         tbl.get(fnv1a_64(name.as_bytes())).map(|v| v as u32)
     }
 
@@ -898,6 +1221,119 @@ impl MmapCheckedWorld {
         Ok(out)
     }
 
+    /// Returns all def IDs present in this image's `ENTRY_IDX` in original blob order.
+    pub fn entry_defs(&self) -> Result<Vec<u32>, String> {
+        let tbl = MmapElasticTable::from_bytes_unchecked(self.section(SEC_ENTRY_IDX))?;
+        let mut pairs: Vec<(u32, u32)> = tbl.iter().map(|(k, v)| (v as u32, k as u32)).collect();
+        pairs.sort_unstable_by_key(|&(off, _)| off);
+        Ok(pairs.into_iter().map(|(_, def)| def).collect())
+    }
+
+    /// Lazily decodes ONLY `defs` present in this prefix image (in parallel when large) and remaps
+    /// their type IDs, synthetic opaques, and closures into `(dst_tcx, dst_sworld)` cleanly via
+    /// [`Remap`], skipping typecheck & borrowck for all cached immutable `std` + Cargo registry
+    /// bodies.
+    pub fn import_entries_into(
+        &self,
+        defs: &[u32],
+        dst_tcx: &mut Tcx,
+        dst_sworld: &World,
+        dst_n_real: u32,
+        closure_base: u32,
+    ) -> Result<ImportedPrefixEntries, String> {
+        let t_dec = Instant::now();
+        let tbl = MmapElasticTable::from_bytes_unchecked(self.section(SEC_ENTRY_IDX))?;
+        let blob = self.section(SEC_ENTRIES_BLOB);
+        let mut slices: Vec<(u32, usize, usize)> = Vec::with_capacity(defs.len());
+        for &def in defs {
+            let Some((off, len)) = tbl.get_pair(def as u64) else {
+                continue;
+            };
+            let start = off as usize;
+            let end = start.checked_add(len as usize).ok_or("TypeWorld: entry slice overflow")?;
+            if end > blob.len() {
+                return Err(format!("TypeWorld: entry {def} slice {start}..{end} out of bounds ({})", blob.len()));
+            }
+            slices.push((def, start, end));
+        }
+
+        let mut decoded: Vec<CheckedEntry> = if slices.len() < 128 {
+            let mut v = Vec::with_capacity(slices.len());
+            for &(_, s, e) in &slices {
+                v.push(codec::decode_single_entry(&blob[s..e])?);
+            }
+            v
+        } else {
+            let slots: Vec<std::sync::OnceLock<Result<CheckedEntry, String>>> =
+                (0..slices.len()).map(|_| std::sync::OnceLock::new()).collect();
+            const CHUNK: usize = 32;
+            let n_chunks = slices.len().div_ceil(CHUNK);
+            let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+            concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
+                let lo = ci * CHUNK;
+                let hi = (lo + CHUNK).min(slices.len());
+                for i in lo..hi {
+                    let (_, s, e) = slices[i];
+                    let _ = slots[i].set(codec::decode_single_entry(&blob[s..e]));
+                }
+            });
+            let mut v = Vec::with_capacity(slices.len());
+            for slot in slots {
+                v.push(slot.into_inner().unwrap()?);
+            }
+            v
+        };
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+
+        let t_rm = Instant::now();
+        let n_synth = self.hdr.n_defs.saturating_sub(self.hdr.prefix_defs) as usize;
+        let mut synth = vec![UNSET; n_synth];
+        if n_synth > 0 {
+            let mut dst_by_key: FxMap<(u32, u32), u32> = FxMap::default();
+            for (d, info) in dst_sworld.defs.iter().enumerate().skip(dst_n_real as usize) {
+                dst_by_key.insert((info.parent, info.node), d as u32);
+            }
+            for (i, &(owner, node)) in self.synth_opaques.iter().enumerate().take(n_synth) {
+                if let Some(&mapped) = dst_by_key.get(&(owner, node)) {
+                    synth[i] = mapped;
+                }
+            }
+        }
+        let def_map = DefMap {
+            n_real: self.hdr.prefix_defs,
+            n_defs: self.hdr.n_defs,
+            synth,
+            closure_base,
+        };
+        let src_tcx = self.materialize_tcx();
+        let mut rm = Remap::new(&src_tcx, dst_tcx, &def_map);
+        let mut typed = Vec::with_capacity(decoded.len());
+        let mut verdicts = Vec::with_capacity(decoded.len());
+        let mut closures = Vec::new();
+        let mut max_closure_def = closure_base;
+        for ent in decoded.drain(..) {
+            let mut tb = ent.typed;
+            rm.body(&mut tb);
+            for cl in &tb.closures {
+                closures.push((cl.def, (tb.def, cl.node)));
+                if cl.def >= max_closure_def {
+                    max_closure_def = cl.def + 1;
+                }
+            }
+            typed.push(tb);
+            verdicts.push(ent.verdict);
+        }
+        if rm.missing > 0 {
+            return Err(format!("TypeWorld: {} synthetic opaque types had no counterpart in destination", rm.missing));
+        }
+        if max_closure_def > dst_sworld.defs.len() as u32 {
+            crate::closure::note_closures_used(max_closure_def - dst_sworld.defs.len() as u32);
+        }
+        let remap_ms = t_rm.elapsed().as_secs_f64() * 1e3;
+        let reused = typed.len();
+        Ok(ImportedPrefixEntries { typed, verdicts, closures, reused, decode_ms, remap_ms })
+    }
+
     /// Materializes a frozen [`Tcx`] from the zero-copy `mmap` tables.
     pub fn materialize_tcx(&self) -> Tcx {
         #[cfg(target_endian = "little")]
@@ -919,6 +1355,9 @@ impl MmapCheckedWorld {
     /// Materializes an owned [`CheckedPack`] from this `mmap` image (decoding sections in parallel
     /// when large) for full interoperability with [`crate::inc_pack`].
     pub fn to_checked_pack(&self) -> Result<CheckedPack, String> {
+        if self.is_prefix_entries_only() {
+            return Err("TypeWorld: prefix-entries-only image has no World/Facts; use import_entries_into".into());
+        }
         let decode_all_entries = || -> Result<(Vec<CheckedEntry>, FxMap<u32, usize>), String> {
             let blob = self.section(SEC_ENTRIES_BLOB);
             let tbl = MmapElasticTable::from_bytes_unchecked(self.section(SEC_ENTRY_IDX))?;
@@ -981,9 +1420,11 @@ impl MmapCheckedWorld {
     /// Returns storage & embedded [`MmapElasticTable`] load-factor diagnostics.
     pub fn stats(&self) -> WorldStoreStats {
         let lf = |sec: usize| {
-            MmapElasticTable::from_bytes_unchecked(self.section(sec))
-                .map(|t| t.load_factor())
-                .unwrap_or(0.0)
+            let s = self.section(sec);
+            if s.is_empty() {
+                return 0.0;
+            }
+            MmapElasticTable::from_bytes_unchecked(s).map(|t| t.load_factor()).unwrap_or(0.0)
         };
         WorldStoreStats {
             total_bytes: self.backing.as_slice().len(),
@@ -1274,6 +1715,113 @@ pub fn compute(x: u32, opt: Option<u32>) -> u32 {
             st.def_path_load_factor,
             st.sym_load_factor,
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_store_prefix_entries_only_parallel_import_and_remap() {
+        use crate::typed::ClosT;
+        use concorde_ty::consts::tk;
+
+        // Build a synthetic prefix with 300 entries (>= 256 to exercise parallel encode & decode!),
+        // 1 synthetic opaque def at `prefix_n_real = 320`, and 1 closure def at `prefix_n_defs = 321`.
+        let prefix_n_real = 320u32;
+        let prefix_n_defs = 321u32;
+        let next_closure = 322u32;
+        let mut src_tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let ref_u32 = src_tcx.mk(tk::REF, u32_ty, 0);
+        let opaque_ty = src_tcx.mk(tk::ALIAS_OPAQUE, prefix_n_real, 0);
+        let clos_args = src_tcx.intern_list(&[u32_ty]);
+        let clos_ty = src_tcx.mk(tk::CLOSURE, prefix_n_defs, clos_args);
+        src_tcx.freeze();
+
+        let mut bodies: Vec<(TypedBody, Verdict)> = Vec::with_capacity(300);
+        for d in 1u32..=300 {
+            let mut tb = TypedBody {
+                body: Body { def: d, ..Default::default() },
+                def: d,
+                ty: vec![if d == 1 { opaque_ty } else if d == 2 { clos_ty } else { ref_u32 }],
+                params: vec![u32_ty],
+                ret: if d == 1 { opaque_ty } else { ref_u32 },
+                ..Default::default()
+            };
+            if d == 2 {
+                tb.closures.push(ClosT {
+                    def: prefix_n_defs,
+                    node: 77,
+                    kind: 0,
+                    ty: clos_ty,
+                    params: vec![u32_ty],
+                    ret: u32_ty,
+                    caps: vec![],
+                });
+            }
+            bodies.push((tb, Verdict::Clean));
+        }
+        let borrowed: Vec<(&TypedBody, &Verdict)> = bodies.iter().map(|(tb, v)| (tb, v)).collect();
+        let crates = vec![
+            CrateStamp { krate: 0, name: "std".into(), edition: 2021, fingerprint: 11 },
+            CrateStamp { krate: 1, name: "serde".into(), edition: 2021, fingerprint: 22 },
+        ];
+        let synth_opaques = vec![(1u32, 999u32)];
+        let key = TypeWorldKey::compute("aarch64-apple-darwin", 0, "unwind", 2021, &crates, b"p2_prefix");
+        let dir = std::env::temp_dir().join(format!("concorde_w132_ws_p2_{}", std::process::id()));
+        let path = key.store_path(&dir);
+
+        let n_bytes = MmapCheckedWorld::save_prefix_typed(
+            &path,
+            &key,
+            "aarch64-apple-darwin",
+            &crates,
+            prefix_n_real,
+            prefix_n_defs,
+            next_closure,
+            &src_tcx,
+            &borrowed,
+            &synth_opaques,
+        )
+        .expect("save_prefix_typed");
+        assert!(n_bytes > HEADER_BYTES);
+
+        let view = MmapCheckedWorld::open(&path).expect("open prefix-only");
+        assert!(view.is_prefix_entries_only());
+        assert_eq!(view.prefix_n_real(), prefix_n_real);
+        assert_eq!(view.prefix_n_defs(), prefix_n_defs);
+        assert_eq!(view.synth_opaques(), &[(1, 999)]);
+        assert_eq!(view.n_entries(), 300);
+        assert!(view.stats().entry_load_factor >= 0.90);
+        assert!(view.to_checked_pack().is_err(), "prefix-only image must reject to_checked_pack");
+        assert_eq!(view.lookup_def_by_path("std::foo"), None);
+        assert_eq!(view.ty_of(1), None);
+
+        // Destination world adds 50 workspace defs (`dst_n_real = 370`), puts the matching synthetic
+        // opaque at def `370` (with `(parent=1, node=999)`), and starts closures at `closure_base = 500`.
+        let dst_n_real = 370u32;
+        let mut dst_sworld = empty_world((dst_n_real + 1) as usize);
+        dst_sworld.defs[dst_n_real as usize] = def(dk::TY_ALIAS, 1, 0);
+        dst_sworld.defs[dst_n_real as usize].node = 999;
+        let mut dst_tcx = base_tcx();
+        // Interleave an extra workspace type in `dst_tcx` so type IDs differ from `src_tcx`.
+        let _extra_ws_ty = dst_tcx.mk(tk::REF_MUT, u32_ty, 0);
+
+        let mut want_defs: Vec<u32> = (1u32..=200).collect();
+        want_defs.push(9999); // missing def must be skipped cleanly
+        let imp = view
+            .import_entries_into(&want_defs, &mut dst_tcx, &dst_sworld, dst_n_real, 500)
+            .expect("import_entries_into");
+        assert_eq!(imp.reused, 200);
+        assert_eq!(imp.typed.len(), 200);
+        assert_eq!(imp.verdicts.len(), 200);
+        // Def 1's synthetic opaque must be remapped from `320` -> `370`!
+        let remapped_opaque = imp.typed[0].ret;
+        assert_eq!(dst_tcx.ent(remapped_opaque)[0], tk::ALIAS_OPAQUE);
+        assert_eq!(dst_tcx.ent(remapped_opaque)[1], dst_n_real);
+        // Def 2's closure must be remapped from `321` -> `500`!
+        assert_eq!(imp.closures, vec![(500, (2, 77))]);
+        assert_eq!(imp.typed[1].closures[0].def, 500);
+        assert_eq!(dst_tcx.ent(imp.typed[1].closures[0].ty)[1], 500);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,9 +11,12 @@
 //! - `CONCORDE_NO_STORE=1`: completely disables disk store lookup/publish.
 
 use crate::run::{Front, Options};
-use crate::snapshot::{FrontSnapshot, run_from_snapshot};
+use crate::snapshot::{
+    FrontSnapshot, SNAPSHOT_MAGIC, SNAPSHOT_SCHEMA_VERSION, run_from_snapshot, run_from_snapshot_with,
+};
+use concorde_expand::driver::Expander;
 use concorde_load::elastic_hash::{Blake3Hasher, MmapElasticTable, blake3_hash, crc32c_update};
-use concorde_load::{LibCrate, MappedFile};
+use concorde_load::{LibCrate, MappedFile, StdTier};
 use std::fmt;
 use std::io::Write;
 use std::ops::Range;
@@ -71,7 +74,121 @@ pub struct StoreKeyInputs<'a> {
     pub dep_keys: &'a [StoreKey],
 }
 
+/// Per-crate stamp hashed positionally into a [`RegistryPrefixKeyInputs`] for an immutable
+/// `std + Cargo registry` prefix image (`P1-1A` Phase 2).
+#[derive(Clone, Copy, Debug)]
+pub struct RegistryCrateStamp<'a> {
+    pub name: &'a str,
+    pub edition: u16,
+    /// Per-crate content-addressed [`StoreKey`] (source tree + cfgs + transitive deps).
+    pub store_key: StoreKey,
+    /// Compile-time environment variables (`OUT_DIR`, `CARGO_PKG_VERSION`, etc.).
+    pub env: &'a [(String, String)],
+    /// Positional `(extern_name, prefix_lib_idx)` edges into the immutable prefix `0..P`.
+    pub externs: &'a [(String, usize)],
+}
+
+/// Complete canonical inputs identifying a combined `std + immutable Cargo registry` `.ccw`
+/// prefix image (`opts.libs[0..P]`).
+#[derive(Clone, Copy, Debug)]
+pub struct RegistryPrefixKeyInputs<'a> {
+    pub abi_ver: u32,
+    pub compiler_id: u64,
+    pub target: &'a str,
+    pub std_sysroot_hash: [u8; 32],
+    pub std_tier: StdTier,
+    pub bodies: bool,
+    pub lazy_std_bodies: bool,
+    pub test: bool,
+    pub proc_macro: bool,
+    pub lazy: bool,
+    /// Immutable prefix crates in exact positional `opts.libs[0..P]` topological order.
+    pub crates: &'a [RegistryCrateStamp<'a>],
+}
+
 impl StoreKey {
+    /// Computes the canonical BLAKE3-256 [`StoreKey`] for a combined `std + immutable Cargo
+    /// registry` prefix (`opts.libs[0..P]`).
+    ///
+    /// Preserves positional crate order (matching [`FrontSnapshot`] `prefix_lib_count` indexing)
+    /// while canonicalizing per-crate `env` and `externs` so iteration order never causes spurious
+    /// misses. Any 1-byte source/env/cfg/dep change in any prefix crate yields a distinct key.
+    pub fn for_registry_prefix(inputs: &RegistryPrefixKeyInputs<'_>) -> Self {
+        let mut h = Blake3Hasher::new();
+        h.update(b"concorde.world_store.registry_prefix.v1\0");
+        h.update_u32(inputs.abi_ver);
+        h.update_u32(SNAPSHOT_SCHEMA_VERSION);
+        h.update_u64(inputs.compiler_id);
+        h.update_len_bytes(inputs.target.as_bytes());
+        h.update(&inputs.std_sysroot_hash);
+        h.update_len_bytes(inputs.std_tier.tag().as_bytes());
+        let flags = u32::from(inputs.bodies)
+            | (u32::from(inputs.lazy_std_bodies) << 1)
+            | (u32::from(inputs.test) << 2)
+            | (u32::from(inputs.proc_macro) << 3)
+            | (u32::from(inputs.lazy) << 4);
+        h.update_u32(flags);
+
+        h.update_u64(inputs.crates.len() as u64);
+        for c in inputs.crates {
+            h.update_len_bytes(c.name.as_bytes());
+            h.update_u32(c.edition as u32);
+            h.update(&c.store_key.0);
+
+            let mut env: Vec<(&str, &str)> = c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            env.sort_unstable();
+            h.update_u64(env.len() as u64);
+            for (k, v) in env {
+                h.update_len_bytes(k.as_bytes());
+                h.update_len_bytes(v.as_bytes());
+            }
+
+            let mut exts: Vec<(&str, usize)> = c.externs.iter().map(|(n, i)| (n.as_str(), *i)).collect();
+            exts.sort_unstable();
+            h.update_u64(exts.len() as u64);
+            for (n, idx) in exts {
+                h.update_len_bytes(n.as_bytes());
+                h.update_u64(idx as u64);
+            }
+        }
+        StoreKey(h.finalize())
+    }
+
+    /// Derives the combined `std + immutable registry` prefix [`StoreKey`] directly from front-end
+    /// [`Options`] and the per-crate [`StoreKey`]s of `opts.libs[0..prefix_crate_keys.len()]`.
+    pub fn for_registry_prefix_from_opts(
+        compiler_id: u64,
+        std_sysroot_hash: [u8; 32],
+        opts: &Options,
+        prefix_crate_keys: &[StoreKey],
+    ) -> Self {
+        let p = prefix_crate_keys.len().min(opts.libs.len());
+        let stamps: Vec<RegistryCrateStamp<'_>> = opts.libs[..p]
+            .iter()
+            .zip(prefix_crate_keys)
+            .map(|(lib, &store_key)| RegistryCrateStamp {
+                name: lib.krate.name.as_str(),
+                edition: lib.krate.edition,
+                store_key,
+                env: lib.env.as_slice(),
+                externs: lib.externs.as_slice(),
+            })
+            .collect();
+        Self::for_registry_prefix(&RegistryPrefixKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            compiler_id,
+            target: opts.target.triple,
+            std_sysroot_hash,
+            std_tier: opts.std_tier,
+            bodies: opts.bodies,
+            lazy_std_bodies: opts.lazy_std_bodies,
+            test: opts.test,
+            proc_macro: opts.proc_macro,
+            lazy: opts.lazy,
+            crates: &stamps,
+        })
+    }
+
     /// Computes the canonical BLAKE3-256 [`StoreKey`] for a crate prefix configuration.
     pub fn compute(inputs: &StoreKeyInputs<'_>) -> Self {
         let mut h = Blake3Hasher::new();
@@ -692,6 +809,21 @@ impl MappedWorldImage {
             .ok_or_else(|| "MappedWorldImage does not contain an embedded FrontSnapshot".to_string())?;
         run_from_snapshot(&snap, extra_libs, opts, t0)
     }
+
+    /// Like [`MappedWorldImage::run_from_image`], running `side` over the final expander
+    /// concurrently with GPU resolve & collect (identical to [`run_from_snapshot_with`]).
+    pub fn run_from_image_with<R: Send>(
+        &self,
+        extra_libs: &[LibCrate],
+        opts: &Options,
+        t0: Instant,
+        side: impl Fn(&Expander) -> R + Sync,
+    ) -> Result<(Front, R), String> {
+        let snap = self
+            .mount_front_snapshot(false)?
+            .ok_or_else(|| "MappedWorldImage does not contain an embedded FrontSnapshot".to_string())?;
+        run_from_snapshot_with(&snap, extra_libs, opts, t0, side)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,18 +941,221 @@ impl WorldStore {
         Ok(dst)
     }
 
-    /// Captures a front-end prefix via [`FrontSnapshot::capture_prefix`], wraps it in a `.ccw`
-    /// image with embedded symbol/def indexes (crate names + files), publishes it atomically under
-    /// `key`, and returns the zero-copy `mmap`-ed [`MappedWorldImage`].
+    /// Atomically streams a [`FrontSnapshot`] into a `.ccw` image under `key` with embedded
+    /// 96%-dense crate symbol/def [`MmapElasticTable`] indexes and **zero heap duplication** of
+    /// the bulk snapshot payload (avoiding 2× RAM copies on 300+ crate registry prefixes).
+    ///
+    /// Produces bit-exact identical bytes to [`CratePrefixBuilder::with_front_snapshot`].
+    pub fn put_front_snapshot_atomic(&self, key: &StoreKey, snap: &FrontSnapshot) -> Result<PathBuf, String> {
+        let mut idx_builder = CratePrefixBuilder::new(*key);
+        for (crate_idx, cf) in snap.header.crates.iter().enumerate() {
+            idx_builder.add_symbol(&cf.name, crate_idx as u32);
+            idx_builder.add_def(&cf.name, "::", crate_idx as u32, 0);
+        }
+        let sym_bytes = if idx_builder.sym_entries.is_empty() {
+            Vec::new()
+        } else {
+            MmapElasticTable::build(&idx_builder.sym_entries, idx_builder.elastic_load)
+        };
+        let def_bytes = if idx_builder.def_entries.is_empty() {
+            Vec::new()
+        } else {
+            MmapElasticTable::build(&idx_builder.def_entries, idx_builder.elastic_load)
+        };
+        let str_pool = idx_builder.str_pool;
+        let (snap_hdr, snap_payload, snap_csum) = snap.encoded_parts();
+        let snap_len = SNAPSHOT_MAGIC.len() + 8 + snap_hdr.len() + 8 + snap_payload.len() + 8;
+
+        let mut flags = FLAG_HAS_SNAPSHOT;
+        if !sym_bytes.is_empty() {
+            flags |= FLAG_HAS_SYM_TABLE;
+        }
+        if !def_bytes.is_empty() {
+            flags |= FLAG_HAS_DEF_TABLE;
+        }
+        if !str_pool.is_empty() {
+            flags |= FLAG_HAS_STR_POOL;
+        }
+
+        let align8 = |n: usize| (n + 7) & !7;
+        let sym_off = CCW_HDR_BYTES;
+        let sym_len = sym_bytes.len();
+        let def_off = align8(sym_off + sym_len);
+        let def_len = def_bytes.len();
+        let str_off = align8(def_off + def_len);
+        let str_len = str_pool.len();
+        let snap_off = align8(str_off + str_len);
+        let body_end = align8(snap_off + snap_len);
+        let total_bytes = body_end + CCW_TRAILER_BYTES;
+
+        let mut hdr = [0u8; CCW_HDR_BYTES];
+        hdr[0..8].copy_from_slice(&WORLD_STORE_MAGIC);
+        hdr[8..12].copy_from_slice(&WORLD_STORE_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&WORLD_STORE_ABI_VERSION.to_le_bytes());
+        hdr[16..20].copy_from_slice(&flags.to_le_bytes());
+        hdr[24..56].copy_from_slice(&key.0);
+        hdr[56..64].copy_from_slice(&(total_bytes as u64).to_le_bytes());
+        hdr[64..72].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        hdr[72..80].copy_from_slice(&(sym_len as u64).to_le_bytes());
+        hdr[80..88].copy_from_slice(&(def_off as u64).to_le_bytes());
+        hdr[88..96].copy_from_slice(&(def_len as u64).to_le_bytes());
+        hdr[96..104].copy_from_slice(&(str_off as u64).to_le_bytes());
+        hdr[104..112].copy_from_slice(&(str_len as u64).to_le_bytes());
+        hdr[112..120].copy_from_slice(&(snap_off as u64).to_le_bytes());
+        hdr[120..128].copy_from_slice(&(snap_len as u64).to_le_bytes());
+        let hc = header_crc32c(&hdr);
+        hdr[20..24].copy_from_slice(&hc.to_le_bytes());
+
+        let dst = self.image_path(key);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_extension(format!("ccw.tmp.{}.{seq}", std::process::id()));
+        const ZERO_PAD: [u8; 8] = [0u8; 8];
+
+        let write_res = (|| -> Result<(), String> {
+            let f = std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            let mut w = std::io::BufWriter::with_capacity(256 << 10, f);
+            let mut hasher = Blake3Hasher::new();
+            let mut pos = 0usize;
+            let mut emit = |chunk: &[u8], pad_to_off: Option<usize>| -> Result<(), String> {
+                if let Some(target) = pad_to_off {
+                    let pad = target.saturating_sub(pos);
+                    if pad > 0 {
+                        w.write_all(&ZERO_PAD[..pad]).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+                        hasher.update(&ZERO_PAD[..pad]);
+                        pos += pad;
+                    }
+                }
+                if !chunk.is_empty() {
+                    w.write_all(chunk).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+                    hasher.update(chunk);
+                    pos += chunk.len();
+                }
+                Ok(())
+            };
+
+            emit(&hdr, None)?;
+            emit(&sym_bytes, None)?;
+            emit(&def_bytes, Some(def_off))?;
+            emit(&str_pool, Some(str_off))?;
+            emit(&SNAPSHOT_MAGIC, Some(snap_off))?;
+            emit(&(snap_hdr.len() as u64).to_le_bytes(), None)?;
+            emit(&snap_hdr, None)?;
+            emit(&(snap_payload.len() as u64).to_le_bytes(), None)?;
+            emit(snap_payload, None)?;
+            emit(&snap_csum.to_le_bytes(), None)?;
+            emit(&[], Some(body_end))?;
+            debug_assert_eq!(pos, body_end);
+
+            let digest = hasher.finalize();
+            w.write_all(&digest).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            let f = w.into_inner().map_err(|e| format!("flush {}: {}", tmp.display(), e.error()))?;
+            f.sync_data().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("rename {} -> {}: {e}", tmp.display(), dst.display()));
+        }
+        Ok(dst)
+    }
+
+    /// Fast zero-copy mount (`< 0.15 ms`) of a cached `std` or `std + immutable registry` prefix
+    /// image under `key`. Verifies header CRC32C, `prefix_lib_count == expected_prefix_libs`, and
+    /// [`FrontSnapshot::verify_prefix_header`] compatibility with `opts` (zero payload copies).
+    pub fn try_mount_prefix(
+        &self,
+        key: &StoreKey,
+        opts: &Options,
+        expected_prefix_libs: usize,
+    ) -> Result<Option<(FrontSnapshot, MappedWorldImage)>, String> {
+        self.try_mount_prefix_inner(key, opts, expected_prefix_libs, false)
+    }
+
+    /// Strict verified mount checking full BLAKE3-256 digest, header CRC32C, snapshot checksum,
+    /// and on-disk source file hashes (`verify_prefix_files`).
+    pub fn try_mount_prefix_verified(
+        &self,
+        key: &StoreKey,
+        opts: &Options,
+        expected_prefix_libs: usize,
+    ) -> Result<Option<(FrontSnapshot, MappedWorldImage)>, String> {
+        self.try_mount_prefix_inner(key, opts, expected_prefix_libs, true)
+    }
+
+    fn try_mount_prefix_inner(
+        &self,
+        key: &StoreKey,
+        opts: &Options,
+        expected_prefix_libs: usize,
+        strict_verify: bool,
+    ) -> Result<Option<(FrontSnapshot, MappedWorldImage)>, String> {
+        let Some(mapped) = self.get_mmap_inner(key, strict_verify)? else {
+            return Ok(None);
+        };
+        let Some(snap) = mapped.mount_front_snapshot(strict_verify)? else {
+            return Ok(None);
+        };
+        if snap.header.prefix_lib_count as usize != expected_prefix_libs
+            || snap.header.lazy_std_bodies != opts.lazy_std_bodies
+            || (opts.bodies && !snap.header.bodies)
+            || !snap.verify_prefix_header(opts)
+        {
+            return Ok(None);
+        }
+        if strict_verify && !snap.verify_prefix_files() {
+            return Ok(None);
+        }
+        Ok(Some((snap, mapped)))
+    }
+
+    /// Captures a combined `std + immutable registry` prefix (`prefix_opts.user == None`), reusing
+    /// `base_snap` (e.g. a cached `std.ccw`) when supplied so `std` is never re-parsed, publishes
+    /// it atomically via streaming zero-copy [`WorldStore::put_front_snapshot_atomic`], and
+    /// returns `(FrontSnapshot, MappedWorldImage)`.
+    pub fn capture_and_store_registry_prefix(
+        &self,
+        key: &StoreKey,
+        base_snap: Option<&FrontSnapshot>,
+        prefix_opts: &Options,
+    ) -> Result<(FrontSnapshot, MappedWorldImage), String> {
+        let snap = match base_snap {
+            Some(base) => FrontSnapshot::capture_prefix_on_base(base, prefix_opts)?,
+            None => FrontSnapshot::capture_prefix(prefix_opts)?,
+        };
+        let path = self.put_front_snapshot_atomic(key, &snap)?;
+        let mapped = MappedWorldImage::open(path, false)?;
+        Ok((snap, mapped))
+    }
+
+    /// One-call lookup-or-build entry point for an immutable `std + registry` prefix: mounts
+    /// zero-copy from `~/.concorde/store` on hit (`hit = true`), or captures (on top of
+    /// `base_snap` when available) + atomically publishes on miss (`hit = false`).
+    pub fn load_or_capture_registry_prefix(
+        &self,
+        key: &StoreKey,
+        base_snap: Option<&FrontSnapshot>,
+        prefix_opts: &Options,
+    ) -> Result<(FrontSnapshot, MappedWorldImage, bool), String> {
+        let want_p = prefix_opts.libs.len();
+        if let Some((snap, mapped)) = self.try_mount_prefix(key, prefix_opts, want_p)? {
+            return Ok((snap, mapped, true));
+        }
+        let (snap, mapped) = self.capture_and_store_registry_prefix(key, base_snap, prefix_opts)?;
+        Ok((snap, mapped, false))
+    }
+
+    /// Captures a front-end prefix via [`FrontSnapshot::capture_prefix`], streams it atomically
+    /// into a `.ccw` image under `key`, and returns the zero-copy `mmap`-ed [`MappedWorldImage`].
     pub fn capture_and_store_prefix(&self, key: &StoreKey, opts: &Options) -> Result<MappedWorldImage, String> {
         let snap = FrontSnapshot::capture_prefix(opts)?;
-        let mut builder = CratePrefixBuilder::new(*key).with_front_snapshot(&snap);
-        for (crate_idx, cf) in snap.header.crates.iter().enumerate() {
-            builder.add_symbol(&cf.name, crate_idx as u32);
-            builder.add_def(&cf.name, "::", crate_idx as u32, 0);
-        }
-        let bytes = builder.build();
-        let path = self.put_atomic(key, &bytes)?;
+        let path = self.put_front_snapshot_atomic(key, &snap)?;
         MappedWorldImage::open(path, false)
     }
 
@@ -1149,5 +1484,245 @@ mod tests {
         let view = mapped.image().expect("zero-copy view");
         assert_eq!(view.lookup_symbol("core::option::Option"), Some(1));
         assert_eq!(view.lookup_def("core", "option::Option"), Some((0, 1)));
+    }
+
+    #[test]
+    fn registry_prefix_key_positional_env_extern_and_1byte_edit_invalidation() {
+        let src_serde = StoreKey::hash_source_tree(&[("src/lib.rs", b"pub trait Serialize {}")]);
+        let src_serde_1byte = StoreKey::hash_source_tree(&[("src/lib.rs", b"pub trait Serializf {}")]);
+        let key_serde = StoreKey::compute(&StoreKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            target: "aarch64-apple-darwin",
+            opt_level: "0",
+            panic_strategy: "unwind",
+            edition: 2021,
+            crate_name: "serde",
+            src_hash: src_serde,
+            cfgs: &["feature=\"std\""],
+            dep_keys: &[],
+        });
+        let key_serde_edited = StoreKey::compute(&StoreKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            target: "aarch64-apple-darwin",
+            opt_level: "0",
+            panic_strategy: "unwind",
+            edition: 2021,
+            crate_name: "serde",
+            src_hash: src_serde_1byte,
+            cfgs: &["feature=\"std\""],
+            dep_keys: &[],
+        });
+        let key_json = StoreKey::compute(&StoreKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            target: "aarch64-apple-darwin",
+            opt_level: "0",
+            panic_strategy: "unwind",
+            edition: 2021,
+            crate_name: "serde_json",
+            src_hash: StoreKey::hash_source_tree(&[("src/lib.rs", b"pub fn to_string() {}")]),
+            cfgs: &["feature=\"std\""],
+            dep_keys: &[key_serde],
+        });
+
+        let env_a = vec![("OUT_DIR".into(), "/tmp/a".into()), ("CARGO_PKG_VERSION".into(), "1.0.0".into())];
+        let env_a_reordered = vec![("CARGO_PKG_VERSION".into(), "1.0.0".into()), ("OUT_DIR".into(), "/tmp/a".into())];
+        let env_b = vec![("OUT_DIR".into(), "/tmp/b".into()), ("CARGO_PKG_VERSION".into(), "1.0.0".into())];
+        let ext_json = vec![("serde".into(), 0usize)];
+        let sysroot_hash = [0xAB; 32];
+
+        let base = StoreKey::for_registry_prefix(&RegistryPrefixKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            compiler_id: 777,
+            target: "aarch64-apple-darwin",
+            std_sysroot_hash: sysroot_hash,
+            std_tier: StdTier::FullStd,
+            bodies: true,
+            lazy_std_bodies: true,
+            test: false,
+            proc_macro: false,
+            lazy: false,
+            crates: &[
+                RegistryCrateStamp { name: "serde", edition: 2021, store_key: key_serde, env: &env_a, externs: &[] },
+                RegistryCrateStamp {
+                    name: "serde_json",
+                    edition: 2021,
+                    store_key: key_json,
+                    env: &[],
+                    externs: &ext_json,
+                },
+            ],
+        });
+
+        // Reordered env must produce identical key.
+        let same_env = StoreKey::for_registry_prefix(&RegistryPrefixKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            compiler_id: 777,
+            target: "aarch64-apple-darwin",
+            std_sysroot_hash: sysroot_hash,
+            std_tier: StdTier::FullStd,
+            bodies: true,
+            lazy_std_bodies: true,
+            test: false,
+            proc_macro: false,
+            lazy: false,
+            crates: &[
+                RegistryCrateStamp {
+                    name: "serde",
+                    edition: 2021,
+                    store_key: key_serde,
+                    env: &env_a_reordered,
+                    externs: &[],
+                },
+                RegistryCrateStamp {
+                    name: "serde_json",
+                    edition: 2021,
+                    store_key: key_json,
+                    env: &[],
+                    externs: &ext_json,
+                },
+            ],
+        });
+        assert_eq!(base, same_env, "env ordering must not invalidate registry prefix key");
+
+        // 1-byte source edit, OUT_DIR change, crate reordering, and flag flip must all invalidate.
+        let edited_1byte = StoreKey::for_registry_prefix(&RegistryPrefixKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            compiler_id: 777,
+            target: "aarch64-apple-darwin",
+            std_sysroot_hash: sysroot_hash,
+            std_tier: StdTier::FullStd,
+            bodies: true,
+            lazy_std_bodies: true,
+            test: false,
+            proc_macro: false,
+            lazy: false,
+            crates: &[
+                RegistryCrateStamp {
+                    name: "serde",
+                    edition: 2021,
+                    store_key: key_serde_edited,
+                    env: &env_a,
+                    externs: &[],
+                },
+                RegistryCrateStamp {
+                    name: "serde_json",
+                    edition: 2021,
+                    store_key: key_json,
+                    env: &[],
+                    externs: &ext_json,
+                },
+            ],
+        });
+        let changed_env = StoreKey::for_registry_prefix(&RegistryPrefixKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            compiler_id: 777,
+            target: "aarch64-apple-darwin",
+            std_sysroot_hash: sysroot_hash,
+            std_tier: StdTier::FullStd,
+            bodies: true,
+            lazy_std_bodies: true,
+            test: false,
+            proc_macro: false,
+            lazy: false,
+            crates: &[
+                RegistryCrateStamp { name: "serde", edition: 2021, store_key: key_serde, env: &env_b, externs: &[] },
+                RegistryCrateStamp {
+                    name: "serde_json",
+                    edition: 2021,
+                    store_key: key_json,
+                    env: &[],
+                    externs: &ext_json,
+                },
+            ],
+        });
+        let swapped_order = StoreKey::for_registry_prefix(&RegistryPrefixKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            compiler_id: 777,
+            target: "aarch64-apple-darwin",
+            std_sysroot_hash: sysroot_hash,
+            std_tier: StdTier::FullStd,
+            bodies: true,
+            lazy_std_bodies: true,
+            test: false,
+            proc_macro: false,
+            lazy: false,
+            crates: &[
+                RegistryCrateStamp {
+                    name: "serde_json",
+                    edition: 2021,
+                    store_key: key_json,
+                    env: &[],
+                    externs: &ext_json,
+                },
+                RegistryCrateStamp { name: "serde", edition: 2021, store_key: key_serde, env: &env_a, externs: &[] },
+            ],
+        });
+        let eager_bodies = StoreKey::for_registry_prefix(&RegistryPrefixKeyInputs {
+            abi_ver: WORLD_STORE_ABI_VERSION,
+            compiler_id: 777,
+            target: "aarch64-apple-darwin",
+            std_sysroot_hash: sysroot_hash,
+            std_tier: StdTier::FullStd,
+            bodies: true,
+            lazy_std_bodies: false,
+            test: false,
+            proc_macro: false,
+            lazy: false,
+            crates: &[
+                RegistryCrateStamp { name: "serde", edition: 2021, store_key: key_serde, env: &env_a, externs: &[] },
+                RegistryCrateStamp {
+                    name: "serde_json",
+                    edition: 2021,
+                    store_key: key_json,
+                    env: &[],
+                    externs: &ext_json,
+                },
+            ],
+        });
+        for other in [edited_1byte, changed_env, swapped_order, eager_bodies] {
+            assert_ne!(base, other);
+        }
+    }
+
+    #[test]
+    fn streaming_put_front_snapshot_matches_builder_bit_exact_and_try_mount_prefix() {
+        let tmp = TempDirGuard::new("stream_ccw");
+        let store = WorldStore::open_dir(tmp.path());
+        let snap = FrontSnapshot::synthetic_for_test(StdTier::CoreAlloc);
+        let key = StoreKey([0x7E; 32]);
+
+        let mut builder = CratePrefixBuilder::new(key).with_front_snapshot(&snap);
+        for (crate_idx, cf) in snap.header.crates.iter().enumerate() {
+            builder.add_symbol(&cf.name, crate_idx as u32);
+            builder.add_def(&cf.name, "::", crate_idx as u32, 0);
+        }
+        let expected_ccw = builder.build();
+
+        let path = store.put_front_snapshot_atomic(&key, &snap).expect("streaming publish");
+        let on_disk = std::fs::read(&path).expect("read streamed .ccw");
+        assert_eq!(on_disk, expected_ccw, "streaming put_front_snapshot_atomic must match builder bit-for-bit");
+
+        // Verified BLAKE3 mount succeeds.
+        let verified = store.get_mmap(&key).expect("get_mmap").expect("hit");
+        assert_eq!(verified.as_bytes(), expected_ccw.as_slice());
+
+        // `try_mount_prefix` hits on matching options & rejects mismatched lib count or flags.
+        let mut opts = Options::new(&snap.header.library);
+        opts.target = snap.header.target;
+        opts.std_tier = snap.header.std_tier;
+        opts.bodies = snap.header.bodies;
+        opts.lazy_std_bodies = snap.header.lazy_std_bodies;
+        let (mounted_snap, _) = store
+            .try_mount_prefix(&key, &opts, snap.header.prefix_lib_count as usize)
+            .expect("try_mount_prefix")
+            .expect("prefix hit");
+        assert_eq!(mounted_snap.header, snap.header);
+        assert_eq!(mounted_snap.to_bytes(), snap.to_bytes());
+
+        // Mismatched prefix_lib_count or lazy_std_bodies must return None.
+        assert!(store.try_mount_prefix(&key, &opts, 3).expect("lib count mismatch").is_none());
+        let mut wrong_lazy = opts.clone();
+        wrong_lazy.lazy_std_bodies = !opts.lazy_std_bodies;
+        assert!(store.try_mount_prefix(&key, &wrong_lazy, 0).expect("lazy mismatch").is_none());
     }
 }

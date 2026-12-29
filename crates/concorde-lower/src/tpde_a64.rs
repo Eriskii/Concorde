@@ -53,6 +53,11 @@ const fn is_scratch_gpr(r: u8) -> bool {
     r == SCRATCH0 || r == SCRATCH1
 }
 
+#[inline]
+const fn rbit(r: u8) -> u32 {
+    1u32 << (r & 31)
+}
+
 /// ARM64 condition codes (`b.cond` / `cset` / `csel`).
 const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
@@ -1099,13 +1104,14 @@ impl<'a> Emitter<'a> {
         self.sc.slot_info(slot as usize).is_some_and(|s| (s.flags & (SLOT_CROSS_BB | SLOT_CALL_LIVE)) != 0)
     }
 
-    /// Finds a rolling GPR holding `slot`, or allocates/evicts one (avoiding `avoid`), loading `[sp, #slot]`.
-    fn read_gpr(&mut self, slot: u32, ty: u8, next_use: u32, avoid: u8) -> u8 {
+    /// Finds a rolling GPR holding `slot`, or allocates/evicts one (never touching any reg in `avoid_mask`),
+    /// loading `[sp, #slot]`.
+    fn read_gpr(&mut self, slot: u32, ty: u8, next_use: u32, avoid_mask: u32) -> u8 {
         if let Some(pin) = self.pinned_reg(slot) {
             return pin;
         }
         if self.sc.is_clean_gpr(slot as usize).is_none() {
-            let dst = if avoid == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
+            let dst = if (avoid_mask & rbit(SCRATCH0)) != 0 { SCRATCH1 } else { SCRATCH0 };
             self.emit_load_slot_gpr(dst, slot, ty);
             return dst;
         }
@@ -1117,7 +1123,7 @@ impl<'a> Emitter<'a> {
                 return ROLLING_GPRS[idx];
             }
         }
-        let idx = self.alloc_rolling_gpr(avoid);
+        let idx = self.alloc_rolling_gpr(avoid_mask);
         let reg = ROLLING_GPRS[idx];
         self.emit_load_slot_gpr(reg, slot, ty);
         self.gpr[idx] = Some(LiveSlot {
@@ -1130,13 +1136,14 @@ impl<'a> Emitter<'a> {
         reg
     }
 
-    /// Allocates a destination physical GPR for `slot` (reusing existing rolling reg or pinned reg).
-    fn def_gpr(&mut self, slot: u32, ty: u8, avoid: u8) -> (u8, bool) {
+    /// Allocates a destination physical GPR for `slot` (reusing existing rolling/pinned reg, or allocating a fresh
+    /// rolling reg outside `avoid_mask` so live source operands are never evicted).
+    fn def_gpr(&mut self, slot: u32, ty: u8, avoid_mask: u32) -> (u8, bool) {
         if let Some(pin) = self.pinned_reg(slot) {
             return (pin, false);
         }
         if self.sc.is_clean_gpr(slot as usize).is_none() {
-            let dst = if avoid == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
+            let dst = if (avoid_mask & rbit(SCRATCH0)) != 0 { SCRATCH1 } else { SCRATCH0 };
             return (dst, true);
         }
         for idx in 0..ROLLING_GPRS.len() {
@@ -1149,7 +1156,7 @@ impl<'a> Emitter<'a> {
                 return (ROLLING_GPRS[idx], false);
             }
         }
-        let idx = self.alloc_rolling_gpr(avoid);
+        let idx = self.alloc_rolling_gpr(avoid_mask);
         let reg = ROLLING_GPRS[idx];
         self.gpr[idx] = Some(LiveSlot {
             slot,
@@ -1169,26 +1176,27 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn alloc_rolling_gpr(&mut self, avoid: u8) -> usize {
+    fn alloc_rolling_gpr(&mut self, avoid_mask: u32) -> usize {
         for idx in 0..ROLLING_GPRS.len() {
-            if self.gpr[idx].is_none() && ROLLING_GPRS[idx] != avoid {
+            if self.gpr[idx].is_none() && (avoid_mask & rbit(ROLLING_GPRS[idx])) == 0 {
                 return idx;
             }
         }
-        // Evict farthest-next-use victim (preferring clean non-dirty slots first).
-        let mut best = 0usize;
+        // Evict farthest-next-use victim outside `avoid_mask` (preferring clean non-dirty slots first).
+        let mut best = usize::MAX;
         let mut best_score = 0u64;
         for idx in 0..ROLLING_GPRS.len() {
-            if ROLLING_GPRS[idx] == avoid {
+            if (avoid_mask & rbit(ROLLING_GPRS[idx])) != 0 {
                 continue;
             }
             let ls = self.gpr[idx].unwrap();
             let score = ((u64::from(!ls.dirty)) << 33) | (ls.next_use as u64);
-            if score >= best_score {
+            if best == usize::MAX || score >= best_score {
                 best_score = score;
                 best = idx;
             }
         }
+        debug_assert!(best < ROLLING_GPRS.len(), "rolling GPR pool exhausted by avoid_mask");
         if let Some(ev) = self.gpr[best].take()
             && ev.dirty
         {
@@ -1211,9 +1219,9 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn read_fpr(&mut self, slot: u32, ty: u8, next_use: u32, avoid: u8) -> u8 {
+    fn read_fpr(&mut self, slot: u32, ty: u8, next_use: u32, avoid_mask: u32) -> u8 {
         if self.sc.is_clean_fpr(slot as usize).is_none() {
-            let dst = if avoid == FSCRATCH0 { FSCRATCH1 } else { FSCRATCH0 };
+            let dst = if (avoid_mask & rbit(FSCRATCH0)) != 0 { FSCRATCH1 } else { FSCRATCH0 };
             self.emit_load_slot_fpr(dst, slot, ty);
             return dst;
         }
@@ -1225,7 +1233,7 @@ impl<'a> Emitter<'a> {
                 return ROLLING_FPRS[idx];
             }
         }
-        let idx = self.alloc_rolling_fpr(avoid);
+        let idx = self.alloc_rolling_fpr(avoid_mask);
         let reg = ROLLING_FPRS[idx];
         self.emit_load_slot_fpr(reg, slot, ty);
         self.fpr[idx] = Some(LiveSlot {
@@ -1238,9 +1246,9 @@ impl<'a> Emitter<'a> {
         reg
     }
 
-    fn def_fpr(&mut self, slot: u32, ty: u8, avoid: u8) -> (u8, bool) {
+    fn def_fpr(&mut self, slot: u32, ty: u8, avoid_mask: u32) -> (u8, bool) {
         if self.sc.is_clean_fpr(slot as usize).is_none() {
-            let dst = if avoid == FSCRATCH0 { FSCRATCH1 } else { FSCRATCH0 };
+            let dst = if (avoid_mask & rbit(FSCRATCH0)) != 0 { FSCRATCH1 } else { FSCRATCH0 };
             return (dst, true);
         }
         for idx in 0..ROLLING_FPRS.len() {
@@ -1253,7 +1261,7 @@ impl<'a> Emitter<'a> {
                 return (ROLLING_FPRS[idx], false);
             }
         }
-        let idx = self.alloc_rolling_fpr(avoid);
+        let idx = self.alloc_rolling_fpr(avoid_mask);
         let reg = ROLLING_FPRS[idx];
         self.fpr[idx] = Some(LiveSlot {
             slot,
@@ -1272,25 +1280,26 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn alloc_rolling_fpr(&mut self, avoid: u8) -> usize {
+    fn alloc_rolling_fpr(&mut self, avoid_mask: u32) -> usize {
         for idx in 0..ROLLING_FPRS.len() {
-            if self.fpr[idx].is_none() && ROLLING_FPRS[idx] != avoid {
+            if self.fpr[idx].is_none() && (avoid_mask & rbit(ROLLING_FPRS[idx])) == 0 {
                 return idx;
             }
         }
-        let mut best = 0usize;
+        let mut best = usize::MAX;
         let mut best_score = 0u64;
         for idx in 0..ROLLING_FPRS.len() {
-            if ROLLING_FPRS[idx] == avoid {
+            if (avoid_mask & rbit(ROLLING_FPRS[idx])) != 0 {
                 continue;
             }
             let ls = self.fpr[idx].unwrap();
             let score = ((u64::from(!ls.dirty)) << 33) | (ls.next_use as u64);
-            if score >= best_score {
+            if best == usize::MAX || score >= best_score {
                 best_score = score;
                 best = idx;
             }
         }
+        debug_assert!(best < ROLLING_FPRS.len(), "rolling FPR pool exhausted by avoid_mask");
         if let Some(ev) = self.fpr[best].take()
             && ev.dirty
         {
@@ -1462,13 +1471,13 @@ impl<'a> Emitter<'a> {
                 let raw = (op.a as u64) | ((op.b as u64) << 32);
                 if is_fp_ty(op.ty) {
                     let is_f64 = op.ty == TY_F64;
-                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                     self.emit_imm64(SCRATCH0, raw, is_f64);
                     self.emit(fmov_gpr_to_fpr(is_f64, fd, SCRATCH0));
                     self.commit_fpr(fd, op.d, op.ty, wt);
                 } else {
                     let is_64 = matches!(op.ty, TY_I64 | TY_PTR);
-                    let (rd, wt) = self.def_gpr(op.d, op.ty, 0xFF);
+                    let (rd, wt) = self.def_gpr(op.d, op.ty, 0);
                     self.emit_imm64(rd, raw, is_64);
                     self.commit_gpr(rd, op.d, op.ty, wt);
                 }
@@ -1476,8 +1485,8 @@ impl<'a> Emitter<'a> {
             OP_COPY => {
                 if is_fp_ty(op.ty) {
                     let is_f64 = op.ty == TY_F64;
-                    let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0xFF);
-                    let (fd, wt) = self.def_fpr(op.d, op.ty, fa);
+                    let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
+                    let (fd, wt) = self.def_fpr(op.d, op.ty, rbit(fa));
                     if fd != fa {
                         self.emit(fmov_reg(is_f64, fd, fa));
                     }
@@ -1487,8 +1496,8 @@ impl<'a> Emitter<'a> {
                     }
                 } else {
                     let sf = u32::from(matches!(op.ty, TY_I64 | TY_PTR));
-                    let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
-                    let (rd, wt) = self.def_gpr(op.d, op.ty, ra);
+                    let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
+                    let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(ra));
                     if rd != ra {
                         self.emit(mov_reg(sf, rd, ra));
                     }
@@ -1524,8 +1533,8 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_MEMCPY => {
-                let ra = self.read_gpr(op.a, TY_PTR, next_uses[0], 0xFF);
-                let rd_ptr = self.read_gpr(op.d, TY_PTR, next_uses[1], SCRATCH0);
+                let ra = self.read_gpr(op.a, TY_PTR, next_uses[0], 0);
+                let rd_ptr = self.read_gpr(op.d, TY_PTR, next_uses[1], rbit(SCRATCH0) | rbit(ra));
                 // Ensure neither pointer is `SCRATCH0`/`SCRATCH1` before `emit_copy_bytes` uses scratch regs.
                 if is_scratch_gpr(ra) || is_scratch_gpr(rd_ptr) {
                     self.flush_caller_saved(true);
@@ -1553,17 +1562,17 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_FRAMEADDR => {
-                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0xFF);
+                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0);
                 self.emit_sp_add(rd, SP, op.a, false);
                 self.commit_gpr(rd, op.d, TY_PTR, wt);
             }
             OP_PARAMADDR => {
-                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0xFF);
+                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0);
                 self.emit(add_imm(1, rd, FP, op.a, false));
                 self.commit_gpr(rd, op.d, TY_PTR, wt);
             }
             OP_GLOBALADDR => {
-                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0xFF);
+                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0);
                 let word = self.words.len() as u32;
                 match sub {
                     0 => {
@@ -1585,7 +1594,7 @@ impl<'a> Emitter<'a> {
                 self.commit_gpr(rd, op.d, TY_PTR, wt);
             }
             OP_FUNCADDR => {
-                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0xFF);
+                let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0);
                 let word = self.words.len() as u32;
                 self.emit(0x9000_0000 | (rd as u32));
                 self.emit(0x9100_0000 | ((rd as u32) << 5) | (rd as u32));
@@ -1601,11 +1610,11 @@ impl<'a> Emitter<'a> {
                     self.relocs.push(NativeReloc::TlsAddr { word, tlv: op.a });
                     self.emit(ldr_uimm(3, SCRATCH0, 0, 0)); // ldr x16, [x0]
                     self.emit(0xD63F_0200); // blr x16
-                    let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0xFF);
+                    let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0);
                     self.emit(mov_reg(1, rd, 0));
                     self.commit_gpr(rd, op.d, TY_PTR, wt);
                 } else {
-                    let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0xFF);
+                    let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0);
                     self.emit(0xD53B_D040 | (rd as u32)); // mrs x{rd}, tpidr_el0
                     let word = self.words.len() as u32;
                     self.emit(0x9140_0000 | ((rd as u32) << 5) | (rd as u32));
@@ -1615,7 +1624,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_LOAD => {
-                let ptr = self.read_gpr(op.a, TY_PTR, next_uses[0], 0xFF);
+                let ptr = self.read_gpr(op.a, TY_PTR, next_uses[0], 0);
                 let size = TY_LOG2[op.ty as usize] as u32;
                 let off = op.b;
                 let base = if (off & ((1 << size) - 1)) == 0 && (off >> size) < 4096 {
@@ -1626,11 +1635,11 @@ impl<'a> Emitter<'a> {
                 };
                 let eff_off = if base == ptr { off } else { 0 };
                 if is_fp_ty(op.ty) {
-                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                     self.emit(ldr_fp_uimm(op.ty == TY_F64, fd, base, eff_off));
                     self.commit_fpr(fd, op.d, op.ty, wt);
                 } else {
-                    let (rd, wt) = self.def_gpr(op.d, op.ty, base);
+                    let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(base));
                     self.emit(ldr_uimm(size, rd, base, eff_off));
                     self.commit_gpr(rd, op.d, op.ty, wt);
                 }
@@ -1639,11 +1648,11 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_STORE => {
-                let ptr = self.read_gpr(op.d, TY_PTR, next_uses[0], 0xFF);
+                let ptr = self.read_gpr(op.d, TY_PTR, next_uses[0], 0);
                 let size = TY_LOG2[op.ty as usize] as u32;
                 let off = op.b;
                 if is_fp_ty(op.ty) {
-                    let fv = self.read_fpr(op.a, op.ty, next_uses[1], 0xFF);
+                    let fv = self.read_fpr(op.a, op.ty, next_uses[1], 0);
                     if (off & ((1 << size) - 1)) == 0 && (off >> size) < 4096 {
                         self.emit(str_fp_uimm(op.ty == TY_F64, fv, ptr, off));
                     } else {
@@ -1654,7 +1663,7 @@ impl<'a> Emitter<'a> {
                         self.free_fpr_slot(op.a);
                     }
                 } else {
-                    let val = self.read_gpr(op.a, op.ty, next_uses[1], ptr);
+                    let val = self.read_gpr(op.a, op.ty, next_uses[1], rbit(SCRATCH0) | rbit(ptr));
                     if (off & ((1 << size) - 1)) == 0 && (off >> size) < 4096 {
                         self.emit(str_uimm(size, val, ptr, off));
                     } else {
@@ -1681,16 +1690,16 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_LOAD_IDX => {
-                let ptr = self.read_gpr(op.a, TY_PTR, next_uses[0], 0xFF);
-                let idx = self.read_gpr(op.b, TY_I64, next_uses[1], ptr);
+                let ptr = self.read_gpr(op.a, TY_PTR, next_uses[0], 0);
+                let idx = self.read_gpr(op.b, TY_I64, next_uses[1], rbit(SCRATCH0) | rbit(ptr));
                 self.emit(add_reg(1, SCRATCH1, ptr, idx, u32::from(sub)));
                 let size = TY_LOG2[op.ty as usize] as u32;
                 if is_fp_ty(op.ty) {
-                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                     self.emit(ldr_fp_uimm(op.ty == TY_F64, fd, SCRATCH1, 0));
                     self.commit_fpr(fd, op.d, op.ty, wt);
                 } else {
-                    let (rd, wt) = self.def_gpr(op.d, op.ty, SCRATCH1);
+                    let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(SCRATCH1));
                     self.emit(ldr_uimm(size, rd, SCRATCH1, 0));
                     self.commit_gpr(rd, op.d, op.ty, wt);
                 }
@@ -1703,11 +1712,11 @@ impl<'a> Emitter<'a> {
             }
             OP_STORE_IDX => {
                 let size = TY_LOG2[op.ty as usize] as u32;
-                let ptr = self.read_gpr(op.d, TY_PTR, next_uses[0], 0xFF);
-                let idx = self.read_gpr(op.b, TY_I64, next_uses[1], SCRATCH0);
+                let ptr = self.read_gpr(op.d, TY_PTR, next_uses[0], 0);
+                let idx = self.read_gpr(op.b, TY_I64, next_uses[1], rbit(SCRATCH0) | rbit(ptr));
                 if is_fp_ty(op.ty) {
                     // Read FP value BEFORE computing address into `SCRATCH1` so far FP loads cannot clobber `SCRATCH1`.
-                    let fv = self.read_fpr(op.a, op.ty, u32::MAX, 0xFF);
+                    let fv = self.read_fpr(op.a, op.ty, u32::MAX, 0);
                     self.emit(add_reg(1, SCRATCH1, ptr, idx, u32::from(sub)));
                     self.emit(str_fp_uimm(op.ty == TY_F64, fv, SCRATCH1, 0));
                     if (last_use & 1) != 0 {
@@ -1737,7 +1746,7 @@ impl<'a> Emitter<'a> {
                     self.emit(add_reg(1, SCRATCH1, pr, ir, u32::from(sub)));
                     self.emit(str_uimm(size, vr, SCRATCH1, 0));
                 } else {
-                    let val = self.read_gpr(op.a, op.ty, u32::MAX, 0xFF);
+                    let val = self.read_gpr(op.a, op.ty, u32::MAX, rbit(ptr) | rbit(idx));
                     self.emit(add_reg(1, SCRATCH1, ptr, idx, u32::from(sub)));
                     self.emit(str_uimm(size, val, SCRATCH1, 0));
                     if (last_use & 1) != 0 {
@@ -1752,9 +1761,9 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_PTRIDX => {
-                let ptr = self.read_gpr(op.a, TY_PTR, next_uses[0], 0xFF);
-                let idx = self.read_gpr(op.b, TY_I64, next_uses[1], SCRATCH0);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, SCRATCH1);
+                let ptr = self.read_gpr(op.a, TY_PTR, next_uses[0], 0);
+                let idx = self.read_gpr(op.b, TY_I64, next_uses[1], rbit(SCRATCH0) | rbit(ptr));
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(SCRATCH1) | rbit(ptr) | rbit(idx));
                 self.emit(add_reg(1, rd, ptr, idx, u32::from(sub)));
                 self.commit_gpr(rd, op.d, op.ty, wt);
                 if (last_use & 1) != 0 && op.a != op.d {
@@ -1767,9 +1776,9 @@ impl<'a> Emitter<'a> {
             OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_ASHR | OP_UDIV | OP_SDIV
             | OP_UREM | OP_SREM => {
                 let sf = u32::from(matches!(op.ty, TY_I64 | TY_PTR));
-                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
-                let rb = self.read_gpr(op.b, op.ty, next_uses[1], SCRATCH0);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, SCRATCH1);
+                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
+                let rb = self.read_gpr(op.b, op.ty, next_uses[1], rbit(SCRATCH0) | rbit(ra));
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(SCRATCH1) | rbit(ra) | rbit(rb));
                 match op.code {
                     OP_ADD => self.emit(add_reg(sf, rd, ra, rb, 0)),
                     OP_SUB => self.emit(sub_reg(sf, rd, ra, rb)),
@@ -1861,8 +1870,8 @@ impl<'a> Emitter<'a> {
             OP_ADDI | OP_SUBI | OP_ANDI | OP_ORI | OP_XORI | OP_SHLI | OP_LSHRI | OP_ASHRI => {
                 let sf = u32::from(matches!(op.ty, TY_I64 | TY_PTR));
                 let bits = if sf == 1 { 64u32 } else { 32u32 };
-                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, ra);
+                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(ra));
                 match op.code {
                     OP_ADDI => {
                         if op.b < 4096 {
@@ -1930,8 +1939,8 @@ impl<'a> Emitter<'a> {
             }
             OP_NEG | OP_NOT => {
                 let sf = u32::from(matches!(op.ty, TY_I64 | TY_PTR));
-                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, ra);
+                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(ra));
                 if op.code == OP_NEG {
                     self.emit(sub_reg(sf, rd, XZR, ra));
                 } else {
@@ -1944,8 +1953,8 @@ impl<'a> Emitter<'a> {
             }
             OP_ZEXT => {
                 let src_ty = sub;
-                let ra = self.read_gpr(op.a, src_ty, next_uses[0], 0xFF);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, ra);
+                let ra = self.read_gpr(op.a, src_ty, next_uses[0], 0);
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(ra));
                 match src_ty {
                     TY_I8 => self.emit(ubfm(0, rd, ra, 0, 7)),
                     TY_I16 => self.emit(ubfm(0, rd, ra, 0, 15)),
@@ -1964,8 +1973,8 @@ impl<'a> Emitter<'a> {
             OP_SEXT => {
                 let src_ty = sub;
                 let sf = u32::from(matches!(op.ty, TY_I64 | TY_PTR));
-                let ra = self.read_gpr(op.a, src_ty, next_uses[0], 0xFF);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, ra);
+                let ra = self.read_gpr(op.a, src_ty, next_uses[0], 0);
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(ra));
                 match src_ty {
                     TY_I8 => self.emit(sbfm(sf, rd, ra, 0, 7)),
                     TY_I16 => self.emit(sbfm(sf, rd, ra, 0, 15)),
@@ -1982,8 +1991,8 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_TRUNC => {
-                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, ra);
+                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(ra));
                 match op.ty {
                     TY_I8 => self.emit(ubfm(0, rd, ra, 0, 7)),
                     TY_I16 => self.emit(ubfm(0, rd, ra, 0, 15)),
@@ -2019,14 +2028,14 @@ impl<'a> Emitter<'a> {
             }
             OP_ICMP_EQ..=OP_ICMP_SLE => {
                 let cmp_idx = op.code - OP_ICMP_EQ;
-                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
+                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
                 let cond = if sub == 1 {
                     self.emit_compare_imm(op.ty, cmp_idx, ra, op.b)
                 } else {
-                    let rb = self.read_gpr(op.b, op.ty, next_uses[1], SCRATCH0);
+                    let rb = self.read_gpr(op.b, op.ty, next_uses[1], rbit(SCRATCH0) | rbit(ra));
                     self.emit_compare_regs(op.ty, cmp_idx, ra, rb)
                 };
-                let (rd, wt) = self.def_gpr(op.d, TY_I8, 0xFF);
+                let (rd, wt) = self.def_gpr(op.d, TY_I8, 0);
                 self.emit(cset(rd, cond));
                 self.commit_gpr(rd, op.d, TY_I8, wt);
                 if (last_use & 1) != 0 && op.a != op.d {
@@ -2038,9 +2047,9 @@ impl<'a> Emitter<'a> {
             }
             OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
                 let is_f64 = op.ty == TY_F64;
-                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0xFF);
-                let fb = self.read_fpr(op.b, op.ty, next_uses[1], fa);
-                let (fd, wt) = self.def_fpr(op.d, op.ty, fa);
+                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
+                let fb = self.read_fpr(op.b, op.ty, next_uses[1], rbit(FSCRATCH0) | rbit(fa));
+                let (fd, wt) = self.def_fpr(op.d, op.ty, rbit(fa) | rbit(fb));
                 let bits = match op.code {
                     OP_FADD => 0x2800,
                     OP_FSUB => 0x3800,
@@ -2058,8 +2067,8 @@ impl<'a> Emitter<'a> {
             }
             OP_FNEG | OP_FSQRT => {
                 let is_f64 = op.ty == TY_F64;
-                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0xFF);
-                let (fd, wt) = self.def_fpr(op.d, op.ty, fa);
+                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
+                let (fd, wt) = self.def_fpr(op.d, op.ty, rbit(fa));
                 let base = if op.code == OP_FNEG { 0x1E21_4000 } else { 0x1E21_C000 };
                 self.emit(base | ((is_f64 as u32) << 22) | ((fa as u32) << 5) | (fd as u32));
                 self.commit_fpr(fd, op.d, op.ty, wt);
@@ -2069,11 +2078,11 @@ impl<'a> Emitter<'a> {
             }
             OP_FCMP_EQ..=OP_FCMP_GE => {
                 let is_f64 = op.ty == TY_F64;
-                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0xFF);
-                let fb = self.read_fpr(op.b, op.ty, next_uses[1], fa);
+                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
+                let fb = self.read_fpr(op.b, op.ty, next_uses[1], rbit(FSCRATCH0) | rbit(fa));
                 self.emit(fp_cmp(is_f64, fa, fb));
                 let cond = [COND_EQ, COND_NE, COND_MI, COND_LS, COND_GT, COND_GE][(op.code - OP_FCMP_EQ) as usize];
-                let (rd, wt) = self.def_gpr(op.d, TY_I8, 0xFF);
+                let (rd, wt) = self.def_gpr(op.d, TY_I8, 0);
                 self.emit(cset(rd, cond));
                 self.commit_gpr(rd, op.d, TY_I8, wt);
                 if (last_use & 1) != 0 {
@@ -2087,7 +2096,7 @@ impl<'a> Emitter<'a> {
                 let signed = op.code == OP_SITOFP;
                 let src_ty = sub;
                 let is_f64 = op.ty == TY_F64;
-                let ra = self.read_gpr(op.a, src_ty, next_uses[0], 0xFF);
+                let ra = self.read_gpr(op.a, src_ty, next_uses[0], 0);
                 let ea = if signed {
                     self.emit_sign_extend_narrow(SCRATCH0, ra, src_ty, true)
                 } else {
@@ -2107,7 +2116,7 @@ impl<'a> Emitter<'a> {
                         _ => ra,
                     }
                 };
-                let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                 let base = if signed { 0x9E22_0000 } else { 0x9E23_0000 };
                 self.emit(base | ((is_f64 as u32) << 22) | ((ea as u32) << 5) | (fd as u32));
                 self.commit_fpr(fd, op.d, op.ty, wt);
@@ -2119,9 +2128,9 @@ impl<'a> Emitter<'a> {
                 let signed = op.code == OP_FPTOSI;
                 let src_is_f64 = sub == 1;
                 let src_ty = if src_is_f64 { TY_F64 } else { TY_F32 };
-                let fa = self.read_fpr(op.a, src_ty, next_uses[0], 0xFF);
+                let fa = self.read_fpr(op.a, src_ty, next_uses[0], 0);
                 let sf = u32::from(op.ty == TY_I64);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, 0xFF);
+                let (rd, wt) = self.def_gpr(op.d, op.ty, 0);
                 let base = if signed { 0x1E38_0000 } else { 0x1E39_0000 };
                 self.emit((sf << 31) | base | ((src_is_f64 as u32) << 22) | ((fa as u32) << 5) | (rd as u32));
                 self.commit_gpr(rd, op.d, op.ty, wt);
@@ -2130,8 +2139,8 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_FPEXT => {
-                let fa = self.read_fpr(op.a, TY_F32, next_uses[0], 0xFF);
-                let (fd, wt) = self.def_fpr(op.d, TY_F64, fa);
+                let fa = self.read_fpr(op.a, TY_F32, next_uses[0], 0);
+                let (fd, wt) = self.def_fpr(op.d, TY_F64, rbit(fa));
                 self.emit(0x1E22_C000 | ((fa as u32) << 5) | (fd as u32));
                 self.commit_fpr(fd, op.d, TY_F64, wt);
                 if (last_use & 1) != 0 && op.a != op.d {
@@ -2139,8 +2148,8 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_FPTRUNC => {
-                let fa = self.read_fpr(op.a, TY_F64, next_uses[0], 0xFF);
-                let (fd, wt) = self.def_fpr(op.d, TY_F32, fa);
+                let fa = self.read_fpr(op.a, TY_F64, next_uses[0], 0);
+                let (fd, wt) = self.def_fpr(op.d, TY_F32, rbit(fa));
                 self.emit(0x1E62_4000 | ((fa as u32) << 5) | (fd as u32));
                 self.commit_fpr(fd, op.d, TY_F32, wt);
                 if (last_use & 1) != 0 && op.a != op.d {
@@ -2148,7 +2157,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_SELECT => {
-                let cond_r = self.read_gpr(op.a, TY_I8, next_uses[0], 0xFF);
+                let cond_r = self.read_gpr(op.a, TY_I8, next_uses[0], 0);
                 let sz = ty_size(op.ty);
                 if is_fp_ty(op.ty) {
                     let is_f64 = op.ty == TY_F64;
@@ -2156,15 +2165,15 @@ impl<'a> Emitter<'a> {
                     self.emit(0x7200_1C1F | ((cond_r as u32) << 5));
                     self.emit_load_slot_fpr(FSCRATCH0, op.b, op.ty);
                     self.emit_load_slot_fpr(FSCRATCH1, op.b + sz, op.ty);
-                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                     self.emit(fcsel(is_f64, fd, FSCRATCH0, FSCRATCH1, COND_NE));
                     self.commit_fpr(fd, op.d, op.ty, wt);
                 } else {
                     let sf = u32::from(matches!(op.ty, TY_I64 | TY_PTR));
                     if sub == 1 {
-                        let tv = self.read_gpr(op.b, op.ty, next_uses[1], SCRATCH0);
+                        let tv = self.read_gpr(op.b, op.ty, next_uses[1], rbit(SCRATCH0) | rbit(cond_r));
                         self.emit(0x7200_1C1F | ((cond_r as u32) << 5));
-                        let (rd, wt) = self.def_gpr(op.d, op.ty, tv);
+                        let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(tv) | rbit(cond_r));
                         self.emit(csel(sf, rd, tv, XZR, COND_NE));
                         self.commit_gpr(rd, op.d, op.ty, wt);
                         if (last_use & 2) != 0 && op.b != op.d {
@@ -2176,7 +2185,7 @@ impl<'a> Emitter<'a> {
                         self.emit(0x7200_1C1F | ((cond_r as u32) << 5));
                         self.emit_load_slot_gpr(SCRATCH0, op.b, op.ty);
                         self.emit_load_slot_gpr(SCRATCH1, op.b + sz, op.ty);
-                        let (rd, wt) = self.def_gpr(op.d, op.ty, SCRATCH1);
+                        let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(SCRATCH1));
                         self.emit(csel(sf, rd, SCRATCH0, SCRATCH1, COND_NE));
                         self.commit_gpr(rd, op.d, op.ty, wt);
                     }
@@ -2198,7 +2207,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             OP_JMPNZ | OP_JMPZ => {
-                let ra = self.read_gpr(op.a, TY_I8, next_uses[0], 0xFF);
+                let ra = self.read_gpr(op.a, TY_I8, next_uses[0], 0);
                 self.emit(ubfm(0, SCRATCH0, ra, 0, 7));
                 self.flush_caller_saved(false);
                 let Some(rel) = resolve_rel_target(op.b, block_first_op, fn_start, ops.len()) else {
@@ -2213,8 +2222,8 @@ impl<'a> Emitter<'a> {
             OP_JMP_EQ..=OP_JMP_SLE => {
                 let cmp_idx = op.code - OP_JMP_EQ;
                 let is_imm = (sub & 1) != 0;
-                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
-                let rb = if is_imm { 0 } else { self.read_gpr(op.b, op.ty, next_uses[1], SCRATCH0) };
+                let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
+                let rb = if is_imm { 0 } else { self.read_gpr(op.b, op.ty, next_uses[1], rbit(SCRATCH0) | rbit(ra)) };
                 // `flush_caller_saved` only emits `str`/`add` (never touches NZCV), so `cmp` right before flush
                 // preserves NZCV cleanly across stores!
                 let cond = if is_imm {
@@ -2238,7 +2247,7 @@ impl<'a> Emitter<'a> {
                 self.emit(0xD65F_03C0); // ret
             }
             OP_RETI => {
-                let ra = self.read_gpr(op.a, op.ty, u32::MAX, 0xFF);
+                let ra = self.read_gpr(op.a, op.ty, u32::MAX, 0);
                 match op.ty {
                     TY_I8 => self.emit(ubfm(0, 0, ra, 0, 7)),
                     TY_I16 => self.emit(ubfm(0, 0, ra, 0, 15)),
@@ -2258,19 +2267,19 @@ impl<'a> Emitter<'a> {
             OP_PARAM | OP_RETVAL => {
                 if is_fp_ty(op.ty) {
                     let is_f64 = op.ty == TY_F64;
-                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                     self.emit(fmov_gpr_to_fpr(is_f64, fd, sub));
                     self.commit_fpr(fd, op.d, op.ty, wt);
                 } else {
                     let sf = u32::from(matches!(op.ty, TY_I64 | TY_PTR));
-                    let (rd, wt) = self.def_gpr(op.d, op.ty, 0xFF);
+                    let (rd, wt) = self.def_gpr(op.d, op.ty, 0);
                     self.emit(mov_reg(sf, rd, sub));
                     self.commit_gpr(rd, op.d, op.ty, wt);
                 }
             }
             OP_PARAMF | OP_RETVALF => {
                 let is_f64 = op.ty == TY_F64;
-                let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                 self.emit(fmov_reg(is_f64, fd, sub));
                 self.commit_fpr(fd, op.d, op.ty, wt);
             }
@@ -2279,7 +2288,7 @@ impl<'a> Emitter<'a> {
                 if is_fp_ty(op.ty) {
                     let is_f64 = op.ty == TY_F64;
                     let size = if is_f64 { 3u32 } else { 2u32 };
-                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0xFF);
+                    let (fd, wt) = self.def_fpr(op.d, op.ty, 0);
                     if (op.a & ((1 << size) - 1)) == 0 && (op.a >> size) < 4096 {
                         self.emit(ldr_fp_uimm(is_f64, fd, FP, op.a));
                     } else {
@@ -2289,7 +2298,7 @@ impl<'a> Emitter<'a> {
                     self.commit_fpr(fd, op.d, op.ty, wt);
                 } else {
                     let size = if packed { TY_LOG2[op.ty as usize] as u32 } else { 3u32 };
-                    let (rd, wt) = self.def_gpr(op.d, op.ty, 0xFF);
+                    let (rd, wt) = self.def_gpr(op.d, op.ty, 0);
                     if (op.a & ((1 << size) - 1)) == 0 && (op.a >> size) < 4096 {
                         self.emit(ldr_uimm(size, rd, FP, op.a));
                     } else {
@@ -2302,13 +2311,13 @@ impl<'a> Emitter<'a> {
             OP_ARG | OP_ARGS => {
                 if op.code == OP_ARG && is_fp_ty(op.ty) {
                     let is_f64 = op.ty == TY_F64;
-                    let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0xFF);
+                    let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
                     self.emit(fmov_fpr_to_gpr(is_f64, sub, fa));
                     if (last_use & 1) != 0 {
                         self.free_fpr_slot(op.a);
                     }
                 } else {
-                    let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
+                    let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
                     if op.code == OP_ARGS {
                         if op.ty == TY_PTR {
                             // Indirect C return pointer (`x8` / `sret`): `OP_ARGS` with `TY_PTR, sub = 0`.
@@ -2336,7 +2345,7 @@ impl<'a> Emitter<'a> {
             }
             OP_ARGF => {
                 let is_f64 = op.ty == TY_F64;
-                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0xFF);
+                let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
                 self.emit(fmov_reg(is_f64, sub, fa));
                 if (last_use & 1) != 0 {
                     self.free_fpr_slot(op.a);
@@ -2345,7 +2354,7 @@ impl<'a> Emitter<'a> {
             OP_ARGSTK => {
                 let packed = sub == 1;
                 if is_fp_ty(op.ty) {
-                    let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0xFF);
+                    let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
                     if !packed && op.ty == TY_F32 {
                         self.emit(fmov_fpr_to_gpr(false, SCRATCH0, fa));
                         self.emit_store_slot_gpr(SCRATCH0, op.b, TY_I64);
@@ -2356,7 +2365,7 @@ impl<'a> Emitter<'a> {
                         self.free_fpr_slot(op.a);
                     }
                 } else {
-                    let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
+                    let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
                     if packed {
                         self.emit_store_slot_gpr(ra, op.b, op.ty);
                     } else {
@@ -2389,7 +2398,7 @@ impl<'a> Emitter<'a> {
                 self.relocs.push(NativeReloc::CallFunc { word, func: op.a, is_tail: false });
             }
             OP_CALLIND => {
-                let ptr = self.read_gpr(op.a, TY_PTR, u32::MAX, 0xFF);
+                let ptr = self.read_gpr(op.a, TY_PTR, u32::MAX, 0);
                 self.emit(mov_reg(1, SCRATCH0, ptr));
                 self.flush_caller_saved(true);
                 self.emit(0xD63F_0200); // blr x16
@@ -2411,7 +2420,7 @@ impl<'a> Emitter<'a> {
                 self.relocs.push(NativeReloc::CallFunc { word, func: op.a, is_tail: true });
             }
             OP_TAILCALLIND => {
-                let ptr = self.read_gpr(op.a, TY_PTR, u32::MAX, 0xFF);
+                let ptr = self.read_gpr(op.a, TY_PTR, u32::MAX, 0);
                 self.emit(mov_reg(1, SCRATCH0, ptr));
                 self.gpr = [None; 7];
                 self.fpr = [None; 14];
@@ -2428,17 +2437,17 @@ impl<'a> Emitter<'a> {
         let is_mul = matches!(op.code, OP_MULOVF_U | OP_MULOVF_S);
         let signed = matches!(op.code, OP_ADDOVF_S | OP_SUBOVF_S | OP_MULOVF_S);
         let sf = u32::from(op.ty == TY_I64);
-        let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0xFF);
+        let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
 
         // Flag-setting scalar variants (`sub = 2` reg-reg, `sub = 3` imm12) paired with `OP_BR_OVF`.
         if sub == 2 || sub == 3 {
             if sub == 3 {
-                let (rd, wt) = self.def_gpr(op.d, op.ty, ra);
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(ra));
                 self.emit(if is_sub { subs_imm(sf, rd, ra, op.b) } else { adds_imm(sf, rd, ra, op.b) });
                 self.commit_gpr(rd, op.d, op.ty, wt);
             } else {
-                let rb = self.read_gpr(op.b, op.ty, next_uses[1], SCRATCH0);
-                let (rd, wt) = self.def_gpr(op.d, op.ty, SCRATCH1);
+                let rb = self.read_gpr(op.b, op.ty, next_uses[1], rbit(SCRATCH0) | rbit(ra));
+                let (rd, wt) = self.def_gpr(op.d, op.ty, rbit(SCRATCH1) | rbit(ra) | rbit(rb));
                 self.emit(if is_sub { subs_reg(sf, rd, ra, rb) } else { adds_reg(sf, rd, ra, rb) });
                 self.commit_gpr(rd, op.d, op.ty, wt);
                 if (last_use & 2) != 0 && op.b != op.d {
@@ -2452,7 +2461,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Standard pair variant (`sub = 0`): writes result to `op.d` and overflow bool byte to `op.d + tsz(ty)`.
-        let rb = self.read_gpr(op.b, op.ty, next_uses[1], SCRATCH0);
+        let rb = self.read_gpr(op.b, op.ty, next_uses[1], rbit(SCRATCH0) | rbit(ra));
         let flag_off = op.d + ty_size(op.ty);
         match op.ty {
             TY_I8 | TY_I16 => {
@@ -3262,6 +3271,55 @@ mod tests {
                 b.finish();
             }
 
+            // 6. Wave 132 (`#3865`) Dual-spill binary-op reload regression: 10 live locals from 1 param (`v0..v9`)
+            //    so `seed` and constants spill and both operands of `seed + k` reload when all 7 rolling GPRs are full,
+            //    PLUS 16 live `f64` locals exceeding all 14 rolling FPRs (`d18..=d31`)!
+            let f_dual_spill = m.declare_func();
+            let f_fp_spill = m.declare_func();
+            m.names.push("_h_dual_spill".into());
+            m.names.push("_h_fp_spill".into());
+            m.exports.push(("_h_dual_spill".into(), f_dual_spill.0));
+            m.exports.push(("_h_fp_spill".into(), f_fp_spill.0));
+            {
+                let mut b = FuncBuilder::new(&mut m, f_dual_spill, 512);
+                let ps = b.params(&[TY_I64]);
+                let seed = ps[0];
+                let mut vs = Vec::with_capacity(10);
+                for k in 1..=10u64 {
+                    let ck = b.konst_new(TY_I64, k);
+                    let vk = b.bin_new(OP_ADD, TY_I64, seed, ck);
+                    vs.push(vk);
+                }
+                let mut sum = vs[0];
+                for &vk in &vs[1..] {
+                    sum = b.bin_new(OP_ADD, TY_I64, sum, vk);
+                }
+                let ends = b.bin_new(OP_XOR, TY_I64, vs[0], vs[9]);
+                let out = b.bin_new(OP_XOR, TY_I64, sum, ends);
+                b.ret_val(TY_I64, out);
+                b.finish();
+            }
+            {
+                let mut b = FuncBuilder::new(&mut m, f_fp_spill, 512);
+                let ps = b.params(&[TY_I64]);
+                let fseed = b.slot(TY_F64);
+                b.op(OP_SITOFP, TY_F64, TY_I64 as u16, fseed, ps[0], 0);
+                let mut fvs = Vec::with_capacity(16);
+                for k in 1..=16u64 {
+                    let fk = b.konst_new(TY_F64, (k as f64).to_bits());
+                    let fv = b.bin_new(OP_FADD, TY_F64, fseed, fk);
+                    fvs.push(fv);
+                }
+                let mut fsum = fvs[0];
+                for &fv in &fvs[1..] {
+                    fsum = b.bin_new(OP_FADD, TY_F64, fsum, fv);
+                }
+                let out = b.slot(TY_I64);
+                b.op(OP_FPTOSI, TY_I64, 1, out, fsum, 0);
+                b.ret_val(TY_I64, out);
+                b.finish();
+            }
+
             m
         };
 
@@ -3269,7 +3327,7 @@ mod tests {
         let mut m_tpde = build();
         let plan = Funcs::reachable(&m_tpde);
         let stats = compile_module_tpde_a64(&mut m_tpde, &plan, true);
-        assert_eq!(stats.compiled, 5, "all 5 hostile functions must compile via TPDE: {stats:?}");
+        assert_eq!(stats.compiled, 7, "all 7 hostile functions must compile via TPDE: {stats:?}");
         assert_eq!(stats.fallback, 0);
 
         // Also validate full ARM64 Mach-O emission + `__unwind_info` generation in RAM!
@@ -3287,9 +3345,11 @@ mod tests {
             unsafe { std::mem::transmute(p) }
         };
 
-        for x in [0, 1, -7, 123456789] {
+        for x in [0, 1, -7, 42, 123456789] {
             assert_eq!(get1(&jit_tpde, "_h_spill")(x), get1(&jit_std, "_h_spill")(x), "spill({x})");
             assert_eq!(get1(&jit_tpde, "_h_odd_copy")(x), get1(&jit_std, "_h_odd_copy")(x), "odd_copy({x})");
+            assert_eq!(get1(&jit_tpde, "_h_dual_spill")(x), get1(&jit_std, "_h_dual_spill")(x), "dual_spill({x})");
+            assert_eq!(get1(&jit_tpde, "_h_fp_spill")(x), get1(&jit_std, "_h_fp_spill")(x), "fp_spill({x})");
         }
         for &(a, b) in &[
             (10, 20),

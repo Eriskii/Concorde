@@ -69,12 +69,19 @@ pub fn merge_profiles<'a>(profiles: impl IntoIterator<Item = &'a ProfileData>) -
 struct SampleLine<'a> {
     depth: usize,
     count: u64,
-    symbol: &'a str,
+    /// Canonical symbol name, or `None` for unsymbolicated `???` frames resolved via [`MachoSymtab`].
+    symbol: Option<&'a str>,
     image: Option<&'a str>,
+    /// File/image offset from `load address 0x<base> + 0x<off>`.
+    load_offset: Option<u64>,
+    /// Runtime PC from `[0x<pc>]`.
+    pc_addr: Option<u64>,
 }
 
-/// Parses one indented call-tree line from macOS `sample` output, e.g.:
+/// Parses one indented call-tree line from macOS `sample` output, handling both symbolicated lines:
 /// `    + 1250 _hot_loop  (in mybin) + 112  [0x100004010]`
+/// and unsymbolicated `.dSYM`-free lines emitted for Concorde binaries:
+/// `    +  461 ???  (in conc_pgo_long)  load address 0x102ea0000 + 0x27818  [0x102ec7818]`
 fn parse_sample_tree_line(line: &str) -> Option<SampleLine<'_>> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -92,13 +99,23 @@ fn parse_sample_tree_line(line: &str) -> Option<SampleLine<'_>> {
     if after_num.is_empty() || after_num.starts_with("Thread_") {
         return None;
     }
-    // Extract optional `(in <image>)` marker before stripping offsets/addresses.
     let image = after_num.find("(in ").and_then(|pos| {
         let s = &after_num[pos + 4..];
         let end = s.find(')')?;
         Some(s[..end].trim())
     });
-    // Symbol name ends at `  (in `, ` (in `, ` + `, or ` [0x`.
+    let load_offset = after_num.find("load address ").and_then(|pos| {
+        let tail = &after_num[pos + "load address ".len()..];
+        let plus = tail.find('+')?;
+        let off_tok = tail[plus + 1..].split_whitespace().next()?;
+        parse_hex_addr(off_tok)
+    });
+    let pc_addr = after_num.rfind("[0x").and_then(|pos| {
+        let s = &after_num[pos + 1..];
+        let end = s.find(']')?;
+        parse_hex_addr(&s[..end])
+    });
+
     let mut sym_end = after_num.len();
     for delim in ["  (in ", " (in ", "  [0x", " [0x", " + "] {
         if let Some(pos) = after_num.find(delim) {
@@ -106,14 +123,47 @@ fn parse_sample_tree_line(line: &str) -> Option<SampleLine<'_>> {
         }
     }
     let raw_sym = after_num[..sym_end].trim();
-    if raw_sym.is_empty() || raw_sym.starts_with("???") {
+    if raw_sym.is_empty() {
         return None;
     }
-    let symbol = canonical_symbol_name(raw_sym);
-    if symbol.is_empty() {
-        return None;
+    let symbol = if raw_sym.starts_with("???") {
+        if load_offset.is_none() && pc_addr.is_none() {
+            return None;
+        }
+        None
+    } else {
+        let canon = canonical_symbol_name(raw_sym);
+        if canon.is_empty() {
+            return None;
+        }
+        Some(canon)
+    };
+    Some(SampleLine { depth, count, symbol, image, load_offset, pc_addr })
+}
+
+/// Scans the `Binary Images:` section of macOS `sample` output for the runtime load base of `binary_filter`.
+fn find_binary_image_load_base(text: &str, binary_filter: Option<&str>) -> Option<u64> {
+    let want = binary_filter?;
+    let mut in_images = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Binary Images:") {
+            in_images = true;
+            continue;
+        }
+        if !in_images || trimmed.is_empty() {
+            continue;
+        }
+        let first_tok = trimmed.split_whitespace().next()?;
+        let base = parse_hex_addr(first_tok)?;
+        if trimmed.contains(&format!(" {want} "))
+            || trimmed.ends_with(&format!("/{want}"))
+            || trimmed.ends_with(&format!(" {want}"))
+        {
+            return Some(base);
+        }
     }
-    Some(SampleLine { depth, count, symbol, image })
+    None
 }
 
 /// Parses macOS `/usr/bin/sample` text output into a finalized [`ProfileData`], extracting:
@@ -123,7 +173,18 @@ fn parse_sample_tree_line(line: &str) -> Option<SampleLine<'_>> {
 ///
 /// When `binary_filter` is `Some(img)`, only frames whose `(in <image>)` matches `img` (exact or
 /// basename match) are recorded (frames without `(in ...)` are kept).
+#[cfg(test)]
 pub fn parse_macos_sample_output(text: &str, binary_filter: Option<&str>) -> ProfileData {
+    parse_macos_sample_output_with_symtab(text, binary_filter, None)
+}
+
+/// Like [`parse_macos_sample_output`], resolving unsymbolicated `??? (in <bin>) load address 0x... + 0xOFF [0xPC]`
+/// frames against `symtab` so `.dSYM`-free Concorde binaries produce full symbol-level profiles.
+pub fn parse_macos_sample_output_with_symtab(
+    text: &str,
+    binary_filter: Option<&str>,
+    symtab: Option<&MachoSymtab>,
+) -> ProfileData {
     struct StackFrame {
         depth: usize,
         symbol: String,
@@ -135,13 +196,14 @@ pub fn parse_macos_sample_output(text: &str, binary_filter: Option<&str>) -> Pro
     let mut prof = ProfileData::new();
     prof.flags |= FLAG_SAMPLE_BASED;
 
+    let image_base = find_binary_image_load_base(text, binary_filter);
     let mut in_call_graph = !text.contains("Call graph:");
     let mut stack: Vec<StackFrame> = Vec::new();
     let mut func_map: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
     let mut edges: Vec<(String, String, u64)> = Vec::new();
 
     let flush_frame = |frame: StackFrame, map: &mut std::collections::HashMap<String, (u64, u64)>| {
-        if !frame.in_target {
+        if !frame.in_target || frame.symbol.is_empty() {
             return;
         }
         let self_samples = frame.inclusive.saturating_sub(frame.child_sum);
@@ -192,16 +254,32 @@ pub fn parse_macos_sample_output(text: &str, binary_filter: Option<&str>) -> Pro
             (Some(_), None) => true,
             (None, _) => true,
         };
+        let resolved_sym: Option<String> = match parsed.symbol {
+            Some(s) => Some(s.to_string()),
+            None if in_target => symtab.and_then(|st| {
+                let vm_addr = if let Some(off) = parsed.load_offset {
+                    st.text_vmaddr.checked_add(off)?
+                } else if let (Some(pc), Some(base)) = (parsed.pc_addr, image_base) {
+                    st.text_vmaddr.checked_add(pc.checked_sub(base)?)?
+                } else {
+                    return None;
+                };
+                st.resolve(vm_addr, 0).map(str::to_string)
+            }),
+            None => None,
+        };
+        let has_sym = resolved_sym.is_some();
+        let sym_str = resolved_sym.unwrap_or_default();
         if let Some(parent) = stack.last_mut() {
             parent.child_sum = parent.child_sum.saturating_add(parsed.count);
-            if parent.in_target && in_target {
-                edges.push((parent.symbol.clone(), parsed.symbol.to_string(), parsed.count));
+            if parent.in_target && in_target && !parent.symbol.is_empty() && has_sym {
+                edges.push((parent.symbol.clone(), sym_str.clone(), parsed.count));
             }
         }
         stack.push(StackFrame {
             depth: parsed.depth,
-            symbol: parsed.symbol.to_string(),
-            in_target,
+            symbol: sym_str,
+            in_target: in_target && has_sym,
             inclusive: parsed.count,
             child_sum: 0,
         });
@@ -229,6 +307,7 @@ pub fn parse_macos_sample_output(text: &str, binary_filter: Option<&str>) -> Pro
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const LC_SYMTAB: u32 = 0x02;
+const LC_SEGMENT_64: u32 = 0x19;
 const N_TYPE_MASK: u8 = 0x0E;
 const N_SECT: u8 = 0x0E;
 const N_STAB_MASK: u8 = 0xE0;
@@ -236,6 +315,8 @@ const N_STAB_MASK: u8 = 0xE0;
 /// Sorted Mach-O symbol table `(vm_addr, canonical_symbol_name)` for fast PC -> function mapping.
 #[derive(Clone, Debug, Default)]
 pub struct MachoSymtab {
+    /// `__TEXT` segment virtual address (`0x1_0000_0000` on standard 64-bit Mach-O executables).
+    pub text_vmaddr: u64,
     /// Sorted strictly ascending by `addr`.
     pub syms: Vec<(u64, String)>,
 }
@@ -269,6 +350,7 @@ pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
     let cmds_end = 32usize.saturating_add(sizeofcmds).min(bytes.len());
 
     let mut off = 32usize;
+    let mut text_vmaddr: u64 = 0x1_0000_0000;
     let mut symoff = 0usize;
     let mut nsyms = 0usize;
     let mut stroff = 0usize;
@@ -284,13 +366,17 @@ pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
         if cmdsize < 8 || off + cmdsize > cmds_end {
             break;
         }
-        if cmd == LC_SYMTAB && cmdsize >= 24 {
+        if cmd == LC_SEGMENT_64 && cmdsize >= 32 {
+            let segname = &bytes[off + 8..off + 24];
+            if segname.starts_with(b"__TEXT\0") {
+                text_vmaddr = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+            }
+        } else if cmd == LC_SYMTAB && cmdsize >= 24 {
             symoff = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
             nsyms = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap()) as usize;
             stroff = u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap()) as usize;
             strsize = u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap()) as usize;
             found_symtab = true;
-            break;
         }
         off += cmdsize;
     }
@@ -329,7 +415,7 @@ pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
     }
     syms.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     syms.dedup_by_key(|e| e.0);
-    Ok(MachoSymtab { syms })
+    Ok(MachoSymtab { text_vmaddr, syms })
 }
 
 /// Reads a 64-bit Mach-O binary from disk and extracts its sorted [`MachoSymtab`].
@@ -529,7 +615,8 @@ pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
     let mut collected = if let Some(sample_path) = &opts.from_sample {
         let text = std::fs::read_to_string(sample_path)
             .map_err(|e| format!("{}: {e}", sample_path.display()))?;
-        parse_macos_sample_output(&text, opts.filter.as_deref())
+        let symtab = opts.binary.as_deref().and_then(|b| read_macho_symtab_addrs(b).ok());
+        parse_macos_sample_output_with_symtab(&text, opts.filter.as_deref(), symtab.as_ref())
     } else if let Some(pcs_path) = &opts.from_pcs {
         let bin_path = opts
             .binary
@@ -540,12 +627,22 @@ pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", pcs_path.display()))?;
         parse_pc_samples_with_symtab(&text, &symtab, opts.slide)
     } else if !opts.cmd.is_empty() {
+        let bin_path = Path::new(&opts.cmd[0]);
         let bin_name = opts.filter.clone().or_else(|| {
-            Path::new(&opts.cmd[0])
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
+            bin_path.file_name().and_then(|n| n.to_str()).map(str::to_string)
         });
+        let symtab = opts
+            .binary
+            .as_deref()
+            .or(Some(bin_path))
+            .and_then(|b| read_macho_symtab_addrs(b).ok());
+        let tmp_sample = std::env::temp_dir().join(format!(
+            "concorde-pgo-sample-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let mut child = std::process::Command::new(&opts.cmd[0])
             .args(&opts.cmd[1..])
             .spawn()
@@ -553,12 +650,29 @@ pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
         let pid = child.id().to_string();
         let dur = opts.duration_secs.to_string();
         let sample_out = std::process::Command::new("/usr/bin/sample")
-            .args([&pid, &dur, "1"])
+            .args([&pid, &dur, "1", "-mayDie", "-file"])
+            .arg(&tmp_sample)
             .output()
-            .map_err(|e| format!("failed to run `/usr/bin/sample`: {e}"))?;
+            .map_err(|e| {
+                let _ = child.wait();
+                format!("failed to run `/usr/bin/sample`: {e}")
+            })?;
         let _ = child.wait();
-        let text = String::from_utf8_lossy(&sample_out.stdout);
-        parse_macos_sample_output(&text, bin_name.as_deref())
+        let text = match std::fs::read_to_string(&tmp_sample) {
+            Ok(s) => {
+                let _ = std::fs::remove_file(&tmp_sample);
+                s
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_sample);
+                String::from_utf8_lossy(&sample_out.stdout).into_owned()
+            }
+        };
+        if text.trim().is_empty() && !sample_out.status.success() {
+            let err = String::from_utf8_lossy(&sample_out.stderr);
+            return Err(format!("`/usr/bin/sample` failed ({}): {}", sample_out.status, err.trim()));
+        }
+        parse_macos_sample_output_with_symtab(&text, bin_name.as_deref(), symtab.as_ref())
     } else if !opts.merge_inputs.is_empty() {
         ProfileData::new()
     } else {
@@ -743,5 +857,39 @@ Total number in stack (recursive counted multiple, when >=5):
         assert_eq!(parsed.duration_secs, 10);
         assert_eq!(parsed.filter.as_deref(), Some("myapp"));
         assert_eq!(parsed.cmd, vec!["./myapp".to_string(), "--bench".to_string()]);
+    }
+
+    #[test]
+    fn parse_macos_sample_resolves_unknown_frames_via_macho_symtab() {
+        let sample_dsym_free = "\
+Call graph:
+    600 Thread_12345   DispatchQueue_1: com.apple.main-thread
+    + 600 start  (in dyld) + 2840  [0x190001000]
+    +   580 ???  (in conc_pgo_long)  load address 0x102ea0000 + 0x27010  [0x102ec7010]
+    +     560 ???  (in conc_pgo_long)  load address 0x102ea0000 + 0x27420  [0x102ec7420]
+    +       400 ???  (in conc_pgo_long)  load address 0x102ea0000 + 0x27818  [0x102ec7818]
+    +       20 ???  (in conc_pgo_long)  load address 0x102ea0000 + 0x27c08  [0x102ec7c08]
+
+Binary Images:
+       0x102ea0000 -        0x102ee0000 +conc_pgo_long (0) /tmp/conc_pgo_long
+";
+        let symtab = MachoSymtab {
+            text_vmaddr: 0x1_0000_0000,
+            syms: vec![
+                (0x1_0002_7000, "_RNvC3pgo4main".into()),
+                (0x1_0002_7400, "_RNvC3pgo9eval_step".into()),
+                (0x1_0002_7800, "_RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply".into()),
+                (0x1_0002_7c00, "_RNvC3pgo14cold_slow_path".into()),
+            ],
+        };
+        let prof = parse_macos_sample_output_with_symtab(sample_dsym_free, Some("conc_pgo_long"), Some(&symtab));
+        assert_eq!(prof.funcs.len(), 4);
+        assert_eq!(prof.func("_RNvC3pgo4main").unwrap().entry_count, 580);
+        assert_eq!(prof.func("_RNvC3pgo9eval_step").unwrap().entry_count, 560);
+        assert_eq!(prof.func("_RNvC3pgo9eval_step").unwrap().total_samples, 140);
+        assert_eq!(prof.func("_RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply").unwrap().total_samples, 400);
+        assert_eq!(prof.func("_RNvC3pgo14cold_slow_path").unwrap().total_samples, 20);
+        assert_eq!(prof.call_edge_count("_RNvC3pgo9eval_step", "_RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply"), 400);
+        assert_eq!(prof.call_edge_count("_RNvC3pgo9eval_step", "_RNvC3pgo14cold_slow_path"), 20);
     }
 }

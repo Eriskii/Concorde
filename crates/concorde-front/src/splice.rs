@@ -30,10 +30,10 @@ use place::{F_DIRTY, F_EXP, dirty_marks, dirty_marks_range, head_paths, place};
 use crate::adapt::CrateMap;
 use crate::cfgattr::CfgAttrStats;
 use crate::upload::Dst;
-use concorde_cpu::FxMap;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
 use concorde_load::Loaded;
+use concorde_load::elastic_hash::FunnelMap;
 use concorde_load::output::FileKind;
 use concorde_resolve::ModFile;
 use std::cmp::Reverse;
@@ -592,11 +592,11 @@ fn collect_decls_and_leaves(
     head_leaves_per_file: Vec<Vec<u32>>,
     body_leaves: &mut Vec<u32>,
     head_leaves: &mut Vec<u32>,
-) -> FxMap<u32, u32> {
+) -> FunnelMap<u32, u32> {
     let total_decls: usize = walked.iter().map(|w| w.decls.len()).sum();
     let total_leaves: usize = walked.iter().map(|w| w.leaves.len()).sum();
     let total_head_leaves: usize = head_leaves_per_file.iter().map(Vec::len).sum();
-    let mut decl_new: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total_decls, Default::default());
+    let mut decl_new: FunnelMap<u32, u32> = FunnelMap::with_capacity_and_load(total_decls, 0.95);
     body_leaves.reserve(total_leaves);
     head_leaves.reserve(total_head_leaves);
     for ((w, &b), hl) in walked.iter().zip(base).zip(head_leaves_per_file) {
@@ -618,7 +618,7 @@ fn append_crate_ranges(
     order: &[(usize, u32)],
     base: &[u32],
     walked: &[Walked],
-    decl_new: &FxMap<u32, u32>,
+    decl_new: &FunnelMap<u32, u32>,
     start_end: u32,
     total: u32,
     range: &mut Vec<(u32, u32)>,
@@ -712,8 +712,9 @@ pub fn splice(
     let decl_new = collect_decls_and_leaves(&walked, &base, head_leaves_per_file, &mut body_leaves, &mut head_leaves);
     let n = total as usize;
     truncate_cols(&mut cols, n);
-    let opaque_defs: FxMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
-    let local_rules_defs: FxMap<u32, u32> = local.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
+    let opaque_defs: FunnelMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
+    let local_rules_defs: FunnelMap<u32, u32> =
+        local.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
     let (mut range, mut root) = (Vec::with_capacity(n_crates), Vec::with_capacity(n_crates));
     let (mut files, mut mod_files) = (Vec::with_capacity(order.len()), Vec::with_capacity(order.len()));
     let mut n_dead_dropped = 0usize;
@@ -1026,15 +1027,15 @@ pub fn splice_with_prefix(
     let n = total as usize;
     truncate_cols(&mut cols, n);
 
-    let mut opaque_defs: FxMap<u32, u32> =
-        FxMap::with_capacity_and_hasher(meta.opaque_defs.len() + tail_opaque.len(), Default::default());
+    let mut opaque_defs: FunnelMap<u32, u32> =
+        FunnelMap::with_capacity_and_load(meta.opaque_defs.len() + tail_opaque.len(), 0.95);
     opaque_defs.extend(meta.opaque_defs.iter().copied());
     opaque_defs.extend(tail_opaque.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))));
     let mut local_rules = Vec::with_capacity(meta.local_rules.len() + tail_local.len());
     local_rules.extend_from_slice(&meta.local_rules);
     local_rules.extend_from_slice(&tail_local);
-    let mut local_rules_defs: FxMap<u32, u32> =
-        FxMap::with_capacity_and_hasher(meta.local_rules_defs.len() + tail_local.len(), Default::default());
+    let mut local_rules_defs: FunnelMap<u32, u32> =
+        FunnelMap::with_capacity_and_load(meta.local_rules_defs.len() + tail_local.len(), 0.95);
     local_rules_defs.extend(meta.local_rules_defs.iter().copied());
     local_rules_defs.extend(tail_local.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))));
 

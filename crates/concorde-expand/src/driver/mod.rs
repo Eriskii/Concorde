@@ -77,6 +77,9 @@ pub struct MacroInfo {
     pub crate_id: u16,
     pub def_node: u32,
     pub exported: bool,
+    /// `#[macro_export(local_inner_macros)]`: bare macro calls emitted by this macro's body resolve
+    /// in `crate_id` first (as if written `$crate::name!`).
+    pub local_inner_macros: bool,
     /// `crate::builtins::BI_*`, 0 for an ordinary macro.
     pub builtin: u32,
     pub opaque: bool,

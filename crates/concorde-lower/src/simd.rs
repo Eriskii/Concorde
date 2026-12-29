@@ -326,7 +326,8 @@ impl Fx<'_, '_, '_> {
         let end = self.b.m.n_ops;
         let lo = end.saturating_sub(len * 6 + 96).max(start);
         match pl.b {
-            crate::fx::Base::Fr(fr) => {
+            crate::fx::Base::Fr(fr) | crate::fx::Base::Far(fr) => {
+                let is_far = matches!(pl.b, crate::fx::Base::Far(_));
                 let base = fr.checked_add(pl.off)?;
                 let mut found: Vec<Option<u32>> = vec![None; len];
                 let mut need = len;
@@ -341,14 +342,18 @@ impl Fx<'_, '_, '_> {
                     }
                     match op.code {
                         OP_MEMCPY => {
-                            // Check if `OP_MEMCPY` directly initializes our `[base .. base + len*4]` from an immutable global!
+                            // Check if `OP_MEMCPY` directly initializes our `[base .. base + len*4]`
+                            // from an immutable global!
                             let mut dst_slot = op.d;
                             let mut dst_add = 0u64;
                             let mut dst_fr = None;
                             for j in (lo..i).rev() {
                                 let dop = ops[j];
                                 if dop.code == OP_FRAMEADDR && dop.d == dst_slot {
-                                    dst_fr = (dop.a as u64).checked_add(dst_add).and_then(|v| u32::try_from(v).ok());
+                                    if self.far_ops.binary_search(&j).is_ok() == is_far {
+                                        dst_fr =
+                                            (dop.a as u64).checked_add(dst_add).and_then(|v| u32::try_from(v).ok());
+                                    }
                                     break;
                                 } else if dop.code == OP_COPY && dop.d == dst_slot && matches!(dop.ty, TY_PTR | TY_I64)
                                 {
@@ -401,13 +406,19 @@ impl Fx<'_, '_, '_> {
                             break;
                         }
                         OP_FRAMEADDR => {
-                            // Only abort if `OP_FRAMEADDR` could escape any active target frame slot.
-                            let foff = op.a;
-                            if targets.iter().flatten().any(|&t| t >= foff && t < base.saturating_add(len as u32 * 4)) {
-                                break;
+                            // Only abort if `OP_FRAMEADDR` in the same frame space could escape an active target.
+                            if self.far_ops.binary_search(&i).is_ok() == is_far {
+                                let foff = op.a;
+                                if targets
+                                    .iter()
+                                    .flatten()
+                                    .any(|&t| t >= foff && t < base.saturating_add(len as u32 * 4))
+                                {
+                                    break;
+                                }
                             }
                         }
-                        OP_CONST if matches!(op.ty, TY_I32 | TY_I64) => {
+                        OP_CONST if !is_far && matches!(op.ty, TY_I32 | TY_I64) => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
                             let val = (op.a as u64) | ((op.b as u64) << 32);
                             for k in 0..len {
@@ -427,7 +438,7 @@ impl Fx<'_, '_, '_> {
                                 }
                             }
                         }
-                        OP_LOAD if matches!(op.ty, TY_I32 | TY_I64) => {
+                        OP_LOAD if !is_far && matches!(op.ty, TY_I32 | TY_I64) => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
                             let touches = targets
                                 .iter()
@@ -455,7 +466,7 @@ impl Fx<'_, '_, '_> {
                                 }
                             }
                         }
-                        OP_COPY if matches!(op.ty, TY_I32 | TY_I64) => {
+                        OP_COPY if !is_far && matches!(op.ty, TY_I32 | TY_I64) => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
                             for k in 0..len {
                                 if let Some(t) = targets[k]
@@ -470,7 +481,7 @@ impl Fx<'_, '_, '_> {
                                 }
                             }
                         }
-                        OP_COPYN => {
+                        OP_COPYN if !is_far => {
                             let d_hi = op.d.saturating_add(op.b);
                             for k in 0..len {
                                 if let Some(t) = targets[k]
@@ -485,7 +496,7 @@ impl Fx<'_, '_, '_> {
                                 }
                             }
                         }
-                        _ => {
+                        _ if !is_far => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
                             let writes_d =
                                 !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
@@ -500,6 +511,7 @@ impl Fx<'_, '_, '_> {
                                 }
                             }
                         }
+                        _ => {}
                     }
                 }
                 if need == 0 { Some(found.into_iter().map(Option::unwrap).collect()) } else { None }
@@ -732,6 +744,55 @@ impl Fx<'_, '_, '_> {
         let d = self.tmp(ety);
         self.b.op(OP_RETVAL, ety, 0, d, 0, 0);
         V::Sc(d, ety)
+    }
+
+    /// Emits 16B/32B x86_64 SSE2/SSSE3 128-bit lane ops via `OP_SIMD64(ir_ty, sub)` (`TY_I8` `0..=4`:
+    /// `paddsb`/`paddb`/`pcmpgtb`/`pcmpeqb`/`psubb`; `TY_I16` `0..=2`: `pmullw`/`paddw`/`psubw`).
+    fn emit_x86_simd128_bin_ty(
+        &mut self,
+        ir_ty: u8,
+        sub: u16,
+        ap: Pl,
+        bp: Pl,
+        out: Pl,
+        rtl: &crate::ty::TL,
+    ) -> Option<V> {
+        if self.cx.target.arch != concorde_load::Arch::X86_64
+            || self.cx.ceval.mode
+            || rtl.size == 0
+            || !rtl.size.is_multiple_of(16)
+        {
+            return None;
+        }
+        let to_slot = |fx: &mut Self, pl: Pl| -> Slot {
+            if let crate::fx::Base::Fr(s) = pl.b
+                && pl.meta.is_none()
+            {
+                s + pl.off
+            } else {
+                let tmp = fx.b.slot_bytes(16, 16);
+                fx.fr_top = fx.fr_top.max(tmp.saturating_add(16));
+                fx.copy(Pl { b: crate::fx::Base::Fr(tmp), off: 0, meta: None }, pl, 16);
+                tmp
+            }
+        };
+        for lane in 0..(rtl.size / 16) {
+            let base = lane * 16;
+            let a_slot = to_slot(self, ap.at(base));
+            let b_slot = to_slot(self, bp.at(base));
+            let d_pl = out.at(base);
+            if let crate::fx::Base::Fr(s) = d_pl.b
+                && d_pl.meta.is_none()
+            {
+                self.b.op(OP_SIMD64, ir_ty, sub, s + d_pl.off, a_slot, b_slot);
+            } else {
+                let d_tmp = self.b.slot_bytes(16, 16);
+                self.fr_top = self.fr_top.max(d_tmp.saturating_add(16));
+                self.b.op(OP_SIMD64, ir_ty, sub, d_tmp, a_slot, b_slot);
+                self.copy(d_pl, Pl { b: crate::fx::Base::Fr(d_tmp), off: 0, meta: None }, 16);
+            }
+        }
+        Some(self.load_v(out, rtl))
     }
 
     /// Wraps `(lo, hi)` `TY_I64` results back into a 16-byte vector `V`.
@@ -1133,6 +1194,24 @@ impl Fx<'_, '_, '_> {
             }
         }
         if !float && matches!(op, "add" | "sub") && vtl.size == rtl.size && matches!(esz, 1 | 2 | 4 | 8) {
+            if self.cx.target.arch == concorde_load::Arch::X86_64
+                && !self.cx.ceval.mode
+                && matches!(vtl.size, 16 | 32)
+                && matches!(esz, 1 | 2)
+            {
+                let (ir_ty, sub) = match (esz, op == "add") {
+                    (1, true) => (TY_I8, 1u16),   // paddb
+                    (1, false) => (TY_I8, 4u16),  // psubb
+                    (_, true) => (TY_I16, 1u16),  // paddw
+                    (_, false) => (TY_I16, 2u16), // psubw
+                };
+                let ap = self.v_place(vals[0].0, &vtl);
+                let bp = self.v_place(vals[1].0, &vtl);
+                let out = self.obj(rtl.size, rtl.align);
+                if let Some(v) = self.emit_x86_simd128_bin_ty(ir_ty, sub, ap, bp, out, &rtl) {
+                    return Ok(Some(v));
+                }
+            }
             if vtl.size == 8 {
                 let a64 = self.vec_load_u64(vals[0].0, &vtl);
                 let b64 = self.vec_load_u64(vals[1].0, &vtl);
@@ -1260,6 +1339,25 @@ impl Fx<'_, '_, '_> {
             let rl = self.tl(rt)?;
             let (rsz, rty) = (rl.size, rl.sc.ok_or("simd mask lane")?);
             if !float && rsz == esz && swar_masks(esz).is_some() {
+                if self.cx.target.arch == concorde_load::Arch::X86_64
+                    && !self.cx.ceval.mode
+                    && esz == 1
+                    && vtl.size == rtl.size
+                    && matches!(vtl.size, 16 | 32)
+                    && (cmp == "eq" || (signed && matches!(cmp, "gt" | "lt")))
+                {
+                    let ap = self.v_place(vals[0].0, &vtl);
+                    let bp = self.v_place(vals[1].0, &vtl);
+                    let out = self.obj(rtl.size, rtl.align);
+                    let (sub, x, y) = match cmp {
+                        "eq" => (3u16, ap, bp), // pcmpeqb
+                        "gt" => (2u16, ap, bp), // pcmpgtb(a, b)
+                        _ => (2u16, bp, ap),    // pcmpgtb(b, a)
+                    };
+                    if let Some(v) = self.emit_x86_simd128_bin_ty(TY_I8, sub, x, y, out, &rtl) {
+                        return Ok(Some(v));
+                    }
+                }
                 if vtl.size == 8 && rtl.size == 8 {
                     let a64 = self.vec_load_u64(vals[0].0, &vtl);
                     let b64 = self.vec_load_u64(vals[1].0, &vtl);
@@ -1646,6 +1744,19 @@ impl Fx<'_, '_, '_> {
                     && let Some(sz) = Self::neon_sz_bits(esz)
                 {
                     return Ok(Some(self.emit_neon_bin16(a, b, 0x4E21_9C00 | sz, &rtl))); // mul
+                }
+            }
+            if self.cx.target.arch == concorde_load::Arch::X86_64
+                && !self.cx.ceval.mode
+                && !float
+                && op == "mul"
+                && esz == 2
+                && vtl.size == rtl.size
+                && matches!(vtl.size, 16 | 32)
+            {
+                let out = self.obj(rtl.size, rtl.align);
+                if let Some(v) = self.emit_x86_simd128_bin_ty(TY_I16, 0, a, b, out, &rtl) {
+                    return Ok(Some(v));
                 }
             }
             let out = self.obj(rtl.size, rtl.align);
@@ -2162,18 +2273,16 @@ impl Fx<'_, '_, '_> {
             && matches!(op, "saturating_add" | "saturating_sub")
             && self.vec_shape(ret).is_ok_and(|(rt, rn)| rt == et && rn == n)
         {
-            let sub = match (op == "saturating_sub", signed) {
-                (true, false) => Some(1u16),  // psubusb -> VecBinOp::SubSatU
-                (false, false) => Some(6u16), // paddusb -> VecBinOp::AddSatU
-                (true, true) => Some(7u16),   // psubsb  -> VecBinOp::SubSatS
-                (false, true) => None,
+            let b = self.v_place(vals[1].0, &vtl);
+            let out = self.obj(rtl.size, rtl.align);
+            let emitted = match (op == "saturating_sub", signed) {
+                (true, false) => self.emit_x86_simd128_bin(1, a, b, out, &rtl), // psubusb -> VecBinOp::SubSatU
+                (false, false) => self.emit_x86_simd128_bin(6, a, b, out, &rtl), // paddusb -> VecBinOp::AddSatU
+                (true, true) => self.emit_x86_simd128_bin(7, a, b, out, &rtl),  // psubsb  -> VecBinOp::SubSatS
+                (false, true) => self.emit_x86_simd128_bin_ty(TY_I8, 0, a, b, out, &rtl), // paddsb -> AddSatS
             };
-            if let Some(sub) = sub {
-                let b = self.v_place(vals[1].0, &vtl);
-                let out = self.obj(rtl.size, rtl.align);
-                if let Some(v) = self.emit_x86_simd128_bin(sub, a, b, out, &rtl) {
-                    return Ok(Some(v));
-                }
+            if let Some(v) = emitted {
+                return Ok(Some(v));
             }
         }
         if let Some(v) = self.simd_lanes(op, vals, ret)? {

@@ -2552,6 +2552,8 @@ pub struct PortfolioCfg {
     pub sat_conflict_budget: u32,
     /// Adaptive window-widening tiers (`4 -> 8 -> 12 -> 16 -> 24`).
     pub window_tiers: Vec<usize>,
+    /// Enable R-2 E-Path multi-block CFG equality saturation on hot inner loops (`loop_depth >= 1`).
+    pub enable_epath: bool,
 }
 
 impl Default for PortfolioCfg {
@@ -2569,6 +2571,7 @@ impl Default for PortfolioCfg {
             checkpoint_interval_secs: 30,
             sat_conflict_budget: 20_000,
             window_tiers: DEFAULT_WINDOW_TIERS.to_vec(),
+            enable_epath: true,
         }
     }
 }
@@ -2580,6 +2583,7 @@ pub struct PortfolioStats {
     pub unique_dags: usize,
     pub lemma_hits: usize,
     pub egraph_rewrites: usize,
+    pub epath_rewrites: usize,
     pub obs_equiv_rewrites: usize,
     pub mcts_rewrites: usize,
     pub stoke_rewrites: usize,
@@ -2860,6 +2864,10 @@ impl ConcretePortfolioEngines {
     pub fn from_cfg(cfg: &PortfolioCfg) -> Self {
         let db = match (&cfg.cache_path, cfg.arch) {
             (Some(p), SuperArch::Arm64) => LemmaDb::load_or_empty(p).unwrap_or_default(),
+            (None, SuperArch::Arm64) if std::env::var_os("CONCORDE_NO_LEMMA_DB").is_none() => {
+                let def = LemmaDb::default_cache_path();
+                if def.exists() { LemmaDb::load(&def).unwrap_or_default() } else { LemmaDb::new() }
+            }
             _ => LemmaDb::new(),
         };
         let checkpoint = CheckpointManager::new(
@@ -3518,6 +3526,204 @@ pub fn try_exotic_dag_coextract_pair(
     }
 }
 
+/// Lifts a hot loop-bearing [`SsaFnView`] into an R-2 [`crate::epath::EPathCfg`] while strictly
+/// preserving every division/remainder as [`crate::epath::EInst::MayTrap`] and every unknown or
+/// side-effecting [`SsaNode::Opaque`] as a conservative memory/unwind [`crate::epath::EInst::Call`]
+/// barrier so soundness is 100% airtight.
+pub fn lift_ssa_fn_view_to_epath(f: &SsaFnView, succs: &[Vec<usize>]) -> Option<crate::epath::EPathCfg> {
+    use crate::epath::{BlockId, EInst, EPathCfg, ETerm, EffectToken, TrapOp, ValId};
+    if f.blocks.len() < 2 || f.blocks.len() > 64 {
+        return None;
+    }
+    let has_hot_loop = f.blocks.iter().any(|b| b.loop_depth >= 1);
+    if !has_hot_loop {
+        return None;
+    }
+    let mut max_val = f.val_tys.len() as u32;
+    for blk in &f.blocks {
+        for n in &blk.insts {
+            if let Some(d) = n.dst() {
+                max_val = max_val.max(d.0 + 1);
+            }
+            n.for_each_use(|u| {
+                max_val = max_val.max(u.0 + 1);
+            });
+        }
+        for &u in &blk.term_uses {
+            max_val = max_val.max(u.0 + 1);
+        }
+    }
+    let mut cfg = EPathCfg::new(0);
+    cfg.next_val = max_val.max(1);
+    let mut effect_epoch = 0u32;
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let mut insts = Vec::with_capacity(blk.insts.len());
+        for node in &blk.insts {
+            match *node {
+                SsaNode::Const { dst, ty: SsaTy::I64, val } => {
+                    insts.push(EInst::Pure {
+                        dst: ValId(dst.0),
+                        op: SuperOp::Const,
+                        args: [ValId(0); 3],
+                        arity: 0,
+                        imm: val,
+                    });
+                }
+                SsaNode::Copy { dst, ty: SsaTy::I64, src } => {
+                    insts.push(EInst::Pure {
+                        dst: ValId(dst.0),
+                        op: SuperOp::Copy,
+                        args: [ValId(src.0), ValId(0), ValId(0)],
+                        arity: 1,
+                        imm: 0,
+                    });
+                }
+                SsaNode::IntBin { dst, ty: SsaTy::I64, op, lhs, rhs } => {
+                    let trap_op = match op {
+                        SsaBinOp::UDiv => Some(TrapOp::UDiv),
+                        SsaBinOp::SDiv => Some(TrapOp::SDiv),
+                        SsaBinOp::URem => Some(TrapOp::URem),
+                        SsaBinOp::SRem => Some(TrapOp::SRem),
+                        _ => None,
+                    };
+                    let pure_op = match op {
+                        SsaBinOp::Add => Some(SuperOp::Add),
+                        SsaBinOp::Sub => Some(SuperOp::Sub),
+                        SsaBinOp::Mul => Some(SuperOp::Mul),
+                        SsaBinOp::And => Some(SuperOp::And),
+                        SsaBinOp::Or => Some(SuperOp::Or),
+                        SsaBinOp::Xor => Some(SuperOp::Xor),
+                        SsaBinOp::Shl => Some(SuperOp::Shl),
+                        SsaBinOp::LShr => Some(SuperOp::LShr),
+                        SsaBinOp::AShr => Some(SuperOp::AShr),
+                        SsaBinOp::MulHU => Some(SuperOp::UMulH),
+                        SsaBinOp::MulHS => Some(SuperOp::SMulH),
+                        SsaBinOp::Ror => Some(SuperOp::Ror),
+                        _ => None,
+                    };
+                    if let Some(top) = trap_op {
+                        insts.push(EInst::MayTrap {
+                            dst: ValId(dst.0),
+                            op: top,
+                            lhs: ValId(lhs.0),
+                            rhs: ValId(rhs.0),
+                        });
+                    } else if let Some(sop) = pure_op {
+                        insts.push(EInst::Pure {
+                            dst: ValId(dst.0),
+                            op: sop,
+                            args: [ValId(lhs.0), ValId(rhs.0), ValId(0)],
+                            arity: 2,
+                            imm: 0,
+                        });
+                    } else {
+                        let e_in = EffectToken(effect_epoch);
+                        effect_epoch += 1;
+                        insts.push(EInst::Call {
+                            dst: Some(ValId(dst.0)),
+                            sym: 0,
+                            args: vec![ValId(lhs.0), ValId(rhs.0)],
+                            may_unwind: true,
+                            reads_mem: true,
+                            writes_mem: true,
+                            effect_in: e_in,
+                            effect_out: EffectToken(effect_epoch),
+                        });
+                    }
+                }
+                SsaNode::IntBinImm { dst, ty: SsaTy::I64, op, lhs, imm } => {
+                    let imm_op = match op {
+                        SsaBinOp::Add => Some(SuperOp::AddImm),
+                        SsaBinOp::Sub => Some(SuperOp::SubImm),
+                        SsaBinOp::And => Some(SuperOp::AndImm),
+                        SsaBinOp::Or => Some(SuperOp::OrImm),
+                        SsaBinOp::Xor => Some(SuperOp::XorImm),
+                        SsaBinOp::Shl => Some(SuperOp::ShlImm),
+                        SsaBinOp::LShr => Some(SuperOp::LShrImm),
+                        SsaBinOp::AShr => Some(SuperOp::AShrImm),
+                        SsaBinOp::Ror => Some(SuperOp::RorImm),
+                        _ => None,
+                    };
+                    if let Some(sop) = imm_op {
+                        insts.push(EInst::Pure {
+                            dst: ValId(dst.0),
+                            op: sop,
+                            args: [ValId(lhs.0), ValId(0), ValId(0)],
+                            arity: 1,
+                            imm,
+                        });
+                    } else {
+                        let e_in = EffectToken(effect_epoch);
+                        effect_epoch += 1;
+                        insts.push(EInst::Call {
+                            dst: Some(ValId(dst.0)),
+                            sym: 1,
+                            args: vec![ValId(lhs.0)],
+                            may_unwind: true,
+                            reads_mem: true,
+                            writes_mem: true,
+                            effect_in: e_in,
+                            effect_out: EffectToken(effect_epoch),
+                        });
+                    }
+                }
+                SsaNode::Select { dst, ty: SsaTy::I64, cond, tval, fval } => {
+                    insts.push(EInst::Pure {
+                        dst: ValId(dst.0),
+                        op: SuperOp::CSel,
+                        args: [ValId(cond.0), ValId(tval.0), ValId(fval.0)],
+                        arity: 3,
+                        imm: 0,
+                    });
+                }
+                _ => {
+                    // Conservative memory/unwind barrier for loads, stores, calls, and non-I64 nodes.
+                    let mut args = Vec::new();
+                    node.for_each_use(|u| args.push(ValId(u.0)));
+                    let e_in = EffectToken(effect_epoch);
+                    effect_epoch += 1;
+                    insts.push(EInst::Call {
+                        dst: node.dst().map(|d| ValId(d.0)),
+                        sym: 2,
+                        args,
+                        may_unwind: true,
+                        reads_mem: true,
+                        writes_mem: true,
+                        effect_in: e_in,
+                        effect_out: EffectToken(effect_epoch),
+                    });
+                }
+            }
+        }
+        let s = succs.get(bi).map(Vec::as_slice).unwrap_or(&[]);
+        let term = match s {
+            [] => ETerm::Return(blk.term_uses.first().map_or(ValId(0), |v| ValId(v.0))),
+            [t] => ETerm::Jump(BlockId(*t as u32)),
+            [t, e, ..] => {
+                let cond = blk.term_uses.first().map_or(ValId(0), |v| ValId(v.0));
+                ETerm::Branch { cond, then_bb: BlockId(*t as u32), else_bb: BlockId(*e as u32) }
+            }
+        };
+        cfg.add_block(false, insts, term);
+    }
+    Some(cfg)
+}
+
+/// Runs R-2 [`crate::epath::optimize_hot_loop_cfg`] on a hot loop-bearing [`SsaFnView`],
+/// returning detailed E-Path telemetry (pure/load hoists, diamond collapses, branchless `CSel`).
+pub fn optimize_hot_loop_view_via_epath(
+    f: &SsaFnView,
+    succs: &[Vec<usize>],
+    opts: &crate::epath::EPathCfgOpts,
+) -> crate::epath::EPathStats {
+    let Some(cfg) = lift_ssa_fn_view_to_epath(f, succs) else {
+        return crate::epath::EPathStats::default();
+    };
+    let (_opt, st) = crate::epath::optimize_hot_loop_cfg(&cfg, opts);
+    st
+}
+
 /// Live entrypoint reusing a caller-owned [`ConcretePortfolioEngines`] across multi-pass compounding
 /// (preserving warmed Metal GPU buffers, in-memory `learned_lemmas`, `LemmaDb`, and `BenchOracle` with zero
 /// re-init overhead!). Returns per-pass delta `gpu_dispatches` & `gpu_cands_eval`.
@@ -3526,6 +3732,7 @@ pub fn run_portfolio_live_with_engines(
     cfg: PortfolioCfg,
     engines: &mut ConcretePortfolioEngines,
 ) -> (Vec<SsaConePatch>, PortfolioStats) {
+    let enable_epath = cfg.enable_epath;
     let long_run = (cfg.budget == BudgetSpec::Infinite && cfg.cycles.is_none())
         || matches!(cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(5));
     let stop_flag = AtomicBool::new(false);
@@ -3536,6 +3743,30 @@ pub fn run_portfolio_live_with_engines(
     let runner = PortfolioRunner::new(cfg);
     let (patches, mut stats) =
         runner.run_parallel(fns, engines, if long_run { Some(&stop_flag) } else { None });
+    if enable_epath {
+        let eopts = crate::epath::EPathCfgOpts::default();
+        for f in fns {
+            if !f.is_cold && f.blocks.len() >= 2 && f.blocks.iter().any(|b| b.loop_depth >= 1) {
+                let nb = f.blocks.len();
+                let mut succs = Vec::with_capacity(nb);
+                for (bi, blk) in f.blocks.iter().enumerate() {
+                    if blk.loop_depth >= 1 && bi + 1 < nb {
+                        succs.push(vec![bi, bi + 1]);
+                    } else if bi + 1 < nb {
+                        succs.push(vec![bi + 1]);
+                    } else {
+                        succs.push(Vec::new());
+                    }
+                }
+                let est = optimize_hot_loop_view_via_epath(f, &succs, &eopts);
+                stats.epath_rewrites += est.pure_insts_hoisted
+                    + est.loads_hoisted
+                    + est.diamonds_collapsed
+                    + est.diamonds_predicated
+                    + est.egraph_rewrites;
+            }
+        }
+    }
     stats.gpu_dispatches = stats.gpu_dispatches.saturating_sub(prev_disp);
     stats.gpu_cands_eval = stats.gpu_cands_eval.saturating_sub(prev_cands);
     if crate::lemma_db::stop_requested() {

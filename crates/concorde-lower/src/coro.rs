@@ -70,6 +70,7 @@ impl Cx<'_> {
                     conflicts: vec![1],
                 });
                 self.lc.tcx.coro_body.insert(x, placeholder);
+                self.lc.remove_cached(x);
                 continue;
             }
             let key = self.coro_key(x, kind::CORO);
@@ -93,6 +94,7 @@ impl Cx<'_> {
                 && let Some(shared_shape) = self.sh.coros.get(ckey)
             {
                 self.lc.tcx.coro_body.insert(x, Rc::new((*shared_shape).clone()));
+                self.lc.remove_cached(x);
                 continue;
             }
             self.coro.active.push(x);
@@ -163,6 +165,7 @@ impl Cx<'_> {
                     self.sh.coros.put(ckey, std::sync::Arc::new((*shape).clone()));
                 }
                 self.lc.tcx.coro_body.insert(x, shape);
+                self.lc.remove_cached(x);
             }
         }
         Ok(())

@@ -1282,6 +1282,18 @@ pub(crate) fn plan_native_layout(
     plan_native_layout_impl(be, m, strip, fs, false)
 }
 
+/// Returns `true` when linking an `-O0` TPDE baseline module (no BOLT `func_order`, no `-Oz` `compact_eh`,
+/// no hot/cold hints, and `CONCORDE_TPDE=1` active): skips heavy `-O3` native-ICF, cold-section string matching,
+/// C³ clustering, and cold-tail marker scans so Mach-O linking matches raw `-O0` speed.
+#[inline]
+fn is_fast_tpde_o0(m: &ModuleBuf) -> bool {
+    static TPDE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *TPDE_ON.get_or_init(|| {
+        std::env::var_os("CONCORDE_TPDE").is_some_and(|v| v != "0" && !v.is_empty())
+    });
+    on && m.func_order.is_empty() && !m.compact_eh && m.fn_hints.is_empty()
+}
+
 pub(crate) fn plan_native_layout_impl(
     be: &CpuBackend,
     m: &ModuleBuf,
@@ -1290,6 +1302,7 @@ pub(crate) fn plan_native_layout_impl(
     split_cold_tails: bool,
 ) -> Result<NativeLayout, String> {
     let n_funcs = m.n_funcs;
+    let fast_o0 = is_fast_tpde_o0(m);
     let ffo = &m.func_first_op.as_slice()[..n_funcs];
     let ops = m.ops();
     // Guard against any caller passing a stale pre-opt `Funcs` whose `native_live` was built before `m.native_fns`.
@@ -1301,11 +1314,22 @@ pub(crate) fn plan_native_layout_impl(
     let fs = recomputed_fs.as_ref().or(fs);
     // Map each non-native function's non-zero `OP_PROLOGUE` op offset to its canonical lowest-id `NativeFn` so
     // ICF-aliased `FuncId`s sharing the same IR prologue redirect straight to the single `NativeFn` (zero duplicate
-    // stencils). Pre-filtering on non-native `op0`s avoids allocating a 250k-entry map when >=99.9% of fns are native.
+    // stencils). Under `-O0` TPDE (`fast_o0`, where `sync_native_live` keeps `f.live[r] == true` for every live fn
+    // and pre-native ICF is off), filtering to live regions avoids hashing tens of thousands of dead `std` functions;
+    // under `-O1+`, `Funcs::reachable` marks `f.native_live[canon]` without `f.live[r]`, so keep all `non_native_ops`.
     let mut native_canon_by_op: FxMap<u32, u32> = FxMap::default();
     if m.n_ops > 0 && m.has_native_fns() {
         let mut non_native_ops: FxSet<u32> = FxSet::default();
         for (fid, &op0) in ffo.iter().enumerate().take(n_funcs) {
+            if fast_o0
+                && strip
+                && let Some(f) = fs
+            {
+                let r = f.of_id.get(fid).copied().unwrap_or(u32::MAX);
+                if r == u32::MAX || !f.live.get(r as usize).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
             if m.native_fns.get(fid).is_none_or(Option::is_none)
                 && op0 > 0
                 && (op0 as usize) < m.n_ops
@@ -1386,36 +1410,43 @@ pub(crate) fn plan_native_layout_impl(
         try_push(fid);
     }
 
-    // Post-Opt Native ARM64 Machine-Code ICF: fold identical live `NativeFn`s (with address-taken safety).
-    fold_identical_native_fns(be.pool, m, fs, &mut order, &mut alias_of);
+    let hot_count = if fast_o0 {
+        order.len()
+    } else {
+        // Post-Opt Native ARM64 Machine-Code ICF: fold identical live `NativeFn`s (with address-taken safety).
+        fold_identical_native_fns(be.pool, m, fs, &mut order, &mut alias_of);
 
-    // Stably split cold/diagnostic/panic/trap-only functions into `__TEXT,__text_cold` / `.text.cold`
-    // while keeping `order` in strictly ascending address order (`[hot..., cold...]`).
-    let hot_count = partition_hot_cold_order(m, fs, &mut order, &alias_of);
+        // Stably split cold/diagnostic/panic/trap-only functions into `__TEXT,__text_cold` / `.text.cold`
+        // while keeping `order` in strictly ascending address order (`[hot..., cold...]`).
+        let hc = partition_hot_cold_order(m, fs, &mut order, &alias_of);
+
+        // Post-ICF C³ / Pettis-Hansen hot clustering: packs universal high-fan-in kernels and tight hot
+        // caller->callee chains into the front Apple Silicon 16 KiB iTLB / L1i pages while ignoring split cold tails.
+        if hc >= 64 {
+            cluster_hot_order_c3(m, &mut order[..hc], &alias_of);
+        }
+        hc
+    };
     let has_cold = hot_count < order.len();
-
-    // Post-ICF C³ / Pettis-Hansen hot clustering: packs universal high-fan-in kernels and tight hot
-    // caller->callee chains into the front Apple Silicon 16 KiB iTLB / L1i pages while ignoring split cold tails.
-    if hot_count >= 64 {
-        cluster_hot_order_c3(m, &mut order[..hot_count], &alias_of);
-    }
 
     // Collect every unique `import` referenced by a 1-word ARM64 `bl`/`b` `CallExt` so we synthesize a shared
     // 3-word `__TEXT,__stubs` trampoline right between hot `__text` and `__text_cold` (±64 MiB reach for all!).
     let mut central_stub_imports: Vec<u32> = Vec::new();
-    for &fid in &order {
-        if let Some(Some(nf)) = m.native_fns.get(fid as usize) {
-            for &r in &nf.relocs {
-                if let NativeReloc::CallExt { word, import, .. } = r
-                    && nf.words.get(word as usize).copied().is_some_and(is_a64_branch26)
-                {
-                    central_stub_imports.push(import);
+    if !fast_o0 {
+        for &fid in &order {
+            if let Some(Some(nf)) = m.native_fns.get(fid as usize) {
+                for &r in &nf.relocs {
+                    if let NativeReloc::CallExt { word, import, .. } = r
+                        && nf.words.get(word as usize).copied().is_some_and(is_a64_branch26)
+                    {
+                        central_stub_imports.push(import);
+                    }
                 }
             }
         }
+        central_stub_imports.sort_unstable();
+        central_stub_imports.dedup();
     }
-    central_stub_imports.sort_unstable();
-    central_stub_imports.dedup();
 
     let any_stencil = order.iter().any(|&fid| !m.native_fns.get(fid as usize).is_some_and(Option::is_some));
     let stencil_bh = if any_stencil && m.n_ops > 0 { block_heads(be.pool, m, fs) } else { Vec::new() };
@@ -1448,7 +1479,7 @@ pub(crate) fn plan_native_layout_impl(
     let mut lens = measure_all(false, &[]);
     let mut split_marker_of: Vec<u32> = Vec::new();
     let mut any_split = false;
-    if split_cold_tails && hot_count > 0 {
+    if split_cold_tails && !fast_o0 && hot_count > 0 {
         split_marker_of.resize(hot_count, u32::MAX);
         for k in 0..hot_count {
             let i = order[k] as usize;
@@ -1472,7 +1503,7 @@ pub(crate) fn plan_native_layout_impl(
     let mut split_tails: Vec<SplitColdTail> = Vec::new();
     let mut align_pads: Vec<(u32, u8)> = Vec::new();
     let needs_align16 = |fid: usize, w_len: u32| {
-        w_len >= NATIVE_ALIGN16_MIN_WORDS && native_fns.get(fid).is_some_and(Option::is_some)
+        !fast_o0 && w_len >= NATIVE_ALIGN16_MIN_WORDS && native_fns.get(fid).is_some_and(Option::is_some)
     };
     let mut acc = 0u32;
     for k in 0..hot_count {
@@ -2926,10 +2957,14 @@ pub(crate) fn compile_native_macho(
     let mut tm = CpuTimes::default();
     let pool = be.pool;
 
-    // 1. Reachability (always recomputed over `NativeFn::relocs` + stencil `m.ops` when `be.strip` & `m.n_ops > 0`).
+    // 1. Reachability: reuse `m.strip_plan` when already synchronized with `m.native_fns` (e.g. TPDE `-O0`),
+    //    else recompute over `NativeFn::relocs` + stencil `m.ops` (e.g. post-inlining `-O1..O3`).
     let t = Instant::now();
-    let owned_fs = (be.strip && m.n_ops > 0).then(|| Funcs::reachable(m));
-    let fs = owned_fs.as_ref();
+    let reuse_plan = be.strip
+        && m.n_ops > 0
+        && m.strip_plan.as_deref().is_some_and(|f| !m.has_native_fns() || f.native_live.len() == m.n_funcs);
+    let owned_fs = (be.strip && m.n_ops > 0 && !reuse_plan).then(|| Funcs::reachable(m));
+    let fs = owned_fs.as_ref().or_else(|| reuse_plan.then(|| m.strip_plan.as_deref()).flatten());
     tm.strip_ms = t.elapsed().as_secs_f64() * 1e3;
 
     // 2. Plan unified native + stencil + far-call veneer layout in `m.func_order` (splitting hot-fn cold tails into `__text_cold`!).

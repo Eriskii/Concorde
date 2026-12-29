@@ -220,6 +220,7 @@ pub struct SharedCache {
     assoc_param_pos: Mutex<FxMap<(u32, u32), Option<usize>>>,
     future_out_only_assoc: Mutex<FxMap<u32, bool>>,
     trait_ref_drops_lt: Mutex<FxMap<(u32, u8), bool>>,
+    type_alias_by_adt: OnceLock<FxMap<(u32, u32), Vec<u32>>>,
 }
 
 static SHARED_CACHE: Mutex<Option<Arc<SharedCache>>> = Mutex::new(None);
@@ -288,6 +289,7 @@ impl SharedCache {
             assoc_param_pos: Mutex::new(FxMap::default()),
             future_out_only_assoc: Mutex::new(FxMap::default()),
             trait_ref_drops_lt: Mutex::new(FxMap::default()),
+            type_alias_by_adt: OnceLock::new(),
         }
     }
 
@@ -1025,6 +1027,27 @@ impl SharedCache {
             .is_some_and(|fs| crate::sig_adt::struct_disjoint_lt_fields(cx.ar, cx.w, fs, adt));
         slot.fetch_or((if v { 2u16 } else { 1u16 }) << 10, Ordering::Relaxed);
         v
+    }
+
+    /// Lazily indexes all `TYPE_ALIAS` defs whose lowered head is `tk::ADT(adt)` by `(alias_name_sym, adt)`.
+    pub fn type_aliases_for_adt(&self, cx: &Cx<'_>, sym: u32, adt: u32) -> &[u32] {
+        let map = self.type_alias_by_adt.get_or_init(|| {
+            let mut m: FxMap<(u32, u32), Vec<u32>> = FxMap::default();
+            for (d, info) in cx.w.defs.iter().enumerate() {
+                if info.kind != concorde_resolve::consts::dk::TY_ALIAS {
+                    continue;
+                }
+                let ty = cx.w.ty_of.get(d).copied().unwrap_or(0);
+                if cx.tys.ok(ty) {
+                    let e = cx.tys.ent(ty);
+                    if e[0] == tk::ADT {
+                        m.entry((info.name, e[1])).or_default().push(d as u32);
+                    }
+                }
+            }
+            m
+        });
+        map.get(&(sym, adt)).map_or(&[], Vec::as_slice)
     }
 }
 

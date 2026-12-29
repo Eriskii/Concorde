@@ -2,7 +2,7 @@
 
 use crate::cache::{SharedCache, SmallU32};
 use crate::sig::{
-    A_NAMED, A_PARAM, A_SELF, A_STATIC, Arena, Scope, Sig, W, adt_leading_lt_split, gather_generics, is_elided,
+    A_ANY, A_NAMED, A_PARAM, A_SELF, A_STATIC, Arena, Scope, Sig, W, adt_leading_lt_split, gather_generics, is_elided,
     is_named, is_param, is_ty, params_only_in_assoc, reaches,
 };
 use concorde_syntax::ast as k;
@@ -94,7 +94,36 @@ pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) 
     }
     let mut sc = Scope::default();
     gather_generics(ar, node, &mut sc);
-    if lts.is_empty() || (lts.len() < 2 && sc.params.is_empty()) {
+    if lts.is_empty() {
+        // Plain 0-lifetime, `>= 2`-type-param struct (e.g. `winnow::Stateful<I, S> { input: I, state: S }`):
+        // split `param[0]` (`TOP`, mask 1) from `param[1..]` (`INNER`, mask 2) only when every field is cleanly
+        // disjoint and there are no outlives bounds tying the type parameters together.
+        if ar.kind(node) != k::STRUCT || sc.params.len() < 2 || !sc.outlives.is_empty() {
+            return None;
+        }
+        let top_param = A_PARAM | sc.params[0] as u64;
+        let mut wk = W::new(ar, &sc, 0, 4096);
+        let mut out = Vec::with_capacity(fields.len());
+        let (mut any_top, mut any_inner) = (false, false);
+        let mut atoms = vec![];
+        for &fd in fields {
+            let fnode = w.defs.get(fd as usize).map_or(u32::MAX, |d| d.node);
+            let fty = ar.strip_parens(ar.kids(fnode).filter(|&c| is_ty(ar.kind(c))).last()?);
+            atoms.clear();
+            wk.atoms(fty, &mut atoms);
+            let has_top = atoms.contains(&top_param);
+            let has_inner =
+                atoms.iter().any(|&a| a != top_param && a != A_STATIC && (is_param(a) || is_named(a) || a == A_SELF));
+            if has_top && has_inner {
+                return None;
+            }
+            any_top |= has_top;
+            any_inner |= has_inner;
+            out.push((has_top as u8) | ((has_inner as u8) << 1));
+        }
+        return (any_top && any_inner).then_some(out);
+    }
+    if lts.len() < 2 && sc.params.is_empty() {
         return None;
     }
     let top_lt = A_NAMED | lts[0] as u64;
@@ -459,6 +488,265 @@ pub fn fn_param_has_outlives_bound(ar: Arena<'_>, fn_node: u32, parent_node: u32
     sc.outlives.iter().any(|&(a, _)| a == atom)
 }
 
+fn ast_ty_has_opaque(ar: Arena<'_>, t: u32, depth: u32) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    let t = ar.strip_parens(t);
+    match ar.kind(t) {
+        k::TY_IMPL | k::TY_DYN | k::TY_INFER => true,
+        k::TY_PATH => {
+            if ar.flags(t) & k::F_QSELF != 0 {
+                return true;
+            }
+            ar.kids(t)
+                .filter(|&c| ar.kind(c) == k::PATH_SEG)
+                .any(|seg| ar.seg_lts_tys(seg).1.as_slice().iter().any(|&a| ast_ty_has_opaque(ar, a, depth + 1)))
+        }
+        k::TY_TUPLE | k::TY_SLICE | k::TY_ARRAY | k::TY_REF | k::TY_PTR | k::TY_FN | k::TY_PAREN => {
+            ar.kids(t).filter(|&c| is_ty(ar.kind(c))).any(|c| ast_ty_has_opaque(ar, c, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Resolves a `TYPE_ALIAS` `ta_node` whose RHS is `Adt<Arg0, Arg1, ...>` (matching `adt_sym`) and substitutes
+/// the call-site `(call_lts, call_tys)` into `(top_atoms, inner_atoms)` in the caller's `wk` scope.
+fn expand_type_alias_adt_split(
+    ar: Arena<'_>,
+    ta_node: u32,
+    adt_sym: u32,
+    call_lts: &[u32],
+    call_tys: &[u32],
+    wk: &mut W<'_, '_>,
+) -> Option<(Vec<u64>, Vec<u64>)> {
+    if ar.kind(ta_node) != k::TYPE_ALIAS {
+        return None;
+    }
+    let mut ta_lts = SmallU32::default();
+    let mut ta_tys = SmallU32::default();
+    for c in ar.kids(ta_node).filter(|&c| ar.kind(c) == k::GENERICS) {
+        for g in ar.kids(c) {
+            match ar.kind(g) {
+                k::LIFETIME_PARAM => ta_lts.push(ar.payload(g)),
+                k::TYPE_PARAM => ta_tys.push(ar.payload(g)),
+                _ => {}
+            }
+        }
+    }
+    let mut ta_sc = Scope::default();
+    gather_generics(ar, ta_node, &mut ta_sc);
+    if !ta_sc.outlives.is_empty() {
+        return None;
+    }
+    let rhs = ar.strip_parens(ar.kids(ta_node).filter(|&c| is_ty(ar.kind(c))).last()?);
+    let rhs_seg = ar.last_plain_seg(rhs)?;
+    if ar.payload(rhs_seg) != adt_sym {
+        return None;
+    }
+    let (rhs_lts, rhs_tys) = ar.seg_lts_tys(rhs_seg);
+    if !rhs_lts.is_empty() || rhs_tys.len() < 2 {
+        return None;
+    }
+    let mut ta_wk = W::new(ar, &ta_sc, 1 << 20, 4096);
+    let mut raw_top = vec![];
+    ta_wk.atoms(rhs_tys[0], &mut raw_top);
+    let mut raw_inner = vec![];
+    for &t in &rhs_tys.as_slice()[1..] {
+        ta_wk.atoms(t, &mut raw_inner);
+    }
+    let mut subst = |raw: &[u64]| -> Option<Vec<u64>> {
+        let mut out = Vec::with_capacity(raw.len());
+        for &a in raw {
+            if a == A_STATIC {
+                out.push(A_STATIC);
+            } else if is_named(a) {
+                let sym = (a & 0xFFFF_FFFF) as u32;
+                let idx = ta_lts.as_slice().iter().position(|&l| l == sym)?;
+                let cl = *call_lts.get(idx)?;
+                out.push(wk.lifetime(Some(cl)));
+            } else if is_param(a) {
+                let sym = (a & 0xFFFF_FFFF) as u32;
+                let idx = ta_tys.as_slice().iter().position(|&p| p == sym)?;
+                let ct = *call_tys.get(idx)?;
+                wk.atoms(ct, &mut out);
+            } else {
+                return None;
+            }
+        }
+        Some(out)
+    };
+    Some((subst(&raw_top)?, subst(&raw_inner)?))
+}
+
+/// For a `&[mut] Adt<T0, T1, ...>` argument `arg_idx` of fn `d` (either written directly or through a `TYPE_ALIAS`
+/// such as `type InputStream<'a, 'l> = Stateful<LocatingSlice<&'a str>, &'l State<'l>>`), checks whether `d`'s
+/// return type and remaining parameters only observe `TOP` (`T0`, returns `Some(1)` -> `BorrowRead::TopOnly`) or
+/// only observe `INNER` (`T1..`, returns `Some(2)` -> `BorrowRead::InnerOnly`), never leaking the outer `&[mut]`
+/// reference lifetime.
+pub fn type_param_adt_ref_arg_split(
+    cx: &crate::Cx<'_>,
+    shared: &SharedCache,
+    d: u32,
+    arg_idx: usize,
+    adt: u32,
+) -> Option<u8> {
+    let ar = cx.ar;
+    let w = cx.w;
+    let fn_node = w.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+    if ar.kind(fn_node) != k::FN {
+        return None;
+    }
+    let mut sc = Scope::default();
+    let parent = w.parent(d);
+    let pnode = if parent != concorde_check::ast::NONE {
+        w.defs.get(parent as usize).map_or(u32::MAX, |x| x.node)
+    } else {
+        u32::MAX
+    };
+    match ar.kind(pnode) {
+        k::IMPL => {
+            gather_generics(ar, pnode, &mut sc);
+            let skip = usize::from(ar.flags(pnode) & k::F_TRAIT != 0);
+            if let Some(st) = ar.kids(pnode).filter(|&c| is_ty(ar.kind(c))).nth(skip) {
+                let st = ar.strip_parens(st);
+                let mut wk = W::new(ar, &sc, 1 << 20, 4096);
+                let mut v = vec![];
+                wk.atoms(st, &mut v);
+                for a in &mut v {
+                    if is_elided(*a) {
+                        *a = A_NAMED | (1 << 31) | (*a & 0xFFFF_FFFF);
+                    }
+                }
+                sc.self_atoms = v;
+            }
+        }
+        k::TRAIT => {
+            gather_generics(ar, pnode, &mut sc);
+            sc.self_atoms = vec![A_SELF];
+        }
+        _ => {}
+    }
+    gather_generics(ar, fn_node, &mut sc);
+    let params = ar.kids(fn_node).find(|&c| ar.kind(c) == k::PARAMS)?;
+    let param_nodes: Vec<u32> = ar.kids(params).filter(|&c| matches!(ar.kind(c), k::PARAM | k::SELF_PARAM)).collect();
+    let target_param = *param_nodes.get(arg_idx)?;
+    if ar.kind(target_param) != k::PARAM {
+        return None;
+    }
+    let param_ty = ar.strip_parens(ar.kids(target_param).filter(|&c| is_ty(ar.kind(c))).last()?);
+    if !ar.is_plain_ref(param_ty) {
+        return None;
+    }
+    let (ref_lt, raw_pointee) = ar.ref_parts(param_ty);
+    let pointee = ar.strip_parens(raw_pointee?);
+    let seg = ar.last_plain_seg(pointee)?;
+    let seg_sym = ar.payload(seg);
+    let (call_lts, call_tys) = ar.seg_lts_tys(seg);
+    let adt_sym = w.defs.get(adt as usize)?.name;
+
+    let mut wk = W::new(ar, &sc, 1 << 20, 4096);
+    let ref_lt_atom = wk.lifetime(ref_lt);
+
+    let ret = if ar.flags(fn_node) & k::F_HAS_RET != 0 {
+        let mut seen_params = false;
+        ar.kids(fn_node).find(|&c| {
+            if ar.kind(c) == k::PARAMS {
+                seen_params = true;
+                false
+            } else {
+                seen_params && is_ty(ar.kind(c))
+            }
+        })?
+    } else {
+        return None;
+    };
+    if ast_ty_has_opaque(ar, ret, 0) {
+        return None;
+    }
+    let mut ret_atoms = vec![];
+    wk.atoms(ret, &mut ret_atoms);
+    if ret_atoms.is_empty()
+        || ret_atoms.iter().any(|&a| {
+            a == A_ANY || a == A_SELF || is_elided(a) || a == ref_lt_atom || reaches(&sc, ref_lt_atom, a)
+        })
+    {
+        return None;
+    }
+
+    let mut other_atoms = vec![];
+    for (j, &pn) in param_nodes.iter().enumerate() {
+        if j == arg_idx {
+            continue;
+        }
+        if ar.kind(pn) == k::SELF_PARAM {
+            other_atoms.extend_from_slice(&sc.self_atoms);
+            if ar.flags(pn) & k::F_REF != 0 {
+                let slt = ar.kids(pn).find(|&c| ar.kind(c) == k::LIFETIME);
+                other_atoms.push(wk.lifetime(slt));
+            }
+        } else if let Some(pty) = ar.kids(pn).filter(|&c| is_ty(ar.kind(c))).last() {
+            wk.atoms(pty, &mut other_atoms);
+        }
+    }
+
+    let classify = |top_atoms: &[u64], inner_atoms: &[u64]| -> Option<u8> {
+        let bucket_used = |atoms: &[u64]| -> bool {
+            atoms.iter().any(|&a| {
+                a == A_ANY
+                    || is_elided(a)
+                    || (a != A_STATIC
+                        && (ret_atoms.iter().any(|&r| a == r || reaches(&sc, a, r))
+                            || other_atoms.iter().any(|&o| {
+                                o != A_STATIC && (a == o || reaches(&sc, a, o) || reaches(&sc, o, a))
+                            })))
+            })
+        };
+        match (bucket_used(top_atoms), bucket_used(inner_atoms)) {
+            (true, false) => Some(1),
+            (false, true) => Some(2),
+            _ => None,
+        }
+    };
+
+    if seg_sym == adt_sym && call_lts.is_empty() && call_tys.len() >= 2 {
+        let mut top_atoms = vec![];
+        wk.atoms(call_tys[0], &mut top_atoms);
+        let mut inner_atoms = vec![];
+        for &t in &call_tys.as_slice()[1..] {
+            wk.atoms(t, &mut inner_atoms);
+        }
+        return classify(&top_atoms, &inner_atoms);
+    }
+
+    let aliases = shared.type_aliases_for_adt(cx, seg_sym, adt);
+    if aliases.is_empty() {
+        return None;
+    }
+    let fn_krate = cx.f.krate.get(d as usize).copied().unwrap_or(u32::MAX);
+    let mut same_krate = SmallU32::default();
+    for &a in aliases {
+        if cx.f.krate.get(a as usize).copied() == Some(fn_krate) {
+            same_krate.push(a);
+        }
+    }
+    let cands = if same_krate.is_empty() { aliases } else { same_krate.as_slice() };
+    let mut agreed: Option<u8> = None;
+    for &ta in cands {
+        let ta_node = w.defs.get(ta as usize).map_or(u32::MAX, |x| x.node);
+        let (top_atoms, inner_atoms) =
+            expand_type_alias_adt_split(ar, ta_node, adt_sym, call_lts.as_slice(), call_tys.as_slice(), &mut wk)?;
+        let res = classify(&top_atoms, &inner_atoms)?;
+        if let Some(prev) = agreed
+            && prev != res
+        {
+            return None;
+        }
+        agreed = Some(res);
+    }
+    agreed
+}
+
 /// Whether `impl<'a, ...> Trait for &'a [mut] T` drops its outer reference lifetime `'a` from every associated type
 /// in `assoc_nodes` (and `'a` does not appear inside `T`).
 pub fn trait_ref_impl_drops_lt(ar: Arena<'_>, impl_node: u32, assoc_nodes: &[u32]) -> bool {
@@ -781,7 +1069,10 @@ impl Sigs {
         // traffic for the ~95% of structs that carry no lifetime parameters at all.
         if cx.tys.lifetimes.len() >= 64 {
             let owner = if cx.w.kind(adt) == concorde_resolve::consts::dk::VARIANT { cx.w.parent(adt) } else { adt };
-            if !cx.tys.lifetimes.contains_key(&owner) {
+            if !cx.tys.lifetimes.contains_key(&owner)
+                && !(cx.w.kind(owner) == concorde_resolve::consts::dk::STRUCT
+                    && cx.w.gen_own.get(owner as usize).copied().unwrap_or(0) >= 2)
+            {
                 return None;
             }
         }

@@ -224,6 +224,32 @@ impl FrontSnapshot {
         Ok(Self::from_parts(&ld, &map, &ex, opts, opts.libs.len(), rounds))
     }
 
+    /// Captures a prefix snapshot (`std` + `opts.libs`, `opts.user == None`) incrementally on top of an already-cached
+    /// base snapshot `base` (e.g. `std.ccw` with `prefix_lib_count == 0`, or a smaller immutable prefix `K < P`).
+    ///
+    /// Reuses all already-expanded crates in `base` and loads/expands only `opts.libs[K..]`, then packages the full
+    /// combined prefix (including pre-spliced columns) as a single [`FrontSnapshot`].
+    pub fn capture_prefix_on_base(base: &FrontSnapshot, opts: &Options) -> Result<FrontSnapshot, String> {
+        if opts.user.is_some() {
+            return Err("FrontSnapshot::capture_prefix_on_base expects opts.user == None".into());
+        }
+        let base_p = base.header.prefix_lib_count as usize;
+        if opts.libs.len() < base_p || !base.verify_prefix_header(opts) {
+            return Self::capture_prefix(opts);
+        }
+        let bodies_ok = (!opts.bodies || base.header.bodies) && (!base.header.lazy_std_bodies || opts.lazy_std_bodies);
+        if opts.libs.len() == base_p && bodies_ok {
+            return Ok(base.clone());
+        }
+        let _span = trace::span("front: capture_prefix_on_base");
+        concorde_cpu::note_boot_done();
+        concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
+        let extra = &opts.libs[base_p..];
+        let (ld, map, mut ex, rounds) = base.extend_and_expand_inner(extra, opts, true)?;
+        ex.prepare_syms();
+        Ok(Self::from_parts(&ld, &map, &ex, opts, opts.libs.len(), rounds))
+    }
+
     /// Captures a prefix snapshot directly from an already-computed [`Front`] (zero re-load / re-expand).
     pub fn capture_from_front(front: &Front, opts: &Options, prefix_lib_count: usize) -> FrontSnapshot {
         Self::from_parts(&front.ld, &front.map, &front.ex, opts, prefix_lib_count, front.rounds)
@@ -281,20 +307,26 @@ impl FrontSnapshot {
         }
     }
 
+    /// Zero-copy parts of the encoded snapshot (`(encoded_header, payload_slice, checksum)`),
+    /// allowing streaming writers like [`crate::world_store::WorldStore`] to embed the snapshot
+    /// without duplicating the bulk payload buffer in RAM.
+    pub(crate) fn encoded_parts(&self) -> (Vec<u8>, &[u8], u64) {
+        let mut w = BinWriter::with_capacity(4096);
+        encode_header(&mut w, &self.header);
+        (w.buf, self.payload(), self.checksum)
+    }
+
     /// Encodes the entire snapshot (`CCPK\x00\x01` + header + flat payload + 64-bit checksum) into a single byte
     /// vector.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(4096);
-        encode_header(&mut w, &self.header);
-        let hdr_len = w.buf.len() as u64;
-        let payload = self.payload();
-        let mut out = Vec::with_capacity(6 + 8 + w.buf.len() + 8 + payload.len() + 8);
+        let (hdr, payload, checksum) = self.encoded_parts();
+        let mut out = Vec::with_capacity(6 + 8 + hdr.len() + 8 + payload.len() + 8);
         out.extend_from_slice(&SNAPSHOT_MAGIC);
-        out.extend_from_slice(&hdr_len.to_le_bytes());
-        out.extend_from_slice(&w.buf);
+        out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hdr);
         out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         out.extend_from_slice(payload);
-        out.extend_from_slice(&self.checksum.to_le_bytes());
+        out.extend_from_slice(&checksum.to_le_bytes());
         out
     }
 
@@ -577,6 +609,15 @@ impl FrontSnapshot {
         extra_libs: &[LibCrate],
         user_opts: &Options,
     ) -> Result<(Loaded, CrateMap, Expander, usize), String> {
+        self.extend_and_expand_inner(extra_libs, user_opts, false)
+    }
+
+    fn extend_and_expand_inner(
+        &self,
+        extra_libs: &[LibCrate],
+        user_opts: &Options,
+        allow_gpu_bodies: bool,
+    ) -> Result<(Loaded, CrateMap, Expander, usize), String> {
         let (has_extra, headroom) = self.validate_for_user(extra_libs, user_opts)?;
         let threads = user_opts.threads;
         let (unpacked, extra_ld, syn_res) = std::thread::scope(|s| {
@@ -632,10 +673,26 @@ impl FrontSnapshot {
                 self.header.bodies && (!self.header.lazy_std_bodies || user_opts.lazy_std_bodies);
             let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
             let start_from = if prefix_bodies_ready { prefix_arena_len } else { 0 };
+            let gpu_pair = if allow_gpu_bodies
+                && !user_opts.lazy_std_bodies
+                && concorde_cpu::Capabilities::global().has_gpu()
+                && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
+            {
+                MetalContext::empty()
+                    .and_then(|mut ctx| {
+                        concorde_syntax::register(&mut ctx)?;
+                        let p = concorde_syntax::parse::Parser::new(&ctx)?;
+                        Ok((ctx, p))
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let gpu = gpu_pair.as_ref().map(|(c, p)| (c, p));
             crate::bodies::expand_all_with_hook(
                 &mut ex,
                 &mut syn,
-                None,
+                gpu,
                 None,
                 None,
                 start_from,
@@ -2544,7 +2601,7 @@ fn encode_meta_section(
         w.write_u32(m.name);
         w.write_u16(m.crate_id);
         w.write_u32(m.def_node);
-        w.write_u8(u8::from(m.exported) | (u8::from(m.opaque) << 1));
+        w.write_u8(u8::from(m.exported) | (u8::from(m.opaque) << 1) | (u8::from(m.local_inner_macros) << 2));
         for v in [m.builtin, m.attr, m.derive] {
             w.write_u32(v);
         }
@@ -2831,6 +2888,7 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
                 crate_id: le_u16(&c[4..6]),
                 def_node: le_u32(&c[6..10]),
                 exported: fl & 1 != 0,
+                local_inner_macros: fl & 4 != 0,
                 builtin: le_u32(&c[11..15]),
                 opaque: fl & 2 != 0,
                 attr: le_u32(&c[15..19]),

@@ -356,15 +356,17 @@ impl Expander {
         self.resolve_path_top(at, segs, global, None, Some(memo))
     }
 
-    /// `resolve_path` for a path whose tokens live in a worker's scratch (`dfs.rs`), with pre-read `$crate` crate.
+    /// `resolve_path` for a path whose tokens live in a worker's scratch (`dfs.rs`), with pre-read `$crate` crate
+    /// and optional `#[macro_export(local_inner_macros)]` defining macro id.
     pub(super) fn resolve_path_with_memo(
         &self,
         at: u32,
         segs: &[(u32, u32)],
         dollar: Option<u16>,
+        local_inner_mid: Option<u32>,
         memo: &mut ResolveCtxMemo<'_>,
     ) -> Option<u32> {
-        self.resolve_path_top(at, segs, false, dollar, Some(memo))
+        self.resolve_path_top_inner(at, segs, false, dollar, local_inner_mid, true, Some(memo))
     }
 
     /// Like `resolve_path_with_memo`, allowing leading `::` (`global = true`) for body macro chaining (`calls.rs`).
@@ -374,9 +376,10 @@ impl Expander {
         segs: &[(u32, u32)],
         global: bool,
         dollar: Option<u16>,
+        local_inner_mid: Option<u32>,
         memo: &mut ResolveCtxMemo<'_>,
     ) -> Option<u32> {
-        self.resolve_path_top(at, segs, global, dollar, Some(memo))
+        self.resolve_path_top_inner(at, segs, global, dollar, local_inner_mid, true, Some(memo))
     }
 
     #[inline]
@@ -467,6 +470,28 @@ impl Expander {
         res
     }
 
+    /// Resolves a bare macro `name` transcribed from a `#[macro_export(local_inner_macros)]`
+    /// macro `def_mid` in that macro's defining crate (equivalent to `$crate::name!`), preventing
+    /// shadowing by `core` prelude macros (e.g. `core::panic::const_assert` vs
+    /// `static_assertions::const_assert`) or caller-crate imports/cache entries.
+    fn resolve_local_inner_macro_id(&self, def_mid: u32, name: u32) -> Option<u32> {
+        let mi = self.macros.get(def_mid as usize)?;
+        if !mi.local_inner_macros {
+            return None;
+        }
+        let def_crate = mi.crate_id;
+        if let Some(&m) = self.exports.get(&(def_crate, name)) {
+            return Some(m);
+        }
+        self.any_in_crate_near(def_crate, name, mi.def_node, &[], false)
+    }
+
+    fn resolve_local_inner_macro(&self, tok: u32, name: u32) -> Option<u32> {
+        let ctx = *self.toks.ctx.get(tok as usize)?;
+        let def_mid = self.hyg.dollar_crate_macro(ctx)?;
+        self.resolve_local_inner_macro_id(def_mid, name)
+    }
+
     /// Top-level resolution with epoch-keyed caching. Bare local `macro_rules!` / block `macro` 2.0 items are checked
     /// before the cache so textual `doc_before` ordering is 100% exact.
     fn resolve_path_top(
@@ -475,10 +500,32 @@ impl Expander {
         segs: &[(u32, u32)],
         global: bool,
         dollar: Option<u16>,
+        memo: Option<&mut ResolveCtxMemo<'_>>,
+    ) -> Option<u32> {
+        self.resolve_path_top_inner(at, segs, global, dollar, None, false, memo)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_path_top_inner(
+        &self,
+        at: u32,
+        segs: &[(u32, u32)],
+        global: bool,
+        dollar: Option<u16>,
+        local_inner_mid: Option<u32>,
+        scratch_toks: bool,
         mut memo: Option<&mut ResolveCtxMemo<'_>>,
     ) -> Option<u32> {
         let last = segs.last()?.0;
         if segs.len() == 1 && !global {
+            let local_inner = match local_inner_mid {
+                Some(mid) => self.resolve_local_inner_macro_id(mid, last),
+                None if !scratch_toks => self.resolve_local_inner_macro(segs[0].1, last),
+                None => None,
+            };
+            if let Some(m) = local_inner {
+                return Some(m);
+            }
             return self.cached_bare(at, last, 1, memo, true, |_, ren| {
                 self.resolve_path_in(at, segs, false, 0, &mut UseSeen::default(), None, true, true, ren)
             });
@@ -990,6 +1037,11 @@ impl Expander {
         let mut path_mod_segs: SmallBuf<(u32, u32), 8> = SmallBuf::new();
         let mut path_mods_buf: SmallBuf<u32, 8> = SmallBuf::new();
         if bare {
+            // 0. `#[macro_export(local_inner_macros)]`: bare calls transcribed from the macro body
+            //    resolve in its defining crate (like `$crate::name!`) before caller/std lookup.
+            if let Some(m) = self.resolve_local_inner_macro(segs[0].1, last) {
+                return Some(m);
+            }
             // 1. Textual `macro_rules!` and enclosing-block `macro` (2.0) items.
             if !skip_bare_local
                 && let Some(m) = self.resolve_bare_local(at, own, last)
@@ -1491,5 +1543,107 @@ impl Expander {
             Some(c) => self.any_in_crate_near(c, last, at, mods, true),
             None => self.any_in_crate_near(own, last, at, mods, !mods.is_empty()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax_glue::Syn;
+    use concorde_lex::cpu::CpuLexer;
+
+    #[test]
+    fn macro_export_local_inner_macros_beats_core_shadowing_and_preserves_arg_hygiene() {
+        // 3 crates: `core` defines an incompatible `pub macro const_assert`, `sa` defines
+        // `#[macro_export] const_assert!` + `#[macro_export(local_inner_macros)] const_assert_eq!`
+        // (and an incompatible `caller_num!`), and `main` depends on `core` + `sa` and invokes
+        // `sa::const_assert_eq!(caller_num!(), 1i32)`.
+        let core_src = "pub macro const_assert($cond:expr, $msg:expr) { const _: bool = $cond; }\n";
+        let sa_src = concat!(
+            "#[macro_export] macro_rules! const_assert { ($x:expr $(,)?) => { const _: bool = $x; }; }\n",
+            "#[macro_export] macro_rules! caller_num { (wrong_sa_arg) => { 99i32 }; }\n",
+            "#[macro_export(local_inner_macros)] macro_rules! const_assert_eq {\n",
+            "    ($x:expr, $y:expr $(,)?) => { const_assert!($x == $y); };\n",
+            "}\n",
+        );
+        let main_src = concat!(
+            "macro_rules! caller_num { () => { 1i32 }; }\n",
+            "use sa::const_assert_eq;\n",
+            "const_assert_eq!(1i32, 1i32);\n",
+            "const_assert_eq!(caller_num!(), 1i32);\n",
+            "fn main() {}\n",
+        );
+        let mut bytes = Vec::new();
+        let mut fs = vec![0u32];
+        for s in [core_src, sa_src, main_src] {
+            bytes.extend_from_slice(s.as_bytes());
+            fs.push(bytes.len() as u32);
+        }
+        let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+        let mut toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+        concorde_lex::mark_edition(&toks.kind, &mut toks.flags, &toks.aux, 2021);
+        let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+        let mut syn = Syn::new(1).unwrap();
+        let parsed = syn.parse(&toks, 0, toks.len(), &out.file_token_start[..3]).unwrap();
+        assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+        let arena = parsed.arena.into_arena();
+        let roots: Vec<u32> = (0..arena.len())
+            .filter(|&i| arena.kind(i) == k::FILE && arena.parent[i] == NONE)
+            .map(|i| i as u32)
+            .collect();
+        assert_eq!(roots.len(), 3);
+
+        let mut ex = Expander::new(ExpandInput {
+            toks,
+            src: Source::new(bytes),
+            syms,
+            arena,
+            crates: vec![
+                CrateInfo {
+                    name: "core".into(),
+                    edition: 2024,
+                    root: roots[0],
+                    cfg: CfgSet::default(),
+                    env: vec![],
+                    deps: vec![],
+                },
+                CrateInfo {
+                    name: "sa".into(),
+                    edition: 2018,
+                    root: roots[1],
+                    cfg: CfgSet::default(),
+                    env: vec![],
+                    deps: vec![("core".into(), 0)],
+                },
+                CrateInfo {
+                    name: "main".into(),
+                    edition: 2021,
+                    root: roots[2],
+                    cfg: CfgSet::default(),
+                    env: vec![],
+                    deps: vec![("core".into(), 0), ("sa".into(), 1)],
+                },
+            ],
+        });
+        ex.start();
+        ex.run(&mut syn, 32).unwrap();
+        assert!(ex.diags.is_empty(), "unexpected expansion diags: {:?}", ex.diags);
+        assert!(ex.syntax_errors.is_empty(), "unexpected syntax errors: {:?}", ex.syntax_errors);
+        // Verify `sa::const_assert_eq` was flagged `local_inner_macros` and `sa::const_assert` was used.
+        let sa_eq = ex
+            .macros
+            .iter()
+            .find(|m| m.crate_id == 1 && ex.syms.text(&ex.src, m.name) == b"const_assert_eq")
+            .expect("sa::const_assert_eq registered");
+        assert!(sa_eq.local_inner_macros);
+        let sa_assert_id = ex
+            .macros
+            .iter()
+            .position(|m| m.crate_id == 1 && ex.syms.text(&ex.src, m.name) == b"const_assert")
+            .expect("sa::const_assert registered") as u32;
+        assert!(
+            ex.expansions.iter().any(|e| e.macro_id == sa_assert_id),
+            "expected sa::const_assert expansion (not core::const_assert)"
+        );
     }
 }

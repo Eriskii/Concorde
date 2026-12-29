@@ -130,6 +130,7 @@ pub(super) fn symbols(
         let _s = concorde_cpu::trace::span("lower: TPDE 2-pass ARM64 baseline codegen");
         let is_darwin = cx.target.os == concorde_load::Os::MacOs;
         let _stats = crate::tpde_a64::compile_module_tpde_a64(m, &plan, is_darwin);
+        plan.sync_native_live(m);
         if do_peephole {
             let _s = concorde_cpu::trace::span("lower: peephole (TPDE fallback fns)");
             crate::peephole::optimize_and_prune_reachable_ex(

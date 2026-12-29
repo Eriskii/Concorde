@@ -1196,6 +1196,7 @@ impl Cx<'_> {
                                 self.shapes_fixed.insert(t);
                                 let na = std::rc::Rc::new(concorde_layout::tycx::Adt { variants: vs, ..(*a).clone() });
                                 self.lc.tcx.shapes.insert(t, na.clone());
+                                self.lc.remove_cached(t);
                                 na
                             }
                             None => a,

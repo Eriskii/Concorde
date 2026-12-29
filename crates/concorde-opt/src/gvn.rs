@@ -4540,6 +4540,65 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         repl[dst.index()] = b;
                         changed = true;
                         continue;
+                    } else if op == IntBinOp::Sub
+                        && ty.is_scalar_gpr()
+                        && let Some(c_fold) = {
+                            let m = ty.mask_u64();
+                            let ld = defs.get(lhs.index()).copied();
+                            let rd = defs.get(rhs.index()).copied();
+                            let same_base = |a: Val, b: Val| -> bool {
+                                a == b
+                                    || (matches!(ty, Ty::I64 | Ty::Ptr)
+                                        && strip_bc64(a, &defs, &f.val_ty)
+                                            == strip_bc64(b, &defs, &f.val_ty))
+                            };
+                            match (ld, rd) {
+                                // Wave 132: `(x + k) - x == k` and `(x - k) - x == -k` (eliminates
+                                // `slice[i..i+N].try_into().unwrap()` length checks in `flate2` / `miniz_oxide`!).
+                                (Some(DefInfo::BinImm(t1, IntBinOp::Add, b1, c1)), _)
+                                    if t1 == ty && same_base(b1, rhs) =>
+                                {
+                                    Some(c1 & m)
+                                }
+                                (Some(DefInfo::BinImm(t1, IntBinOp::Sub, b1, c1)), _)
+                                    if t1 == ty && same_base(b1, rhs) =>
+                                {
+                                    Some(c1.wrapping_neg() & m)
+                                }
+                                (_, Some(DefInfo::BinImm(t2, IntBinOp::Add, b2, c2)))
+                                    if t2 == ty && same_base(b2, lhs) =>
+                                {
+                                    Some(c2.wrapping_neg() & m)
+                                }
+                                (_, Some(DefInfo::BinImm(t2, IntBinOp::Sub, b2, c2)))
+                                    if t2 == ty && same_base(b2, lhs) =>
+                                {
+                                    Some(c2 & m)
+                                }
+                                (
+                                    Some(DefInfo::BinImm(t1, IntBinOp::Sub, b1, c1)),
+                                    Some(DefInfo::BinImm(t2, IntBinOp::Sub, b2, c2)),
+                                ) if t1 == ty && t2 == ty && same_base(b1, b2) => {
+                                    Some(c2.wrapping_sub(c1) & m)
+                                }
+                                (
+                                    Some(DefInfo::BinImm(t1, IntBinOp::Add, b1, c1)),
+                                    Some(DefInfo::BinImm(t2, IntBinOp::Sub, b2, c2)),
+                                ) if t1 == ty && t2 == ty && same_base(b1, b2) => {
+                                    Some(c1.wrapping_add(c2) & m)
+                                }
+                                (
+                                    Some(DefInfo::BinImm(t1, IntBinOp::Sub, b1, c1)),
+                                    Some(DefInfo::BinImm(t2, IntBinOp::Add, b2, c2)),
+                                ) if t1 == ty && t2 == ty && same_base(b1, b2) => {
+                                    Some(0u64.wrapping_sub(c1.wrapping_add(c2)) & m)
+                                }
+                                _ => None,
+                            }
+                        }
+                    {
+                        inst = Inst::Const { dst, ty, val: c_fold };
+                        changed = true;
                     } else if op == IntBinOp::Add
                         && matches!(ty, Ty::I32 | Ty::I64)
                         && let Some((base_x, cond_v, inc_on_true)) = {
@@ -4652,6 +4711,67 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         repl[dst.index()] = if a == lhs { b } else { a };
                         changed = true;
                         continue;
+                    } else if op == IntBinOp::Xor
+                        && ty.is_scalar_gpr()
+                        && let Some((cond_v, other_arm, a_val, other_on_true)) = {
+                            let match_xor_sel =
+                                |a: Val, sel_v: Val| -> Option<(Val, Result<Val, u64>, Val, bool)> {
+                                    let DefInfo::Select(c, tv, fv) =
+                                        defs.get(sel_v.index()).copied()?
+                                    else {
+                                        return None;
+                                    };
+                                    let check_arm = |arm: Val| -> Option<Result<Val, u64>> {
+                                        match defs.get(arm.index()).copied() {
+                                            Some(DefInfo::Xor(xty, x, y)) if xty == ty => {
+                                                if x == a {
+                                                    Some(Ok(y))
+                                                } else if y == a {
+                                                    Some(Ok(x))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            Some(DefInfo::BinImm(xty, IntBinOp::Xor, x, k))
+                                                if xty == ty && x == a =>
+                                            {
+                                                Some(Err(k & ty.mask_u64()))
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    if matches!(defs.get(fv.index()).copied(), Some(DefInfo::Const(0)))
+                                        && let Some(other) = check_arm(tv)
+                                    {
+                                        return Some((c, other, a, true));
+                                    }
+                                    if matches!(defs.get(tv.index()).copied(), Some(DefInfo::Const(0)))
+                                        && let Some(other) = check_arm(fv)
+                                    {
+                                        return Some((c, other, a, false));
+                                    }
+                                    None
+                                };
+                            match_xor_sel(lhs, rhs).or_else(|| match_xor_sel(rhs, lhs))
+                        }
+                    {
+                        // Wave 132: `a ^ Select(cond, a ^ b, 0) == Select(cond, b, a)` (collapses
+                        // `miniz_oxide` branchless `min(x, 0x8000)` `eor + cmp + csel + eor` -> `cmp + csel`!).
+                        let other_v = match other_arm {
+                            Ok(v) => v,
+                            Err(k) => {
+                                let kv = f.new_val(ty);
+                                sync_ic_vals(f.val_ty.len(), &mut defs, &mut use_cnt, &mut repl);
+                                let ci = Inst::Const { dst: kv, ty, val: k };
+                                record_def(&ci, &mut defs);
+                                out.push(ci);
+                                kv
+                            }
+                        };
+                        let (tval, fval) =
+                            if other_on_true { (other_v, a_val) } else { (a_val, other_v) };
+                        inst = Inst::Select { dst, ty, cond: cond_v, tval, fval };
+                        changed = true;
                     } else if op == IntBinOp::And
                         && ((matches!(defs.get(lhs.index()).copied(), Some(DefInfo::Or(oty, a, b)) if oty == ty && (a == rhs || b == rhs)))
                             || (matches!(defs.get(rhs.index()).copied(), Some(DefInfo::Or(oty, a, b)) if oty == ty && (a == lhs || b == lhs))))
@@ -17517,6 +17637,73 @@ mod tests {
             assert_eq!(fun(-1, 200, 13), 213);
             for x in 0..=255u8 {
                 assert_eq!(sat(x), x.saturating_sub(1));
+            }
+        }
+    }
+
+    #[test]
+    fn wave132_deflate_sub_add_imm_cancel_and_xor_select_collapse() {
+        // Part 1: `(x + 8) - x == 8` (`slice[pos..pos+8].try_into().unwrap()` in `flate2`/`miniz_oxide`!).
+        let mut f_sub = SsaFn::new(0, "_w132_sub_add_imm".into());
+        let b0 = f_sub.new_block();
+        let b_ok = f_sub.new_block();
+        let b_panic = f_sub.new_block();
+        let [x, xp8, diff, c42] = new_vals(&mut f_sub, Ty::I64);
+        f_sub.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
+        f_sub.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::IntBinImm { dst: xp8, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: 8 },
+            Inst::IntBin { dst: diff, ty: Ty::I64, op: IntBinOp::Sub, lhs: xp8, rhs: x },
+        ];
+        f_sub.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: diff,
+            imm: 8,
+            then_bb: b_ok,
+            else_bb: b_panic,
+        };
+        f_sub.blocks[b_ok.index()].insts = vec![Inst::Const { dst: c42, ty: Ty::I64, val: 42 }];
+        f_sub.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c42)]);
+        f_sub.blocks[b_panic.index()].term = Terminator::Trap;
+        assert!(run(&mut f_sub, 3));
+        f_sub.verify().unwrap();
+        let has_sub = f_sub.blocks[0].insts.iter().any(|i| {
+            matches!(i, Inst::IntBin { op: IntBinOp::Sub, .. } | Inst::IntBinImm { op: IntBinOp::Add, .. })
+        });
+        assert!(!has_sub, "(x + 8) - x must fold directly to constant 8!");
+
+        // Part 2: `x ^ Select(x > 0x8000, x ^ 0x8000, 0)` -> `Select(x > 0x8000, 0x8000, x)`!
+        let mut f_xor = SsaFn::new(1, "_w132_xor_select_min".into());
+        let xb0 = f_xor.new_block();
+        let [xv, x_xor, cz, sel, out] = new_vals(&mut f_xor, Ty::I64);
+        let cmp = f_xor.new_val(Ty::I8);
+        f_xor.params = vec![(AbiReg::Gpr(0), Ty::I64, xv)];
+        f_xor.blocks[xb0.index()].insts = vec![
+            Inst::Param { dst: xv, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: cz, ty: Ty::I64, val: 0 },
+            Inst::ICmpImm { dst: cmp, ty: Ty::I64, op: ICmpOp::UGt, lhs: xv, imm: 0x8000 },
+            Inst::IntBinImm { dst: x_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: xv, imm: 0x8000 },
+            Inst::Select { dst: sel, ty: Ty::I64, cond: cmp, tval: x_xor, fval: cz },
+            Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Xor, lhs: xv, rhs: sel },
+        ];
+        f_xor.blocks[xb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        assert!(run(&mut f_xor, 3));
+        f_xor.verify().unwrap();
+        let has_xor = f_xor.blocks[0].insts.iter().any(|i| {
+            matches!(i, Inst::IntBin { op: IntBinOp::Xor, .. } | Inst::IntBinImm { op: IntBinOp::Xor, .. })
+        });
+        assert!(!has_xor, "x ^ Select(cond, x ^ 0x8000, 0) must collapse both XORs into Select!");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&f_xor).expect("compile _w132_xor_select_min");
+            let jit = jit_load_natives(vec![("_w132_xor_select_min", nf)]);
+            let addr = jit.fn_addr(sym_hash("_w132_xor_select_min")).unwrap() as usize;
+            let fun: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(addr) };
+            for v in [0u64, 1, 0x7fff, 0x8000, 0x8001, 0x1_0000, u64::MAX] {
+                assert_eq!(fun(v), v.min(0x8000));
             }
         }
     }

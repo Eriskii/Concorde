@@ -1793,6 +1793,152 @@ mod m_serde_untagged {
         deserialize_outlives(ContentRefDe::<E>(&__content, PhantomData))
     }
 }
+
+// 30. askama_parser-0.16.0 (`#3858`): 0-lifetime 2-type-param struct `Stateful<LocatingSlice<&'a str>, &'l State<'l>>`
+// passed via type alias `&mut InputStream<'a, 'l>` to `Node::parse_template` under `impl<'a: 'l, 'l>` drops `'l`
+// (`&state`) while preserving `'a` (`&str`) (+ swapped-alias positive & 5 hostile soundness negatives).
+mod m_askama_parser {
+    pub struct LocatingSlice<I>(pub I);
+    impl<I> LocatingSlice<I> {
+        pub fn new(i: I) -> Self {
+            Self(i)
+        }
+    }
+    pub struct Stateful<I, S> {
+        pub input: I,
+        pub state: S,
+    }
+    impl<S> Stateful<LocatingSlice<&str>, S> {
+        pub fn is_empty(&self) -> bool {
+            self.input.0.is_empty()
+        }
+    }
+    pub struct State<'a> {
+        pub tag: &'a str,
+    }
+    type InputStream<'a, 'l> = Stateful<LocatingSlice<&'a str>, &'l State<'l>>;
+    type SwappedStream<'a, 'l> = Stateful<&'l State<'l>, LocatingSlice<&'a str>>;
+    pub struct Node<'a>(pub &'a str);
+    pub struct Ast<'a> {
+        pub nodes: Vec<Box<Node<'a>>>,
+    }
+    impl<'a: 'l, 'l> Node<'a> {
+        pub fn parse_template(i: &mut InputStream<'a, 'l>) -> Result<Vec<Box<Self>>, ()> {
+            Ok(vec![Box::new(Node(i.input.0))])
+        }
+        pub fn parse_swapped(i: &mut SwappedStream<'a, 'l>) -> Result<Vec<Box<Self>>, ()> {
+            Ok(vec![Box::new(Node(i.state.0))])
+        }
+        pub fn parse_bad_return_state(i: &mut InputStream<'a, 'l>) -> Result<Node<'l>, ()> {
+            Ok(Node(i.state.tag))
+        }
+        pub fn parse_bad_err_state(i: &mut InputStream<'a, 'l>) -> Result<Vec<Box<Self>>, &'l str> {
+            Err(i.state.tag)
+        }
+        pub fn parse_bad_elided_outer<'r>(i: &'r mut InputStream<'a, 'l>) -> Result<&'r str, ()> {
+            Ok(i.state.tag)
+        }
+    }
+    pub struct ReversedNode<'a>(pub &'a str);
+    impl<'a, 'l: 'a> ReversedNode<'a> {
+        pub fn parse_reversed(i: &mut InputStream<'a, 'l>) -> Result<Vec<Box<Self>>, ()> {
+            Ok(vec![Box::new(ReversedNode(i.state.tag))])
+        }
+    }
+    pub fn ast_from_str<'a>(src: &'a str, tag: &str) -> Result<Ast<'a>, ()> {
+        let state = State { tag };
+        let mut src = InputStream {
+            input: LocatingSlice::new(src),
+            state: &state,
+        };
+        match Node::parse_template(&mut src) {
+            Ok(nodes) if src.is_empty() => Ok(Ast { nodes }),
+            _ => Err(()),
+        }
+    }
+    pub fn ast_from_str_swapped_alias<'a>(src: &'a str, tag: &str) -> Result<Ast<'a>, ()> {
+        let state = State { tag };
+        let mut s = SwappedStream {
+            input: &state,
+            state: LocatingSlice::new(src),
+        };
+        match Node::parse_swapped(&mut s) {
+            Ok(nodes) => Ok(Ast { nodes }),
+            Err(()) => Err(()),
+        }
+    }
+    pub fn mutate_backing_str_while_ast_live_must_reject() {
+        let mut backing = String::from("hello");
+        let ast = ast_from_str(backing.as_str(), "tag").unwrap();
+        backing.push('!');
+        let n = ast.nodes[0].0.len();
+        drop(n);
+    }
+    pub fn bad_return_state_lt_must_reject<'a>(src: &'a str, tag: &str) -> Result<Node<'a>, ()> {
+        let state = State { tag };
+        let mut s = InputStream {
+            input: LocatingSlice::new(src),
+            state: &state,
+        };
+        Node::parse_bad_return_state(&mut s)
+    }
+    pub fn bad_reversed_outlives_must_reject<'a>(src: &'a str, tag: &str) -> Result<Vec<Box<ReversedNode<'a>>>, ()> {
+        let state = State { tag };
+        let mut s = InputStream {
+            input: LocatingSlice::new(src),
+            state: &state,
+        };
+        ReversedNode::parse_reversed(&mut s)
+    }
+    pub fn bad_err_leaking_state_lt_must_reject<'a>(src: &'a str, tag: &str) -> Result<Vec<Box<Node<'a>>>, &'a str> {
+        let state = State { tag };
+        let mut s = InputStream {
+            input: LocatingSlice::new(src),
+            state: &state,
+        };
+        Node::parse_bad_err_state(&mut s)
+    }
+    pub fn bad_elided_outer_ref_must_reject<'a>(src: &'a str, tag: &str) -> Result<&'a str, ()> {
+        let state = State { tag };
+        let mut s = InputStream {
+            input: LocatingSlice::new(src),
+            state: &state,
+        };
+        Node::parse_bad_elided_outer(&mut s)
+    }
+}
+
+// 31. libloading-0.9.0 (`#3906`): `**var = 42` on immutable `var: Sym<*mut u32>` (`Deref<Target = *mut u32>`)
+// only needs shared `&self` deref before raw-pointer write (+ 2 hostile soundness negatives).
+mod m_libloading {
+    use core::ops::Deref;
+    pub struct Sym<T>(pub T);
+    impl<T> Deref for Sym<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    pub fn write_through_deref_raw_ptr() -> u32 {
+        let mut x = 0u32;
+        let var: Sym<*mut u32> = Sym(&mut x as *mut u32);
+        unsafe {
+            **var = 42;
+        }
+        x
+    }
+    pub fn write_through_deref_mut_ref_must_reject() -> u32 {
+        let mut x = 0u32;
+        let var: Sym<&mut u32> = Sym(&mut x);
+        **var = 42;
+        x
+    }
+    pub fn write_through_deref_value_must_reject() -> u32 {
+        let var: Sym<u32> = Sym(0);
+        *var = 42;
+        var.0
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -1887,6 +2033,16 @@ mod m_serde_untagged {
             "w122_bck::m_serde_untagged::bad_err_leaking_local_must_reject",
             "w122_bck::m_serde_untagged::bad_tied_trait_lt_must_reject",
             "w122_bck::m_serde_untagged::bad_outlives_bound_must_reject",
+            "w122_bck::m_askama_parser::ast_from_str",
+            "w122_bck::m_askama_parser::ast_from_str_swapped_alias",
+            "w122_bck::m_askama_parser::mutate_backing_str_while_ast_live_must_reject",
+            "w122_bck::m_askama_parser::bad_return_state_lt_must_reject",
+            "w122_bck::m_askama_parser::bad_reversed_outlives_must_reject",
+            "w122_bck::m_askama_parser::bad_err_leaking_state_lt_must_reject",
+            "w122_bck::m_askama_parser::bad_elided_outer_ref_must_reject",
+            "w122_bck::m_libloading::write_through_deref_raw_ptr",
+            "w122_bck::m_libloading::write_through_deref_mut_ref_must_reject",
+            "w122_bck::m_libloading::write_through_deref_value_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -1967,6 +2123,13 @@ mod m_serde_untagged {
             "w122_bck::m_serde_untagged::bad_err_leaking_local_must_reject",
             "w122_bck::m_serde_untagged::bad_tied_trait_lt_must_reject",
             "w122_bck::m_serde_untagged::bad_outlives_bound_must_reject",
+            "w122_bck::m_askama_parser::mutate_backing_str_while_ast_live_must_reject",
+            "w122_bck::m_askama_parser::bad_return_state_lt_must_reject",
+            "w122_bck::m_askama_parser::bad_reversed_outlives_must_reject",
+            "w122_bck::m_askama_parser::bad_err_leaking_state_lt_must_reject",
+            "w122_bck::m_askama_parser::bad_elided_outer_ref_must_reject",
+            "w122_bck::m_libloading::write_through_deref_mut_ref_must_reject",
+            "w122_bck::m_libloading::write_through_deref_value_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

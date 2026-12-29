@@ -2804,6 +2804,96 @@ mod m_futures_buffered_raw_slice_cast {
         }
     }
 }
+
+// 46. rav1e-0.8.1 (`src/lrf.rs:1429`, `#3896`): `{integer}` receiver unified with `usize` after deferral must not
+// bind 0-arg `x.ilog()` to 2-arg inherent `core::num::<impl usize>::ilog(self, base)` when 1-arg trait `ILog::ilog`
+// is in scope.
+mod m_rav1e_ilog {
+    pub trait ILog {
+        fn ilog(self) -> usize;
+    }
+    impl ILog for usize {
+        fn ilog(self) -> usize {
+            (usize::BITS - self.leading_zeros()) as usize
+        }
+    }
+    pub fn lrf_unit_log2(shift: usize) -> usize {
+        let mut y_unit_size = 1 << (8 - shift);
+        let y_unit_log2 = y_unit_size.ilog() - 1;
+        let _: usize = y_unit_size;
+        y_unit_size = y_unit_size + 1;
+        let _ = y_unit_size;
+        y_unit_log2
+    }
+}
+
+// 47. num-bigint-0.4.8 (`#3905`, `src/biguint.rs:531` + `src/biguint/multiplication.rs:361,382`):
+// `let t = (s << 1) + q; t / 3u32` and `let r3 = ((p2 + x2) * 2 - x0) * ...; (r3 - &r1) / 3u32` must wait for
+// upstream `let`-binding `pk::COERCE` before `fire_binop` falls back to unifying `t` with `3u32` / `r3` with `&r1`.
+mod m_num_bigint {
+    use core::ops::{Add, Div, Mul, Shl, Sub};
+    #[derive(Clone)]
+    pub struct Big(pub u64);
+    impl Shl<i32> for &Big {
+        type Output = Big;
+        fn shl(self, rhs: i32) -> Big { Big(self.0 << rhs) }
+    }
+    impl Shl<usize> for &Big {
+        type Output = Big;
+        fn shl(self, rhs: usize) -> Big { Big(self.0 << rhs) }
+    }
+    impl Add<Big> for Big {
+        type Output = Big;
+        fn add(self, rhs: Big) -> Big { Big(self.0 + rhs.0) }
+    }
+    impl Sub<Big> for Big {
+        type Output = Big;
+        fn sub(self, rhs: Big) -> Big { Big(self.0 - rhs.0) }
+    }
+    impl Sub<&Big> for Big {
+        type Output = Big;
+        fn sub(self, rhs: &Big) -> Big { Big(self.0 - rhs.0) }
+    }
+    impl Mul<Big> for Big {
+        type Output = Big;
+        fn mul(self, rhs: Big) -> Big { Big(self.0 * rhs.0) }
+    }
+    impl Mul<&Big> for &Big {
+        type Output = Big;
+        fn mul(self, rhs: &Big) -> Big { Big(self.0 * rhs.0) }
+    }
+    impl Mul<i32> for Big {
+        type Output = Big;
+        fn mul(self, rhs: i32) -> Big { Big(self.0 * rhs as u64) }
+    }
+    impl Mul<u32> for Big {
+        type Output = Big;
+        fn mul(self, rhs: u32) -> Big { Big(self.0 * rhs as u64) }
+    }
+    impl Div<Big> for &Big {
+        type Output = Big;
+        fn div(self, rhs: Big) -> Big { Big(self.0 / rhs.0) }
+    }
+    impl Div<u32> for Big {
+        type Output = Big;
+        fn div(self, rhs: u32) -> Big { Big(self.0 / rhs as u64) }
+    }
+    fn fixpoint<F: Fn(&Big) -> Big>(g: Big, f: F) -> Big {
+        f(&g)
+    }
+    pub fn cbrt_step(this: &Big, guess: Big) -> Big {
+        fixpoint(guess, move |s| {
+            let q = this / (s * s);
+            let t = (s << 1) + q;
+            t / 3u32
+        })
+    }
+    pub fn toom3_step(p2: Big, x2: Big, x0: Big, q2: Big, y2: Big, y0: Big, r1: Big) -> Big {
+        let r3 = ((p2 + x2) * 2 - x0) * ((q2 + y2) * 2 - y0);
+        let comp3: Big = (r3 - &r1) / 3u32;
+        comp3
+    }
+}
 "#;
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2876,6 +2966,9 @@ mod m_futures_buffered_raw_slice_cast {
         "w122_chk::m_iroh_unit_self_pat::{impl#0}::fmt_message",
         "w122_chk::m_iroh_unit_self_pat::{impl#0}::match_self",
         "w122_chk::m_futures_buffered_raw_slice_cast::{impl#0}::take_vec",
+        "w122_chk::m_rav1e_ilog::lrf_unit_log2",
+        "w122_chk::m_num_bigint::cbrt_step",
+        "w122_chk::m_num_bigint::toom3_step",
     ]
     .into_iter()
     .map(String::from)
@@ -2893,6 +2986,22 @@ mod m_futures_buffered_raw_slice_cast {
     for (p, v) in user_paths.iter().zip(&verdicts) {
         assert_eq!(v, &Verdict::Clean, "body {p} failed: {v:?}");
     }
+
+    // Verify `m_rav1e_ilog::lrf_unit_log2`: `y_unit_size.ilog()` must pick trait `ILog::ilog`, not `usize::ilog`.
+    let bi_rav = user_paths.iter().position(|p| p.ends_with("::m_rav1e_ilog::lrf_unit_log2")).unwrap();
+    let ilog_callee_paths: Vec<&str> = typed[bi_rav]
+        .callee
+        .values()
+        .filter_map(|c| prep.facts.paths.get(c.0 as usize).map(String::as_str))
+        .collect();
+    assert!(
+        ilog_callee_paths.iter().any(|p| p.ends_with("::m_rav1e_ilog::ILog::ilog")),
+        "expected trait ILog::ilog, got callees={ilog_callee_paths:?}"
+    );
+    assert!(
+        !ilog_callee_paths.iter().any(|p| p.contains("core::num::") && p.ends_with("::ilog")),
+        "must not pick 2-arg inherent core::num::usize::ilog: callees={ilog_callee_paths:?}"
+    );
 
     // Verify `askama_add_assign`: literal `1` must infer `usize` (ty::UINT0 + 5), NOT `i32`!
     let bi_ask = user_paths.iter().position(|p| p.ends_with("::askama_add_assign")).unwrap();

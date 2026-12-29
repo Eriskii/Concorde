@@ -110,6 +110,26 @@ impl Funcs {
         f
     }
 
+    /// Synchronizes `native_live` from already-computed `live` / `of_id` after a 1-to-1 IR-to-native pass (such as
+    /// TPDE `-O0`) populates `m.native_fns` without altering the call graph, avoiding a redundant `Funcs::reachable`
+    /// walk during native Mach-O/ELF linking.
+    pub fn sync_native_live(&mut self, m: &ModuleBuf) {
+        if !m.has_native_fns() {
+            return;
+        }
+        let n_funcs = m.n_funcs;
+        self.native_live.clear();
+        self.native_live.resize(n_funcs, false);
+        for fid in 0..n_funcs {
+            if m.native_fns.get(fid).is_some_and(Option::is_some) {
+                let r = self.of_id.get(fid).copied().unwrap_or(u32::MAX);
+                if r != u32::MAX && self.live.get(r as usize).copied().unwrap_or(false) {
+                    self.native_live[fid] = true;
+                }
+            }
+        }
+    }
+
     /// The functions of `m`, all kept.
     pub fn all(m: &ModuleBuf) -> Funcs {
         let mut f = Funcs::of_inner(m, false);

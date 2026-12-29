@@ -201,12 +201,15 @@ pub fn compile_fn_for_target_with_context_pin(
     drop(t);
     if run_peep {
         let _t = scope("a64.peep");
-        crate::peep_a64::run_with_opts_for_target(&mut mf, run_sched, target == A64Target::Macos);
+        crate::peep_a64::run_with_opts_for_target(&mut mf, run_sched && !f.is_cold, target == A64Target::Macos);
     }
     let _t = scope("a64.emit");
     let nf = emit_mfunc_for_target(&mf, target)?;
     if target == A64Target::Macos
-        && pin.is_none()
+        && pin_info.total_reserved_gpr_mask() == 0
+        && pinned_save_gpr_mask == 0
+        && !f.is_cold
+        && crate::has_possible_cycle(f)
         && crate::emit_sme::sme_enabled()
         && let Some(sme_nf) = crate::vectorize::sme::try_wrap_sme_fn(f, &nf)
     {

@@ -2,10 +2,10 @@
 
 use crate::cfgattr::CfgAttrStats;
 use crate::upload;
-use concorde_cpu::FxMap;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
 use concorde_gpu::{GpuBuffer, MetalContext};
+use concorde_load::elastic_hash::FunnelMap;
 use concorde_resolve::ModFile;
 
 /// The six arena columns and the node flags, allocated at an upper bound (the expander's arena) and filled by
@@ -141,13 +141,13 @@ pub struct Merged {
     /// records of the body resolver's header pass (`Resolved::body_heads_begin`).
     pub head_cap: usize,
     /// New node of the definition of every `macro` (2.0, opaque) macro that was emitted (`inputs::ctx_tables`).
-    pub opaque_defs: FxMap<u32, u32>,
+    pub opaque_defs: FunnelMap<u32, u32>,
     /// Expander definition nodes of every `macro_rules!` declared inside a body (reused by `inputs::ctx_tables`
     /// instead of re-walking `ex.macros`).
     pub local_rules: Vec<u32>,
     /// New node of the definition of every `macro_rules!` declared inside a body that was emitted (`local_rules`;
     /// `inputs::ctx_tables`: where such a macro's body sees the locals).
-    pub local_rules_defs: FxMap<u32, u32>,
+    pub local_rules_defs: FunnelMap<u32, u32>,
     /// Background drop handle for splice temporaries (`walked`, `exp_at`, `dirty`, `rank`, `want`).
     pub(crate) bg_drop: BgDrop,
 }

@@ -36,6 +36,9 @@ use std::time::{Duration, Instant};
 use concorde_codegen::ir::{ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
 
+pub use evolve_mine::{
+    EvolveConfig, MineLoopReport, MinedDiscovery, mine_hot_loops_into_lemma_db, preseed_default_lemma_db,
+};
 pub use gpu_eval::{Evaluator, GpuScore, SharedEvaluator};
 pub use isa::SuperArch;
 pub use prover::{DEFAULT_CONFLICT_BUDGET, ProveResult, prove_equiv};

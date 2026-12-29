@@ -46,7 +46,21 @@ pub fn order_blocks_with_profile(
     profile: Option<&crate::pgo_profile::ProfileData>,
 ) {
     crate::check::pass(f, "layout", |f| {
-        order_blocks_with_cold_and_profile(f, &[], &[], profile)
+        order_blocks_with_cold_and_profile(f, &[], &[], &[], profile)
+    })
+}
+
+/// Like [`order_blocks_with_profile`], additionally accepting `fn_names` and `imports` so
+/// call-stack-only macOS `sample` profiles (`CALLSITE_BB_UNKNOWN`) automatically infer hot
+/// fallthroughs and cold slow-path splits directly from `f`'s CFG.
+pub fn order_blocks_with_profile_and_names(
+    f: &mut SsaFn,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+    fn_names: &[Box<str>],
+    imports: &[String],
+) {
+    crate::check::pass(f, "layout", |f| {
+        order_blocks_with_cold_and_profile(f, &[], fn_names, imports, profile)
     })
 }
 
@@ -55,14 +69,21 @@ pub fn order_blocks_with_profile(
 /// out of hot loops and straight-line fast paths.
 pub(crate) fn order_blocks_with_cold(f: &mut SsaFn, cold_fns: &[bool], imports: &[String]) {
     let active = crate::pgo_profile::active_profile();
+    let active_names = if active.is_some() {
+        crate::pgo_profile::active_fn_names()
+    } else {
+        None
+    };
+    let names_ref: &[Box<str>] = active_names.as_deref().unwrap_or(&[]);
     crate::check::pass(f, "layout", |f| {
-        order_blocks_with_cold_and_profile(f, cold_fns, imports, active.as_deref())
+        order_blocks_with_cold_and_profile(f, cold_fns, names_ref, imports, active.as_deref())
     })
 }
 
 fn order_blocks_with_cold_and_profile(
     f: &mut SsaFn,
     cold_fns: &[bool],
+    fn_names: &[Box<str>],
     imports: &[String],
     profile: Option<&crate::pgo_profile::ProfileData>,
 ) {
@@ -226,7 +247,9 @@ fn order_blocks_with_cold_and_profile(
     //    - Uses static Wu-Larus / LLVM BPI branch probabilities (`prefetch::estimate_branch_probs`) to keep hot
     //      continuations (non-null pointers, `>=s 0`, loop-continue arms, non-early-return paths) as fallthrough!
     //    - Defers all cold/trap/landing-pad blocks strictly to Phase 2 at the tail.
-    let bpi = (n > 2).then(|| crate::prefetch::estimate_branch_probs_with_profile(f, profile));
+    let bpi = (n > 2).then(|| {
+        crate::prefetch::estimate_branch_probs_with_profile_and_names(f, profile, fn_names, imports)
+    });
     let has_fn_profile = profile.is_some_and(|p| p.func(&f.name).is_some());
     let mut visited = vec![false; n];
     let mut hot_order: Vec<BlockId> = Vec::with_capacity(n);
@@ -349,7 +372,14 @@ fn order_blocks_with_cold_and_profile(
                     3
                 };
                 let tri_pen: u8 = if cands.iter().any(|&other| {
-                    other != s && f.blocks[other.index()].loop_depth == sd && term_has_succ(f, other.index(), s)
+                    let other_cold_pgo = has_fn_profile
+                        && bpi
+                            .as_ref()
+                            .is_some_and(|b| b.edge_prob_permille(cur, other) <= 150);
+                    other != s
+                        && !other_cold_pgo
+                        && f.blocks[other.index()].loop_depth == sd
+                        && term_has_succ(f, other.index(), s)
                 }) {
                     1
                 } else {
@@ -917,6 +947,8 @@ fn compute_func_order_with_ranges_and_profile(
     let bytes_raw = DisjointMut::new(&mut est_bytes);
     let lheat_raw = DisjointMut::new(&mut loop_heat);
     let sw_raw = DisjointMut::new(&mut has_switch);
+    let names_ref: &[Box<str>] = &m.names;
+    let imports_ref: &[String] = &m.imports;
     shared_pool().for_each_claimed(n, 64, |fid| {
         let mut weights: FxMap<u32, u64> = FxMap::default();
         let mut sz: u64 = 16;
@@ -932,8 +964,14 @@ fn compute_func_order_with_ranges_and_profile(
             }
             // Discount direct calls inside statically unlikely in-loop slow paths (`< 20%` of entry freq) so rare
             // fallback callees don't receive loop-amplified `w = 8..32` and hijack hot-loop I-cache adjacency!
-            let bpi_opt = (max_loop_d > 0 && f.blocks.len() > 2)
-                .then(|| crate::prefetch::estimate_branch_probs_with_profile(f, profile));
+            let bpi_opt = (max_loop_d > 0 && f.blocks.len() > 2).then(|| {
+                crate::prefetch::estimate_branch_probs_with_profile_and_names(
+                    f,
+                    profile,
+                    names_ref,
+                    imports_ref,
+                )
+            });
             let entry_freq = bpi_opt.as_ref().map_or(0, |bpi| bpi.block_freq(BlockId::ENTRY));
             for (bi, b) in f.blocks.iter().enumerate() {
                 if b.is_cold {
@@ -3015,5 +3053,133 @@ mod tests {
         unrelated.finalize();
         let fallback_order = compute_func_order_with_profile(&fns, &m, Some(&unrelated));
         assert_eq!(fallback_order, static_order, "zero-overlap profile must fall back cleanly");
+    }
+
+    #[test]
+    fn wave132_callstack_sample_pgo_flips_eval_step_fast_add_to_zero_branch_fallthrough() {
+        use crate::ir::{AbiReg, CallInfo, ICmpOp, Ty};
+        use crate::pgo_profile::ProfileData;
+
+        let fn_names: Vec<Box<str>> = vec![
+            "_RNvC3pgo9eval_step".into(),
+            "_RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply".into(),
+            "_RNvXC3pgoNtB2_7RareMulNtB2_2Op5apply".into(),
+            "_RNvXC3pgoNtB2_7RareXorNtB2_2Op5apply".into(),
+            "_RNvC3pgo14cold_slow_path".into(),
+        ];
+        let build_eval_step = || {
+            let mut f = SsaFn::new(0, fn_names[0].to_string());
+            let x = f.new_val(Ty::I64);
+            let tag = f.new_val(Ty::I64);
+            let fptr = f.new_val(Ty::I64);
+            f.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, x),
+                (AbiReg::Gpr(1), Ty::I64, tag),
+                (AbiReg::Gpr(2), Ty::I64, fptr),
+            ]);
+            let (b0, b_disp, b_fast_add, b_chk_mul, b_rare_mul, b_cold_slow, b_rare_xor) = (
+                f.new_block(),
+                f.new_block(),
+                f.new_block(),
+                f.new_block(),
+                f.new_block(),
+                f.new_block(),
+                f.new_block(),
+            );
+            let r_fast = f.new_val(Ty::I64);
+            let r_mul = f.new_val(Ty::I64);
+            let r_xor = f.new_val(Ty::I64);
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: fptr, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            ]);
+            f.blocks[b0.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::ULt,
+                lhs: tag,
+                imm: 250,
+                then_bb: b_disp,
+                else_bb: b_cold_slow,
+            };
+            f.blocks[b_disp.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: fptr,
+                imm: 1,
+                then_bb: b_fast_add,
+                else_bb: b_chk_mul,
+            };
+            f.blocks[b_fast_add.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r_fast)],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            f.blocks[b_fast_add.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_fast)]);
+            f.blocks[b_chk_mul.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: fptr,
+                imm: 2,
+                then_bb: b_rare_mul,
+                else_bb: b_rare_xor,
+            };
+            f.blocks[b_rare_mul.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r_mul)],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            f.blocks[b_rare_mul.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_mul)]);
+            f.blocks[b_cold_slow.index()].term = Terminator::TailCall {
+                target: CallTarget::Direct(4),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+            };
+            f.blocks[b_rare_xor.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(3),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r_xor)],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            f.blocks[b_rare_xor.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_xor)]);
+            f.verify().unwrap();
+            f
+        };
+
+        // Plain macOS `sample` call-stack profile: zero block_counts, zero edge_probs!
+        let mut prof = ProfileData::new();
+        prof.record_sample("__RNvC3pgo9eval_step", 721);
+        prof.record_sample("__RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply", 133);
+        prof.record_sample("__RNvC3pgo14cold_slow_path", 19);
+        prof.record_call_edge("__RNvC3pgo9eval_step", "__RNvC3pgo14cold_slow_path", 19, false);
+        prof.finalize();
+
+        let mut f_pgo = build_eval_step();
+        order_blocks_with_profile_and_names(&mut f_pgo, Some(&prof), &fn_names, &[]);
+        f_pgo.verify().unwrap();
+
+        // bb0 (`tag < 250`) -> falls through into bb1 (`cmp fn_ptr, 1`) -> falls through into bb2 (`FastAdd::apply`)!
+        assert!(
+            f_pgo.blocks[2].insts.iter().any(|i| matches!(
+                i,
+                Inst::Call(ci) if matches!(ci.target, CallTarget::Direct(1))
+            )),
+            "call-stack PGO must place 98%-hot FastAdd::apply at bb2 fallthrough:\n{f_pgo:?}"
+        );
+        match f_pgo.blocks[1].term {
+            Terminator::BrICmpImm { op, else_bb, .. } => {
+                assert_eq!(op, ICmpOp::Ne, "FastAdd check must invert Eq -> Ne for 0-branch fallthrough");
+                assert_eq!(else_bb, BlockId(2));
+            }
+            ref other => panic!("expected inverted BrICmpImm at bb1, got {other:?}"),
+        }
+        let _nf = crate::emit_a64::compile_fn(&f_pgo).expect("emit_a64 compiles call-stack PGO fn");
     }
 }

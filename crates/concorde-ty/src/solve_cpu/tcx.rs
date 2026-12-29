@@ -119,6 +119,10 @@ pub fn dyn_parts(l: &[u32]) -> DynParts {
 
 /// Target load factor for immutable frozen `Tcx` layers backed by R-4 Funnel Hashing (`> 90%–95%` density).
 const FROZEN_LAYER_LOAD: f64 = 0.95;
+/// Minimum total entries in a frozen layer before promoting from compact `FxMap` to dense `FunnelMap` + `WordBloom`.
+const FROZEN_FUNNEL_MIN_ENTRIES: usize = 4096;
+/// Minimum incremental delta entries before compacting `DenseFrozenMaps::delta` back into the 95% `FunnelMap`.
+const FROZEN_DELTA_COMPACT_MIN: usize = 16_384;
 
 /// Encodes a valid `Tcx` entry/list ID (`< u32::MAX`) as a `NonZeroU32` so `Option<(TyKey, NonZeroU32)>` and
 /// `Option<(u64, NonZeroU32)>` pack into 16 bytes via niche optimization (saving 20%–33% slot RAM!).
@@ -131,6 +135,70 @@ fn encode_id(id: u32) -> NonZeroU32 {
 #[inline(always)]
 fn decode_id(nz: NonZeroU32) -> u32 {
     nz.get() - 1
+}
+
+#[inline(always)]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline(always)]
+fn ty_bloom_hash(key: &TyKey) -> u64 {
+    let mut h = concorde_cpu::Fx::default();
+    key.hash(&mut h);
+    mix64(h.finish())
+}
+
+/// 1-word cache-line-local Bloom prefilter (`~8 bits/key`, `k = 3` bits inside a single `u64` word, `~3%` FP):
+/// rejects `~97%` of frozen-layer `Tcx::mk` / `intern_list` misses (and `from_slices` unique inserts) in 1 L2 load
+/// instead of probing every `FunnelMap` level!
+struct WordBloom {
+    bits: Vec<u64>,
+    mask: usize,
+}
+
+impl WordBloom {
+    fn with_expected(expected: usize) -> Self {
+        if expected == 0 {
+            return Self { bits: Vec::new(), mask: 0 };
+        }
+        // ~8 bits/key (`expected / 12` avoids power-of-two doubling right past 2^k boundaries; ~3% FP with k=3).
+        let words = (expected / 12).max(8).next_power_of_two();
+        Self { bits: vec![0u64; words], mask: words - 1 }
+    }
+
+    #[inline(always)]
+    fn word_and_pat(&self, h: u64) -> (usize, u64) {
+        let idx = (h as usize) & self.mask;
+        let pat = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 30) & 63)) | (1u64 << ((h >> 36) & 63));
+        (idx, pat)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, h: u64) {
+        if !self.bits.is_empty() {
+            let (idx, pat) = self.word_and_pat(h);
+            self.bits[idx] |= pat;
+        }
+    }
+
+    #[inline(always)]
+    fn might_contain(&self, h: u64) -> bool {
+        if self.bits.is_empty() {
+            return false;
+        }
+        let (idx, pat) = self.word_and_pat(h);
+        (self.bits[idx] & pat) == pat
+    }
+
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.bits.len() * std::mem::size_of::<u64>()
+    }
 }
 
 /// Density and memory statistics for the frozen R-4 Funnel Hash layers of a [`Tcx`].
@@ -157,126 +225,384 @@ struct Maps {
 }
 
 impl Maps {
+    /// Records list `id` (not interned before) under its hash `h`.
+    fn add_list(&mut self, h: u64, id: u32) {
+        match self.lmap.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(id);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => self.lmore.entry(h).or_default().push(id),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.tmap.is_empty() && self.lmap.is_empty()
     }
+
+    fn total_len(&self) -> usize {
+        self.tmap.len() + self.lmap.len()
+    }
+
+    /// Merges another `Maps` into `self` in-place (preserving existing entries on key collision).
+    fn merge(&mut self, other: &Maps) {
+        self.tmap.reserve(other.tmap.len());
+        for (&k, &v) in &other.tmap {
+            self.tmap.entry(k).or_insert(v);
+        }
+        self.lmap.reserve(other.lmap.len());
+        for (&h, &id) in &other.lmap {
+            self.add_list(h, id);
+        }
+        for (&h, ids) in &other.lmore {
+            for &id in ids {
+                self.add_list(h, id);
+            }
+        }
+    }
 }
 
-/// Immutable frozen lookup maps backed by R-4 Funnel Hashing (`FunnelMap` at `95%` target load factor with
-/// `NonZeroU32` niche-packed 16-byte slots), cutting frozen `Tcx` hash-table RAM while preserving O(1) bounded probes.
-struct FrozenMaps {
+/// Dense R-4 Funnel Hash storage (`0.95` target load factor, 16-byte niche-packed slots) paired with 1-word Bloom
+/// prefilters (eliminating 97% of multi-level miss probes) and an amortized incremental `delta` absorber so repeated
+/// `Tcx::freeze()` calls across multi-crate builds stay `O(|own|)` instead of rebuilding on every crate!
+struct DenseFrozenMaps {
     tmap: FunnelMap<TyKey, NonZeroU32>,
+    tbloom: WordBloom,
     lmap: FunnelMap<u64, NonZeroU32>,
+    lbloom: WordBloom,
     lmore: FxMap<u64, Vec<u32>>,
+    delta: Maps,
+}
+
+impl DenseFrozenMaps {
+    #[inline]
+    fn get_ty(&self, key: &TyKey) -> Option<u32> {
+        let bh = ty_bloom_hash(key);
+        if self.tbloom.might_contain(bh)
+            && let Some(&nz) = self.tmap.get(key)
+        {
+            return Some(decode_id(nz));
+        }
+        if !self.delta.tmap.is_empty() {
+            return self.delta.tmap.get(key).copied();
+        }
+        None
+    }
+
+    #[inline]
+    fn get_list_primary(&self, h: u64) -> Option<u32> {
+        if self.lbloom.might_contain(mix64(h))
+            && let Some(&nz) = self.lmap.get(&h)
+        {
+            return Some(decode_id(nz));
+        }
+        None
+    }
+
+    fn base_len(&self) -> usize {
+        self.tmap.len() + self.lmap.len()
+    }
+
+    fn absorb_maps(&mut self, other: &Maps) {
+        if other.is_empty() {
+            return;
+        }
+        self.delta.tmap.reserve(other.tmap.len());
+        for (&k, &id) in &other.tmap {
+            let bh = ty_bloom_hash(&k);
+            if !(self.tbloom.might_contain(bh) && self.tmap.contains_key(&k)) {
+                self.delta.tmap.entry(k).or_insert(id);
+            }
+        }
+        self.delta.lmap.reserve(other.lmap.len());
+        for (&h, &id) in &other.lmap {
+            if self.lbloom.might_contain(mix64(h)) && self.lmap.contains_key(&h) {
+                self.lmore.entry(h).or_default().push(id);
+            } else {
+                self.delta.add_list(h, id);
+            }
+        }
+        for (&h, ids) in &other.lmore {
+            let in_base = self.lbloom.might_contain(mix64(h)) && self.lmap.contains_key(&h);
+            for &id in ids {
+                if in_base {
+                    self.lmore.entry(h).or_default().push(id);
+                } else {
+                    self.delta.add_list(h, id);
+                }
+            }
+        }
+    }
+
+    fn absorb_layer(&mut self, layer: &FrozenMaps) {
+        match layer {
+            FrozenMaps::Small(m) => self.absorb_maps(m),
+            FrozenMaps::Dense(d) => {
+                self.delta.tmap.reserve(d.tmap.len() + d.delta.tmap.len());
+                for (&k, &v) in d.tmap.iter() {
+                    let bh = ty_bloom_hash(&k);
+                    if !(self.tbloom.might_contain(bh) && self.tmap.contains_key(&k)) {
+                        self.delta.tmap.entry(k).or_insert(decode_id(v));
+                    }
+                }
+                self.delta.lmap.reserve(d.lmap.len() + d.delta.lmap.len());
+                for (&h, &v) in d.lmap.iter() {
+                    let id = decode_id(v);
+                    if self.lbloom.might_contain(mix64(h)) && self.lmap.contains_key(&h) {
+                        self.lmore.entry(h).or_default().push(id);
+                    } else {
+                        self.delta.add_list(h, id);
+                    }
+                }
+                for (&h, ids) in &d.lmore {
+                    let in_base = self.lbloom.might_contain(mix64(h)) && self.lmap.contains_key(&h);
+                    for &id in ids {
+                        if in_base {
+                            self.lmore.entry(h).or_default().push(id);
+                        } else {
+                            self.delta.add_list(h, id);
+                        }
+                    }
+                }
+                self.absorb_maps(&d.delta);
+            }
+        }
+    }
+
+    fn should_compact(&self) -> bool {
+        let d = self.delta.total_len();
+        d >= FROZEN_DELTA_COMPACT_MIN && d >= self.base_len() / 4
+    }
+}
+
+/// Immutable frozen lookup maps for a `Tcx` layer: small layers stay compact `FxMap` (zero setup overhead), while
+/// large frozen bases (`>= 4096` entries) use R-4 `FunnelMap` (`95%` density + 1-word Bloom prefilter).
+enum FrozenMaps {
+    Small(Maps),
+    Dense(DenseFrozenMaps),
 }
 
 impl FrozenMaps {
     fn from_maps(maps: Maps) -> Self {
-        let mut tmap = FunnelMap::with_capacity_and_load(maps.tmap.len(), FROZEN_LAYER_LOAD);
-        for (k, id) in maps.tmap {
-            tmap.insert_unique(k, encode_id(id));
+        if maps.total_len() < FROZEN_FUNNEL_MIN_ENTRIES {
+            return Self::Small(maps);
         }
-        let mut lmap = FunnelMap::with_capacity_and_load(maps.lmap.len(), FROZEN_LAYER_LOAD);
-        for (h, id) in maps.lmap {
-            lmap.insert_unique(h, encode_id(id));
-        }
-        Self { tmap, lmap, lmore: maps.lmore }
+        Self::Dense(Self::build_dense_from_maps(maps))
     }
 
     fn from_maps_ref(maps: &Maps) -> Self {
-        let mut tmap = FunnelMap::with_capacity_and_load(maps.tmap.len(), FROZEN_LAYER_LOAD);
-        for (&k, &id) in &maps.tmap {
-            tmap.insert_unique(k, encode_id(id));
-        }
-        let mut lmap = FunnelMap::with_capacity_and_load(maps.lmap.len(), FROZEN_LAYER_LOAD);
-        for (&h, &id) in &maps.lmap {
-            lmap.insert_unique(h, encode_id(id));
-        }
-        Self { tmap, lmap, lmore: maps.lmore.clone() }
+        // Unfrozen `clone()` snapshots stay fast `FxMap` (typically small worker-local diffs).
+        Self::Small(maps.clone())
+    }
+
+    fn build_dense_from_maps(maps: Maps) -> DenseFrozenMaps {
+        let n_t = maps.tmap.len();
+        let n_l = maps.lmap.len();
+        let build_t = |src: FxMap<TyKey, u32>| {
+            let mut tmap = FunnelMap::with_capacity_and_load(n_t, FROZEN_LAYER_LOAD);
+            let mut tbloom = WordBloom::with_expected(n_t);
+            for (k, id) in src {
+                tbloom.insert(ty_bloom_hash(&k));
+                tmap.insert_unique(k, encode_id(id));
+            }
+            (tmap, tbloom)
+        };
+        let build_l = |src: FxMap<u64, u32>| {
+            let mut lmap = FunnelMap::with_capacity_and_load(n_l, FROZEN_LAYER_LOAD);
+            let mut lbloom = WordBloom::with_expected(n_l);
+            for (h, id) in src {
+                lbloom.insert(mix64(h));
+                lmap.insert_unique(h, encode_id(id));
+            }
+            (lmap, lbloom)
+        };
+        let Maps { tmap: src_t, lmap: src_l, lmore } = maps;
+        let ((tmap, tbloom), (lmap, lbloom)) =
+            if n_t + n_l >= 8192 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
+                std::thread::scope(|sc| {
+                    let ht = sc.spawn(move || build_t(src_t));
+                    let lr = build_l(src_l);
+                    (ht.join().unwrap(), lr)
+                })
+            } else {
+                (build_t(src_t), build_l(src_l))
+            };
+        DenseFrozenMaps { tmap, tbloom, lmap, lbloom, lmore, delta: Maps::default() }
     }
 
     fn is_empty(&self) -> bool {
-        self.tmap.is_empty() && self.lmap.is_empty()
+        match self {
+            Self::Small(m) => m.is_empty(),
+            Self::Dense(d) => d.tmap.is_empty() && d.lmap.is_empty() && d.delta.is_empty(),
+        }
     }
 
     #[inline]
     fn get_ty(&self, key: &TyKey) -> Option<u32> {
-        self.tmap.get(key).copied().map(decode_id)
+        match self {
+            Self::Small(m) => m.tmap.get(key).copied(),
+            Self::Dense(d) => d.get_ty(key),
+        }
     }
 
-    #[inline]
-    fn get_list(&self, h: u64) -> Option<u32> {
-        self.lmap.get(&h).copied().map(decode_id)
+    fn tmap_len(&self) -> usize {
+        match self {
+            Self::Small(m) => m.tmap.len(),
+            Self::Dense(d) => d.tmap.len() + d.delta.tmap.len(),
+        }
     }
 
-    /// Rebuilds a single dense `0.95`-load `FrozenMaps` combining `base`, `extra` frozen layers, and unfrozen `own`
-    /// (preserving oldest-first key precedence across all layers).
-    fn merge_all(base: &FrozenMaps, extra: &[Arc<Layer>], own: &Maps) -> Self {
-        let total_t = base.tmap.len() + extra.iter().map(|l| l.maps.tmap.len()).sum::<usize>() + own.tmap.len();
-        let total_l = base.lmap.len() + extra.iter().map(|l| l.maps.lmap.len()).sum::<usize>() + own.lmap.len();
+    fn lmap_len(&self) -> usize {
+        match self {
+            Self::Small(m) => m.lmap.len(),
+            Self::Dense(d) => d.lmap.len() + d.delta.lmap.len(),
+        }
+    }
+
+    /// Merges `extra` layers and `own` into `self` with `O(|own|)` amortized work, compacting into a single dense
+    /// `0.95`-load `FunnelMap` only when crossing `FROZEN_FUNNEL_MIN_ENTRIES` or the `25%` amortized delta threshold.
+    fn merge_in_place(&mut self, extra: &[Arc<Layer>], own: Maps) {
+        let extra_t: usize = extra.iter().map(|l| l.maps.tmap_len()).sum();
+        let extra_l: usize = extra.iter().map(|l| l.maps.lmap_len()).sum();
+        let added = extra_t + extra_l + own.total_len();
+        if added == 0 {
+            return;
+        }
+        match self {
+            Self::Small(base) => {
+                let total = base.total_len() + added;
+                let any_dense = extra.iter().any(|l| matches!(l.maps, Self::Dense(_)));
+                if total < FROZEN_FUNNEL_MIN_ENTRIES && !any_dense {
+                    for l in extra {
+                        if let Self::Small(m) = &l.maps {
+                            base.merge(m);
+                        }
+                    }
+                    base.merge(&own);
+                    return;
+                }
+                let old = std::mem::take(base);
+                *self = Self::rebuild_dense(&Self::Small(old), extra, &own);
+            }
+            Self::Dense(d) => {
+                for l in extra {
+                    d.absorb_layer(&l.maps);
+                }
+                d.absorb_maps(&own);
+                if d.should_compact() {
+                    let rebuilt = Self::rebuild_dense(self, &[], &Maps::default());
+                    *self = rebuilt;
+                }
+            }
+        }
+    }
+
+    /// Rebuilds a single dense `0.95`-load `DenseFrozenMaps` from `base`, `extra`, and `own` (oldest-first).
+    fn rebuild_dense(base: &FrozenMaps, extra: &[Arc<Layer>], own: &Maps) -> Self {
+        let total_t = base.tmap_len() + extra.iter().map(|l| l.maps.tmap_len()).sum::<usize>() + own.tmap.len();
+        let total_l = base.lmap_len() + extra.iter().map(|l| l.maps.lmap_len()).sum::<usize>() + own.lmap.len();
         let build_t = || {
             let mut tmap = FunnelMap::with_capacity_and_load(total_t, FROZEN_LAYER_LOAD);
-            for (&k, &v) in base.tmap.iter() {
-                tmap.insert_unique(k, v);
-            }
-            for l in extra {
-                for (&k, &v) in l.maps.tmap.iter() {
-                    if !tmap.contains_key(&k) {
-                        tmap.insert_unique(k, v);
+            let mut tbloom = WordBloom::with_expected(total_t);
+            let mut push_ty = |k: TyKey, id: u32, check_dup: bool| {
+                let bh = ty_bloom_hash(&k);
+                if check_dup && tbloom.might_contain(bh) && tmap.contains_key(&k) {
+                    return;
+                }
+                tbloom.insert(bh);
+                tmap.insert_unique(k, encode_id(id));
+            };
+            let mut push_layer_t = |fm: &FrozenMaps, is_first: bool| match fm {
+                Self::Small(m) => {
+                    for (&k, &id) in &m.tmap {
+                        push_ty(k, id, !is_first);
                     }
                 }
+                Self::Dense(d) => {
+                    for (&k, &v) in d.tmap.iter() {
+                        push_ty(k, decode_id(v), !is_first);
+                    }
+                    for (&k, &id) in &d.delta.tmap {
+                        push_ty(k, id, true);
+                    }
+                }
+            };
+            push_layer_t(base, true);
+            for l in extra {
+                push_layer_t(&l.maps, false);
             }
             for (&k, &id) in &own.tmap {
-                if !tmap.contains_key(&k) {
-                    tmap.insert_unique(k, encode_id(id));
-                }
+                push_ty(k, id, true);
             }
-            tmap
+            (tmap, tbloom)
         };
         let build_l = || {
             let mut lmap = FunnelMap::with_capacity_and_load(total_l, FROZEN_LAYER_LOAD);
-            let mut lmore = base.lmore.clone();
-            for (&h, &v) in base.lmap.iter() {
-                lmap.insert_unique(h, v);
-            }
-            let mut add_list = |h: u64, id: u32| {
-                if !lmap.contains_key(&h) {
-                    lmap.insert_unique(h, encode_id(id));
-                } else {
+            let mut lbloom = WordBloom::with_expected(total_l);
+            let mut lmore: FxMap<u64, Vec<u32>> = FxMap::default();
+            let mut add_list = |h: u64, id: u32, check_dup: bool| {
+                let bh = mix64(h);
+                if check_dup && lbloom.might_contain(bh) && lmap.contains_key(&h) {
                     lmore.entry(h).or_default().push(id);
+                } else {
+                    lbloom.insert(bh);
+                    lmap.insert_unique(h, encode_id(id));
                 }
             };
-            for l in extra {
-                for (&h, &v) in l.maps.lmap.iter() {
-                    add_list(h, decode_id(v));
-                }
-                for (&h, ids) in &l.maps.lmore {
-                    for &id in ids {
-                        add_list(h, id);
+            let mut push_layer_l = |fm: &FrozenMaps, is_first: bool| match fm {
+                Self::Small(m) => {
+                    for (&h, &id) in &m.lmap {
+                        add_list(h, id, !is_first);
+                    }
+                    for (&h, ids) in &m.lmore {
+                        for &id in ids {
+                            add_list(h, id, true);
+                        }
                     }
                 }
+                Self::Dense(d) => {
+                    for (&h, &v) in d.lmap.iter() {
+                        add_list(h, decode_id(v), !is_first);
+                    }
+                    for (&h, ids) in &d.lmore {
+                        for &id in ids {
+                            add_list(h, id, true);
+                        }
+                    }
+                    for (&h, &id) in &d.delta.lmap {
+                        add_list(h, id, true);
+                    }
+                    for (&h, ids) in &d.delta.lmore {
+                        for &id in ids {
+                            add_list(h, id, true);
+                        }
+                    }
+                }
+            };
+            push_layer_l(base, true);
+            for l in extra {
+                push_layer_l(&l.maps, false);
             }
             for (&h, &id) in &own.lmap {
-                add_list(h, id);
+                add_list(h, id, true);
             }
             for (&h, ids) in &own.lmore {
                 for &id in ids {
-                    add_list(h, id);
+                    add_list(h, id, true);
                 }
             }
-            (lmap, lmore)
+            (lmap, lbloom, lmore)
         };
-        if total_t + total_l >= 8192 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
-            std::thread::scope(|sc| {
-                let ht = sc.spawn(build_t);
-                let (lmap, lmore) = build_l();
-                Self { tmap: ht.join().unwrap(), lmap, lmore }
-            })
-        } else {
-            let tmap = build_t();
-            let (lmap, lmore) = build_l();
-            Self { tmap, lmap, lmore }
-        }
+        let ((tmap, tbloom), (lmap, lbloom, lmore)) =
+            if total_t + total_l >= 8192 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
+                std::thread::scope(|sc| {
+                    let ht = sc.spawn(build_t);
+                    let lr = build_l();
+                    (ht.join().unwrap(), lr)
+                })
+            } else {
+                (build_t(), build_l())
+            };
+        Self::Dense(DenseFrozenMaps { tmap, tbloom, lmap, lbloom, lmore, delta: Maps::default() })
     }
 }
 
@@ -403,67 +729,7 @@ impl Tcx {
 
     fn from_slices(src_ents: &[[u32; 4]], src_pool: &[u32], recompute_flags: bool) -> Tcx {
         let n = src_ents.len();
-        let build_tmap = |ents: &[[u32; 4]]| {
-            let expected = ents.len().saturating_sub(1);
-            let mut tmap: FunnelMap<TyKey, NonZeroU32> = FunnelMap::with_capacity_and_load(expected, FROZEN_LAYER_LOAD);
-            let mut has_infer = false;
-            for (id, e) in ents.iter().enumerate().skip(1) {
-                if e[0] == tk::INFER {
-                    has_infer = true;
-                }
-                let key = TyKey(e[0], e[1], e[2]);
-                if !tmap.contains_key(&key) {
-                    tmap.insert_unique(key, encode_id(id as u32));
-                }
-            }
-            (tmap, has_infer)
-        };
-        let build_lmap = |pool: &[u32]| {
-            // Single sequential L1 pass counts exact list entries so FunnelMap sizes tightly to ~95% load factor!
-            let mut n_lists = 0usize;
-            let mut p = 0usize;
-            while p < pool.len() {
-                let len = pool[p] as usize;
-                if p + 1 + len > pool.len() {
-                    break;
-                }
-                n_lists += 1;
-                p += len + 1;
-            }
-            let mut lmap: FunnelMap<u64, NonZeroU32> = FunnelMap::with_capacity_and_load(n_lists, FROZEN_LAYER_LOAD);
-            let mut lmore: FxMap<u64, Vec<u32>> = FxMap::default();
-            let mut p = 0usize;
-            while p < pool.len() {
-                let len = pool[p] as usize;
-                if p + 1 + len > pool.len() {
-                    break;
-                }
-                let slice = &pool[p + 1..p + 1 + len];
-                let h = list_hash(slice);
-                let id = p as u32 + 1;
-                match lmap.get(&h).copied() {
-                    None => {
-                        lmap.insert_unique(h, encode_id(id));
-                    }
-                    Some(first_nz) => {
-                        let first = decode_id(first_nz) as usize;
-                        let flen = pool[first - 1] as usize;
-                        if &pool[first..first + flen] != slice {
-                            let more = lmore.entry(h).or_default();
-                            if !more.iter().any(|&m| {
-                                let m = m as usize;
-                                let ml = pool[m - 1] as usize;
-                                &pool[m..m + ml] == slice
-                            }) {
-                                more.push(id);
-                            }
-                        }
-                    }
-                }
-                p += len + 1;
-            }
-            (lmap, lmore)
-        };
+        let use_dense = n.saturating_sub(1) + src_pool.len() / 2 >= FROZEN_FUNNEL_MIN_ENTRIES;
         let build_ents = |src: &[[u32; 4]], pool: &[u32]| {
             // Single allocation: copy once into `Arc` and fill `e[3]` (flags) in place without a second copy.
             let mut ents: Arc<[[u32; 4]]> = Arc::from(src);
@@ -474,25 +740,144 @@ impl Tcx {
             }
             ents
         };
-        let (base_ents, base_pool, (tmap, layers_have_infer), (lmap, lmore)) =
-            if n >= 4096 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
-                std::thread::scope(|sc| {
-                    let h_l = sc.spawn(|| {
-                        let bp: Arc<[u32]> = Arc::from(src_pool);
-                        let lm = build_lmap(&bp);
-                        (bp, lm)
-                    });
-                    let h_t = sc.spawn(|| build_tmap(src_ents));
-                    let be = build_ents(src_ents, src_pool);
-                    let (bp, lm) = h_l.join().unwrap();
-                    (be, bp, h_t.join().unwrap(), lm)
-                })
-            } else {
-                let bp: Arc<[u32]> = Arc::from(src_pool);
-                let lm = build_lmap(&bp);
-                (build_ents(src_ents, &bp), bp, build_tmap(src_ents), lm)
+        let (base_ents, base_pool, layers_have_infer, frozen) = if !use_dense {
+            let bp: Arc<[u32]> = Arc::from(src_pool);
+            let mut tmap = FxMap::default();
+            tmap.reserve(src_ents.len());
+            let mut has_infer = false;
+            for (id, e) in src_ents.iter().enumerate().skip(1) {
+                if e[0] == tk::INFER {
+                    has_infer = true;
+                }
+                tmap.entry(TyKey(e[0], e[1], e[2])).or_insert(id as u32);
+            }
+            let mut lmap: FxMap<u64, u32> = FxMap::default();
+            let mut lmore: FxMap<u64, Vec<u32>> = FxMap::default();
+            lmap.reserve((bp.len() / 2).max(16));
+            let mut p = 0usize;
+            while p < bp.len() {
+                let len = bp[p] as usize;
+                if p + 1 + len > bp.len() {
+                    break;
+                }
+                let slice = &bp[p + 1..p + 1 + len];
+                let h = list_hash(slice);
+                let id = p as u32 + 1;
+                match lmap.entry(h) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(id);
+                    }
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        let first = *occ.get() as usize;
+                        let flen = bp[first - 1] as usize;
+                        if &bp[first..first + flen] != slice {
+                            let more = lmore.entry(h).or_default();
+                            if !more.iter().any(|&m| {
+                                let m = m as usize;
+                                let ml = bp[m - 1] as usize;
+                                &bp[m..m + ml] == slice
+                            }) {
+                                more.push(id);
+                            }
+                        }
+                    }
+                }
+                p += len + 1;
+            }
+            let be = build_ents(src_ents, &bp);
+            (be, bp, has_infer, FrozenMaps::Small(Maps { tmap, lmap, lmore }))
+        } else {
+            let build_tmap = |ents: &[[u32; 4]]| {
+                let expected = ents.len().saturating_sub(1);
+                let mut tmap: FunnelMap<TyKey, NonZeroU32> =
+                    FunnelMap::with_capacity_and_load(expected, FROZEN_LAYER_LOAD);
+                let mut tbloom = WordBloom::with_expected(expected);
+                let mut has_infer = false;
+                for (id, e) in ents.iter().enumerate().skip(1) {
+                    if e[0] == tk::INFER {
+                        has_infer = true;
+                    }
+                    let key = TyKey(e[0], e[1], e[2]);
+                    let bh = ty_bloom_hash(&key);
+                    if !tbloom.might_contain(bh) || !tmap.contains_key(&key) {
+                        tbloom.insert(bh);
+                        tmap.insert_unique(key, encode_id(id as u32));
+                    }
+                }
+                (tmap, tbloom, has_infer)
             };
-        let frozen = FrozenMaps { tmap, lmap, lmore };
+            let build_lmap = |pool: &[u32]| {
+                // Single sequential L1 pass counts exact list entries so FunnelMap sizes tightly to ~95% load!
+                let mut n_lists = 0usize;
+                let mut p = 0usize;
+                while p < pool.len() {
+                    let len = pool[p] as usize;
+                    if p + 1 + len > pool.len() {
+                        break;
+                    }
+                    n_lists += 1;
+                    p += len + 1;
+                }
+                let mut lmap: FunnelMap<u64, NonZeroU32> =
+                    FunnelMap::with_capacity_and_load(n_lists, FROZEN_LAYER_LOAD);
+                let mut lbloom = WordBloom::with_expected(n_lists);
+                let mut lmore: FxMap<u64, Vec<u32>> = FxMap::default();
+                let mut p = 0usize;
+                while p < pool.len() {
+                    let len = pool[p] as usize;
+                    if p + 1 + len > pool.len() {
+                        break;
+                    }
+                    let slice = &pool[p + 1..p + 1 + len];
+                    let h = list_hash(slice);
+                    let bh = mix64(h);
+                    let id = p as u32 + 1;
+                    let existing = if lbloom.might_contain(bh) { lmap.get(&h).copied() } else { None };
+                    match existing {
+                        None => {
+                            lbloom.insert(bh);
+                            lmap.insert_unique(h, encode_id(id));
+                        }
+                        Some(first_nz) => {
+                            let first = decode_id(first_nz) as usize;
+                            let flen = pool[first - 1] as usize;
+                            if &pool[first..first + flen] != slice {
+                                let more = lmore.entry(h).or_default();
+                                if !more.iter().any(|&m| {
+                                    let m = m as usize;
+                                    let ml = pool[m - 1] as usize;
+                                    &pool[m..m + ml] == slice
+                                }) {
+                                    more.push(id);
+                                }
+                            }
+                        }
+                    }
+                    p += len + 1;
+                }
+                (lmap, lbloom, lmore)
+            };
+            let (be, bp, (tmap, tbloom, has_infer), (lmap, lbloom, lmore)) =
+                if n >= 4096 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
+                    std::thread::scope(|sc| {
+                        let h_l = sc.spawn(|| {
+                            let bp: Arc<[u32]> = Arc::from(src_pool);
+                            let lm = build_lmap(&bp);
+                            (bp, lm)
+                        });
+                        let h_t = sc.spawn(|| build_tmap(src_ents));
+                        let be = build_ents(src_ents, src_pool);
+                        let (bp, lm) = h_l.join().unwrap();
+                        (be, bp, h_t.join().unwrap(), lm)
+                    })
+                } else {
+                    let bp: Arc<[u32]> = Arc::from(src_pool);
+                    let lm = build_lmap(&bp);
+                    (build_ents(src_ents, &bp), bp, build_tmap(src_ents), lm)
+                };
+            let dense = DenseFrozenMaps { tmap, tbloom, lmap, lbloom, lmore, delta: Maps::default() };
+            (be, bp, has_infer, FrozenMaps::Dense(dense))
+        };
         Tcx {
             base_ents,
             own_ents: Vec::new(),
@@ -513,17 +898,37 @@ impl Tcx {
     /// Returns aggregate load-factor and memory statistics across all frozen R-4 Funnel Hash layers.
     pub fn frozen_layer_stats(&self) -> FrozenLayerStats {
         let mut st = FrozenLayerStats { num_layers: self.layers.len(), ..Default::default() };
-        let t_slot_bytes = std::mem::size_of::<Option<(TyKey, NonZeroU32)>>() + 1;
-        let l_slot_bytes = std::mem::size_of::<Option<(u64, NonZeroU32)>>() + 1;
+        let t_dense_bytes = std::mem::size_of::<Option<(TyKey, NonZeroU32)>>() + 1;
+        let l_dense_bytes = std::mem::size_of::<Option<(u64, NonZeroU32)>>() + 1;
+        let t_fx_bytes = std::mem::size_of::<(TyKey, u32)>() + 1;
+        let l_fx_bytes = std::mem::size_of::<(u64, u32)>() + 1;
+        let mut bytes = 0usize;
         for l in &self.layers {
-            st.tmap_len += l.maps.tmap.len();
-            st.tmap_slots += l.maps.tmap.capacity();
-            st.lmap_len += l.maps.lmap.len();
-            st.lmap_slots += l.maps.lmap.capacity();
+            match &l.maps {
+                FrozenMaps::Small(m) => {
+                    st.tmap_len += m.tmap.len();
+                    st.tmap_slots += m.tmap.capacity();
+                    st.lmap_len += m.lmap.len();
+                    st.lmap_slots += m.lmap.capacity();
+                    bytes += m.tmap.capacity() * t_fx_bytes + m.lmap.capacity() * l_fx_bytes;
+                }
+                FrozenMaps::Dense(d) => {
+                    st.tmap_len += d.tmap.len() + d.delta.tmap.len();
+                    st.tmap_slots += d.tmap.capacity() + d.delta.tmap.capacity();
+                    st.lmap_len += d.lmap.len() + d.delta.lmap.len();
+                    st.lmap_slots += d.lmap.capacity() + d.delta.lmap.capacity();
+                    bytes += d.tmap.capacity() * t_dense_bytes
+                        + d.lmap.capacity() * l_dense_bytes
+                        + d.tbloom.bytes()
+                        + d.lbloom.bytes()
+                        + d.delta.tmap.capacity() * t_fx_bytes
+                        + d.delta.lmap.capacity() * l_fx_bytes;
+                }
+            }
         }
         st.tmap_load_factor = if st.tmap_slots == 0 { 0.0 } else { st.tmap_len as f64 / st.tmap_slots as f64 };
         st.lmap_load_factor = if st.lmap_slots == 0 { 0.0 } else { st.lmap_len as f64 / st.lmap_slots as f64 };
-        st.estimated_bytes = st.tmap_slots * t_slot_bytes + st.lmap_slots * l_slot_bytes;
+        st.estimated_bytes = bytes;
         st
     }
 
@@ -754,16 +1159,30 @@ impl Tcx {
 
     #[inline]
     fn find_list_in_frozen(&self, m: &FrozenMaps, h: u64, elems: &[u32]) -> Option<u32> {
-        let id = m.get_list(h)?;
-        if self.list(id) == elems {
-            return Some(id);
+        match m {
+            FrozenMaps::Small(s) => self.find_list_in(s, h, elems),
+            FrozenMaps::Dense(d) => {
+                if let Some(id) = d.get_list_primary(h) {
+                    if self.list(id) == elems {
+                        return Some(id);
+                    }
+                    if let Some(more) = d.lmore.get(&h)
+                        && let Some(found) = more.iter().copied().find(|&id| self.list(id) == elems)
+                    {
+                        return Some(found);
+                    }
+                }
+                if !d.delta.lmap.is_empty() {
+                    return self.find_list_in(&d.delta, h, elems);
+                }
+                None
+            }
         }
-        m.lmore.get(&h)?.iter().copied().find(|&id| self.list(id) == elems)
     }
 
     /// Freezes this interner's own tables and maps into shared `Arc` storage so subsequent `clone`s copy 0 bytes of
-    /// entries/pool/maps. When uniquely owning `layers[0]`, collapses all extra layers and `own` into a single dense
-    /// `0.95`-load R-4 Funnel Hash layer so `layers.len() == 1` (avoiding multi-layer probes across check and lower).
+    /// entries/pool/maps. When uniquely owning `layers[0]`, collapses all extra layers and `own` in `O(|own|)`
+    /// amortized time (compacting into a dense `0.95`-load R-4 Funnel Hash layer only on large growth thresholds).
     pub fn freeze(&mut self) {
         let grew = !self.own_ents.is_empty() || !self.own_pool.is_empty();
         self.layers_have_infer |= self.own_has_infer;
@@ -777,7 +1196,7 @@ impl Tcx {
                 let extra: Vec<Arc<Layer>> = layers.drain(1..).collect();
                 let own_taken = std::mem::take(own);
                 if let Some(base) = Arc::get_mut(&mut layers[0]) {
-                    base.maps = FrozenMaps::merge_all(&base.maps, &extra, &own_taken);
+                    base.maps.merge_in_place(&extra, own_taken);
                 } else {
                     layers.extend(extra);
                     if !own_taken.is_empty() {
@@ -1443,6 +1862,98 @@ mod tests {
             fx_bytes,
             (1.0 - st.estimated_bytes as f64 / fx_bytes as f64) * 100.0,
             hit_ns
+        );
+    }
+
+    #[test]
+    fn wave132_r4_amortized_incremental_freeze_and_bloom_miss_speed() {
+        // 1. Build a 65K+ DenseFrozenMaps base (matching rustc-main std+deps prefix).
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let u8_ty = t.mk(tk::UINT, 8, 0);
+        let u32_ty = t.mk(tk::UINT, 32, 0);
+        let mut all_tys = Vec::with_capacity(90_000);
+        let mut all_lists = Vec::with_capacity(40_000);
+        for i in 0..32_769u32 {
+            let p = t.mk(tk::PARAM, i, 0);
+            all_tys.push((tk::PARAM, i, 0, p));
+            let lid = t.intern_list(&[u8_ty, p]);
+            all_lists.push((p, lid));
+            let adt = t.mk(tk::ADT, i + 100, lid);
+            all_tys.push((tk::ADT, i + 100, lid, adt));
+        }
+        t.freeze();
+        assert_eq!(t.layers.len(), 1);
+        assert!(matches!(t.layers[0].maps, FrozenMaps::Dense(_)));
+
+        // 2. Simulate 30 sequential crate freezes adding 200 types + 100 lists each:
+        //    must stay O(|own|) in `delta` with ZERO full FunnelMap rebuilds!
+        let t_inc = std::time::Instant::now();
+        let mut next_id = 40_000u32;
+        for _crate_i in 0..30 {
+            for _ in 0..100 {
+                let p = t.mk(tk::PARAM, next_id, 0);
+                all_tys.push((tk::PARAM, next_id, 0, p));
+                let lid = t.intern_list(&[u32_ty, p]);
+                all_lists.push((p, lid));
+                let adt = t.mk(tk::ADT, next_id + 100, lid);
+                all_tys.push((tk::ADT, next_id + 100, lid, adt));
+                next_id += 1;
+            }
+            t.freeze();
+            assert_eq!(t.layers.len(), 1);
+        }
+        let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+        // Verify delta absorbed the 30 small crates without triggering premature compaction.
+        match &t.layers[0].maps {
+            FrozenMaps::Dense(d) => {
+                assert_eq!(d.delta.tmap.len(), 6_000);
+                assert_eq!(d.delta.lmap.len(), 3_000);
+            }
+            FrozenMaps::Small(_) => panic!("expected Dense layer"),
+        }
+
+        // 3. Verify 100% lookup parity across base + delta AND fast Bloom miss rejection.
+        let t_miss = std::time::Instant::now();
+        for i in 0..20_000u32 {
+            assert_eq!(t.lookup_list(&[u32_ty, 900_000 + i]), None);
+        }
+        let miss_ns = t_miss.elapsed().as_nanos() as f64 / 20_000.0;
+
+        for &(k, a, b, want) in all_tys.iter().step_by(7) {
+            assert_eq!(t.mk(k, a, b), want);
+        }
+        for &(p, want) in all_lists.iter().step_by(7) {
+            let first = if p < 70_000 { u8_ty } else { u32_ty };
+            let got = t.lookup_list(&[first, p]).or_else(|| t.lookup_list(&[u32_ty, p]));
+            assert_eq!(got, Some(want));
+        }
+
+        // 4. Grow delta past 25% of base -> triggers automatic compaction back to 95% FunnelMap!
+        for _ in 0..16_000 {
+            let p = t.mk(tk::PARAM, next_id, 0);
+            all_tys.push((tk::PARAM, next_id, 0, p));
+            let lid = t.intern_list(&[u32_ty, p]);
+            all_lists.push((p, lid));
+            let adt = t.mk(tk::ADT, next_id + 100, lid);
+            all_tys.push((tk::ADT, next_id + 100, lid, adt));
+            next_id += 1;
+        }
+        t.freeze();
+        assert_eq!(t.layers.len(), 1);
+        match &t.layers[0].maps {
+            FrozenMaps::Dense(d) => {
+                assert!(d.delta.is_empty(), "large growth must compact delta back into FunnelMap");
+                assert!(d.tmap.load_factor() >= 0.90);
+                assert!(d.lmap.load_factor() >= 0.90);
+            }
+            FrozenMaps::Small(_) => panic!("expected compacted Dense layer"),
+        }
+        // Post-compaction parity check on sampled base + incremental + newly compacted entries!
+        for &(k, a, b, want) in all_tys.iter().step_by(11) {
+            assert_eq!(t.mk(k, a, b), want);
+        }
+        eprintln!(
+            "[W132 R-4 Amortized Freeze] 30x incremental freeze={inc_ms:.2}ms, bloom miss={miss_ns:.1}ns/op"
         );
     }
 }

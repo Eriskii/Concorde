@@ -1330,6 +1330,19 @@ pub fn optimize_epath_cfg(cfg: &EPathCfg, opts: &EPathCfgOpts) -> (EPathCfg, EPa
     (out, stats)
 }
 
+/// Hot-loop production entry point for `ssa_bridge`: runs R-2 E-Path CFG equality saturation ONLY
+/// when `cfg` contains at least one natural loop, enforcing strict alias/trap/unwind barriers.
+pub fn optimize_hot_loop_cfg(cfg: &EPathCfg, opts: &EPathCfgOpts) -> (EPathCfg, EPathStats) {
+    if cfg.blocks.len() < 2 {
+        return (cfg.clone(), EPathStats::default());
+    }
+    let dom = DomTree::compute(cfg);
+    if detect_loops(cfg, &dom).is_empty() {
+        return (cfg.clone(), EPathStats::default());
+    }
+    optimize_epath_cfg(cfg, opts)
+}
+
 // ============================================================================
 // Reference Executable Interpreter & Single-Block SuperProg Lowering
 // ============================================================================

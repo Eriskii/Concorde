@@ -30,10 +30,13 @@
 //!    on any invariant violation.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
+use concorde_codegen::ir::{ModuleBuf, RelocTarget};
 use crate::attrs::FnAttrs;
 use crate::ir::{
-    AbiReg, BlockId, CallTarget, DomTree, ICmpOp, Inst, IntBinOp, Phi, SsaFn, Terminator, Ty, Val,
+    AbiReg, Block, BlockId, CallTarget, DomTree, GlobalKind, ICmpOp, Inst, IntBinOp, Phi, SlotId,
+    SsaFn, Terminator, Ty, Val,
 };
 use crate::loops::{LoopForest, NONE as NO_LOOP};
 
@@ -1698,6 +1701,2148 @@ pub fn transmute_module(
 }
 
 // ============================================================================
+// Wave 132: Whole-Module Closed-World `Vec<T>` Auto-Discovery & `I-04b` Split
+// ============================================================================
+
+/// Cached check for `CONCORDE_NO_DATA_TRANSMUTE=1` escape hatch.
+#[inline]
+pub fn data_transmute_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("CONCORDE_NO_DATA_TRANSMUTE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
+/// Minimum element capacity for whole-module `Vec<T>` hot/cold splitting (`>= 64` elements).
+const MIN_VEC_SPLIT_CAP: u64 = 64;
+/// Maximum element stride considered for automatic `Vec<T>` hot/cold splitting (`<= 4096 B`).
+const MAX_VEC_SPLIT_STRIDE: u32 = 4096;
+
+#[derive(Default)]
+struct AllocSyms {
+    alloc_fids: Vec<u32>,
+    dealloc_fids: Vec<u32>,
+    alloc_exts: Vec<u32>,
+    dealloc_exts: Vec<u32>,
+}
+
+impl AllocSyms {
+    fn from_module(m: &ModuleBuf) -> Self {
+        let mut out = Self::default();
+        for (i, name) in m.names.iter().enumerate() {
+            let id = i as u32;
+            if is_alloc_sym_name(name) {
+                out.alloc_fids.push(id);
+            } else if is_dealloc_sym_name(name) {
+                out.dealloc_fids.push(id);
+            }
+        }
+        for (i, name) in m.imports.iter().enumerate() {
+            let id = i as u32;
+            if is_alloc_sym_name(name) {
+                out.alloc_exts.push(id);
+            } else if is_dealloc_sym_name(name) {
+                out.dealloc_exts.push(id);
+            }
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.alloc_fids.is_empty() && self.alloc_exts.is_empty()
+    }
+
+    fn is_alloc(&self, target: CallTarget) -> bool {
+        match target {
+            CallTarget::Direct(id) => self.alloc_fids.contains(&id),
+            CallTarget::Ext(id) => self.alloc_exts.contains(&id),
+            CallTarget::Indirect(_) => false,
+        }
+    }
+
+    fn is_dealloc(&self, target: CallTarget) -> bool {
+        match target {
+            CallTarget::Direct(id) => self.dealloc_fids.contains(&id),
+            CallTarget::Ext(id) => self.dealloc_exts.contains(&id),
+            CallTarget::Indirect(_) => false,
+        }
+    }
+}
+
+fn is_alloc_sym_name(name: &str) -> bool {
+    let s = name.trim_start_matches('_');
+    s == "malloc"
+        || name.contains("__rdl_alloc") && !name.contains("dealloc") && !name.contains("realloc")
+        || name.contains("__rust_alloc") && !name.contains("dealloc") && !name.contains("realloc")
+        || name.contains("__rg_alloc") && !name.contains("dealloc") && !name.contains("realloc")
+}
+
+fn is_dealloc_sym_name(name: &str) -> bool {
+    let s = name.trim_start_matches('_');
+    s == "free"
+        || name.contains("__rdl_dealloc")
+        || name.contains("__rust_dealloc")
+        || name.contains("__rg_dealloc")
+}
+
+#[inline]
+const fn align_up_u64(val: u64, align: u64) -> u64 {
+    let a = if align == 0 { 1 } else { align };
+    (val + a - 1) & !(a - 1)
+}
+
+/// Identifies functions that are exported, referenced via `GlobalAddr::Func`, or referenced by
+/// static relocations (vtables/function pointers), and counts direct callers for every `FuncId`.
+fn scan_module_call_exclusivity(fns: &[Option<SsaFn>], m: &ModuleBuf) -> (Vec<bool>, Vec<u32>) {
+    let n = fns.len();
+    let mut non_exclusive = vec![false; n];
+    let mut direct_calls = vec![0u32; n];
+
+    for &(_, fid) in &m.exports {
+        if (fid as usize) < n {
+            non_exclusive[fid as usize] = true;
+        }
+    }
+    for rel in m.relocs.iter().chain(m.tdata_relocs.iter()) {
+        if let RelocTarget::Func(fid) = rel.target
+            && (fid.0 as usize) < n
+        {
+            non_exclusive[fid.0 as usize] = true;
+        }
+    }
+
+    for (fid, slot) in fns.iter().enumerate() {
+        let Some(f) = slot.as_ref() else {
+            continue;
+        };
+        if f.is_exported {
+            non_exclusive[fid] = true;
+        }
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match inst {
+                    Inst::GlobalAddr { kind: GlobalKind::Func(tfid), .. } => {
+                        if (*tfid as usize) < n {
+                            non_exclusive[*tfid as usize] = true;
+                        }
+                    }
+                    Inst::Call(ci) => {
+                        if let CallTarget::Direct(tfid) = ci.target
+                            && (tfid as usize) < n
+                        {
+                            direct_calls[tfid as usize] =
+                                direct_calls[tfid as usize].saturating_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Terminator::TailCall { target: CallTarget::Direct(tfid), .. } = b.term
+                && (tfid as usize) < n
+            {
+                direct_calls[tfid as usize] = direct_calls[tfid as usize].saturating_add(1);
+            }
+        }
+    }
+    (non_exclusive, direct_calls)
+}
+
+/// Verifies that `callee` is a trivial `Vec::drop` / `RawVec::drop` wrapper that ONLY reads `cap`
+/// (`off=0`) and `ptr` (`off=8`) from its `&mut Vec` parameter `Gpr(0)` and passes `ptr` directly
+/// to a known deallocator without touching any element memory.
+fn is_trivial_vec_dealloc_fn(
+    fns: &[Option<SsaFn>],
+    fid: usize,
+    alloc_syms: &AllocSyms,
+    depth: u8,
+) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    let Some(Some(f)) = fns.get(fid) else {
+        return false;
+    };
+    let mut param_roots: Vec<Val> = Vec::new();
+    for &(reg, _, v) in &f.params {
+        if reg == AbiReg::Gpr(0) {
+            param_roots.push(v);
+        }
+    }
+    if param_roots.is_empty() {
+        return false;
+    }
+    // Collect copies/bitcasts of param 0 (`&mut Vec`).
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match *inst {
+                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. }
+                    if param_roots.contains(&src) && !param_roots.contains(&dst) =>
+                {
+                    param_roots.push(dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match inst {
+                Inst::Load { ptr, off, .. } => {
+                    if !param_roots.contains(ptr) || (*off != 0 && *off != 8) {
+                        return false;
+                    }
+                }
+                Inst::Store { .. }
+                | Inst::LoadIdx { .. }
+                | Inst::StoreIdx { .. }
+                | Inst::MemCpy { .. }
+                | Inst::VecLoad { .. }
+                | Inst::VecStore { .. }
+                | Inst::AtomicLoad { .. }
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCas { .. } => return false,
+                Inst::Call(ci) => {
+                    if alloc_syms.is_dealloc(ci.target) {
+                        continue;
+                    }
+                    if let CallTarget::Direct(sub) = ci.target
+                        && is_trivial_vec_dealloc_fn(fns, sub as usize, alloc_syms, depth + 1)
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if matches!(b.term, Terminator::TailCall { .. }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Identifies local single-purpose `black_box` identity slots in `f`:
+/// `SlotStore(tmp, off, src)` + `addr = StackAddr(tmp, off)` + `dst = AtomicLoad(Relaxed, addr)`
+/// with no escaping uses of `tmp`. Returns a map `atomic_dst -> stored_src`.
+fn collect_local_black_box_passthroughs(f: &SsaFn) -> BTreeMap<Val, Val> {
+    let n_slots = f.slots.len();
+    let mut stores: Vec<Vec<(u32, Val)>> = vec![Vec::new(); n_slots];
+    let mut addrs: Vec<Vec<(Val, u32)>> = vec![Vec::new(); n_slots];
+    let mut tainted = vec![false; n_slots];
+
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match *inst {
+                Inst::SlotStore { slot, off, val, .. } => {
+                    stores[slot.index()].push((off, val));
+                }
+                Inst::StackAddr { dst, slot, off } => {
+                    if off < 0 {
+                        tainted[slot.index()] = true;
+                    } else {
+                        addrs[slot.index()].push((dst, off as u32));
+                    }
+                }
+                Inst::SlotLoad { slot, .. } => {
+                    tainted[slot.index()] = true;
+                }
+                Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                    tainted[dst_slot.index()] = true;
+                    tainted[src_slot.index()] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Build reverse map from `StackAddr` result Val to `(slot_idx, off)`.
+    let mut addr_owner: BTreeMap<Val, (usize, u32)> = BTreeMap::new();
+    for (si, list) in addrs.iter().enumerate() {
+        if tainted[si] || list.is_empty() {
+            continue;
+        }
+        for &(v, off) in list {
+            addr_owner.insert(v, (si, off));
+        }
+    }
+    if addr_owner.is_empty() {
+        return BTreeMap::new();
+    }
+
+    // Verify every use of every `StackAddr` for a candidate slot is solely `AtomicLoad(Relaxed)`.
+    let mut loads: Vec<(usize, u32, Val)> = Vec::new();
+    for b in &f.blocks {
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                if let Some(&(si, _)) = addr_owner.get(&v) {
+                    tainted[si] = true;
+                }
+            }
+        }
+        for inst in &b.insts {
+            if let Inst::AtomicLoad { dst, ord: crate::ir::AtomicOrd::Relaxed, ptr, .. } = *inst
+                && let Some(&(si, off)) = addr_owner.get(&ptr)
+            {
+                loads.push((si, off, dst));
+                continue;
+            }
+            inst.for_each_use(|v| {
+                if let Some(&(si, _)) = addr_owner.get(&v) {
+                    tainted[si] = true;
+                }
+            });
+        }
+        b.term.for_each_use(|v| {
+            if let Some(&(si, _)) = addr_owner.get(&v) {
+                tainted[si] = true;
+            }
+        });
+    }
+
+    let mut out = BTreeMap::new();
+    for (si, off, dst) in loads {
+        if tainted[si] {
+            continue;
+        }
+        let matching: Vec<Val> =
+            stores[si].iter().filter(|&&(o, _)| o == off).map(|&(_, v)| v).collect();
+        if matching.len() == 1 {
+            out.insert(dst, matching[0]);
+        }
+    }
+    out
+}
+
+/// Checks whether a `grow_one` cold block `grow_bb` is mathematically unreachable because its sole
+/// predecessor guards `len != cap` inside a `0..N` counted loop where `N <= cap` and `len` starts
+/// at `0` before the loop and increments by `+1` once per iteration.
+fn is_provably_dead_grow_block(
+    f: &SsaFn,
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+    slot: SlotId,
+    cap: u64,
+    init_block: BlockId,
+    grow_bb: BlockId,
+    consts: &[Option<u64>],
+) -> Option<BlockId> {
+    if preds[grow_bb.index()].len() != 1 {
+        return None;
+    }
+    let guard_bb = preds[grow_bb.index()][0];
+    let guard_term = &f.blocks[guard_bb.index()].term;
+    let (len_v, cap_v, ok_bb) = match *guard_term {
+        Terminator::BrICmp { op: ICmpOp::Ne, lhs, rhs, then_bb, else_bb, .. }
+            if else_bb == grow_bb =>
+        {
+            (lhs, rhs, then_bb)
+        }
+        Terminator::BrICmp { op: ICmpOp::Eq, lhs, rhs, then_bb, else_bb, .. }
+            if then_bb == grow_bb =>
+        {
+            (lhs, rhs, else_bb)
+        }
+        _ => return None,
+    };
+
+    // Confirm `len_v = SlotLoad(slot, 16)` and `cap_v = SlotLoad(slot, 0)` (in either order).
+    let is_slot_load = |v: Val, expected_off: u32| -> bool {
+        f.blocks[guard_bb.index()].insts.iter().any(|inst| {
+            matches!(*inst, Inst::SlotLoad { dst, slot: s, off, .. } if dst == v && s == slot && off == expected_off)
+        })
+    };
+    let (len_load, ok_loads) = if is_slot_load(len_v, 16) && is_slot_load(cap_v, 0) {
+        (len_v, true)
+    } else if is_slot_load(cap_v, 16) && is_slot_load(len_v, 0) {
+        (cap_v, true)
+    } else {
+        (Val::INVALID, false)
+    };
+    if !ok_loads {
+        return None;
+    }
+
+    // Confirm `slot.off = 16` (`len`) has ONLY two stores in the entire function:
+    // 1. `SlotStore(slot, 16, 0)` in `init_block`,
+    // 2. `SlotStore(slot, 16, len_load + 1)` in `ok_bb`.
+    let mut saw_init_zero = false;
+    let mut saw_ok_inc = false;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bid = BlockId(bi as u32);
+        for inst in &b.insts {
+            if let Inst::SlotStore { slot: s, off: 16, val, .. } = *inst
+                && s == slot
+            {
+                if bid == init_block && consts[val.index()] == Some(0) {
+                    saw_init_zero = true;
+                } else if bid == ok_bb && is_add_one(b, val, len_load, consts) {
+                    saw_ok_inc = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    if !saw_init_zero || !saw_ok_inc {
+        return None;
+    }
+
+    // Confirm `guard_bb` is entered from a counted loop header `hdr` with `iv = phi [init_block: 0, ok_bb: iv + 1]`
+    // guarded by `BrICmpImm(ULt, iv, bound, guard_bb, _)` where `bound <= cap` and `ok_bb` jumps back to `hdr`.
+    if preds[guard_bb.index()].len() != 1 {
+        return None;
+    }
+    let hdr = preds[guard_bb.index()][0];
+    if !dom.dominates(init_block, hdr) || f.blocks[ok_bb.index()].term != Terminator::Jump(hdr) {
+        return None;
+    }
+    let (iv_val, bound) = match f.blocks[hdr.index()].term {
+        Terminator::BrICmpImm { op: ICmpOp::ULt, lhs, imm, then_bb, .. }
+            if then_bb == guard_bb =>
+        {
+            (lhs, imm)
+        }
+        Terminator::BrICmp { op: ICmpOp::ULt, lhs, rhs, then_bb, .. }
+            if then_bb == guard_bb && consts[rhs.index()].is_some() =>
+        {
+            (lhs, consts[rhs.index()].unwrap())
+        }
+        _ => return None,
+    };
+    if bound > cap {
+        return None;
+    }
+    let ok_phi = f.blocks[hdr.index()].phis.iter().any(|p| {
+        p.dst == iv_val
+            && p.args.len() == 2
+            && p.args.iter().any(|&(pb, pv)| pb == init_block && consts[pv.index()] == Some(0))
+            && p.args
+                .iter()
+                .any(|&(pb, pv)| pb == ok_bb && is_add_one(&f.blocks[ok_bb.index()], pv, iv_val, consts))
+    });
+    ok_phi.then_some(guard_bb)
+}
+
+fn is_add_one(b: &Block, dst_val: Val, base_val: Val, consts: &[Option<u64>]) -> bool {
+    b.insts.iter().any(|inst| match *inst {
+        Inst::IntBinImm { dst, op: IntBinOp::Add, lhs, imm: 1, .. }
+            if dst == dst_val && lhs == base_val =>
+        {
+            true
+        }
+        Inst::IntBin { dst, op: IntBinOp::Add, lhs, rhs, .. } if dst == dst_val => {
+            (lhs == base_val && consts[rhs.index()] == Some(1))
+                || (rhs == base_val && consts[lhs.index()] == Some(1))
+        }
+        _ => false,
+    })
+}
+
+/// Verified element memory access inside either the owner function or one of its closed-world callees.
+#[derive(Clone, Copy, Debug)]
+enum VecElemAccessKind {
+    Indexed { idx: Val },
+    ConstElem { elem_idx: u64 },
+    PtrIv { iv_phi: Val },
+    BaseElem0,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VecAccessOp {
+    Load { off: u32, size: u32 },
+    Store { off: u32, size: u32 },
+    MemCpyDst { off: u32, len: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VecAccessRecord {
+    fn_idx: usize,
+    block: BlockId,
+    inst_idx: usize,
+    kind: VecElemAccessKind,
+    op: VecAccessOp,
+    /// True for one-time initialization stores inside the owner's init block/loop.
+    is_init_store: bool,
+    /// Loop-weighted dynamic access weight (for callees, multiplied by caller callsite weights).
+    weight: u64,
+}
+
+impl VecAccessRecord {
+    #[inline]
+    fn byte_range(&self) -> (u32, u32) {
+        match self.op {
+            VecAccessOp::Load { off, size } | VecAccessOp::Store { off, size } => (off, off + size),
+            VecAccessOp::MemCpyDst { off, len } => (off, off + len),
+        }
+    }
+
+    #[inline]
+    fn is_memcpy(&self) -> bool {
+        matches!(self.op, VecAccessOp::MemCpyDst { .. })
+    }
+}
+
+/// Verified pointer provenance inside a closed-world callee or owner function for whole-module `Vec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VecPtrOrigin {
+    Base,
+    ConstElemOff { elem_idx: u64, field_off: i64 },
+    ElemAddr { idx: Val, field_off: i64 },
+    PtrIv { iv_phi: Val, field_off: i64 },
+    PtrIvStep { iv_phi: Val },
+    /// `Bitcast(I64, ptr)` — allowed ONLY for `Direct(callee)` arg0 or loop-bound `BrICmp`!
+    IntCastOfBase,
+    IntCastOfPtrIv { iv_phi: Val },
+    IntCastOfEndPtr,
+}
+
+impl VecPtrOrigin {
+    fn add_const_off(self, delta: i64, stride: u64) -> Option<Self> {
+        match self {
+            VecPtrOrigin::Base => {
+                if delta >= 0 && (delta as u64) >= stride {
+                    let du = delta as u64;
+                    Some(VecPtrOrigin::ConstElemOff {
+                        elem_idx: du / stride,
+                        field_off: (du % stride) as i64,
+                    })
+                } else {
+                    Some(VecPtrOrigin::ConstElemOff { elem_idx: 0, field_off: delta })
+                }
+            }
+            VecPtrOrigin::ConstElemOff { elem_idx, field_off } => {
+                let total = field_off.checked_add(delta)?;
+                if total >= 0 && (total as u64) >= stride {
+                    let tu = total as u64;
+                    Some(VecPtrOrigin::ConstElemOff {
+                        elem_idx: elem_idx.checked_add(tu / stride)?,
+                        field_off: (tu % stride) as i64,
+                    })
+                } else {
+                    Some(VecPtrOrigin::ConstElemOff { elem_idx, field_off: total })
+                }
+            }
+            VecPtrOrigin::ElemAddr { idx, field_off } => {
+                Some(VecPtrOrigin::ElemAddr { idx, field_off: field_off.checked_add(delta)? })
+            }
+            VecPtrOrigin::PtrIv { iv_phi, field_off } => {
+                Some(VecPtrOrigin::PtrIv { iv_phi, field_off: field_off.checked_add(delta)? })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VecPtrIvInfo {
+    fn_idx: usize,
+    header: BlockId,
+    phi_val: Val,
+    init_block: BlockId,
+    init_val: Val,
+    step_block: BlockId,
+    step_inst_idx: usize,
+    step_val: Val,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VecEndPtrInfo {
+    fn_idx: usize,
+    block: BlockId,
+    val: Val,
+    len_val: Val,
+}
+
+/// Atomic byte region discovered across all verified accesses of a closed-world `Vec<T>`.
+#[derive(Clone, Copy, Debug)]
+struct ByteRegion {
+    orig_off: u32,
+    size: u32,
+    align: u32,
+    is_memcpy_blob: bool,
+    hot_weight: u64,
+}
+
+/// Verified split plan for a closed-world `Vec<T>` (`Plane 0 = hot`, `Plane 1 = cold`).
+#[derive(Clone, Debug)]
+struct VecSplitPlan {
+    hot_stride: u32,
+    cold_stride: u32,
+    cold_base_off: u64,
+    regions: Vec<ByteRegion>,
+    /// For each region `r`: `(is_hot, new_off_in_plane)`.
+    region_map: Vec<(bool, u32)>,
+}
+
+impl VecSplitPlan {
+    /// Maps an original element byte access `(off, size)` to `(is_hot_plane, new_plane_off)`.
+    fn map_access(&self, off: u32, size: u32) -> Option<(bool, u32)> {
+        for (ri, r) in self.regions.iter().enumerate() {
+            if off >= r.orig_off && off + size <= r.orig_off + r.size {
+                let (is_hot, base_new) = self.region_map[ri];
+                return Some((is_hot, base_new + (off - r.orig_off)));
+            }
+        }
+        None
+    }
+}
+
+/// Analyzes a single closed-world callee `callee_fid` receiving `(base: Gpr(0), len: Gpr(1))` and
+/// verifies every use of `base` and all derived pointers, appending verified accesses/IVs/end-ptrs.
+#[allow(clippy::too_many_arguments)]
+fn analyze_closed_world_vec_callee(
+    f: &SsaFn,
+    fn_idx: usize,
+    stride: u32,
+    cap: u64,
+    caller_weight: u64,
+    accesses_out: &mut Vec<VecAccessRecord>,
+    ivs_out: &mut Vec<VecPtrIvInfo>,
+    ends_out: &mut Vec<VecEndPtrInfo>,
+) -> bool {
+    let mut base_param: Option<Val> = None;
+    let mut len_param: Option<Val> = None;
+    for &(reg, _, v) in &f.params {
+        if reg == AbiReg::Gpr(0) {
+            base_param = Some(v);
+        } else if reg == AbiReg::Gpr(1) {
+            len_param = Some(v);
+        }
+    }
+    let (Some(base_p), Some(len_p)) = (base_param, len_param) else {
+        return false;
+    };
+
+    let (dom, block_weights) = compute_block_weights(f);
+    let stride_u64 = stride as u64;
+    let stride_i64 = stride as i64;
+    let (consts, scaled) = collect_constants_and_scaled_indices(f, &dom, stride_u64);
+
+    let n_vals = f.val_ty.len();
+    let mut origins: Vec<Option<VecPtrOrigin>> = vec![None; n_vals];
+    origins[base_p.index()] = Some(if f.val_ty[base_p.index()] == Ty::Ptr {
+        VecPtrOrigin::Base
+    } else {
+        VecPtrOrigin::IntCastOfBase
+    });
+
+    let mut local_ivs: Vec<VecPtrIvInfo> = Vec::new();
+    let mut local_ends: Vec<VecEndPtrInfo> = Vec::new();
+
+    for _iter in 0..8 {
+        let mut changed = false;
+        for &bid in &dom.rpo {
+            let b = &f.blocks[bid.index()];
+            for phi in &b.phis {
+                let any_derived = phi.args.iter().any(|&(_, v)| origins[v.index()].is_some());
+                if !any_derived || origins[phi.dst.index()].is_some() {
+                    continue;
+                }
+                if let Some(iv) = match_vec_ptr_iv_phi(f, fn_idx, bid, phi, &origins, &consts, stride_i64) {
+                    origins[phi.dst.index()] =
+                        Some(VecPtrOrigin::PtrIv { iv_phi: phi.dst, field_off: 0 });
+                    origins[iv.step_val.index()] =
+                        Some(VecPtrOrigin::PtrIvStep { iv_phi: phi.dst });
+                    local_ivs.push(iv);
+                    changed = true;
+                } else {
+                    return false;
+                }
+            }
+
+            for inst in &b.insts {
+                let Some(dst) = inst.dst() else { continue };
+                if origins[dst.index()].is_some() {
+                    continue;
+                }
+                let new_o = match *inst {
+                    Inst::Copy { src, .. } => origins[src.index()],
+                    Inst::Bitcast { dst_ty, src, .. } if origins[src.index()].is_some() => {
+                        match (origins[src.index()].unwrap(), dst_ty) {
+                            (VecPtrOrigin::IntCastOfBase, Ty::Ptr) => Some(VecPtrOrigin::Base),
+                            (VecPtrOrigin::Base, Ty::Ptr) => Some(VecPtrOrigin::Base),
+                            (VecPtrOrigin::Base, Ty::I64) => Some(VecPtrOrigin::IntCastOfBase),
+                            (VecPtrOrigin::PtrIv { iv_phi, field_off: 0 }, Ty::I64) => {
+                                Some(VecPtrOrigin::IntCastOfPtrIv { iv_phi })
+                            }
+                            (VecPtrOrigin::ElemAddr { idx, field_off: 0 }, Ty::I64)
+                                if idx == len_p =>
+                            {
+                                Some(VecPtrOrigin::IntCastOfEndPtr)
+                            }
+                            _ => return false,
+                        }
+                    }
+                    Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, lhs, imm, .. }
+                        if origins[lhs.index()].is_some() =>
+                    {
+                        let o = origins[lhs.index()].unwrap();
+                        let Some(next) = o.add_const_off(imm as i64, stride_u64) else {
+                            return false;
+                        };
+                        Some(next)
+                    }
+                    Inst::IntBin { ty: Ty::Ptr, op: IntBinOp::Add, lhs, rhs, .. } => {
+                        let (ptr_v, off_v) = if origins[lhs.index()].is_some() {
+                            (lhs, rhs)
+                        } else if origins[rhs.index()].is_some() {
+                            (rhs, lhs)
+                        } else {
+                            continue;
+                        };
+                        if origins[off_v.index()].is_some() {
+                            return false;
+                        }
+                        let o = origins[ptr_v.index()].unwrap();
+                        if let Some(c) = consts[off_v.index()] {
+                            let Some(next) = o.add_const_off(c as i64, stride_u64) else {
+                                return false;
+                            };
+                            Some(next)
+                        } else if let Some(sc) = scaled[off_v.index()]
+                            && sc.scale == stride_u64
+                        {
+                            match o {
+                                VecPtrOrigin::Base => {
+                                    if sc.idx == len_p {
+                                        local_ends.push(VecEndPtrInfo {
+                                            fn_idx,
+                                            block: bid,
+                                            val: dst,
+                                            len_val: len_p,
+                                        });
+                                    }
+                                    Some(VecPtrOrigin::ElemAddr { idx: sc.idx, field_off: 0 })
+                                }
+                                _ => return false,
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(o) = new_o {
+                    origins[dst.index()] = Some(o);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let is_derived = |v: Val| origins.get(v.index()).copied().flatten().is_some();
+    let is_end = |v: Val| {
+        local_ends.iter().any(|e| e.val == v)
+            || matches!(origins[v.index()], Some(VecPtrOrigin::IntCastOfEndPtr))
+    };
+
+    for &bid in &dom.rpo {
+        let b = &f.blocks[bid.index()];
+        let w = block_weights[bid.index()].saturating_mul(caller_weight.max(1));
+        for (ii, inst) in b.insts.iter().enumerate() {
+            match *inst {
+                Inst::Load { ty, ptr, off, .. } if is_derived(ptr) => {
+                    let Some((kind, foff)) =
+                        resolve_vec_access_origin(origins[ptr.index()].unwrap(), off as i64, stride_u64, cap)
+                    else {
+                        return false;
+                    };
+                    if foff + ty.bytes() > stride {
+                        return false;
+                    }
+                    accesses_out.push(VecAccessRecord {
+                        fn_idx,
+                        block: bid,
+                        inst_idx: ii,
+                        kind,
+                        op: VecAccessOp::Load { off: foff, size: ty.bytes() },
+                        is_init_store: false,
+                        weight: w,
+                    });
+                }
+                Inst::Store { ty, ptr, off, val } => {
+                    if is_derived(val) {
+                        return false;
+                    }
+                    if is_derived(ptr) {
+                        let Some((kind, foff)) = resolve_vec_access_origin(
+                            origins[ptr.index()].unwrap(),
+                            off as i64,
+                            stride_u64,
+                            cap,
+                        ) else {
+                            return false;
+                        };
+                        if foff + ty.bytes() > stride {
+                            return false;
+                        }
+                        accesses_out.push(VecAccessRecord {
+                            fn_idx,
+                            block: bid,
+                            inst_idx: ii,
+                            kind,
+                            op: VecAccessOp::Store { off: foff, size: ty.bytes() },
+                            is_init_store: false,
+                            weight: w,
+                        });
+                    }
+                }
+                Inst::ICmp { op, lhs, rhs, .. } if is_derived(lhs) || is_derived(rhs) => {
+                    if !is_sound_vec_ptr_cmp(op, lhs, rhs, &origins, &consts, is_end) {
+                        return false;
+                    }
+                }
+                Inst::ICmpImm { op, lhs, imm, .. } if is_derived(lhs) => {
+                    if !(matches!(op, ICmpOp::Eq | ICmpOp::Ne)
+                        && imm == 0
+                        && matches!(
+                            origins[lhs.index()],
+                            Some(VecPtrOrigin::Base | VecPtrOrigin::IntCastOfBase)
+                        ))
+                    {
+                        return false;
+                    }
+                }
+                Inst::Copy { .. }
+                | Inst::Bitcast { .. }
+                | Inst::IntBin { .. }
+                | Inst::IntBinImm { .. }
+                | Inst::Prefetch { .. } => {
+                    let mut uses = false;
+                    inst.for_each_use(|u| {
+                        if is_derived(u) {
+                            uses = true;
+                        }
+                    });
+                    if uses && !matches!(inst, Inst::Prefetch { .. }) && !inst.dst().is_some_and(is_derived)
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    let mut uses = false;
+                    inst.for_each_use(|u| {
+                        if is_derived(u) {
+                            uses = true;
+                        }
+                    });
+                    if uses {
+                        return false;
+                    }
+                }
+            }
+        }
+        match &b.term {
+            Terminator::BrICmp { op, lhs, rhs, .. } if is_derived(*lhs) || is_derived(*rhs) => {
+                if !is_sound_vec_ptr_cmp(*op, *lhs, *rhs, &origins, &consts, is_end) {
+                    return false;
+                }
+            }
+            Terminator::BrICmpImm { op, lhs, imm, .. } if is_derived(*lhs) => {
+                if !(matches!(op, ICmpOp::Eq | ICmpOp::Ne)
+                    && *imm == 0
+                    && matches!(
+                        origins[lhs.index()],
+                        Some(VecPtrOrigin::Base | VecPtrOrigin::IntCastOfBase)
+                    ))
+                {
+                    return false;
+                }
+            }
+            _ => {
+                let mut leaks = false;
+                b.term.for_each_use(|u| {
+                    if is_derived(u) {
+                        leaks = true;
+                    }
+                });
+                if leaks {
+                    return false;
+                }
+            }
+        }
+    }
+
+    ivs_out.extend(local_ivs);
+    ends_out.extend(local_ends);
+    true
+}
+
+fn match_vec_ptr_iv_phi(
+    f: &SsaFn,
+    fn_idx: usize,
+    header: BlockId,
+    phi: &Phi,
+    origins: &[Option<VecPtrOrigin>],
+    consts: &[Option<u64>],
+    orig_stride: i64,
+) -> Option<VecPtrIvInfo> {
+    if phi.ty != Ty::Ptr || phi.args.len() < 2 {
+        return None;
+    }
+    // Find the unique `Base` init incoming edge; ALL other incoming edges must carry the same `step_val`
+    // (`phi.dst + orig_stride`, e.g. `scan_hot`'s `bb2` & `bb3` both feeding `v16` back to `bb1`!).
+    let mut init_edge: Option<(BlockId, Val)> = None;
+    let mut step_val: Option<Val> = None;
+    for &(pb, pv) in &phi.args {
+        if origins[pv.index()] == Some(VecPtrOrigin::Base) {
+            if init_edge.is_some() {
+                return None;
+            }
+            init_edge = Some((pb, pv));
+        } else if let Some(prev) = step_val {
+            if prev != pv {
+                return None;
+            }
+        } else {
+            step_val = Some(pv);
+        }
+    }
+    let ((init_block, init_val), step_v) = (init_edge?, step_val?);
+
+    // Find defining instruction of `step_v` across the function and verify `step_v == phi.dst + orig_stride`.
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            let is_match = match *inst {
+                Inst::IntBinImm { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs, imm }
+                    if dst == step_v && lhs == phi.dst && imm as i64 == orig_stride =>
+                {
+                    true
+                }
+                Inst::IntBin { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs, rhs }
+                    if dst == step_v =>
+                {
+                    (lhs == phi.dst && consts[rhs.index()].is_some_and(|c| c as i64 == orig_stride))
+                        || (rhs == phi.dst
+                            && consts[lhs.index()].is_some_and(|c| c as i64 == orig_stride))
+                }
+                _ => false,
+            };
+            if is_match {
+                return Some(VecPtrIvInfo {
+                    fn_idx,
+                    header,
+                    phi_val: phi.dst,
+                    init_block,
+                    init_val,
+                    step_block: BlockId(bi as u32),
+                    step_inst_idx: ii,
+                    step_val: step_v,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn resolve_vec_access_origin(
+    orig: VecPtrOrigin,
+    inst_off: i64,
+    stride: u64,
+    cap: u64,
+) -> Option<(VecElemAccessKind, u32)> {
+    match orig {
+        VecPtrOrigin::Base => {
+            if inst_off < 0 || (inst_off as u64) >= stride {
+                return None;
+            }
+            Some((VecElemAccessKind::BaseElem0, inst_off as u32))
+        }
+        VecPtrOrigin::ConstElemOff { elem_idx, field_off } => {
+            let total = field_off.checked_add(inst_off)?;
+            if total < 0 {
+                return None;
+            }
+            let tu = total as u64;
+            let final_elem = elem_idx.checked_add(tu / stride)?;
+            if final_elem >= cap {
+                return None;
+            }
+            let foff = (tu % stride) as u32;
+            if final_elem == 0 {
+                Some((VecElemAccessKind::BaseElem0, foff))
+            } else {
+                Some((VecElemAccessKind::ConstElem { elem_idx: final_elem }, foff))
+            }
+        }
+        VecPtrOrigin::ElemAddr { idx, field_off } => {
+            let total = field_off.checked_add(inst_off)?;
+            if total < 0 || (total as u64) >= stride {
+                return None;
+            }
+            Some((VecElemAccessKind::Indexed { idx }, total as u32))
+        }
+        VecPtrOrigin::PtrIv { iv_phi, field_off } => {
+            let total = field_off.checked_add(inst_off)?;
+            if total < 0 || (total as u64) >= stride {
+                return None;
+            }
+            Some((VecElemAccessKind::PtrIv { iv_phi }, total as u32))
+        }
+        _ => None,
+    }
+}
+
+fn is_sound_vec_ptr_cmp(
+    op: ICmpOp,
+    lhs: Val,
+    rhs: Val,
+    origins: &[Option<VecPtrOrigin>],
+    consts: &[Option<u64>],
+    is_end: impl Fn(Val) -> bool,
+) -> bool {
+    if matches!(op, ICmpOp::Eq | ICmpOp::Ne) {
+        let l_base = matches!(
+            origins[lhs.index()],
+            Some(VecPtrOrigin::Base | VecPtrOrigin::IntCastOfBase)
+        );
+        let r_base = matches!(
+            origins[rhs.index()],
+            Some(VecPtrOrigin::Base | VecPtrOrigin::IntCastOfBase)
+        );
+        if (l_base && consts[rhs.index()] == Some(0)) || (r_base && consts[lhs.index()] == Some(0)) {
+            return true;
+        }
+    }
+    if matches!(
+        op,
+        ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe | ICmpOp::Eq | ICmpOp::Ne
+    ) {
+        let l_iv = matches!(
+            origins[lhs.index()],
+            Some(
+                VecPtrOrigin::PtrIv { field_off: 0, .. }
+                    | VecPtrOrigin::PtrIvStep { .. }
+                    | VecPtrOrigin::IntCastOfPtrIv { .. }
+            )
+        );
+        let r_iv = matches!(
+            origins[rhs.index()],
+            Some(
+                VecPtrOrigin::PtrIv { field_off: 0, .. }
+                    | VecPtrOrigin::PtrIvStep { .. }
+                    | VecPtrOrigin::IntCastOfPtrIv { .. }
+            )
+        );
+        if (l_iv && is_end(rhs)) || (r_iv && is_end(lhs)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds a verified, single-allocation `[hot_array | cold_array]` [`VecSplitPlan`] directly from
+/// observed element byte accesses across `owner_fn` and all its closed-world callees.
+fn build_auto_vec_split_plan(
+    stride: u32,
+    cap: u64,
+    alloc_bytes: u64,
+    accesses: &[VecAccessRecord],
+    ivs: &[VecPtrIvInfo],
+) -> Option<VecSplitPlan> {
+    if accesses.is_empty() || stride < MIN_SPLIT_STRIDE {
+        return None;
+    }
+
+    // 1. Collect atomic MemCpy blobs first (must be mutually non-overlapping).
+    let mut blobs: Vec<(u32, u32)> = Vec::new();
+    for acc in accesses {
+        if let VecAccessOp::MemCpyDst { off, len } = acc.op {
+            if len == 0 || off + len > stride {
+                return None;
+            }
+            if !blobs.contains(&(off, off + len)) {
+                blobs.push((off, off + len));
+            }
+        }
+    }
+    blobs.sort_unstable();
+    for w in blobs.windows(2) {
+        if w[0].1 > w[1].0 {
+            return None;
+        }
+    }
+
+    // 2. Collect scalar intervals outside blobs, rejecting any straddling or overlapping access!
+    let mut regions: Vec<ByteRegion> = Vec::new();
+    for &(lo, hi) in &blobs {
+        let sz = hi - lo;
+        let align = if lo % 8 == 0 && sz >= 8 { 8 } else if lo % 4 == 0 && sz >= 4 { 4 } else { 1 };
+        regions.push(ByteRegion {
+            orig_off: lo,
+            size: sz,
+            align,
+            is_memcpy_blob: true,
+            hot_weight: 0,
+        });
+    }
+
+    let mut scalar_ranges: Vec<(u32, u32)> = Vec::new();
+    for acc in accesses {
+        if acc.is_memcpy() {
+            continue;
+        }
+        let (lo, hi) = acc.byte_range();
+        if hi > stride {
+            return None;
+        }
+        // Check against MemCpy blobs: must be either strictly inside one blob or completely disjoint!
+        let mut inside_blob = false;
+        for &(blo, bhi) in &blobs {
+            if lo >= blo && hi <= bhi {
+                inside_blob = true;
+                break;
+            }
+            if lo < bhi && hi > blo {
+                // Straddles a MemCpy boundary -> reject!
+                return None;
+            }
+        }
+        if !inside_blob && !scalar_ranges.contains(&(lo, hi)) {
+            scalar_ranges.push((lo, hi));
+        }
+    }
+    scalar_ranges.sort_unstable();
+    for w in scalar_ranges.windows(2) {
+        if w[0].1 > w[1].0 {
+            // Overlapping scalar loads/stores (e.g. type-punning / raw byte slice hash) -> reject!
+            return None;
+        }
+    }
+    for (lo, hi) in scalar_ranges {
+        let sz = hi - lo;
+        let align = sz.min(8).next_power_of_two();
+        regions.push(ByteRegion {
+            orig_off: lo,
+            size: sz,
+            align,
+            is_memcpy_blob: false,
+            hot_weight: 0,
+        });
+    }
+
+    // Fill any unaccessed byte gaps as cold opaque padding regions so total layout covers [0..stride).
+    regions.sort_by_key(|r| r.orig_off);
+    let mut full_regions: Vec<ByteRegion> = Vec::new();
+    let mut cur = 0u32;
+    for r in regions {
+        if r.orig_off > cur {
+            let gap = r.orig_off - cur;
+            full_regions.push(ByteRegion {
+                orig_off: cur,
+                size: gap,
+                align: 1,
+                is_memcpy_blob: false,
+                hot_weight: 0,
+            });
+        }
+        cur = r.orig_off + r.size;
+        full_regions.push(r);
+    }
+    if cur < stride {
+        full_regions.push(ByteRegion {
+            orig_off: cur,
+            size: stride - cur,
+            align: 1,
+            is_memcpy_blob: false,
+            hot_weight: 0,
+        });
+    }
+
+    // 3. Accumulate non-init read/post-write weights per region.
+    for acc in accesses {
+        if acc.is_init_store {
+            continue;
+        }
+        let (lo, hi) = acc.byte_range();
+        let ri = full_regions
+            .iter()
+            .position(|r| lo >= r.orig_off && hi <= r.orig_off + r.size)?;
+        full_regions[ri].hot_weight = full_regions[ri].hot_weight.saturating_add(acc.weight);
+    }
+
+    let max_hot = full_regions.iter().map(|r| r.hot_weight).max().unwrap_or(0);
+    if max_hot == 0 {
+        return None;
+    }
+
+    let mut hot_idx = Vec::new();
+    let mut cold_idx = Vec::new();
+    let mut max_cold = 0u64;
+    for (ri, r) in full_regions.iter().enumerate() {
+        if r.hot_weight > 0 && !r.is_memcpy_blob && r.hot_weight.saturating_mul(MIN_HOT_COLD_SKEW) >= max_hot {
+            hot_idx.push(ri);
+        } else {
+            cold_idx.push(ri);
+            max_cold = max_cold.max(r.hot_weight);
+        }
+    }
+    if hot_idx.is_empty() || cold_idx.is_empty() {
+        return None;
+    }
+    if max_cold > 0 && max_hot < max_cold.saturating_mul(MIN_HOT_COLD_SKEW) {
+        return None;
+    }
+
+    // Pack hot regions into Plane 0, cold regions into Plane 1.
+    let (hot_stride, _hot_align, hot_offs) = pack_byte_regions(&full_regions, &hot_idx);
+    let (cold_stride, cold_align, cold_offs) = pack_byte_regions(&full_regions, &cold_idx);
+
+    // Require at least 2x hot-stride compression AND exact fit within existing `alloc_bytes`!
+    if hot_stride > stride / 2 {
+        return None;
+    }
+    let cold_base_off = align_up_u64(cap.checked_mul(hot_stride as u64)?, cold_align as u64);
+    let total_bytes = cold_base_off.checked_add(cap.checked_mul(cold_stride as u64)?)?;
+    if total_bytes > alloc_bytes {
+        return None;
+    }
+
+    let mut region_map = vec![(false, 0u32); full_regions.len()];
+    for (&ri, &off) in hot_idx.iter().zip(hot_offs.iter()) {
+        region_map[ri] = (true, off);
+    }
+    for (&ri, &off) in cold_idx.iter().zip(cold_offs.iter()) {
+        region_map[ri] = (false, off);
+    }
+
+    let plan = VecSplitPlan {
+        hot_stride,
+        cold_stride,
+        cold_base_off,
+        regions: full_regions,
+        region_map,
+    };
+
+    // Verify every pointer-IV touches exclusively ONE plane (hot or cold).
+    for iv in ivs {
+        let mut iv_is_hot: Option<bool> = None;
+        for acc in accesses {
+            if acc.fn_idx == iv.fn_idx
+                && matches!(acc.kind, VecElemAccessKind::PtrIv { iv_phi } if iv_phi == iv.phi_val)
+            {
+                let (lo, hi) = acc.byte_range();
+                let (is_hot, _) = plan.map_access(lo, hi - lo)?;
+                if let Some(prev) = iv_is_hot {
+                    if prev != is_hot {
+                        return None;
+                    }
+                } else {
+                    iv_is_hot = Some(is_hot);
+                }
+            }
+        }
+    }
+
+    Some(plan)
+}
+
+fn pack_byte_regions(regions: &[ByteRegion], subset: &[usize]) -> (u32, u32, Vec<u32>) {
+    let mut order: Vec<(usize, usize)> = subset.iter().copied().enumerate().collect();
+    order.sort_by(|&(_, a), &(_, b)| {
+        regions[b]
+            .align
+            .cmp(&regions[a].align)
+            .then_with(|| regions[b].size.cmp(&regions[a].size))
+            .then_with(|| a.cmp(&b))
+    });
+    let mut cur = 0u32;
+    let mut max_align = 1u32;
+    let mut offs = vec![0u32; subset.len()];
+    for (pos, ri) in order {
+        let r = &regions[ri];
+        max_align = max_align.max(r.align);
+        cur = align_up_u32(cur, r.align);
+        offs[pos] = cur;
+        cur += r.size;
+    }
+    let stride = align_up_u32(cur, max_align).max(1);
+    (stride, max_align, offs)
+}
+
+/// Discovers, formally verifies, and transforms a single fixed-capacity `Vec<T>` slot in `owner_fid`
+/// along with all of its exclusive closed-world callees.
+fn try_transmute_vec_slot(
+    fns: &mut [Option<SsaFn>],
+    owner_fid: usize,
+    slot: SlotId,
+    alloc_syms: &AllocSyms,
+    non_exclusive: &[bool],
+    direct_calls: &[u32],
+) -> Option<usize> {
+    let f = fns[owner_fid].as_ref()?;
+    let (dom, block_weights) = compute_block_weights(f);
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); f.blocks.len()];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let src = BlockId(bi as u32);
+        b.for_each_succ(|dst| preds[dst.index()].push(src));
+    }
+
+    // Collect constants across `owner_fn`.
+    let n_vals = f.val_ty.len();
+    let mut consts: Vec<Option<u64>> = vec![None; n_vals];
+    for &bid in &dom.rpo {
+        for inst in &f.blocks[bid.index()].insts {
+            match *inst {
+                Inst::Const { dst, val, .. } => consts[dst.index()] = Some(val),
+                Inst::Copy { dst, src, .. } => consts[dst.index()] = consts[src.index()],
+                _ => {}
+            }
+        }
+    }
+
+    // 1. Identify exact single `(cap, ptr)` initialization of `slot`.
+    let mut ptr_store: Option<(BlockId, Val)> = None;
+    let mut cap_store: Option<(BlockId, Val)> = None;
+    let mut ptr_loads: Vec<(BlockId, Val)> = Vec::new();
+    let mut len_loads: Vec<Val> = Vec::new();
+    let mut stack_addrs: Vec<(BlockId, Val)> = Vec::new();
+
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bid = BlockId(bi as u32);
+        for inst in &b.insts {
+            match *inst {
+                Inst::SlotStore { slot: s, off: 8, val, .. } if s == slot => {
+                    if ptr_store.is_some() {
+                        return None;
+                    }
+                    ptr_store = Some((bid, val));
+                }
+                Inst::SlotStore { slot: s, off: 0, val, .. } if s == slot => {
+                    if cap_store.is_some() {
+                        return None;
+                    }
+                    cap_store = Some((bid, val));
+                }
+                Inst::SlotStore { slot: s, off, .. } if s == slot && off != 16 => return None,
+                Inst::SlotLoad { dst, slot: s, off: 8, .. } if s == slot => {
+                    ptr_loads.push((bid, dst));
+                }
+                Inst::SlotLoad { dst, slot: s, off: 16, .. } if s == slot => {
+                    len_loads.push(dst);
+                }
+                Inst::SlotCopy { dst_slot, src_slot, .. }
+                    if dst_slot == slot || src_slot == slot =>
+                {
+                    return None;
+                }
+                Inst::StackAddr { dst, slot: s, off } if s == slot => {
+                    if off != 0 {
+                        return None;
+                    }
+                    stack_addrs.push((bid, dst));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let ((init_block, ptr_init_val), (cap_block, cap_val)) = (ptr_store?, cap_store?);
+    if init_block != cap_block {
+        return None;
+    }
+    let cap = consts[cap_val.index()]?;
+    if cap < MIN_VEC_SPLIT_CAP {
+        return None;
+    }
+
+    // Confirm `ptr_init_val` comes from `alloc(alloc_bytes, alloc_align)` with constant `alloc_bytes`.
+    let mut alloc_bytes: Option<u64> = None;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && alloc_syms.is_alloc(ci.target)
+                && ci.rets.iter().any(|&(_, _, rv)| rv == ptr_init_val)
+                && let Some(&(_, _, sz_v)) = ci.args.first()
+                && let Some(sz) = consts[sz_v.index()]
+            {
+                alloc_bytes = Some(sz);
+            }
+        }
+    }
+    let alloc_bytes = alloc_bytes?;
+    if alloc_bytes == 0 || alloc_bytes % cap != 0 {
+        return None;
+    }
+    let stride_u64 = alloc_bytes / cap;
+    let stride = u32::try_from(stride_u64).ok()?;
+    if !(MIN_SPLIT_STRIDE..=MAX_VEC_SPLIT_STRIDE).contains(&stride) {
+        return None;
+    }
+
+    // 2. Verify EVERY `StackAddr(slot, 0)` use is either a provably dead `grow_one` block or a
+    //    verified trivial dealloc-only `drop_glue` callee!
+    let mut slot_addr_vals: Vec<Val> = stack_addrs.iter().map(|&(_, v)| v).collect();
+    for _ in 0..4 {
+        let mut added = false;
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } = *inst
+                    && slot_addr_vals.contains(&src)
+                    && !slot_addr_vals.contains(&dst)
+                {
+                    slot_addr_vals.push(dst);
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let mut dead_grow_guards: Vec<(BlockId, BlockId)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bid = BlockId(bi as u32);
+        for phi in &b.phis {
+            if phi.args.iter().any(|&(_, v)| slot_addr_vals.contains(&v)) {
+                return None;
+            }
+        }
+        for inst in &b.insts {
+            match inst {
+                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. }
+                    if slot_addr_vals.contains(src) && slot_addr_vals.contains(dst) => {}
+                Inst::Call(ci) if ci.args.iter().any(|&(_, _, v)| slot_addr_vals.contains(&v)) => {
+                    if let Some(guard_bb) = is_provably_dead_grow_block(
+                        f,
+                        &dom,
+                        &preds,
+                        slot,
+                        cap,
+                        init_block,
+                        bid,
+                        &consts,
+                    ) {
+                        if !dead_grow_guards.contains(&(guard_bb, bid)) {
+                            dead_grow_guards.push((guard_bb, bid));
+                        }
+                        continue;
+                    }
+                    if let CallTarget::Direct(dfid) = ci.target
+                        && ci.args.len() == 1
+                        && ci.args[0].0 == AbiReg::Gpr(0)
+                        && is_trivial_vec_dealloc_fn(fns, dfid as usize, alloc_syms, 0)
+                    {
+                        continue;
+                    }
+                    return None;
+                }
+                _ => {
+                    let mut uses = false;
+                    inst.for_each_use(|u| {
+                        if slot_addr_vals.contains(&u) {
+                            uses = true;
+                        }
+                    });
+                    if uses {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut term_uses = false;
+        b.term.for_each_use(|u| {
+            if slot_addr_vals.contains(&u) {
+                term_uses = true;
+            }
+        });
+        if term_uses {
+            return None;
+        }
+    }
+
+    // 3. Propagate pointer provenance from `ptr_init_val` + every `SlotLoad(slot, 8)` + local
+    //    `black_box` pass-throughs across `owner_fn`, and collect all closed-world callee calls!
+    let (_, scaled) = collect_constants_and_scaled_indices(f, &dom, stride_u64);
+    let bb_pass = collect_local_black_box_passthroughs(f);
+
+    let mut origins: Vec<Option<VecPtrOrigin>> = vec![None; n_vals];
+    origins[ptr_init_val.index()] = Some(VecPtrOrigin::Base);
+    for &(_, pl) in &ptr_loads {
+        origins[pl.index()] = Some(VecPtrOrigin::Base);
+    }
+
+    // Identify `len` values (`SlotLoad(slot, 16)` + their `black_box` copies).
+    let mut is_len_val = vec![false; n_vals];
+    for &lv in &len_loads {
+        is_len_val[lv.index()] = true;
+    }
+    for (&dst, &src) in &bb_pass {
+        if is_len_val[src.index()] {
+            is_len_val[dst.index()] = true;
+        }
+    }
+
+    for _iter in 0..8 {
+        let mut changed = false;
+        for (&dst, &src) in &bb_pass {
+            if origins[dst.index()].is_none() && origins[src.index()] == Some(VecPtrOrigin::Base) {
+                origins[dst.index()] = Some(if f.val_ty[dst.index()] == Ty::Ptr {
+                    VecPtrOrigin::Base
+                } else {
+                    VecPtrOrigin::IntCastOfBase
+                });
+                changed = true;
+            }
+        }
+        for &bid in &dom.rpo {
+            let b = &f.blocks[bid.index()];
+            for phi in &b.phis {
+                if phi.args.iter().any(|&(_, v)| origins[v.index()].is_some()) {
+                    return None;
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst() else { continue };
+                if origins[dst.index()].is_some() {
+                    continue;
+                }
+                let new_o = match *inst {
+                    Inst::Copy { src, .. } => origins[src.index()],
+                    Inst::Bitcast { dst_ty, src, .. } if origins[src.index()].is_some() => {
+                        match (origins[src.index()].unwrap(), dst_ty) {
+                            (VecPtrOrigin::Base, Ty::I64) => Some(VecPtrOrigin::IntCastOfBase),
+                            (VecPtrOrigin::IntCastOfBase, Ty::Ptr) => Some(VecPtrOrigin::Base),
+                            (VecPtrOrigin::Base, Ty::Ptr) => Some(VecPtrOrigin::Base),
+                            _ => return None,
+                        }
+                    }
+                    Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, lhs, imm, .. }
+                        if origins[lhs.index()].is_some() =>
+                    {
+                        let o = origins[lhs.index()].unwrap();
+                        Some(o.add_const_off(imm as i64, stride_u64)?)
+                    }
+                    Inst::IntBin { ty: Ty::Ptr, op: IntBinOp::Add, lhs, rhs, .. } => {
+                        let (ptr_v, off_v) = if origins[lhs.index()].is_some() {
+                            (lhs, rhs)
+                        } else if origins[rhs.index()].is_some() {
+                            (rhs, lhs)
+                        } else {
+                            continue;
+                        };
+                        if origins[off_v.index()].is_some() {
+                            return None;
+                        }
+                        let o = origins[ptr_v.index()].unwrap();
+                        if let Some(c) = consts[off_v.index()] {
+                            Some(o.add_const_off(c as i64, stride_u64)?)
+                        } else if let Some(sc) = scaled[off_v.index()]
+                            && sc.scale == stride_u64
+                            && o == VecPtrOrigin::Base
+                        {
+                            Some(VecPtrOrigin::ElemAddr { idx: sc.idx, field_off: 0 })
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(o) = new_o {
+                    origins[dst.index()] = Some(o);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let is_derived = |v: Val| origins.get(v.index()).copied().flatten().is_some();
+    let mut accesses: Vec<VecAccessRecord> = Vec::new();
+    let mut callee_call_counts: BTreeMap<usize, (u32, u64)> = BTreeMap::new();
+    let mut owner_ptr_bases: BTreeMap<BlockId, Vec<(usize, Val)>> = BTreeMap::new();
+
+    // Collect `black_box` SlotStores that are allowed to hold `Base` without escaping.
+    let bb_src_vals: Vec<Val> = bb_pass.values().copied().collect();
+
+    for &bid in &dom.rpo {
+        let b = &f.blocks[bid.index()];
+        let w = block_weights[bid.index()];
+        for (ii, inst) in b.insts.iter().enumerate() {
+            match *inst {
+                Inst::SlotStore { slot: s, off: 8, val, .. } if s == slot && val == ptr_init_val => {}
+                Inst::SlotStore { val, .. }
+                    if is_derived(val)
+                        && origins[val.index()] == Some(VecPtrOrigin::Base)
+                        && bb_src_vals.contains(&val) => {}
+                Inst::Load { ty, ptr, off, .. } if is_derived(ptr) => {
+                    let (kind, foff) = resolve_vec_access_origin(
+                        origins[ptr.index()].unwrap(),
+                        off as i64,
+                        stride_u64,
+                        cap,
+                    )?;
+                    if foff + ty.bytes() > stride {
+                        return None;
+                    }
+                    accesses.push(VecAccessRecord {
+                        fn_idx: owner_fid,
+                        block: bid,
+                        inst_idx: ii,
+                        kind,
+                        op: VecAccessOp::Load { off: foff, size: ty.bytes() },
+                        is_init_store: false,
+                        weight: w,
+                    });
+                    if let Some(base_v) = find_base_ptr_for_access(f, bid, ii, ptr, &origins) {
+                        owner_ptr_bases.entry(bid).or_default().push((ii, base_v));
+                    }
+                }
+                Inst::Store { ty, ptr, off, val } => {
+                    if is_derived(val) {
+                        return None;
+                    }
+                    if is_derived(ptr) {
+                        let (kind, foff) = resolve_vec_access_origin(
+                            origins[ptr.index()].unwrap(),
+                            off as i64,
+                            stride_u64,
+                            cap,
+                        )?;
+                        if foff + ty.bytes() > stride {
+                            return None;
+                        }
+                        accesses.push(VecAccessRecord {
+                            fn_idx: owner_fid,
+                            block: bid,
+                            inst_idx: ii,
+                            kind,
+                            op: VecAccessOp::Store { off: foff, size: ty.bytes() },
+                            is_init_store: true,
+                            weight: w,
+                        });
+                        if let Some(base_v) = find_base_ptr_for_access(f, bid, ii, ptr, &origins) {
+                            owner_ptr_bases.entry(bid).or_default().push((ii, base_v));
+                        }
+                    }
+                }
+                Inst::MemCpy { dst, src, len } if is_derived(dst) || is_derived(src) => {
+                    if is_derived(src) {
+                        return None;
+                    }
+                    let (kind, foff) = resolve_vec_access_origin(
+                        origins[dst.index()].unwrap(),
+                        0,
+                        stride_u64,
+                        cap,
+                    )?;
+                    if len == 0 || foff + len > stride {
+                        return None;
+                    }
+                    accesses.push(VecAccessRecord {
+                        fn_idx: owner_fid,
+                        block: bid,
+                        inst_idx: ii,
+                        kind,
+                        op: VecAccessOp::MemCpyDst { off: foff, len },
+                        is_init_store: true,
+                        weight: w,
+                    });
+                    if let Some(base_v) = find_base_ptr_for_access(f, bid, ii, dst, &origins) {
+                        owner_ptr_bases.entry(bid).or_default().push((ii, base_v));
+                    }
+                }
+                Inst::Call(ref ci) => {
+                    let any_derived_arg = ci.args.iter().any(|&(_, _, v)| is_derived(v));
+                    if !any_derived_arg {
+                        if let CallTarget::Indirect(cv) = ci.target
+                            && is_derived(cv)
+                        {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if alloc_syms.is_dealloc(ci.target)
+                        && ci.args.first().is_some_and(|&(_, _, v)| origins[v.index()] == Some(VecPtrOrigin::Base))
+                        && ci.args.iter().skip(1).all(|&(_, _, v)| !is_derived(v))
+                    {
+                        continue;
+                    }
+                    let CallTarget::Direct(cfid) = ci.target else {
+                        return None;
+                    };
+                    let cfid = cfid as usize;
+                    if cfid == owner_fid || cfid >= fns.len() || non_exclusive[cfid] {
+                        return None;
+                    }
+                    // Require `(Gpr(0) = Base, Gpr(1) = Vec.len)` and NO other derived ptr args!
+                    let ok_arg0 = ci.args.iter().any(|&(r, _, v)| {
+                        r == AbiReg::Gpr(0)
+                            && matches!(
+                                origins[v.index()],
+                                Some(VecPtrOrigin::Base | VecPtrOrigin::IntCastOfBase)
+                            )
+                    });
+                    let ok_arg1 = ci
+                        .args
+                        .iter()
+                        .any(|&(r, _, v)| r == AbiReg::Gpr(1) && is_len_val[v.index()]);
+                    let extra_derived = ci
+                        .args
+                        .iter()
+                        .any(|&(r, _, v)| r != AbiReg::Gpr(0) && is_derived(v));
+                    if !ok_arg0 || !ok_arg1 || extra_derived {
+                        return None;
+                    }
+                    let entry = callee_call_counts.entry(cfid).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 = entry.1.saturating_add(w);
+                }
+                Inst::Copy { .. }
+                | Inst::Bitcast { .. }
+                | Inst::IntBin { .. }
+                | Inst::IntBinImm { .. }
+                | Inst::Prefetch { .. } => {
+                    let mut uses = false;
+                    inst.for_each_use(|u| {
+                        if is_derived(u) {
+                            uses = true;
+                        }
+                    });
+                    if uses && !matches!(inst, Inst::Prefetch { .. }) && !inst.dst().is_some_and(is_derived)
+                    {
+                        return None;
+                    }
+                }
+                _ => {
+                    let mut uses = false;
+                    inst.for_each_use(|u| {
+                        if is_derived(u) {
+                            uses = true;
+                        }
+                    });
+                    if uses {
+                        return None;
+                    }
+                }
+            }
+        }
+        match &b.term {
+            Terminator::BrICmpImm { op: ICmpOp::Eq | ICmpOp::Ne, lhs, imm: 0, .. }
+                if origins[lhs.index()] == Some(VecPtrOrigin::Base) => {}
+            _ => {
+                let mut leaks = false;
+                b.term.for_each_use(|u| {
+                    if is_derived(u) {
+                        leaks = true;
+                    }
+                });
+                if leaks {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if callee_call_counts.is_empty() {
+        return None;
+    }
+
+    // 4. Verify 100% module-wide caller exclusivity for every callee AND verify each callee's body!
+    let mut ivs: Vec<VecPtrIvInfo> = Vec::new();
+    let mut ends: Vec<VecEndPtrInfo> = Vec::new();
+    for (&cfid, &(our_calls, call_w)) in &callee_call_counts {
+        if direct_calls[cfid] != our_calls {
+            return None;
+        }
+        let cf = fns[cfid].as_ref()?;
+        if !analyze_closed_world_vec_callee(
+            cf,
+            cfid,
+            stride,
+            cap,
+            call_w,
+            &mut accesses,
+            &mut ivs,
+            &mut ends,
+        ) {
+            return None;
+        }
+    }
+
+    // 5. Build verified single-allocation Hot/Cold Split plan!
+    let plan = build_auto_vec_split_plan(stride, cap, alloc_bytes, &accesses, &ivs)?;
+
+    // 6. Atomically rewrite `owner_fn` + every exclusive closed-world callee with full rollback!
+    let mut touched_fids: Vec<usize> = vec![owner_fid];
+    touched_fids.extend(callee_call_counts.keys().copied());
+    let backups: Vec<(usize, SsaFn)> = touched_fids
+        .iter()
+        .map(|&fid| (fid, fns[fid].as_ref().unwrap().clone()))
+        .collect();
+
+    let mut total_rewritten = 0usize;
+    let mut ok = true;
+
+    // 6a. Fold provably unreachable `grow_one` guards in `owner_fn` so `grow_one` can never run.
+    if let Some(of) = fns[owner_fid].as_mut() {
+        for &(guard_bb, grow_bb) in &dead_grow_guards {
+            let new_term = match of.blocks[guard_bb.index()].term {
+                Terminator::BrICmp { then_bb, else_bb, .. } if else_bb == grow_bb => {
+                    Some(Terminator::Jump(then_bb))
+                }
+                Terminator::BrICmp { then_bb, else_bb, .. } if then_bb == grow_bb => {
+                    Some(Terminator::Jump(else_bb))
+                }
+                _ => None,
+            };
+            if let Some(t) = new_term {
+                of.blocks[guard_bb.index()].term = t;
+            }
+        }
+    }
+
+    // 6b. Rewrite every touched function (`owner_fn` + callees).
+    for &fid in &touched_fids {
+        let Some(f_mut) = fns[fid].as_mut() else {
+            ok = false;
+            break;
+        };
+        let fn_accesses: Vec<VecAccessRecord> =
+            accesses.iter().copied().filter(|a| a.fn_idx == fid).collect();
+        let fn_ivs: Vec<VecPtrIvInfo> = ivs.iter().copied().filter(|x| x.fn_idx == fid).collect();
+        let fn_ends: Vec<VecEndPtrInfo> = ends.iter().copied().filter(|x| x.fn_idx == fid).collect();
+        let base_map_opt = (fid == owner_fid).then_some(&owner_ptr_bases);
+
+        match rewrite_vec_fn(f_mut, &plan, &fn_accesses, &fn_ivs, &fn_ends, base_map_opt) {
+            Ok(n_rw) => total_rewritten += n_rw,
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if ok {
+        for &fid in &touched_fids {
+            if let Some(f_chk) = fns[fid].as_ref()
+                && f_chk.verify().is_err()
+            {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if !ok {
+        for (fid, orig) in backups {
+            fns[fid] = Some(orig);
+        }
+        return None;
+    }
+
+    Some(total_rewritten)
+}
+
+/// Traces back from an element pointer `ptr` inside `owner_fn` to the exact `Base` `Val` (`Ty::Ptr`)
+/// dominating instruction `ii` in block `bid`.
+fn find_base_ptr_for_access(
+    f: &SsaFn,
+    bid: BlockId,
+    ii: usize,
+    mut cur: Val,
+    origins: &[Option<VecPtrOrigin>],
+) -> Option<Val> {
+    let b = &f.blocks[bid.index()];
+    for _ in 0..8 {
+        if origins[cur.index()] == Some(VecPtrOrigin::Base) && f.val_ty[cur.index()] == Ty::Ptr {
+            return Some(cur);
+        }
+        let mut next: Option<Val> = None;
+        for inst in b.insts[..ii].iter().rev() {
+            if inst.dst() != Some(cur) {
+                continue;
+            }
+            next = match *inst {
+                Inst::Copy { src, .. } | Inst::Bitcast { src, .. } => Some(src),
+                Inst::IntBinImm { lhs, .. } => Some(lhs),
+                Inst::IntBin { lhs, rhs, .. } => {
+                    if origins[lhs.index()].is_some() {
+                        Some(lhs)
+                    } else if origins[rhs.index()].is_some() {
+                        Some(rhs)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            break;
+        }
+        cur = next?;
+    }
+    None
+}
+
+/// Rewrites one function (`owner_fn` or closed-world callee) according to `plan`.
+fn rewrite_vec_fn(
+    f: &mut SsaFn,
+    plan: &VecSplitPlan,
+    accesses: &[VecAccessRecord],
+    ivs: &[VecPtrIvInfo],
+    ends: &[VecEndPtrInfo],
+    owner_bases: Option<&BTreeMap<BlockId, Vec<(usize, Val)>>>,
+) -> Result<usize, String> {
+    // For callees, locate entry `Base` `Ty::Ptr` Val (`Param(Gpr(0))` or its entry `Bitcast(Ptr)`).
+    let callee_base: Option<Val> = if owner_bases.is_none() {
+        let p0 = f
+            .params
+            .iter()
+            .find(|&&(r, _, _)| r == AbiReg::Gpr(0))
+            .map(|&(_, _, v)| v)
+            .ok_or_else(|| "missing Gpr(0) base param".to_string())?;
+        if f.val_ty[p0.index()] == Ty::Ptr {
+            Some(p0)
+        } else {
+            f.blocks[BlockId::ENTRY.index()]
+                .insts
+                .iter()
+                .find_map(|inst| match *inst {
+                    Inst::Bitcast { dst, dst_ty: Ty::Ptr, src } if src == p0 => Some(dst),
+                    _ => None,
+                })
+        }
+    } else {
+        None
+    };
+
+    // 1. Rewrite pointer-IV steps and loop end-pointers.
+    let mut iv_is_hot_map: BTreeMap<Val, bool> = BTreeMap::new();
+    for iv in ivs {
+        let is_hot = accesses
+            .iter()
+            .find(|a| matches!(a.kind, VecElemAccessKind::PtrIv { iv_phi } if iv_phi == iv.phi_val))
+            .and_then(|a| {
+                let (lo, hi) = a.byte_range();
+                plan.map_access(lo, hi - lo).map(|(h, _)| h)
+            })
+            .unwrap_or(true);
+        iv_is_hot_map.insert(iv.phi_val, is_hot);
+        let new_stride = if is_hot { plan.hot_stride } else { plan.cold_stride } as u64;
+
+        // If cold-plane IV, adjust phi init to `base + cold_base_off` in `iv.init_block`.
+        if !is_hot {
+            let pbase = emit_cold_base_in_block(f, iv.init_block, iv.init_val, plan.cold_base_off);
+            let hdr = &mut f.blocks[iv.header.index()];
+            if let Some(phi) = hdr.phis.iter_mut().find(|p| p.dst == iv.phi_val) {
+                for (pb, pv) in &mut phi.args {
+                    if *pb == iv.init_block && *pv == iv.init_val {
+                        *pv = pbase;
+                    }
+                }
+            }
+        }
+        // Rewrite step `p_next = p + orig_stride` -> `p + new_stride`.
+        f.blocks[iv.step_block.index()].insts[iv.step_inst_idx] = Inst::IntBinImm {
+            dst: iv.step_val,
+            ty: Ty::Ptr,
+            op: IntBinOp::Add,
+            lhs: iv.phi_val,
+            imm: new_stride,
+        };
+    }
+
+    if !ivs.is_empty() {
+        let is_hot = *iv_is_hot_map.values().next().unwrap_or(&true);
+        let new_stride = if is_hot { plan.hot_stride } else { plan.cold_stride };
+        let base_ptr = callee_base.ok_or_else(|| "missing callee base ptr".to_string())?;
+        for ep in ends {
+            let mut repl = Vec::new();
+            let pbase = if is_hot {
+                base_ptr
+            } else {
+                emit_add_u64_ptr(f, &mut repl, base_ptr, plan.cold_base_off)
+            };
+            let new_end = emit_plane_elem_addr(f, &mut repl, pbase, ep.len_val, new_stride);
+            repl.push(Inst::Copy { dst: ep.val, ty: Ty::Ptr, src: new_end });
+            let blk = &mut f.blocks[ep.block.index()];
+            if let Some(pos) = blk.insts.iter().position(|i| i.dst() == Some(ep.val)) {
+                blk.insts.splice(pos..=pos, repl);
+            }
+        }
+    }
+
+    // 2. Rewrite every verified `Load`, `Store`, and `MemCpy` access in descending index order per block.
+    let mut by_block: BTreeMap<BlockId, Vec<VecAccessRecord>> = BTreeMap::new();
+    for &acc in accesses {
+        by_block.entry(acc.block).or_default().push(acc);
+    }
+
+    let mut rewritten = 0usize;
+    for (bid, mut list) in by_block {
+        list.sort_by(|a, b| b.inst_idx.cmp(&a.inst_idx));
+        for acc in list {
+            let (lo, hi) = acc.byte_range();
+            let (is_hot, new_off) = plan
+                .map_access(lo, hi - lo)
+                .ok_or_else(|| "access outside split plan".to_string())?;
+            let plane_stride = if is_hot { plan.hot_stride } else { plan.cold_stride };
+
+            let base_ptr = if let Some(bm) = owner_bases {
+                bm.get(&bid)
+                    .and_then(|v| v.iter().find(|&&(ii, _)| ii == acc.inst_idx).map(|&(_, p)| p))
+                    .ok_or_else(|| "missing owner base ptr".to_string())?
+            } else {
+                callee_base.ok_or_else(|| "missing callee base ptr".to_string())?
+            };
+
+            let mut pre = Vec::new();
+            let new_ptr = match acc.kind {
+                VecElemAccessKind::PtrIv { iv_phi } => iv_phi,
+                VecElemAccessKind::BaseElem0 => {
+                    if is_hot {
+                        base_ptr
+                    } else {
+                        emit_add_u64_ptr(f, &mut pre, base_ptr, plan.cold_base_off)
+                    }
+                }
+                VecElemAccessKind::ConstElem { elem_idx } => {
+                    let byte_off = (if is_hot { 0 } else { plan.cold_base_off })
+                        .checked_add(elem_idx.checked_mul(plane_stride as u64).ok_or("overflow")?)
+                        .ok_or("overflow")?;
+                    emit_add_u64_ptr(f, &mut pre, base_ptr, byte_off)
+                }
+                VecElemAccessKind::Indexed { idx } => {
+                    let pbase = if is_hot {
+                        base_ptr
+                    } else {
+                        emit_add_u64_ptr(f, &mut pre, base_ptr, plan.cold_base_off)
+                    };
+                    emit_plane_elem_addr(f, &mut pre, pbase, idx, plane_stride)
+                }
+            };
+
+            // For `MemCpy`, fold `new_off` directly into `dst` pointer since `MemCpy` has no `off` field.
+            let final_ptr = if acc.is_memcpy() && new_off != 0 {
+                emit_add_u64_ptr(f, &mut pre, new_ptr, new_off as u64)
+            } else {
+                new_ptr
+            };
+
+            let blk = &mut f.blocks[bid.index()];
+            let ii = acc.inst_idx;
+            match &mut blk.insts[ii] {
+                Inst::Load { ptr, off, .. } => {
+                    *ptr = final_ptr;
+                    *off = new_off as i32;
+                    rewritten += 1;
+                }
+                Inst::Store { ptr, off, .. } => {
+                    *ptr = final_ptr;
+                    *off = new_off as i32;
+                    rewritten += 1;
+                }
+                Inst::MemCpy { dst, .. } => {
+                    *dst = final_ptr;
+                    rewritten += 1;
+                }
+                _ => return Err("unexpected instruction at rewrite site".to_string()),
+            }
+            if !pre.is_empty() {
+                blk.insts.splice(ii..ii, pre);
+            }
+        }
+    }
+
+    prune_dead_pure_insts(f, &[]);
+    Ok(rewritten)
+}
+
+fn emit_add_u64_ptr(f: &mut SsaFn, out: &mut Vec<Inst>, base: Val, byte_off: u64) -> Val {
+    if byte_off == 0 {
+        return base;
+    }
+    let dst = f.new_val(Ty::Ptr);
+    if byte_off <= i32::MAX as u64 {
+        out.push(Inst::IntBinImm {
+            dst,
+            ty: Ty::Ptr,
+            op: IntBinOp::Add,
+            lhs: base,
+            imm: byte_off,
+        });
+    } else {
+        let c = f.new_val(Ty::I64);
+        out.push(Inst::Const { dst: c, ty: Ty::I64, val: byte_off });
+        out.push(Inst::IntBin { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base, rhs: c });
+    }
+    dst
+}
+
+fn emit_cold_base_in_block(f: &mut SsaFn, bid: BlockId, base: Val, byte_off: u64) -> Val {
+    let mut pre = Vec::new();
+    let dst = emit_add_u64_ptr(f, &mut pre, base, byte_off);
+    f.blocks[bid.index()].insts.extend(pre);
+    dst
+}
+
+/// Whole-module `P2-2 (I-04b)` Fat-LTO pass: discovers closed-world fixed-capacity `Vec<T>`
+/// containers (`stride >= 32 B`, `cap >= 64`), proves zero escape across the module via formal
+/// provenance verification, and rewrites hot/cold fields into a single cache-line-dense
+/// `[hot_array | cold_array]` split allocation.
+///
+/// Active by default at `-O3`+; disabled via `CONCORDE_NO_DATA_TRANSMUTE=1`.
+pub fn run_module(
+    fns: &mut [Option<SsaFn>],
+    m: &ModuleBuf,
+    opt_mode: u8,
+    fn_attrs: Option<&[FnAttrs]>,
+) -> TransmuteStats {
+    let _ = fn_attrs;
+    let mut stats = TransmuteStats::default();
+    if opt_mode < 3 || data_transmute_disabled() {
+        return stats;
+    }
+    let alloc_syms = AllocSyms::from_module(m);
+    if alloc_syms.is_empty() {
+        return stats;
+    }
+
+    // Fast pre-check: collect candidate `(owner_fid, slot)` pairs with live 24-byte `Vec` slots.
+    let mut candidates: Vec<(usize, SlotId)> = Vec::new();
+    for (fid, slot_opt) in fns.iter().enumerate() {
+        let Some(f) = slot_opt.as_ref() else {
+            continue;
+        };
+        if f.is_cold {
+            continue;
+        }
+        for (si, s) in f.slots.iter().enumerate() {
+            if !s.dead && s.size == 24 {
+                candidates.push((fid, SlotId(si as u32)));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return stats;
+    }
+
+    let (non_exclusive, direct_calls) = scan_module_call_exclusivity(fns, m);
+    for (owner_fid, slot) in candidates {
+        stats.candidates_checked += 1;
+        if let Some(n_rw) =
+            try_transmute_vec_slot(fns, owner_fid, slot, &alloc_syms, &non_exclusive, &direct_calls)
+        {
+            stats.certified_hot_cold += 1;
+            stats.accesses_rewritten += n_rw;
+        } else {
+            stats.rejected += 1;
+        }
+    }
+    stats
+}
+
+// ============================================================================
 // Tests: 8 Hostile Negative Escape Tests + Functional Differential + Live M5 JIT Benchmark
 // ============================================================================
 
@@ -2657,5 +4802,520 @@ mod tests {
             speedup_soa >= 1.5,
             "expected >= 1.5x M5 hardware speedup for 128B->8B FullSoA, got {speedup_soa:.2}x"
         );
+    }
+
+    /// Builds a realistic 7-function module mirroring `/tmp/concorde2_bench` `aos_soa.rs` after
+    /// Stage 2 inlining (`main` + `scan_hot` + `sum_cold_one` + `drop_glue` + `grow_one` + alloc/dealloc).
+    fn build_aos_soa_full_module(
+        loop_bound: u64,
+        extra_caller_of_scan: bool,
+        export_scan: bool,
+        overlapping_byte_load_in_cold: bool,
+    ) -> (Vec<Option<SsaFn>>, ModuleBuf) {
+        let cap: u64 = 524_288;
+        let alloc_bytes: u64 = cap * 128;
+
+        // fn 0: __rdl_alloc, fn 1: __rdl_dealloc (stubs)
+        let mut f_alloc = SsaFn::new(0, "__RNvC7___rustc11___rdl_alloc".into());
+        let ba0 = f_alloc.new_block();
+        let a_p0 = f_alloc.new_val(Ty::I64);
+        let a_p1 = f_alloc.new_val(Ty::I64);
+        let a_z = f_alloc.new_val(Ty::Ptr);
+        f_alloc.params = vec![(AbiReg::Gpr(0), Ty::I64, a_p0), (AbiReg::Gpr(1), Ty::I64, a_p1)];
+        f_alloc.blocks[ba0.index()].insts = vec![
+            Inst::Param { dst: a_p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: a_p1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: a_z, ty: Ty::Ptr, val: 0 },
+        ];
+        f_alloc.blocks[ba0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, a_z)]);
+
+        let mut f_dealloc = SsaFn::new(1, "__RNvC7___rustc13___rdl_dealloc".into());
+        let bd0 = f_dealloc.new_block();
+        f_dealloc.blocks[bd0.index()].term = Terminator::Ret(vec![]);
+
+        // fn 5: trivial drop_glue<Vec<Entity>>
+        let mut f_drop = SsaFn::new(5, "__RINvNtC4core3ptr9drop_glueINtNtC5alloc3vec3VecEE".into());
+        let bdr0 = f_drop.new_block();
+        let dr_p0 = f_drop.new_val(Ty::Ptr);
+        let dr_cap = f_drop.new_val(Ty::I64);
+        let dr_sz = f_drop.new_val(Ty::I64);
+        let dr_ptr = f_drop.new_val(Ty::Ptr);
+        let dr_al = f_drop.new_val(Ty::I64);
+        f_drop.params = vec![(AbiReg::Gpr(0), Ty::Ptr, dr_p0)];
+        f_drop.blocks[bdr0.index()].insts = vec![
+            Inst::Param { dst: dr_p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: dr_cap, ty: Ty::I64, ptr: dr_p0, off: 0 },
+            Inst::IntBinImm { dst: dr_sz, ty: Ty::I64, op: IntBinOp::Shl, lhs: dr_cap, imm: 7 },
+            Inst::Load { dst: dr_ptr, ty: Ty::Ptr, ptr: dr_p0, off: 8 },
+            Inst::Const { dst: dr_al, ty: Ty::I64, val: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, dr_ptr),
+                    (AbiReg::Gpr(1), Ty::I64, dr_sz),
+                    (AbiReg::Gpr(2), Ty::I64, dr_al),
+                ],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_drop.blocks[bdr0.index()].term = Terminator::Ret(vec![]);
+
+        // fn 6: grow_one (stub)
+        let mut f_grow = SsaFn::new(6, "__RNvMNtC5alloc7raw_vec6RawVec8grow_one".into());
+        let bg0 = f_grow.new_block();
+        f_grow.blocks[bg0.index()].term = Terminator::Ret(vec![]);
+
+        // fn 3: scan_hot(ptr: I64, len: I64, thresh: I64) -> (I64, I64)
+        let mut f_scan = SsaFn::new(3, "__RNvC7aos_soa8scan_hot".into());
+        f_scan.is_exported = export_scan;
+        let bs0 = f_scan.new_block();
+        let bs1 = f_scan.new_block();
+        let bs2 = f_scan.new_block();
+        let bs3 = f_scan.new_block();
+        let bs4 = f_scan.new_block();
+        let s_p0 = f_scan.new_val(Ty::I64);
+        let s_ptr = f_scan.new_val(Ty::Ptr);
+        let s_len = f_scan.new_val(Ty::I64);
+        let s_thr = f_scan.new_val(Ty::I64);
+        let s_z0 = f_scan.new_val(Ty::I64);
+        let s_fz = f_scan.new_val(Ty::F64);
+        let s_bytes = f_scan.new_val(Ty::I64);
+        let s_end = f_scan.new_val(Ty::Ptr);
+        f_scan.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, s_p0),
+            (AbiReg::Gpr(1), Ty::I64, s_len),
+            (AbiReg::Gpr(2), Ty::I64, s_thr),
+        ];
+        f_scan.blocks[bs0.index()].insts = vec![
+            Inst::Param { dst: s_p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Bitcast { dst: s_ptr, dst_ty: Ty::Ptr, src: s_p0 },
+            Inst::Param { dst: s_len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: s_thr, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: s_z0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: s_fz, ty: Ty::F64, val: 0 },
+            Inst::IntBinImm { dst: s_bytes, ty: Ty::I64, op: IntBinOp::Shl, lhs: s_len, imm: 7 },
+            Inst::IntBin { dst: s_end, ty: Ty::Ptr, op: IntBinOp::Add, lhs: s_ptr, rhs: s_bytes },
+        ];
+        f_scan.blocks[bs0.index()].term = Terminator::Jump(bs1);
+        let s_hits = f_scan.new_val(Ty::I64);
+        let s_acc = f_scan.new_val(Ty::F64);
+        let s_cur = f_scan.new_val(Ty::Ptr);
+        let s_next_cur = f_scan.new_val(Ty::Ptr);
+        let s_next_hits = f_scan.new_val(Ty::I64);
+        let s_next_acc = f_scan.new_val(Ty::F64);
+        let s_ci = f_scan.new_val(Ty::I64);
+        let s_ei = f_scan.new_val(Ty::I64);
+        f_scan.blocks[bs1.index()].phis = vec![
+            Phi { dst: s_hits, ty: Ty::I64, args: vec![(bs0, s_z0), (bs2, s_hits), (bs3, s_next_hits)] },
+            Phi { dst: s_acc, ty: Ty::F64, args: vec![(bs0, s_fz), (bs2, s_acc), (bs3, s_next_acc)] },
+            Phi { dst: s_cur, ty: Ty::Ptr, args: vec![(bs0, s_ptr), (bs2, s_next_cur), (bs3, s_next_cur)] },
+        ];
+        f_scan.blocks[bs1.index()].insts = vec![
+            Inst::Bitcast { dst: s_ci, dst_ty: Ty::I64, src: s_cur },
+            Inst::Bitcast { dst: s_ei, dst_ty: Ty::I64, src: s_end },
+        ];
+        f_scan.blocks[bs1.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: s_ci,
+            rhs: s_ei,
+            then_bb: bs4,
+            else_bb: bs2,
+        };
+        let s_key = f_scan.new_val(Ty::I64);
+        f_scan.blocks[bs2.index()].insts = vec![
+            Inst::IntBinImm { dst: s_next_cur, ty: Ty::Ptr, op: IntBinOp::Add, lhs: s_cur, imm: 128 },
+            Inst::Load { dst: s_key, ty: Ty::I64, ptr: s_cur, off: 0 },
+        ];
+        f_scan.blocks[bs2.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: s_key,
+            rhs: s_thr,
+            then_bb: bs1,
+            else_bb: bs3,
+        };
+        let s_sc = f_scan.new_val(Ty::F64);
+        f_scan.blocks[bs3.index()].insts = vec![
+            Inst::IntBinImm { dst: s_next_hits, ty: Ty::I64, op: IntBinOp::Add, lhs: s_hits, imm: 1 },
+            Inst::Load { dst: s_sc, ty: Ty::F64, ptr: s_cur, off: 8 },
+            Inst::FltBin { dst: s_next_acc, ty: Ty::F64, op: crate::ir::FltBinOp::FAdd, lhs: s_acc, rhs: s_sc },
+        ];
+        f_scan.blocks[bs3.index()].term = Terminator::Jump(bs1);
+        let s_ret_f = f_scan.new_val(Ty::I64);
+        f_scan.blocks[bs4.index()].insts =
+            vec![Inst::Bitcast { dst: s_ret_f, dst_ty: Ty::I64, src: s_acc }];
+        f_scan.blocks[bs4.index()].term =
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s_hits), (AbiReg::Gpr(1), Ty::I64, s_ret_f)]);
+
+        // fn 4: sum_cold_one(ptr: I64, len: I64, idx: I64) -> I64 (IPSCCP-folded const elem 0x40000!)
+        let mut f_cold = SsaFn::new(4, "__RNvC7aos_soa12sum_cold_one".into());
+        let bc0 = f_cold.new_block();
+        let c_p0 = f_cold.new_val(Ty::I64);
+        let c_ptr = f_cold.new_val(Ty::Ptr);
+        let c_len = f_cold.new_val(Ty::I64);
+        let c_idx = f_cold.new_val(Ty::I64);
+        let c_off = f_cold.new_val(Ty::I64);
+        let c_elem = f_cold.new_val(Ty::Ptr);
+        let c_v0 = f_cold.new_val(Ty::I64);
+        let c_v1 = f_cold.new_val(Ty::I64);
+        let c_sum = f_cold.new_val(Ty::I64);
+        f_cold.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, c_p0),
+            (AbiReg::Gpr(1), Ty::I64, c_len),
+            (AbiReg::Gpr(2), Ty::I64, c_idx),
+        ];
+        let mut cold_insts = vec![
+            Inst::Param { dst: c_p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Bitcast { dst: c_ptr, dst_ty: Ty::Ptr, src: c_p0 },
+            Inst::Param { dst: c_len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: c_idx, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: c_off, ty: Ty::I64, val: 0x200_0000 }, // 262144 * 128
+            Inst::IntBin { dst: c_elem, ty: Ty::Ptr, op: IntBinOp::Add, lhs: c_ptr, rhs: c_off },
+            Inst::Load { dst: c_v0, ty: Ty::I64, ptr: c_elem, off: 16 },
+            Inst::Load { dst: c_v1, ty: Ty::I64, ptr: c_elem, off: 120 },
+            Inst::IntBin { dst: c_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: c_v0, rhs: c_v1 },
+        ];
+        if overlapping_byte_load_in_cold {
+            let bad_b = f_cold.new_val(Ty::I8);
+            cold_insts.push(Inst::Load { dst: bad_b, ty: Ty::I8, ptr: c_ptr, off: 0 });
+        }
+        f_cold.blocks[bc0.index()].insts = cold_insts;
+        f_cold.blocks[bc0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c_sum)]);
+
+        // fn 2: main
+        let mut f_main = SsaFn::new(2, "__RNvC7aos_soa4main".into());
+        let s_vec = f_main.new_slot(24, 8, 0);
+        let s_cold_buf = f_main.new_slot(112, 8, 24);
+        let s_bb = f_main.new_slot(24, 8, 136);
+        let bm_entry = f_main.new_block();
+        let bm_hdr = f_main.new_block();
+        let bm_body = f_main.new_block();
+        let bm_grow = f_main.new_block();
+        let bm_push = f_main.new_block();
+        let bm_after = f_main.new_block();
+        let bm_hot_hdr = f_main.new_block();
+        let bm_hot_body = f_main.new_block();
+        let bm_exit = f_main.new_block();
+        let bm_lpad = f_main.new_block();
+
+        let m_cap = f_main.new_val(Ty::I64);
+        let m_bytes = f_main.new_val(Ty::I64);
+        let m_align = f_main.new_val(Ty::I64);
+        let m_zero = f_main.new_val(Ty::I64);
+        let m_ptr = f_main.new_val(Ty::Ptr);
+        f_main.blocks[bm_entry.index()].insts = vec![
+            Inst::Const { dst: m_cap, ty: Ty::I64, val: cap },
+            Inst::Const { dst: m_bytes, ty: Ty::I64, val: alloc_bytes },
+            Inst::Const { dst: m_align, ty: Ty::I64, val: 8 },
+            Inst::Const { dst: m_zero, ty: Ty::I64, val: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, m_bytes), (AbiReg::Gpr(1), Ty::I64, m_align)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, m_ptr)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::SlotStore { ty: Ty::Ptr, slot: s_vec, off: 8, val: m_ptr },
+            Inst::SlotStore { ty: Ty::I64, slot: s_vec, off: 0, val: m_cap },
+            Inst::SlotStore { ty: Ty::I64, slot: s_vec, off: 16, val: m_zero },
+        ];
+        f_main.blocks[bm_entry.index()].term = Terminator::Jump(bm_hdr);
+
+        let m_iv = f_main.new_val(Ty::I64);
+        let m_iv_next = f_main.new_val(Ty::I64);
+        f_main.blocks[bm_hdr.index()].phis = vec![Phi {
+            dst: m_iv,
+            ty: Ty::I64,
+            args: vec![(bm_entry, m_zero), (bm_push, m_iv_next)],
+        }];
+        f_main.blocks[bm_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: m_iv,
+            imm: loop_bound,
+            then_bb: bm_body,
+            else_bb: bm_after,
+        };
+
+        let m_cold_src = f_main.new_val(Ty::Ptr);
+        let m_s_addr = f_main.new_val(Ty::Ptr);
+        let m_len_cur = f_main.new_val(Ty::I64);
+        let m_cap_cur = f_main.new_val(Ty::I64);
+        let m_fval = f_main.new_val(Ty::F64);
+        f_main.blocks[bm_body.index()].insts = vec![
+            Inst::StackAddr { dst: m_cold_src, slot: s_cold_buf, off: 0 },
+            Inst::StackAddr { dst: m_s_addr, slot: s_vec, off: 0 },
+            Inst::IntToFlt { dst: m_fval, dst_ty: Ty::F64, src_ty: Ty::I64, signed: false, src: m_iv },
+            Inst::SlotLoad { dst: m_len_cur, ty: Ty::I64, slot: s_vec, off: 16 },
+            Inst::SlotLoad { dst: m_cap_cur, ty: Ty::I64, slot: s_vec, off: 0 },
+        ];
+        f_main.blocks[bm_body.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: m_len_cur,
+            rhs: m_cap_cur,
+            then_bb: bm_push,
+            else_bb: bm_grow,
+        };
+
+        let m_sa_i64 = f_main.new_val(Ty::I64);
+        f_main.blocks[bm_grow.index()].is_cold = true;
+        f_main.blocks[bm_grow.index()].insts = vec![
+            Inst::Bitcast { dst: m_sa_i64, dst_ty: Ty::I64, src: m_s_addr },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(6),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, m_sa_i64)],
+                rets: vec![],
+                lpad: Some(bm_lpad),
+                lpad_catch: false,
+            })),
+        ];
+        f_main.blocks[bm_grow.index()].term = Terminator::Jump(bm_push);
+
+        let m_p_push = f_main.new_val(Ty::Ptr);
+        let m_off_push = f_main.new_val(Ty::I64);
+        let m_elem = f_main.new_val(Ty::Ptr);
+        let m_cold_dst = f_main.new_val(Ty::Ptr);
+        let m_len_next = f_main.new_val(Ty::I64);
+        f_main.blocks[bm_push.index()].insts = vec![
+            Inst::SlotLoad { dst: m_p_push, ty: Ty::Ptr, slot: s_vec, off: 8 },
+            Inst::IntBinImm { dst: m_off_push, ty: Ty::I64, op: IntBinOp::Shl, lhs: m_len_cur, imm: 7 },
+            Inst::IntBin { dst: m_elem, ty: Ty::Ptr, op: IntBinOp::Add, lhs: m_p_push, rhs: m_off_push },
+            Inst::Store { ty: Ty::I64, ptr: m_elem, off: 0, val: m_iv },
+            Inst::Store { ty: Ty::F64, ptr: m_elem, off: 8, val: m_fval },
+            Inst::IntBinImm { dst: m_cold_dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs: m_elem, imm: 16 },
+            Inst::MemCpy { dst: m_cold_dst, src: m_cold_src, len: 112 },
+            Inst::IntBinImm { dst: m_len_next, ty: Ty::I64, op: IntBinOp::Add, lhs: m_len_cur, imm: 1 },
+            Inst::SlotStore { ty: Ty::I64, slot: s_vec, off: 16, val: m_len_next },
+            Inst::IntBinImm { dst: m_iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: m_iv, imm: 1 },
+        ];
+        f_main.blocks[bm_push.index()].term = Terminator::Jump(bm_hdr);
+
+        // Cold call `sum_cold_one(ptr, len, 0x40000)` at depth 0!
+        let m_cp = f_main.new_val(Ty::Ptr);
+        let m_cl = f_main.new_val(Ty::I64);
+        let m_ci = f_main.new_val(Ty::I64);
+        let m_cp_i = f_main.new_val(Ty::I64);
+        let m_cold_res = f_main.new_val(Ty::I64);
+        f_main.blocks[bm_after.index()].insts = vec![
+            Inst::SlotLoad { dst: m_cp, ty: Ty::Ptr, slot: s_vec, off: 8 },
+            Inst::SlotLoad { dst: m_cl, ty: Ty::I64, slot: s_vec, off: 16 },
+            Inst::Const { dst: m_ci, ty: Ty::I64, val: 0x40000 },
+            Inst::Bitcast { dst: m_cp_i, dst_ty: Ty::I64, src: m_cp },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(4),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::I64, m_cp_i),
+                    (AbiReg::Gpr(1), Ty::I64, m_cl),
+                    (AbiReg::Gpr(2), Ty::I64, m_ci),
+                ],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, m_cold_res)],
+                lpad: Some(bm_lpad),
+                lpad_catch: false,
+            })),
+        ];
+        f_main.blocks[bm_after.index()].term = Terminator::Jump(bm_hot_hdr);
+
+        // Hot outer loop (16 iters) calling `scan_hot(black_box(ptr), black_box(len), 32768)`!
+        let m_it = f_main.new_val(Ty::I64);
+        let m_it_next = f_main.new_val(Ty::I64);
+        let m_acc = f_main.new_val(Ty::I64);
+        let m_acc_next = f_main.new_val(Ty::I64);
+        f_main.blocks[bm_hot_hdr.index()].phis = vec![
+            Phi { dst: m_it, ty: Ty::I64, args: vec![(bm_after, m_zero), (bm_hot_body, m_it_next)] },
+            Phi { dst: m_acc, ty: Ty::I64, args: vec![(bm_after, m_cold_res), (bm_hot_body, m_acc_next)] },
+        ];
+        f_main.blocks[bm_hot_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: m_it,
+            imm: 16,
+            then_bb: bm_hot_body,
+            else_bb: bm_exit,
+        };
+
+        let m_hp = f_main.new_val(Ty::Ptr);
+        let m_hl = f_main.new_val(Ty::I64);
+        let m_bb_p_a = f_main.new_val(Ty::Ptr);
+        let m_bb_p = f_main.new_val(Ty::I64);
+        let m_bb_l_a = f_main.new_val(Ty::Ptr);
+        let m_bb_l = f_main.new_val(Ty::I64);
+        let m_thr = f_main.new_val(Ty::I64);
+        let m_h_out = f_main.new_val(Ty::I64);
+        let m_s_out = f_main.new_val(Ty::I64);
+        f_main.blocks[bm_hot_body.index()].insts = vec![
+            Inst::SlotLoad { dst: m_hp, ty: Ty::Ptr, slot: s_vec, off: 8 },
+            Inst::SlotLoad { dst: m_hl, ty: Ty::I64, slot: s_vec, off: 16 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: s_bb, off: 8, val: m_hp },
+            Inst::SlotStore { ty: Ty::I64, slot: s_bb, off: 16, val: m_hl },
+            Inst::StackAddr { dst: m_bb_p_a, slot: s_bb, off: 8 },
+            Inst::AtomicLoad { dst: m_bb_p, ty: Ty::I64, ord: crate::ir::AtomicOrd::Relaxed, ptr: m_bb_p_a },
+            Inst::StackAddr { dst: m_bb_l_a, slot: s_bb, off: 16 },
+            Inst::AtomicLoad { dst: m_bb_l, ty: Ty::I64, ord: crate::ir::AtomicOrd::Relaxed, ptr: m_bb_l_a },
+            Inst::Const { dst: m_thr, ty: Ty::I64, val: 32768 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(3),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::I64, m_bb_p),
+                    (AbiReg::Gpr(1), Ty::I64, m_bb_l),
+                    (AbiReg::Gpr(2), Ty::I64, m_thr),
+                ],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, m_h_out), (AbiReg::Gpr(1), Ty::I64, m_s_out)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBin { dst: m_acc_next, ty: Ty::I64, op: IntBinOp::Add, lhs: m_acc, rhs: m_h_out },
+            Inst::IntBinImm { dst: m_it_next, ty: Ty::I64, op: IntBinOp::Add, lhs: m_it, imm: 1 },
+        ];
+        f_main.blocks[bm_hot_body.index()].term = Terminator::Jump(bm_hot_hdr);
+
+        let m_dp = f_main.new_val(Ty::Ptr);
+        let m_dc = f_main.new_val(Ty::I64);
+        let m_ds = f_main.new_val(Ty::I64);
+        f_main.blocks[bm_exit.index()].insts = vec![
+            Inst::SlotLoad { dst: m_dc, ty: Ty::I64, slot: s_vec, off: 0 },
+            Inst::IntBinImm { dst: m_ds, ty: Ty::I64, op: IntBinOp::Shl, lhs: m_dc, imm: 7 },
+            Inst::SlotLoad { dst: m_dp, ty: Ty::Ptr, slot: s_vec, off: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, m_dp),
+                    (AbiReg::Gpr(1), Ty::I64, m_ds),
+                    (AbiReg::Gpr(2), Ty::I64, m_align),
+                ],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_main.blocks[bm_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, m_acc)]);
+
+        let m_lp_ex = f_main.new_val(Ty::Ptr);
+        let m_lp_sa = f_main.new_val(Ty::Ptr);
+        f_main.blocks[bm_lpad.index()].is_cold = true;
+        f_main.blocks[bm_lpad.index()].insts = vec![
+            Inst::Param { dst: m_lp_ex, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::StackAddr { dst: m_lp_sa, slot: s_vec, off: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(5),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, m_lp_sa)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_main.blocks[bm_lpad.index()].term = Terminator::Trap;
+
+        let mut fns = vec![
+            Some(f_alloc),
+            Some(f_dealloc),
+            Some(f_main),
+            Some(f_scan),
+            Some(f_cold),
+            Some(f_drop),
+            Some(f_grow),
+        ];
+
+        if extra_caller_of_scan {
+            let mut f_extra = SsaFn::new(7, "__RNvC7aos_soa12other_caller".into());
+            let be0 = f_extra.new_block();
+            let ep = f_extra.new_val(Ty::I64);
+            let el = f_extra.new_val(Ty::I64);
+            let et = f_extra.new_val(Ty::I64);
+            let r0 = f_extra.new_val(Ty::I64);
+            let r1 = f_extra.new_val(Ty::I64);
+            f_extra.params = vec![
+                (AbiReg::Gpr(0), Ty::I64, ep),
+                (AbiReg::Gpr(1), Ty::I64, el),
+                (AbiReg::Gpr(2), Ty::I64, et),
+            ];
+            f_extra.blocks[be0.index()].insts = vec![
+                Inst::Param { dst: ep, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: el, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: et, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(3),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::I64, ep),
+                        (AbiReg::Gpr(1), Ty::I64, el),
+                        (AbiReg::Gpr(2), Ty::I64, et),
+                    ],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r0), (AbiReg::Gpr(1), Ty::I64, r1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f_extra.blocks[be0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]);
+            fns.push(Some(f_extra));
+        }
+
+        for f in fns.iter().flatten() {
+            f.verify().expect("valid initial module fn");
+        }
+
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let n = fns.len();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: n, blocks: n }).unwrap();
+        m.n_funcs = n;
+        for f in fns.iter().flatten() {
+            m.names.push(f.name.clone().into_boxed_str());
+        }
+        (fns, m)
+    }
+
+    #[test]
+    fn wave132_run_module_aos_soa_vec_with_black_box_memcpy_drop_glue_and_dead_grow() {
+        let (mut fns, m) = build_aos_soa_full_module(524_288, false, false, false);
+        let stats = run_module(&mut fns, &m, 3, None);
+        assert_eq!(stats.certified_hot_cold, 1, "must automatically split closed-world Vec<Entity>!");
+        assert_eq!(stats.accesses_rewritten, 7, "3 in main + 2 in scan_hot + 2 in sum_cold_one!");
+        assert_eq!(stats.rollbacks, 0);
+
+        for f in fns.iter().flatten() {
+            f.verify().expect("every transformed module function must verify cleanly");
+        }
+
+        // Verify `scan_hot` pointer-IV step shrunk 128B -> 16B!
+        let f_scan = fns[3].as_ref().unwrap();
+        let has_step_16 = f_scan.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(*i, Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, imm: 16, .. })
+            })
+        });
+        assert!(has_step_16, "scan_hot pointer-IV stride MUST shrink 128B -> 16B!");
+
+        // Verify `sum_cold_one` offsets remapped from (16, 120) -> (0, 104)!
+        let f_cold = fns[4].as_ref().unwrap();
+        let cold_offs: Vec<i32> = f_cold.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::Load { off, .. } => Some(off),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cold_offs, vec![0, 104], "sum_cold_one cold offsets must remap 16->0, 120->104!");
+    }
+
+    #[test]
+    fn wave132_run_module_hostile_rejects_reachable_grow_second_caller_export_and_raw_byte_load() {
+        // A. Reachable grow_one (`loop_bound = 524_289 > cap = 524_288`) -> MUST REJECT!
+        let (mut fns_a, m_a) = build_aos_soa_full_module(524_289, false, false, false);
+        assert_eq!(run_module(&mut fns_a, &m_a, 3, None).certified_hot_cold, 0);
+
+        // B. Second unrelated caller of `scan_hot` -> MUST REJECT!
+        let (mut fns_b, m_b) = build_aos_soa_full_module(524_288, true, false, false);
+        assert_eq!(run_module(&mut fns_b, &m_b, 3, None).certified_hot_cold, 0);
+
+        // C. Exported `scan_hot` -> MUST REJECT!
+        let (mut fns_c, m_c) = build_aos_soa_full_module(524_288, false, true, false);
+        assert_eq!(run_module(&mut fns_c, &m_c, 3, None).certified_hot_cold, 0);
+
+        // D. Overlapping raw byte load (`Load(I8, ptr, 0)` like `hash_raw_bytes`) -> MUST REJECT!
+        let (mut fns_d, m_d) = build_aos_soa_full_module(524_288, false, false, true);
+        assert_eq!(run_module(&mut fns_d, &m_d, 3, None).certified_hot_cold, 0);
     }
 }

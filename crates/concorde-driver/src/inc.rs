@@ -454,6 +454,7 @@ const CODEGEN_ENV_KEYS: &[&str] = &[
     "CONCORDE_OPT_NO_ARG_PROMO",
     "CONCORDE_PGO_PROFILE",
     "CONCORDE_INC_OPT",
+    "CONCORDE_TPDE",
 ];
 
 /// Computes a deterministic 128-bit configuration fingerprint covering every compiler flag, target setting, sysroot,
@@ -1960,7 +1961,7 @@ const SYSROOT_CRATES: &[&str] = &[
     "sysroot",
 ];
 
-fn is_sysroot_crate_name(name: &str) -> bool {
+pub(crate) fn is_sysroot_crate_name(name: &str) -> bool {
     SYSROOT_CRATES.contains(&name)
 }
 
@@ -2240,9 +2241,23 @@ pub(crate) fn cargo_cache_root(cfg: &Cfg) -> Option<PathBuf> {
 ///
 /// Cold standalone `concorde build` / `concorde check` never set `CONCORDE_CARGO_STD_PACK_DIR` or Cargo env vars
 /// and return `None` in 0 ns with zero filesystem touches.
+#[cfg(test)]
 pub fn load_front_snapshot_for(
     cfg: &Cfg,
     opts: &concorde_front::Options,
+) -> Option<(concorde_front::FrontSnapshot, PathBuf)> {
+    load_front_snapshot_with_prefix(cfg, opts, None)
+}
+
+/// Loads (or lazily captures + atomically publishes into `~/.concorde/store/world/v1/*.ccw`) a precompiled
+/// [`concorde_front::FrontSnapshot`] for `std` or `std + opts.libs[0..prefix.len]` (`P1-1A` Phase 2).
+///
+/// Cold standalone `concorde build` / `concorde check` without `CONCORDE_STORE_DIR` or Cargo env vars return `None`
+/// in 0 ns with zero filesystem touches.
+pub(crate) fn load_front_snapshot_with_prefix(
+    cfg: &Cfg,
+    opts: &concorde_front::Options,
+    prefix: Option<&crate::store::ImmutablePrefix>,
 ) -> Option<(concorde_front::FrontSnapshot, PathBuf)> {
     if cfg.std_pack.is_some() || cfg.precompiled_std {
         let pack_path = resolve_std_pack(cfg)?;
@@ -2254,17 +2269,22 @@ pub fn load_front_snapshot_for(
     }
     // P1-1A: When running under Cargo (or with an explicit `CONCORDE_STORE_DIR`), prefer the global
     // content-addressed store (`~/.concorde/store`, bypassed by `CONCORDE_NO_STORE=1`) — checking
-    // zero-copy `.ccw` `WorldStore` first, then shared `std/` `.cpack` — so `std` front snapshots are
-    // reused across all workspaces on the machine.
+    // full `std + immutable registry` `.ccw` prefix images first, then `std` `.ccw` / `.cpack`.
     let explicit_store_dir = std::env::var_os("CONCORDE_STORE_DIR").filter(|s| !s.is_empty());
     let cargo_dir = cargo_cache_root(cfg);
     if (explicit_store_dir.is_some() || cargo_dir.is_some())
         && let Some(store) = crate::store::Store::open_default()
     {
-        if skip_auto_std_pack_reason(cfg, opts).is_none()
-            && let Some(hit) = crate::store::try_mount_std_world(&store, opts)
-        {
-            return Some(hit);
+        if skip_auto_std_pack_reason(cfg, opts).is_none() {
+            if let Some(pref) = prefix
+                && pref.len > 0
+                && let Some(hit) = load_or_capture_registry_prefix(&store, cfg, opts, pref)
+            {
+                return Some(hit);
+            }
+            if let Some(hit) = crate::store::try_mount_std_world(&store, opts) {
+                return Some(hit);
+            }
         }
         if let Some(hit) = load_or_build_cargo_std_pack_in(&store.std_dir(), cfg, opts) {
             return Some(hit);
@@ -2272,6 +2292,83 @@ pub fn load_front_snapshot_for(
     }
     let dir = cargo_dir?;
     load_or_build_cargo_std_pack_in(&dir, cfg, opts)
+}
+
+fn load_or_capture_registry_prefix(
+    store: &crate::store::Store,
+    cfg: &Cfg,
+    opts: &concorde_front::Options,
+    pref: &crate::store::ImmutablePrefix,
+) -> Option<(concorde_front::FrontSnapshot, PathBuf)> {
+    let debug = cfg.timings || std::env::var_os("CONCORDE_STORE_DEBUG").is_some();
+    let ws = store.front_world_store();
+    let key = crate::store::registry_prefix_world_key(opts, &pref.crate_keys);
+    let ccw_path = ws.image_path(&key);
+
+    // 1. Lock-free zero-copy mmap warm hit (`< 0.15 ms`).
+    if let Ok(Some((snap, _mapped))) = ws.try_mount_prefix(&key, opts, pref.len) {
+        if debug {
+            eprintln!("[world-store] HIT {} ({} registry crates)", ccw_path.display(), pref.len);
+        }
+        return Some((snap, ccw_path));
+    }
+
+    // 2. Cold miss: reuse cached `std` base snapshot so `std` is never re-parsed.
+    let base_snap = crate::store::try_mount_std_world(store, opts)
+        .or_else(|| load_or_build_cargo_std_pack_in(&store.std_dir(), cfg, opts))
+        .map(|(s, _)| s);
+
+    // Non-blocking lock prevents concurrent duplicate captures AND makes AB-BA deadlock with `concorde-gpu.lock`
+    // mathematically impossible; a contended peer falls back cleanly to `std`.
+    let lock_path = ccw_path.with_extension("lock");
+    let Ok(Some(_guard)) = FileLock::try_acquire(&lock_path) else {
+        return None;
+    };
+    if let Ok(Some((snap, _mapped))) = ws.try_mount_prefix(&key, opts, pref.len) {
+        if debug {
+            eprintln!("[world-store] HIT (post-lock) {} ({} registry crates)", ccw_path.display(), pref.len);
+        }
+        return Some((snap, ccw_path));
+    }
+
+    let t_cap = std::time::Instant::now();
+    let mut prefix_opts = concorde_front::Options::new(&opts.library);
+    prefix_opts.target = opts.target;
+    prefix_opts.std_tier = opts.std_tier;
+    prefix_opts.lazy = opts.lazy;
+    prefix_opts.bodies = opts.bodies;
+    prefix_opts.defer_body_paths = true;
+    prefix_opts.lazy_std_bodies = opts.lazy_std_bodies;
+    prefix_opts.test = opts.test;
+    prefix_opts.proc_macro = opts.proc_macro;
+    prefix_opts.threads = opts.threads;
+    prefix_opts.max_rounds = opts.max_rounds;
+    prefix_opts.libs = opts.libs[..pref.len].to_vec();
+    prefix_opts.libs_given = opts.libs_given[..pref.len.min(opts.libs_given.len())].to_vec();
+    prefix_opts.pm = opts.pm.as_ref().map(|p| concorde_expand::procmacro::PmSetup {
+        host: p.host.clone(),
+        crates: p.crates.iter().filter(|(i, _)| *i < pref.len).cloned().collect(),
+    });
+
+    match ws.capture_and_store_registry_prefix(&key, base_snap.as_ref(), &prefix_opts) {
+        Ok((snap, _mapped)) => {
+            if debug {
+                eprintln!(
+                    "[world-store] BUILT {} ({} registry crates) in {:.1} ms",
+                    ccw_path.display(),
+                    pref.len,
+                    t_cap.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Some((snap, ccw_path))
+        }
+        Err(e) => {
+            if debug {
+                eprintln!("[world-store] capture failed ({e}); falling back to std prefix");
+            }
+            None
+        }
+    }
 }
 
 /// `concorde precompile-std [--target <triple>] [--out <path> | -o <path>] [--sysroot <dir>]`:

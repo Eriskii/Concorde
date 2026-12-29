@@ -14,6 +14,7 @@ pub(super) struct MacroDecl {
     pub macro2: bool,
     pub rules: Rules,
     pub exported: bool,
+    pub local_inner_macros: bool,
     pub builtin: u32,
 }
 
@@ -308,6 +309,7 @@ impl Expander {
         let macro2 = kind_ == k::MACRO2;
         let (mut d0, mut d1, mut n_delims) = (None, None, 0usize);
         let mut exported = macro2;
+        let mut local_inner_macros = false;
         let mut builtin_attr = None;
         for c in a.children(node) {
             let ck = a.kind(c);
@@ -322,6 +324,15 @@ impl Expander {
                 let p = a.payload[c];
                 if p == self.names.macro_export {
                     exported = true;
+                    let (lo, hi) = self.attr_content(c);
+                    for i in lo..hi {
+                        if self.toks.kind[i] == kind::IDENT
+                            && self.syms.text(&self.src, self.toks.aux[i]) == b"local_inner_macros"
+                        {
+                            local_inner_macros = true;
+                            break;
+                        }
+                    }
                 } else if builtin_attr.is_none() && p == self.names.builtin_macro {
                     builtin_attr = Some(c);
                 }
@@ -346,7 +357,16 @@ impl Expander {
         } else {
             self.builtin_of_attr(node, builtin_attr)
         };
-        Some(MacroDecl { node: node as u32, name, crate_id, macro2, rules, exported, builtin })
+        Some(MacroDecl {
+            node: node as u32,
+            name,
+            crate_id,
+            macro2,
+            rules,
+            exported,
+            local_inner_macros,
+            builtin,
+        })
     }
 
     /// Macro transparency from `#[rustc_macro_transparency = ...]`: `0` default (opaque for `macro` 2.0), `1`
@@ -454,17 +474,18 @@ impl Expander {
                 let mid = self.prog.append(&p);
                 debug_assert_eq!(mid, id);
                 let dollar_crate = self.token_crate(&d);
-                let info = |exported: bool, builtin: u32| MacroInfo {
+                let info = |exported: bool, local_inner_macros: bool, builtin: u32| MacroInfo {
                     name: d.name,
                     crate_id: dollar_crate,
                     def_node: d.node,
                     exported,
+                    local_inner_macros,
                     builtin,
                     opaque: d.macro2,
                     attr: NONE,
                     derive: NONE,
                 };
-                self.macros.push(info(d.exported, d.builtin));
+                self.macros.push(info(d.exported, d.local_inner_macros, d.builtin));
                 // The macros of its attribute and derive rules follow (`compile::compile_macro`).
                 for (j, rec) in p.macros.iter().enumerate().skip(1) {
                     let tid = id + j as u32;
@@ -475,7 +496,7 @@ impl Expander {
                         self.macros[id as usize].derive = tid;
                         self.derive_rule_names.insert(d.name);
                     }
-                    self.macros.push(info(false, 0));
+                    self.macros.push(info(false, false, 0));
                 }
                 self.by_name.entry(d.name).or_default().push(id);
                 self.local_defs.entry((d.crate_id, d.name)).or_default().push(id);

@@ -40,7 +40,7 @@ impl Chk<'_> {
             steps = Some(s);
         }
         let name = b.payload[seg as usize];
-        let Some(pick) = self.probe(bi, g, rr, name, steps) else {
+        let Some(mut pick) = self.probe(bi, g, rr, name, steps) else {
             self.pend[i].seen = fp;
             if self.phase >= 2 {
                 if self.is_infer(rs) && self.drain_own_resolves(rt) {
@@ -64,6 +64,27 @@ impl Chk<'_> {
             }
             return Fire::Wait;
         };
+        // If an inherent method on a primitive int/float mismatches the explicit argument count (e.g. `{integer}`
+        // deferred until unified with `usize`, picking 2-arg `core::num::<impl usize>::ilog(self, base)` on 0-arg
+        // `y_unit_size.ilog()` when 1-arg trait `v_frame::math::ILog::ilog(self)` is in scope), fall back to an
+        // in-scope trait method matching exact arity (`rav1e-0.8.1/src/lrf.rs:1429`).
+        if pick.trait_.is_none() {
+            let step_ty = pick.steps.get(pick.step).map_or(rr, |&(s, _)| self.shallow(s));
+            if matches!(self.kind(step_ty), tk::INT | tk::UINT | tk::FLOAT) {
+                let want_arity = args.len() + 1;
+                let item_arity = |chk: &Chk<'_>, def: u32| -> Option<usize> {
+                    let sig = chk.w.ty_of.get(def as usize).copied().unwrap_or(0);
+                    (sig != 0 && chk.kind(sig) == tk::FN_PTR)
+                        .then(|| chk.s.tcx.list(chk.ent(sig)[1]).len().saturating_sub(2))
+                };
+                if item_arity(self, pick.item).is_some_and(|n| n != want_arity)
+                    && let Some(tpick) = self.probe_traits_only(bi, g, rr, name, Some(pick.steps.clone()))
+                    && item_arity(self, tpick.item) == Some(want_arity)
+                {
+                    pick = tpick;
+                }
+            }
+        }
         if self.bi[bi].waiting_method == g {
             self.bi[bi].waiting_method = crate::ast::NONE;
             self.bi[bi].probe_limit = crate::ast::NONE;

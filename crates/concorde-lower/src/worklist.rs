@@ -450,12 +450,16 @@ fn lower_all_inner<'a>(
     let tsp = concorde_cpu::trace::span("lower start: prepare ADT table");
     cx.prepare_adt_table()?;
     drop(tsp);
-    if use_opt_layout && !is_lib && std::env::var_os("CONCORDE_PTR_TAG_ENUM").is_some() {
+    if use_opt_layout
+        && !is_lib
+        && let Some(policy) = concorde_layout::optimize::PtrTagPolicy::resolve_closed_world_default()
+    {
         let _s = concorde_cpu::trace::span("lower start: certify ptr-tagged enums");
         let certs = ptr_tag_cert::PtrTagCertTable::scan_closed_world(&mut cx, true);
         cx.lc.tcx.ptr_tag_certs = Some(certs.to_cert_map(&cx));
         let mut cfg = concorde_layout::optimize::OptimizeConfig::default();
         cfg.low_bit_ptr_tagging = true;
+        cfg.ptr_tag_policy = policy;
         cx.lc.set_policy(concorde_layout::LayoutPolicy::Optimized(cfg));
     }
     let mut st = Stats::default();

@@ -309,7 +309,8 @@ pub(crate) fn is_help_request(args: &[String]) -> bool {
                 | "run"
                 | "watch"
                 | "store"
-                | "pgo-sample",
+                | "pgo-sample"
+                | "superopt-mine",
         ) => {
             args[2..].iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help")
         }
@@ -968,6 +969,7 @@ Usage:
   concorde precompile <lib.rs> [--crate-type lib] [-o <path.cpack>] [OPTIONS]
   concorde store [status | clear]
   concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--filter <bin>] -- <cmd> [args...]
+ concorde superopt-mine [--db <path>] [--generations <N>] [--population <N>] [--status]
   concorde cargo [--fast] [--incremental | --no-incremental] <cargo-args...>
   concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
   concorde scoreboard [file.rs] [-o out]
@@ -1089,6 +1091,24 @@ usage:
 
 Collects or imports hardware/sampling profiles into portable `.ccprof` format for `--pgo-profile`.";
 
+const USAGE_SUPEROPT_MINE: &str = "\
+usage:
+  concorde superopt-mine [OPTIONS]
+
+Mines formally SAT-certified ARM64/NEON peephole rewrites via AlphaEvolve + live hardware timing into
+`~/.concorde/lemmas.db` (`v2`) for zero-cost O(1) reuse during `-O3`/`--superopt` builds.
+
+options:
+  --db <PATH>           Target LemmaDb v2 path (default: $CONCORDE_LEMMAS_DB or ~/.concorde/lemmas.db)
+  --generations <N>     Evolutionary generations per seed kernel (default: 48)
+  --population <N>      Population size per generation (default: 96)
+  --seed <U64>          Deterministic PRNG seed
+  --max-insts <N>       Maximum instructions per evolved candidate DAG (default: 5)
+  --budget <N>          CDCL SAT conflict budget per formal certificate (default: 20000)
+  --prefer-size         Optimize primarily for code size
+  --no-hw-oracle        Disable live Apple Silicon MAP_JIT cycle-counter oracle
+  --status              Inspect existing lemmas.db entry count without mining";
+
 pub(crate) fn usage_for(subcmd: Option<&str>) -> &'static str {
     match subcmd {
         Some("build") => USAGE_BUILD,
@@ -1099,6 +1119,7 @@ pub(crate) fn usage_for(subcmd: Option<&str>) -> &'static str {
         Some("run" | "watch") => USAGE_RUN_WATCH,
         Some("store") => USAGE_STORE,
         Some("pgo-sample") => USAGE_PGO_SAMPLE,
+        Some("superopt-mine") => USAGE_SUPEROPT_MINE,
         _ => USAGE,
     }
 }
@@ -1382,10 +1403,12 @@ fn prepare_cargo_invocation(
             }
             if matches!(
                 a,
-                "--fast" | "--incremental" | "--precompiled-std" | "--superopt" | "--no-superopt"
-                    | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle" | "--superopt-progress"
-                    | "--merge-rodata" | "--compact-eh"
+                "--fast" | "--incremental" | "--inc-opt" | "--no-inc-opt" | "--precompiled-std" | "--superopt"
+                    | "--no-superopt" | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle"
+                    | "--superopt-progress" | "--merge-rodata" | "--compact-eh"
             ) || a.starts_with("--incremental=")
+                || a.starts_with("--inc-opt=")
+                || a.starts_with("--pgo-profile=")
                 || a.starts_with("--std-pack=")
                 || a.starts_with("--superopt-budget=")
                 || a.starts_with("--superopt-cache=")
@@ -1400,7 +1423,9 @@ fn prepare_cargo_invocation(
                 i += 1;
                 continue;
             }
-            if matches!(a, "--std-pack" | "--superopt-budget" | "--superopt-cache") && i + 1 < cargo_args.len() {
+            if matches!(a, "--std-pack" | "--pgo-profile" | "--superopt-budget" | "--superopt-cache")
+                && i + 1 < cargo_args.len()
+            {
                 if a == "--std-pack" {
                     has_explicit_std_pack = true;
                 }

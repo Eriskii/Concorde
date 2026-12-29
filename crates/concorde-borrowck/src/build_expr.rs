@@ -207,7 +207,13 @@ impl B<'_, '_> {
                 k::E_ASSIGN | k::E_ASSIGN_OP => return first,
                 k::E_REF => return self.fl(p) & k::F_REF_MUT != 0,
                 k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX if first => {}
-                k::E_UNARY if self.fl(p) & 3 == k::U_DEREF => {}
+                k::E_UNARY if self.fl(p) & 3 == k::U_DEREF => {
+                    // Dereferencing a raw pointer (`*mut T` / `*const T`) copies the pointer by shared read;
+                    // writing `**sym = 42` (`Sym<*mut T>: Deref<Target = *mut T>`) does not need `&mut sym`.
+                    if matches!(self.cx.tys.kind(self.nty(n)), tk::PTR_MUT | tk::PTR_CONST) {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
             n = p;

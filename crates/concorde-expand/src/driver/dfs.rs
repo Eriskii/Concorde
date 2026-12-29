@@ -392,13 +392,17 @@ impl Expander {
 
     /// The crate of a `$crate` token with context `c` (in the expander's buffer, or a lane's scratch whose provisional
     /// contexts `lane` has).
-    fn dollar_crate(&self, c: u32, lane: &Lane) -> Option<u16> {
-        let m = if c & PROV != 0 {
+    fn ctx_macro(&self, c: u32, lane: &Lane) -> Option<u32> {
+        if c & PROV != 0 {
             let s = *lane.prov_spec.get((c & LOCAL) as usize)?;
-            lane.specs[s as usize].m
+            Some(lane.specs[s as usize].m)
         } else {
-            self.hyg.dollar_crate_macro(c)?
-        };
+            self.hyg.dollar_crate_macro(c)
+        }
+    }
+
+    fn dollar_crate(&self, c: u32, lane: &Lane) -> Option<u16> {
+        let m = self.ctx_macro(c, lane)?;
         Some(self.macros[m as usize].crate_id)
     }
 
@@ -485,7 +489,12 @@ impl Expander {
             DOLLAR_CRATE => Some(self.dollar_crate(src.ctx[c.segs[0].1 as usize], lane)?),
             _ => None,
         };
-        let m = self.resolve_path_with_memo(scope, &c.segs, dollar, memo)?;
+        let local_inner_mid = if c.segs.len() == 1 {
+            self.ctx_macro(src.ctx[c.segs[0].1 as usize], lane)
+        } else {
+            None
+        };
+        let m = self.resolve_path_with_memo(scope, &c.segs, dollar, local_inner_mid, memo)?;
         // Builtins and proc-macro stubs (`pm_is`) cannot be expanded as `macro_rules!` in a DFS chain: leave them in
         // the parsed output so the round's builtin / proc-macro turn runs them.
         if self.macros[m as usize].builtin != 0 || self.pm_is(m) {

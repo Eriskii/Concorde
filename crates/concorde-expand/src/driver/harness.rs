@@ -115,6 +115,7 @@ impl Expander {
             crate_id: c,
             def_node: NONE,
             exported: false,
+            local_inner_macros: false,
             builtin: 0,
             opaque: false,
             attr: NONE,

@@ -934,6 +934,22 @@ pub(crate) fn codegen(
                 if m.has_nonnull {
                     m.clear_nonnull(0..m.n_ops);
                 }
+                if cfg.target.arch == concorde_load::Arch::X86_64
+                    && !cfg.pm_host
+                    && concorde_opt::x64::tpde_x64::tpde_enabled()
+                {
+                    let base = if cfg.target.is_macho() {
+                        concorde_opt::x64::X64Target::MACOS
+                    } else {
+                        concorde_opt::x64::X64Target::LINUX
+                    };
+                    let xt = concorde_opt::x64::X64Target {
+                        macos: base.macos,
+                        lib: cfg.target.is_elf() && cfg.output_kind != crate::pipeline::OutputKind::Bin,
+                        features: x64_features(cfg, base.features),
+                    };
+                    let _ = concorde_opt::x64::tpde_x64::compile_module_tpde_x64(m, &xt);
+                }
                 None
             };
             // Legacy IR-level superoptimizer (ONLY when explicitly requested via `--superopt` / `-O4` and native

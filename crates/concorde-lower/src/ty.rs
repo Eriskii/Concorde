@@ -944,17 +944,35 @@ impl Cx<'_> {
         let l = match self.lc.layout_of(t) {
             Ok(l) => l,
             Err(e) => {
-                let mut seen = FxSet::default();
-                if self.seed_fn_def_opaques(t, &mut seen) {
+                // Evict stale speculative `Err(Unsupported(...))` entries (e.g. an unmeasured coroutine or
+                // unevaluated const array length probed earlier behind `&T`/`Box<T>` by `I-05b`) before falling
+                // back to opaque-type seeding.
+                let retried = if matches!(e, concorde_layout::LayoutError::Unsupported(_)) {
                     self.lc.clear_cache();
-                    if compound {
-                        self.shapes_seen.remove(&t);
-                        self.coro.seen.remove(&t);
-                        let _ = self.prepare_compound_layout(t);
-                    }
-                    self.lc.layout_of(t).map_err(|e2| format!("layout of {}: {e2:?}", self.show(t)))?
+                    self.lc.layout_of(t)
                 } else {
-                    return Err(format!("layout of {}: {e:?}", self.show(t)));
+                    Err(e)
+                };
+                match retried {
+                    Ok(l) => l,
+                    Err(e1) => {
+                        let mut seen = FxSet::default();
+                        if self.seed_fn_def_opaques(t, &mut seen) {
+                            self.lc.clear_cache();
+                            if compound {
+                                for &s in &seen {
+                                    self.shapes_seen.remove(&s);
+                                    self.coro.seen.remove(&s);
+                                }
+                                self.shapes_seen.remove(&t);
+                                self.coro.seen.remove(&t);
+                                self.prepare_compound_layout(t)?;
+                            }
+                            self.lc.layout_of(t).map_err(|e2| format!("layout of {}: {e2:?}", self.show(t)))?
+                        } else {
+                            return Err(format!("layout of {}: {e1:?}", self.show(t)));
+                        }
+                    }
                 }
             }
         };

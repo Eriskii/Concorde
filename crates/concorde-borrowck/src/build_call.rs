@@ -1034,6 +1034,17 @@ impl B<'_, '_> {
         {
             return BorrowRead::InnerOnly;
         }
+        if arg_only_to_out
+            && self.cx.tys.ok(pointee_ty)
+            && self.cx.tys.ent(pointee_ty)[0] == tk::ADT
+            && let adt = self.cx.tys.ent(pointee_ty)[1]
+            && !self.cx.tys.lifetimes.contains_key(&adt)
+            && self.cx.tys.list(self.cx.tys.ent(pointee_ty)[2]).len() >= 2
+            && self.sigs.struct_field_buckets(self.shared, self.cx, adt).is_some()
+            && let Some(bucket) = crate::sig_adt::type_param_adt_ref_arg_split(self.cx, self.shared, d, arg_idx, adt)
+        {
+            return if bucket == 1 { BorrowRead::TopOnly } else { BorrowRead::InnerOnly };
+        }
         BorrowRead::All
     }
 

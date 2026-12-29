@@ -10,9 +10,12 @@
 //! On hosts without a Metal GPU or when `CONCORDE_UNITS` contains `no-gpu`, the exact same
 //! `FlatSsaBatch` buffers run through a bit-identical CPU reference implementation.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
-use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext};
+use concorde_codegen::ir::{NativeFn, NativeUnwind};
+use concorde_cpu::shared_pool;
+use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
 
 use crate::ir::{
     AbiReg, Block, BlockId, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, Phi, SlotId, SsaFn,
@@ -31,6 +34,23 @@ pub const MAX_PHIS: usize = 16;
 pub const MAX_PHI_ARGS: usize = 4;
 /// Maximum return values per `Terminator::Ret`.
 pub const MAX_RETS: usize = 2;
+/// Maximum ARM64 `u32` instruction words emitted per leaf function by `arm64_codegen_small_fns`.
+pub const MAX_CODEGEN_WORDS: usize = 256;
+/// Minimum eligible small functions required before the live `-O3` pipeline dispatches to Metal GPU.
+pub const MIN_PIPELINE_BATCH: usize = 64;
+/// Minimum batch size before `pack`/`unpack` fan out across `concorde_cpu::shared_pool()`.
+const PAR_PACK_THRESHOLD: usize = 256;
+
+/// Codegen status codes written to [`FlatCodegenDesc::status`].
+pub const CODEGEN_STATUS_OK: u32 = 0;
+pub const CODEGEN_STATUS_INELIGIBLE: u32 = 1;
+pub const CODEGEN_STATUS_SPILL: u32 = 2;
+pub const CODEGEN_STATUS_OVERFLOW: u32 = 3;
+
+const ALLOC_GPRS: u8 = 14; // x0..=x13 allocatable; x14/x15/x16 are dedicated scratch
+const TMP0: u32 = 14;
+const TMP1: u32 = 15;
+const TMP2: u32 = 16;
 
 const INVALID_VAL: u16 = u16::MAX;
 const INVALID_BB: u8 = u8::MAX;
@@ -170,12 +190,23 @@ pub struct FlatOptStats {
     pub changed: u32,
 }
 
+/// Per-function ARM64 machine-code output descriptor emitted by `arm64_codegen_small_fns` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlatCodegenDesc {
+    pub word_off: u32,
+    pub word_len: u32,
+    pub clobber_mask: u32,
+    pub status: u32,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<FlatFnDesc>() == 32);
     assert!(std::mem::size_of::<FlatBlock>() == 48);
     assert!(std::mem::size_of::<FlatInst>() == 32);
     assert!(std::mem::size_of::<FlatPhi>() == 32);
     assert!(std::mem::size_of::<FlatOptStats>() == 24);
+    assert!(std::mem::size_of::<FlatCodegenDesc>() == 16);
 };
 
 /// Summary telemetry for a batched small-function optimization run.
@@ -194,6 +225,181 @@ pub struct GpuBatchReport {
     pub branches_folded: u64,
     pub phis_folded: u64,
     pub fns_changed: u64,
+}
+
+/// Result of [`optimize_small_fns_pipeline`] for direct Stage 3 wiring in `concorde-opt/src/lib.rs`.
+#[derive(Clone, Debug, Default)]
+pub struct GpuBatchPipelineResult {
+    pub report: GpuBatchReport,
+    /// Indexed by `fid` (`0..fns.len()`): `true` if `fid` was optimized by the GPU batch pass.
+    pub gpu_optimized: Vec<bool>,
+    /// Indexed by `fid` (`0..fns.len()`): `true` if `fid` is pure acyclic with zero slots, memory ops,
+    /// calls, traps, or globals so Stage 3 CPU can skip redundant multi-round `sccp`/`mem_opt`/`loop_opt`.
+    pub pure_complete: Vec<bool>,
+}
+
+/// Summary telemetry for a batched ARM64 GPU leaf codegen run (`arm64_codegen_small_fns`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuCodegenReport {
+    pub total_fns: usize,
+    pub eligible_fns: usize,
+    pub compiled_fns: usize,
+    pub spilled_fns: usize,
+    pub overflow_fns: usize,
+    pub total_words: u64,
+    pub used_gpu: bool,
+    pub pack_ms: f64,
+    pub exec_ms: f64,
+    pub unpack_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Result of [`codegen_small_leaf_fns_pipeline`] for direct Stage 5 wiring in `concorde-opt/src/lib.rs`.
+#[derive(Clone, Debug, Default)]
+pub struct GpuCodegenPipelineResult {
+    pub report: GpuCodegenReport,
+    /// `(fid, NativeFn, clobber_gpr_mask)` for every leaf function compiled cleanly on GPU.
+    pub compiled: Vec<(usize, NativeFn, u32)>,
+}
+
+/// Reusable unified-memory scratch buffers for zero-allocation repeated GPU batch dispatches.
+#[derive(Default)]
+pub struct ScratchBatch {
+    fns: Option<GpuBuffer<FlatFnDesc>>,
+    blocks: Option<GpuBuffer<FlatBlock>>,
+    insts: Option<GpuBuffer<FlatInst>>,
+    phis: Option<GpuBuffer<FlatPhi>>,
+    val_tys: Option<GpuBuffer<u8>>,
+    stats: Option<GpuBuffer<FlatOptStats>>,
+    cg_descs: Option<GpuBuffer<FlatCodegenDesc>>,
+    cg_words: Option<GpuBuffer<u32>>,
+    orig_indices: Vec<usize>,
+    pure_flags: Vec<bool>,
+    n_fns: usize,
+    n_blocks: usize,
+    n_insts: usize,
+    n_phis: usize,
+    n_vals: usize,
+}
+
+impl ScratchBatch {
+    /// Number of packed functions currently active in this scratch batch.
+    #[inline]
+    pub fn num_fns(&self) -> usize {
+        self.n_fns
+    }
+
+    /// True if zero eligible functions are currently packed.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n_fns == 0
+    }
+
+    fn ensure_opt_buffers(
+        &mut self,
+        ctx: &MetalContext,
+        n_fns: usize,
+        n_blocks: usize,
+        n_insts: usize,
+        n_phis: usize,
+        n_vals: usize,
+    ) -> Result<(), String> {
+        ensure_cap(&mut self.fns, ctx, n_fns.max(1))?;
+        ensure_cap(&mut self.blocks, ctx, n_blocks.max(1))?;
+        ensure_cap(&mut self.insts, ctx, n_insts.max(1))?;
+        ensure_cap(&mut self.phis, ctx, n_phis.max(1))?;
+        ensure_cap(&mut self.val_tys, ctx, n_vals.max(1))?;
+        ensure_cap(&mut self.stats, ctx, n_fns.max(1))?;
+        self.n_fns = n_fns;
+        self.n_blocks = n_blocks;
+        self.n_insts = n_insts;
+        self.n_phis = n_phis;
+        self.n_vals = n_vals;
+        Ok(())
+    }
+
+    fn ensure_codegen_buffers(&mut self, ctx: &MetalContext, n_fns: usize) -> Result<(), String> {
+        ensure_cap(&mut self.cg_descs, ctx, n_fns.max(1))?;
+        ensure_cap(&mut self.cg_words, ctx, n_fns.max(1).saturating_mul(MAX_CODEGEN_WORDS))?;
+        Ok(())
+    }
+
+    /// Sums per-function optimization counters across `0..self.n_fns`.
+    pub fn aggregate_stats(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let Some(ref stats) = self.stats else {
+            return (0, 0, 0, 0, 0, 0);
+        };
+        let mut cf = 0u64;
+        let mut simp = 0u64;
+        let mut kill = 0u64;
+        let mut br = 0u64;
+        let mut phi = 0u64;
+        let mut chg = 0u64;
+        for s in &stats.as_slice()[..self.n_fns] {
+            cf += s.consts_folded as u64;
+            simp += s.insts_simplified as u64;
+            kill += s.insts_killed as u64;
+            br += s.branches_folded as u64;
+            phi += s.phis_folded as u64;
+            chg += u64::from(s.changed != 0);
+        }
+        (cf, simp, kill, br, phi, chg)
+    }
+}
+
+/// Standalone unified-memory output buffers for `arm64_codegen_small_fns`.
+pub struct FlatCodegenOut {
+    pub descs: GpuBuffer<FlatCodegenDesc>,
+    pub words: GpuBuffer<u32>,
+}
+
+struct DisjointPtr<T>(*mut T);
+// SAFETY: Callers index strictly disjoint ranges per worker thread inside `shared_pool().for_each_claimed`.
+unsafe impl<T: Send> Sync for DisjointPtr<T> {}
+unsafe impl<T: Send> Send for DisjointPtr<T> {}
+
+impl<T> DisjointPtr<T> {
+    #[inline]
+    fn new(slice: &mut [T]) -> Self {
+        Self(slice.as_mut_ptr())
+    }
+
+    #[inline]
+    unsafe fn write(&self, idx: usize, val: T) {
+        // SAFETY: caller guarantees `idx` is in-bounds and uniquely owned by this worker.
+        unsafe {
+            self.0.add(idx).write(val);
+        }
+    }
+
+    #[inline]
+    unsafe fn get_mut(&self, idx: usize) -> &mut T {
+        // SAFETY: caller guarantees `idx` is in-bounds and uniquely owned by this worker.
+        unsafe { &mut *self.0.add(idx) }
+    }
+}
+
+struct GpuBatchSession {
+    ctx: MetalContext,
+    scratch: ScratchBatch,
+}
+
+thread_local! {
+    static THREAD_SESSION: RefCell<Option<GpuBatchSession>> = const { RefCell::new(None) };
+}
+
+fn with_gpu_session<R>(f: impl FnOnce(&mut GpuBatchSession) -> Result<R, String>) -> Result<R, String> {
+    THREAD_SESSION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let mut ctx = MetalContext::empty()?;
+            if ctx.has_device() {
+                register(&mut ctx)?;
+            }
+            *slot = Some(GpuBatchSession { ctx, scratch: ScratchBatch::default() });
+        }
+        f(slot.as_mut().expect("session initialized"))
+    })
 }
 
 /// Unified-memory SoA container holding a batch of eligible small acyclic functions.
@@ -244,11 +450,11 @@ impl FlatSsaBatch {
     }
 }
 
-/// Metal library specification for the P1-3 small-function optimizer kernels.
+/// Metal library specification for the P1-3 small-function optimizer & ARM64 codegen kernels.
 pub const SPEC: LibrarySpec<'static> = LibrarySpec {
     label: "concorde-opt/gpu_batch",
     sources: &[("gpu_batch.metal", GPU_BATCH_METAL)],
-    kernels: &["sccp_const_fold", "instcombine", "dce_liveness"],
+    kernels: &["sccp_const_fold", "instcombine", "dce_liveness", "arm64_codegen_small_fns"],
 };
 
 /// Registers the P1-3 Metal compute kernels lazily with `ctx`. Idempotent.
@@ -265,6 +471,29 @@ pub fn gpu_enabled() -> bool {
         Ok(val) => !val.split(',').any(|tok| tok.trim() == "no-gpu"),
         Err(_) => true,
     }
+}
+
+/// Returns `true` when the live `-O3` GPU batch optimization pipeline is enabled.
+///
+/// Honors `CONCORDE_NO_GPU_BATCH=1`, `CONCORDE_GPU_BATCH=0|off|false|no`, and `CONCORDE_UNITS=no-gpu`.
+pub fn gpu_batch_pipeline_enabled() -> bool {
+    if !gpu_enabled() || std::env::var_os("CONCORDE_NO_GPU_BATCH").is_some() {
+        return false;
+    }
+    if let Ok(v) = std::env::var("CONCORDE_GPU_BATCH") {
+        let s = v.trim();
+        if matches!(s, "0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when the live GPU ARM64 straight-line leaf codegen pipeline is enabled.
+///
+/// Honors `CONCORDE_NO_GPU_CODEGEN=1` in addition to [`gpu_batch_pipeline_enabled`].
+pub fn gpu_codegen_pipeline_enabled() -> bool {
+    gpu_batch_pipeline_enabled() && std::env::var_os("CONCORDE_NO_GPU_CODEGEN").is_none()
 }
 
 // --- Enum encoding helpers ---
@@ -526,43 +755,67 @@ fn term_eligible(term: &Terminator, bb_idx: usize, n_blocks: usize) -> bool {
     }
 }
 
-/// Returns `true` if `f` is a small, strictly-acyclic function eligible for P1-3 GPU batching.
-pub fn is_eligible(f: &SsaFn) -> bool {
+#[inline]
+fn inst_is_pure_complete(inst: &Inst) -> bool {
+    !matches!(
+        *inst,
+        Inst::StackAddr { .. }
+            | Inst::GlobalAddr { .. }
+            | Inst::ParamAddr { .. }
+            | Inst::PtrIdx { .. }
+            | Inst::Load { .. }
+            | Inst::LoadIdx { .. }
+            | Inst::Store { .. }
+            | Inst::StoreIdx { .. }
+            | Inst::SlotLoad { .. }
+            | Inst::SlotStore { .. }
+    )
+}
+
+/// Fused single-pass eligibility + count scan returning `(bb_len, inst_len, phi_len, val_len, pure_complete)`.
+fn count_eligible(f: &SsaFn) -> Option<(u32, u32, u32, u32, bool)> {
     let n_blocks = f.blocks.len();
     if n_blocks == 0 || n_blocks > MAX_BLOCKS {
-        return false;
+        return None;
     }
     let n_vals = f.val_ty.len();
     if n_vals == 0 || n_vals > MAX_VALS {
-        return false;
+        return None;
     }
+    let mut pure_complete = f.slots.iter().all(|s| s.dead);
     let mut total_insts = 0usize;
     let mut total_phis = 0usize;
     for (bb_idx, bb) in f.blocks.iter().enumerate() {
         total_insts += bb.insts.len();
         total_phis += bb.phis.len();
         if total_insts > MAX_INSTS || total_phis > MAX_PHIS {
-            return false;
+            return None;
         }
         if !term_eligible(&bb.term, bb_idx, n_blocks) {
-            return false;
+            return None;
+        }
+        if matches!(bb.term, Terminator::Trap | Terminator::Unreachable) {
+            pure_complete = false;
         }
         for phi in &bb.phis {
             if phi.args.len() > MAX_PHI_ARGS || (!phi.ty.is_scalar_gpr() && !phi.ty.is_float()) {
-                return false;
+                return None;
             }
             if phi.dst.index() >= n_vals {
-                return false;
+                return None;
             }
             for &(pred, v) in &phi.args {
                 if pred.index() >= bb_idx || v.index() >= n_vals {
-                    return false;
+                    return None;
                 }
             }
         }
         for inst in &bb.insts {
             if !inst_eligible(inst) {
-                return false;
+                return None;
+            }
+            if pure_complete && !inst_is_pure_complete(inst) {
+                pure_complete = false;
             }
             let mut ok = true;
             inst.for_each_def(|v| {
@@ -576,7 +829,7 @@ pub fn is_eligible(f: &SsaFn) -> bool {
                 }
             });
             if !ok {
-                return false;
+                return None;
             }
         }
         let mut ok = true;
@@ -586,7 +839,125 @@ pub fn is_eligible(f: &SsaFn) -> bool {
             }
         });
         if !ok {
+            return None;
+        }
+    }
+    Some((n_blocks as u32, total_insts as u32, total_phis as u32, n_vals as u32, pure_complete))
+}
+
+/// Returns `true` if `f` is a small, strictly-acyclic function eligible for P1-3 GPU batching.
+pub fn is_eligible(f: &SsaFn) -> bool {
+    count_eligible(f).is_some()
+}
+
+/// Returns `true` if `f` is a straight-line pure scalar GPR leaf function eligible for direct
+/// Apple Silicon Metal GPU ARM64 machine-code emission (`arm64_codegen_small_fns`).
+pub fn is_codegen_leaf_eligible(f: &SsaFn) -> bool {
+    if f.blocks.len() != 1 || f.has_sret || !f.slots.iter().all(|s| s.dead) {
+        return false;
+    }
+    if !f.params.iter().all(|&(reg, ty, _)| matches!(reg, AbiReg::Gpr(r) if r < 8) && ty.is_scalar_gpr()) {
+        return false;
+    }
+    let n_vals = f.val_ty.len();
+    if n_vals == 0 || n_vals > MAX_VALS {
+        return false;
+    }
+    let bb = &f.blocks[0];
+    if !bb.phis.is_empty() || bb.insts.len() > MAX_INSTS {
+        return false;
+    }
+    match &bb.term {
+        Terminator::Ret(vals) if vals.len() <= MAX_RETS => {
+            let mut seen_regs = 0u8;
+            for &(reg, ty, v) in vals {
+                if !ty.is_scalar_gpr() || v.index() >= n_vals {
+                    return false;
+                }
+                match reg {
+                    AbiReg::Gpr(r) if r < 2 => {
+                        let bit = 1u8 << r;
+                        if (seen_regs & bit) != 0 {
+                            return false;
+                        }
+                        seen_regs |= bit;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => return false,
+    }
+    let mut seen_non_param = false;
+    let mut seen_param_regs = 0u8;
+    for inst in &bb.insts {
+        let mut ok = true;
+        inst.for_each_def(|v| {
+            if v.index() >= n_vals {
+                ok = false;
+            }
+        });
+        inst.for_each_use(|v| {
+            if v.index() >= n_vals {
+                ok = false;
+            }
+        });
+        if !ok {
             return false;
+        }
+        match *inst {
+            Inst::Param { ty, reg: AbiReg::Gpr(r), .. } if !seen_non_param && ty.is_scalar_gpr() && r < 8 => {
+                let bit = 1u8 << r;
+                if (seen_param_regs & bit) != 0 {
+                    return false;
+                }
+                seen_param_regs |= bit;
+            }
+            Inst::Param { .. } => return false,
+            Inst::Const { ty, .. } | Inst::Copy { ty, .. } | Inst::Select { ty, .. } => {
+                seen_non_param = true;
+                if !ty.is_scalar_gpr() {
+                    return false;
+                }
+            }
+            Inst::IntBin { ty, op, .. } | Inst::IntBinImm { ty, op, .. } => {
+                seen_non_param = true;
+                if !ty.is_scalar_gpr() {
+                    return false;
+                }
+                if matches!(op, IntBinOp::MulHU | IntBinOp::MulHS)
+                    && !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr)
+                {
+                    return false;
+                }
+            }
+            Inst::IntUn { ty, op, .. } => {
+                seen_non_param = true;
+                if !ty.is_scalar_gpr() || op == IntUnOp::Popcnt {
+                    return false;
+                }
+            }
+            Inst::ICmp { ty, .. } | Inst::ICmpImm { ty, .. } => {
+                seen_non_param = true;
+                if !ty.is_scalar_gpr() {
+                    return false;
+                }
+            }
+            Inst::ZExt { dst_ty, src_ty, .. }
+            | Inst::SExt { dst_ty, src_ty, .. }
+            | Inst::Trunc { dst_ty, src_ty, .. } => {
+                seen_non_param = true;
+                if !dst_ty.is_scalar_gpr() || !src_ty.is_scalar_gpr() {
+                    return false;
+                }
+            }
+            Inst::Bitcast { dst_ty, src, .. } => {
+                seen_non_param = true;
+                if !dst_ty.is_scalar_gpr() || !f.val_ty[src.index()].is_scalar_gpr() {
+                    return false;
+                }
+            }
+            _ => return false,
         }
     }
     true
@@ -814,25 +1185,445 @@ fn unpack_inst(fi: &FlatInst) -> Inst {
     }
 }
 
+#[inline]
+fn pack_one_fn_at(
+    f: &SsaFn,
+    desc: FlatFnDesc,
+    bb_out: &DisjointPtr<FlatBlock>,
+    inst_out: &DisjointPtr<FlatInst>,
+    phi_out: &DisjointPtr<FlatPhi>,
+    val_out: &DisjointPtr<u8>,
+) {
+    let mut cur_bb = desc.bb_off as usize;
+    let mut cur_inst = desc.inst_off as usize;
+    let mut cur_phi = desc.phi_off as usize;
+    let mut cur_val = desc.val_off as usize;
+
+    for &ty in &f.val_ty {
+        // SAFETY: `cur_val` lies strictly within `desc.val_off..desc.val_off+desc.val_len`.
+        unsafe { val_out.write(cur_val, encode_ty(ty)) };
+        cur_val += 1;
+    }
+
+    for bb in &f.blocks {
+        let bb_inst_off = cur_inst;
+        for inst in &bb.insts {
+            // SAFETY: `cur_inst` lies strictly within `desc.inst_off..desc.inst_off+desc.inst_len`.
+            unsafe { inst_out.write(cur_inst, pack_inst(inst)) };
+            cur_inst += 1;
+        }
+        let bb_phi_off = cur_phi;
+        for phi in &bb.phis {
+            let mut fp = FlatPhi {
+                folded_const: 0,
+                arg_val: [INVALID_VAL; MAX_PHI_ARGS],
+                pred_bb: [INVALID_BB; MAX_PHI_ARGS],
+                dst: phi.dst.0 as u16,
+                ty: encode_ty(phi.ty),
+                n_args: phi.args.len() as u8,
+                flags: 0,
+                _pad: [0; 7],
+            };
+            for (k, &(pred, val)) in phi.args.iter().enumerate() {
+                fp.pred_bb[k] = pred.0 as u8;
+                fp.arg_val[k] = val.0 as u16;
+            }
+            // SAFETY: `cur_phi` lies strictly within `desc.phi_off..desc.phi_off+desc.phi_len`.
+            unsafe { phi_out.write(cur_phi, fp) };
+            cur_phi += 1;
+        }
+
+        let mut fb = FlatBlock {
+            term_imm: 0,
+            inst_off: bb_inst_off as u32,
+            inst_len: bb.insts.len() as u32,
+            phi_off: bb_phi_off as u32,
+            phi_len: bb.phis.len() as u32,
+            term_kind: TERM_UNREACHABLE,
+            term_ty: 0,
+            term_op: 0,
+            ret_len: 0,
+            succ0: INVALID_BB,
+            succ1: INVALID_BB,
+            reachable: 1,
+            flags: if bb.is_cold { BB_FLAG_COLD } else { 0 },
+            term_a: INVALID_VAL,
+            term_b: INVALID_VAL,
+            ret_vals: [INVALID_VAL; MAX_RETS],
+            ret_regs: [0; MAX_RETS],
+            ret_tys: [0; MAX_RETS],
+            loop_depth: bb.loop_depth,
+        };
+        match &bb.term {
+            Terminator::Jump(target) => {
+                fb.term_kind = TERM_JUMP;
+                fb.succ0 = target.0 as u8;
+            }
+            Terminator::BrIf { cond, then_bb, else_bb } => {
+                fb.term_kind = TERM_BR_IF;
+                fb.term_a = cond.0 as u16;
+                fb.succ0 = then_bb.0 as u8;
+                fb.succ1 = else_bb.0 as u8;
+            }
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
+                fb.term_kind = TERM_BR_ICMP;
+                fb.term_ty = encode_ty(*ty);
+                fb.term_op = encode_icmp(*op);
+                fb.term_a = lhs.0 as u16;
+                fb.term_b = rhs.0 as u16;
+                fb.succ0 = then_bb.0 as u8;
+                fb.succ1 = else_bb.0 as u8;
+            }
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
+                fb.term_kind = TERM_BR_ICMP_IMM;
+                fb.term_ty = encode_ty(*ty);
+                fb.term_op = encode_icmp(*op);
+                fb.term_a = lhs.0 as u16;
+                fb.term_imm = *imm;
+                fb.succ0 = then_bb.0 as u8;
+                fb.succ1 = else_bb.0 as u8;
+            }
+            Terminator::Ret(vals) => {
+                fb.term_kind = TERM_RET;
+                fb.ret_len = vals.len() as u8;
+                for (k, &(reg, ty, v)) in vals.iter().enumerate() {
+                    fb.ret_regs[k] = encode_abi_reg(reg).unwrap_or(0);
+                    fb.ret_tys[k] = encode_ty(ty);
+                    fb.ret_vals[k] = v.0 as u16;
+                }
+            }
+            Terminator::Trap => fb.term_kind = TERM_TRAP,
+            Terminator::Unreachable => fb.term_kind = TERM_UNREACHABLE,
+            _ => unreachable!("pack_one_fn_at saw ineligible terminator"),
+        }
+        // SAFETY: `cur_bb` lies strictly within `desc.bb_off..desc.bb_off+desc.bb_len`.
+        unsafe { bb_out.write(cur_bb, fb) };
+        cur_bb += 1;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FnPackMeta {
+    bb_len: u8,
+    inst_len: u8,
+    phi_len: u8,
+    val_len: u8,
+    flags: u8, // bit 0 = eligible, bit 1 = pure_complete
+}
+
+/// Packs eligible small acyclic functions into a reusable [`ScratchBatch`] using parallel
+/// two-pass packing over `concorde_cpu::shared_pool()` with zero `MTLBuffer` reallocations.
+pub fn pack_small_fns_into(
+    ctx: &MetalContext,
+    fns: &[SsaFn],
+    scratch: &mut ScratchBatch,
+) -> Result<(), String> {
+    let n = fns.len();
+    let mut meta = vec![FnPackMeta::default(); n];
+    if n >= PAR_PACK_THRESHOLD {
+        let meta_ptr = DisjointPtr::new(&mut meta);
+        shared_pool().for_each_claimed(n, 64, |idx| {
+            if let Some((b, i, p, v, pure)) = count_eligible(&fns[idx]) {
+                let flags = 1u8 | (u8::from(pure) << 1);
+                // SAFETY: `idx` is uniquely claimed.
+                unsafe {
+                    meta_ptr.write(
+                        idx,
+                        FnPackMeta { bb_len: b as u8, inst_len: i as u8, phi_len: p as u8, val_len: v as u8, flags },
+                    );
+                }
+            }
+        });
+    } else {
+        for (idx, f) in fns.iter().enumerate() {
+            if let Some((b, i, p, v, pure)) = count_eligible(f) {
+                meta[idx] = FnPackMeta {
+                    bb_len: b as u8,
+                    inst_len: i as u8,
+                    phi_len: p as u8,
+                    val_len: v as u8,
+                    flags: 1u8 | (u8::from(pure) << 1),
+                };
+            }
+        }
+    }
+
+    scratch.orig_indices.clear();
+    scratch.pure_flags.clear();
+    let mut total_blocks = 0usize;
+    let mut total_insts = 0usize;
+    let mut total_phis = 0usize;
+    let mut total_vals = 0usize;
+    for (idx, m) in meta.iter().enumerate() {
+        if (m.flags & 1) != 0 {
+            scratch.orig_indices.push(idx);
+            scratch.pure_flags.push((m.flags & 2) != 0);
+            total_blocks += m.bb_len as usize;
+            total_insts += m.inst_len as usize;
+            total_phis += m.phi_len as usize;
+            total_vals += m.val_len as usize;
+        }
+    }
+
+    let n_fns = scratch.orig_indices.len();
+    scratch.ensure_opt_buffers(ctx, n_fns, total_blocks, total_insts, total_phis, total_vals)?;
+    if n_fns == 0 {
+        return Ok(());
+    }
+
+    let fn_s = &mut scratch.fns.as_mut().unwrap().as_mut_slice()[..n_fns];
+    let mut cur_bb = 0u32;
+    let mut cur_inst = 0u32;
+    let mut cur_phi = 0u32;
+    let mut cur_val = 0u32;
+    for (slot, &orig_idx) in scratch.orig_indices.iter().enumerate() {
+        let m = meta[orig_idx];
+        fn_s[slot] = FlatFnDesc {
+            inst_off: cur_inst,
+            inst_len: m.inst_len as u32,
+            bb_off: cur_bb,
+            bb_len: m.bb_len as u32,
+            phi_off: cur_phi,
+            phi_len: m.phi_len as u32,
+            val_off: cur_val,
+            val_len: m.val_len as u32,
+        };
+        cur_bb += m.bb_len as u32;
+        cur_inst += m.inst_len as u32;
+        cur_phi += m.phi_len as u32;
+        cur_val += m.val_len as u32;
+    }
+
+    let fn_descs: &[FlatFnDesc] = &scratch.fns.as_ref().unwrap().as_slice()[..n_fns];
+    let orig_ref: &[usize] = &scratch.orig_indices;
+    let bb_ptr = DisjointPtr::new(scratch.blocks.as_mut().unwrap().as_mut_slice());
+    let inst_ptr = DisjointPtr::new(scratch.insts.as_mut().unwrap().as_mut_slice());
+    let phi_ptr = DisjointPtr::new(scratch.phis.as_mut().unwrap().as_mut_slice());
+    let val_ptr = DisjointPtr::new(scratch.val_tys.as_mut().unwrap().as_mut_slice());
+    let stat_ptr = DisjointPtr::new(scratch.stats.as_mut().unwrap().as_mut_slice());
+
+    if n_fns >= PAR_PACK_THRESHOLD {
+        shared_pool().for_each_claimed(n_fns, 64, |slot| {
+            let desc = fn_descs[slot];
+            pack_one_fn_at(&fns[orig_ref[slot]], desc, &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            // SAFETY: `slot` is uniquely owned by this worker.
+            unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
+        });
+    } else {
+        for slot in 0..n_fns {
+            let desc = fn_descs[slot];
+            pack_one_fn_at(&fns[orig_ref[slot]], desc, &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            // SAFETY: single-threaded loop over `0..n_fns`.
+            unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
+        }
+    }
+    Ok(())
+}
+
+/// Packs eligible functions from `&[Option<SsaFn>]` directly into `scratch` (zero clones, parallel).
+fn pack_opt_fns_into(
+    ctx: &MetalContext,
+    fns: &[Option<SsaFn>],
+    scratch: &mut ScratchBatch,
+    leaf_codegen_only: bool,
+    allow_fid: &(dyn Fn(usize) -> bool + Sync),
+    min_batch: usize,
+) -> Result<bool, String> {
+    let n = fns.len();
+    let mut meta = vec![FnPackMeta::default(); n];
+    if n >= PAR_PACK_THRESHOLD {
+        let meta_ptr = DisjointPtr::new(&mut meta);
+        shared_pool().for_each_claimed(n, 64, |idx| {
+            let Some(ref f) = fns[idx] else {
+                return;
+            };
+            if !allow_fid(idx) {
+                return;
+            }
+            if leaf_codegen_only {
+                if is_codegen_leaf_eligible(f) {
+                    let bb = &f.blocks[0];
+                    // SAFETY: `idx` is uniquely claimed.
+                    unsafe {
+                        meta_ptr.write(
+                            idx,
+                            FnPackMeta {
+                                bb_len: 1,
+                                inst_len: bb.insts.len() as u8,
+                                phi_len: 0,
+                                val_len: f.val_ty.len() as u8,
+                                flags: 3,
+                            },
+                        );
+                    }
+                }
+            } else if let Some((b, i, p, v, pure)) = count_eligible(f) {
+                let flags = 1u8 | (u8::from(pure) << 1);
+                // SAFETY: `idx` is uniquely claimed.
+                unsafe {
+                    meta_ptr.write(
+                        idx,
+                        FnPackMeta { bb_len: b as u8, inst_len: i as u8, phi_len: p as u8, val_len: v as u8, flags },
+                    );
+                }
+            }
+        });
+    } else {
+        for (idx, slot) in fns.iter().enumerate() {
+            let Some(ref f) = *slot else {
+                continue;
+            };
+            if !allow_fid(idx) {
+                continue;
+            }
+            if leaf_codegen_only {
+                if is_codegen_leaf_eligible(f) {
+                    let bb = &f.blocks[0];
+                    meta[idx] = FnPackMeta {
+                        bb_len: 1,
+                        inst_len: bb.insts.len() as u8,
+                        phi_len: 0,
+                        val_len: f.val_ty.len() as u8,
+                        flags: 3,
+                    };
+                }
+            } else if let Some((b, i, p, v, pure)) = count_eligible(f) {
+                meta[idx] = FnPackMeta {
+                    bb_len: b as u8,
+                    inst_len: i as u8,
+                    phi_len: p as u8,
+                    val_len: v as u8,
+                    flags: 1u8 | (u8::from(pure) << 1),
+                };
+            }
+        }
+    }
+
+    scratch.orig_indices.clear();
+    scratch.pure_flags.clear();
+    let mut total_blocks = 0usize;
+    let mut total_insts = 0usize;
+    let mut total_phis = 0usize;
+    let mut total_vals = 0usize;
+    for (idx, m) in meta.iter().enumerate() {
+        if (m.flags & 1) != 0 {
+            scratch.orig_indices.push(idx);
+            scratch.pure_flags.push((m.flags & 2) != 0);
+            total_blocks += m.bb_len as usize;
+            total_insts += m.inst_len as usize;
+            total_phis += m.phi_len as usize;
+            total_vals += m.val_len as usize;
+        }
+    }
+
+    let n_fns = scratch.orig_indices.len();
+    if n_fns < min_batch || n_fns == 0 {
+        scratch.n_fns = 0;
+        scratch.orig_indices.clear();
+        scratch.pure_flags.clear();
+        return Ok(false);
+    }
+
+    scratch.ensure_opt_buffers(ctx, n_fns, total_blocks, total_insts, total_phis, total_vals)?;
+    if leaf_codegen_only {
+        scratch.ensure_codegen_buffers(ctx, n_fns)?;
+    }
+
+    let fn_s = &mut scratch.fns.as_mut().unwrap().as_mut_slice()[..n_fns];
+    let mut cur_bb = 0u32;
+    let mut cur_inst = 0u32;
+    let mut cur_phi = 0u32;
+    let mut cur_val = 0u32;
+    for (slot, &orig_idx) in scratch.orig_indices.iter().enumerate() {
+        let m = meta[orig_idx];
+        fn_s[slot] = FlatFnDesc {
+            inst_off: cur_inst,
+            inst_len: m.inst_len as u32,
+            bb_off: cur_bb,
+            bb_len: m.bb_len as u32,
+            phi_off: cur_phi,
+            phi_len: m.phi_len as u32,
+            val_off: cur_val,
+            val_len: m.val_len as u32,
+        };
+        cur_bb += m.bb_len as u32;
+        cur_inst += m.inst_len as u32;
+        cur_phi += m.phi_len as u32;
+        cur_val += m.val_len as u32;
+    }
+
+    let fn_descs: &[FlatFnDesc] = &scratch.fns.as_ref().unwrap().as_slice()[..n_fns];
+    let orig_ref: &[usize] = &scratch.orig_indices;
+    let bb_ptr = DisjointPtr::new(scratch.blocks.as_mut().unwrap().as_mut_slice());
+    let inst_ptr = DisjointPtr::new(scratch.insts.as_mut().unwrap().as_mut_slice());
+    let phi_ptr = DisjointPtr::new(scratch.phis.as_mut().unwrap().as_mut_slice());
+    let val_ptr = DisjointPtr::new(scratch.val_tys.as_mut().unwrap().as_mut_slice());
+    let stat_ptr = DisjointPtr::new(scratch.stats.as_mut().unwrap().as_mut_slice());
+
+    if n_fns >= PAR_PACK_THRESHOLD {
+        shared_pool().for_each_claimed(n_fns, 64, |slot| {
+            let f = fns[orig_ref[slot]].as_ref().expect("packed fn present");
+            pack_one_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            // SAFETY: `slot` is uniquely claimed.
+            unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
+        });
+    } else {
+        for slot in 0..n_fns {
+            let f = fns[orig_ref[slot]].as_ref().expect("packed fn present");
+            pack_one_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            // SAFETY: single-threaded loop over `0..n_fns`.
+            unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
+        }
+    }
+    Ok(true)
+}
+
 /// Packs every eligible small acyclic function in `fns` directly into zero-copy unified-memory
-/// SoA `GpuBuffer`s owned by `ctx` (using a single pass to compute exact sizes, then writing
-/// straight into `StorageModeShared` memory with zero intermediate heap `Vec`s per function).
+/// SoA `GpuBuffer`s owned by `ctx` (using parallel two-pass packing on `shared_pool()` when
+/// `fns.len() >= 256`, writing straight into `StorageModeShared` memory).
 pub fn pack_small_fns(ctx: &MetalContext, fns: &[SsaFn]) -> Result<FlatSsaBatch, String> {
+    let n = fns.len();
+    let mut meta = vec![FnPackMeta::default(); n];
+    if n >= PAR_PACK_THRESHOLD {
+        let meta_ptr = DisjointPtr::new(&mut meta);
+        shared_pool().for_each_claimed(n, 64, |idx| {
+            if let Some((b, i, p, v, pure)) = count_eligible(&fns[idx]) {
+                let flags = 1u8 | (u8::from(pure) << 1);
+                // SAFETY: `idx` is uniquely claimed.
+                unsafe {
+                    meta_ptr.write(
+                        idx,
+                        FnPackMeta { bb_len: b as u8, inst_len: i as u8, phi_len: p as u8, val_len: v as u8, flags },
+                    );
+                }
+            }
+        });
+    } else {
+        for (idx, f) in fns.iter().enumerate() {
+            if let Some((b, i, p, v, pure)) = count_eligible(f) {
+                meta[idx] = FnPackMeta {
+                    bb_len: b as u8,
+                    inst_len: i as u8,
+                    phi_len: p as u8,
+                    val_len: v as u8,
+                    flags: 1u8 | (u8::from(pure) << 1),
+                };
+            }
+        }
+    }
+
     let mut orig_indices = Vec::new();
     let mut total_blocks = 0usize;
     let mut total_insts = 0usize;
     let mut total_phis = 0usize;
     let mut total_vals = 0usize;
-
-    for (idx, f) in fns.iter().enumerate() {
-        if is_eligible(f) {
+    for (idx, m) in meta.iter().enumerate() {
+        if (m.flags & 1) != 0 {
             orig_indices.push(idx);
-            total_blocks += f.blocks.len();
-            total_vals += f.val_ty.len();
-            for bb in &f.blocks {
-                total_insts += bb.insts.len();
-                total_phis += bb.phis.len();
-            }
+            total_blocks += m.bb_len as usize;
+            total_insts += m.inst_len as usize;
+            total_phis += m.phi_len as usize;
+            total_vals += m.val_len as usize;
         }
     }
 
@@ -842,7 +1633,7 @@ pub fn pack_small_fns(ctx: &MetalContext, fns: &[SsaFn]) -> Result<FlatSsaBatch,
     let mut inst_buf = ctx.alloc_buffer::<FlatInst>(total_insts.max(1))?;
     let mut phi_buf = ctx.alloc_buffer::<FlatPhi>(total_phis.max(1))?;
     let mut val_buf = ctx.alloc_buffer::<u8>(total_vals.max(1))?;
-    let mut stat_buf = ctx.alloc_zeroed::<FlatOptStats>(n_fns.max(1))?;
+    let mut stat_buf = ctx.alloc_buffer::<FlatOptStats>(n_fns.max(1))?;
     fn_buf.truncate(n_fns);
     bb_buf.truncate(total_blocks);
     inst_buf.truncate(total_insts);
@@ -850,132 +1641,51 @@ pub fn pack_small_fns(ctx: &MetalContext, fns: &[SsaFn]) -> Result<FlatSsaBatch,
     val_buf.truncate(total_vals);
     stat_buf.truncate(n_fns);
 
-    let fn_s = fn_buf.as_mut_slice();
-    let bb_s = bb_buf.as_mut_slice();
-    let inst_s = inst_buf.as_mut_slice();
-    let phi_s = phi_buf.as_mut_slice();
-    let val_s = val_buf.as_mut_slice();
-
-    let mut cur_bb = 0usize;
-    let mut cur_inst = 0usize;
-    let mut cur_phi = 0usize;
-    let mut cur_val = 0usize;
-
-    for (slot, &orig_idx) in orig_indices.iter().enumerate() {
-        let f = &fns[orig_idx];
-        let fn_bb_off = cur_bb;
-        let fn_inst_off = cur_inst;
-        let fn_phi_off = cur_phi;
-        let fn_val_off = cur_val;
-
-        for &ty in &f.val_ty {
-            val_s[cur_val] = encode_ty(ty);
-            cur_val += 1;
-        }
-
-        for bb in &f.blocks {
-            let bb_inst_off = cur_inst;
-            for inst in &bb.insts {
-                inst_s[cur_inst] = pack_inst(inst);
-                cur_inst += 1;
-            }
-            let bb_phi_off = cur_phi;
-            for phi in &bb.phis {
-                let mut fp = FlatPhi {
-                    folded_const: 0,
-                    arg_val: [INVALID_VAL; MAX_PHI_ARGS],
-                    pred_bb: [INVALID_BB; MAX_PHI_ARGS],
-                    dst: phi.dst.0 as u16,
-                    ty: encode_ty(phi.ty),
-                    n_args: phi.args.len() as u8,
-                    flags: 0,
-                    _pad: [0; 7],
-                };
-                for (k, &(pred, val)) in phi.args.iter().enumerate() {
-                    fp.pred_bb[k] = pred.0 as u8;
-                    fp.arg_val[k] = val.0 as u16;
-                }
-                phi_s[cur_phi] = fp;
-                cur_phi += 1;
-            }
-
-            let mut fb = FlatBlock {
-                term_imm: 0,
-                inst_off: bb_inst_off as u32,
-                inst_len: bb.insts.len() as u32,
-                phi_off: bb_phi_off as u32,
-                phi_len: bb.phis.len() as u32,
-                term_kind: TERM_UNREACHABLE,
-                term_ty: 0,
-                term_op: 0,
-                ret_len: 0,
-                succ0: INVALID_BB,
-                succ1: INVALID_BB,
-                reachable: 1,
-                flags: if bb.is_cold { BB_FLAG_COLD } else { 0 },
-                term_a: INVALID_VAL,
-                term_b: INVALID_VAL,
-                ret_vals: [INVALID_VAL; MAX_RETS],
-                ret_regs: [0; MAX_RETS],
-                ret_tys: [0; MAX_RETS],
-                loop_depth: bb.loop_depth,
+    if n_fns > 0 {
+        let fn_s = fn_buf.as_mut_slice();
+        let mut cur_bb = 0u32;
+        let mut cur_inst = 0u32;
+        let mut cur_phi = 0u32;
+        let mut cur_val = 0u32;
+        for (slot, &orig_idx) in orig_indices.iter().enumerate() {
+            let m = meta[orig_idx];
+            fn_s[slot] = FlatFnDesc {
+                inst_off: cur_inst,
+                inst_len: m.inst_len as u32,
+                bb_off: cur_bb,
+                bb_len: m.bb_len as u32,
+                phi_off: cur_phi,
+                phi_len: m.phi_len as u32,
+                val_off: cur_val,
+                val_len: m.val_len as u32,
             };
-            match &bb.term {
-                Terminator::Jump(target) => {
-                    fb.term_kind = TERM_JUMP;
-                    fb.succ0 = target.0 as u8;
-                }
-                Terminator::BrIf { cond, then_bb, else_bb } => {
-                    fb.term_kind = TERM_BR_IF;
-                    fb.term_a = cond.0 as u16;
-                    fb.succ0 = then_bb.0 as u8;
-                    fb.succ1 = else_bb.0 as u8;
-                }
-                Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
-                    fb.term_kind = TERM_BR_ICMP;
-                    fb.term_ty = encode_ty(*ty);
-                    fb.term_op = encode_icmp(*op);
-                    fb.term_a = lhs.0 as u16;
-                    fb.term_b = rhs.0 as u16;
-                    fb.succ0 = then_bb.0 as u8;
-                    fb.succ1 = else_bb.0 as u8;
-                }
-                Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-                    fb.term_kind = TERM_BR_ICMP_IMM;
-                    fb.term_ty = encode_ty(*ty);
-                    fb.term_op = encode_icmp(*op);
-                    fb.term_a = lhs.0 as u16;
-                    fb.term_imm = *imm;
-                    fb.succ0 = then_bb.0 as u8;
-                    fb.succ1 = else_bb.0 as u8;
-                }
-                Terminator::Ret(vals) => {
-                    fb.term_kind = TERM_RET;
-                    fb.ret_len = vals.len() as u8;
-                    for (k, &(reg, ty, v)) in vals.iter().enumerate() {
-                        fb.ret_regs[k] = encode_abi_reg(reg).unwrap_or(0);
-                        fb.ret_tys[k] = encode_ty(ty);
-                        fb.ret_vals[k] = v.0 as u16;
-                    }
-                }
-                Terminator::Trap => fb.term_kind = TERM_TRAP,
-                Terminator::Unreachable => fb.term_kind = TERM_UNREACHABLE,
-                _ => unreachable!("pack_small_fns saw ineligible terminator"),
-            }
-            bb_s[cur_bb] = fb;
-            cur_bb += 1;
+            cur_bb += m.bb_len as u32;
+            cur_inst += m.inst_len as u32;
+            cur_phi += m.phi_len as u32;
+            cur_val += m.val_len as u32;
         }
 
-        fn_s[slot] = FlatFnDesc {
-            inst_off: fn_inst_off as u32,
-            inst_len: (cur_inst - fn_inst_off) as u32,
-            bb_off: fn_bb_off as u32,
-            bb_len: f.blocks.len() as u32,
-            phi_off: fn_phi_off as u32,
-            phi_len: (cur_phi - fn_phi_off) as u32,
-            val_off: fn_val_off as u32,
-            val_len: f.val_ty.len() as u32,
-        };
+        let fn_descs: &[FlatFnDesc] = fn_buf.as_slice();
+        let orig_ref: &[usize] = &orig_indices;
+        let bb_ptr = DisjointPtr::new(bb_buf.as_mut_slice());
+        let inst_ptr = DisjointPtr::new(inst_buf.as_mut_slice());
+        let phi_ptr = DisjointPtr::new(phi_buf.as_mut_slice());
+        let val_ptr = DisjointPtr::new(val_buf.as_mut_slice());
+        let stat_ptr = DisjointPtr::new(stat_buf.as_mut_slice());
+
+        if n_fns >= PAR_PACK_THRESHOLD {
+            shared_pool().for_each_claimed(n_fns, 64, |slot| {
+                pack_one_fn_at(&fns[orig_ref[slot]], fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+                // SAFETY: `slot` is uniquely claimed.
+                unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
+            });
+        } else {
+            for slot in 0..n_fns {
+                pack_one_fn_at(&fns[orig_ref[slot]], fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+                // SAFETY: single-threaded loop over `0..n_fns`.
+                unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
+            }
+        }
     }
 
     Ok(FlatSsaBatch {
@@ -989,6 +1699,149 @@ pub fn pack_small_fns(ctx: &MetalContext, fns: &[SsaFn]) -> Result<FlatSsaBatch,
     })
 }
 
+fn unpack_one_fn(
+    desc: FlatFnDesc,
+    bb_s: &[FlatBlock],
+    inst_s: &[FlatInst],
+    phi_s: &[FlatPhi],
+    out: &mut SsaFn,
+) {
+    let bb_base = desc.bb_off as usize;
+    let bb_len = desc.bb_len as usize;
+
+    let mut old_to_new = [INVALID_BB; MAX_BLOCKS];
+    let mut new_count = 0u8;
+    for b in 0..bb_len {
+        if bb_s[bb_base + b].reachable != 0 {
+            old_to_new[b] = new_count;
+            new_count += 1;
+        }
+    }
+
+    // Compute surviving predecessor bitmasks (indexed by old block id) so pruned branches
+    // never leave dangling predecessor entries inside surviving `Phi` nodes.
+    let mut pred_mask = [0u8; MAX_BLOCKS];
+    for b in 0..bb_len {
+        let fb = &bb_s[bb_base + b];
+        if fb.reachable == 0 {
+            continue;
+        }
+        match fb.term_kind {
+            TERM_JUMP => {
+                if (fb.succ0 as usize) < bb_len {
+                    pred_mask[fb.succ0 as usize] |= 1u8 << b;
+                }
+            }
+            TERM_BR_IF | TERM_BR_ICMP | TERM_BR_ICMP_IMM => {
+                if (fb.succ0 as usize) < bb_len {
+                    pred_mask[fb.succ0 as usize] |= 1u8 << b;
+                }
+                if (fb.succ1 as usize) < bb_len {
+                    pred_mask[fb.succ1 as usize] |= 1u8 << b;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut new_blocks = Vec::with_capacity(new_count as usize);
+    for b in 0..bb_len {
+        let fb = &bb_s[bb_base + b];
+        if fb.reachable == 0 {
+            continue;
+        }
+        let mut phis = Vec::new();
+        let mut insts = Vec::with_capacity(fb.inst_len as usize);
+
+        let p0 = fb.phi_off as usize;
+        let p1 = p0 + fb.phi_len as usize;
+        for fp in &phi_s[p0..p1] {
+            if (fp.flags & PHI_FLAG_DEAD) != 0 {
+                continue;
+            }
+            if (fp.flags & PHI_FLAG_FOLDED_CONST) != 0 {
+                insts.push(Inst::Const {
+                    dst: Val(fp.dst as u32),
+                    ty: decode_ty(fp.ty),
+                    val: fp.folded_const,
+                });
+                continue;
+            }
+            let mut args = Vec::with_capacity(fp.n_args as usize);
+            let mut seen_preds = 0u8;
+            for k in 0..(fp.n_args as usize) {
+                let old_p = fp.pred_bb[k] as usize;
+                if old_p < bb_len && (pred_mask[b] & (1u8 << old_p)) != 0 {
+                    let bit = 1u8 << old_p;
+                    if (seen_preds & bit) == 0 {
+                        seen_preds |= bit;
+                        args.push((BlockId(old_to_new[old_p] as u32), Val(fp.arg_val[k] as u32)));
+                    }
+                }
+            }
+            phis.push(Phi { dst: Val(fp.dst as u32), ty: decode_ty(fp.ty), args });
+        }
+
+        let i0 = fb.inst_off as usize;
+        let i1 = i0 + fb.inst_len as usize;
+        for fi in &inst_s[i0..i1] {
+            if (fi.flags & INST_FLAG_DEAD) != 0 {
+                continue;
+            }
+            insts.push(unpack_inst(fi));
+        }
+
+        let map_bb = |old: u8| BlockId(old_to_new[old as usize] as u32);
+        let term = match fb.term_kind {
+            TERM_JUMP => Terminator::Jump(map_bb(fb.succ0)),
+            TERM_BR_IF => Terminator::BrIf {
+                cond: Val(fb.term_a as u32),
+                then_bb: map_bb(fb.succ0),
+                else_bb: map_bb(fb.succ1),
+            },
+            TERM_BR_ICMP => Terminator::BrICmp {
+                ty: decode_ty(fb.term_ty),
+                op: decode_icmp(fb.term_op),
+                lhs: Val(fb.term_a as u32),
+                rhs: Val(fb.term_b as u32),
+                then_bb: map_bb(fb.succ0),
+                else_bb: map_bb(fb.succ1),
+            },
+            TERM_BR_ICMP_IMM => Terminator::BrICmpImm {
+                ty: decode_ty(fb.term_ty),
+                op: decode_icmp(fb.term_op),
+                lhs: Val(fb.term_a as u32),
+                imm: fb.term_imm,
+                then_bb: map_bb(fb.succ0),
+                else_bb: map_bb(fb.succ1),
+            },
+            TERM_RET => {
+                let mut rets = Vec::with_capacity(fb.ret_len as usize);
+                for k in 0..(fb.ret_len as usize) {
+                    rets.push((
+                        decode_abi_reg(fb.ret_regs[k]),
+                        decode_ty(fb.ret_tys[k]),
+                        Val(fb.ret_vals[k] as u32),
+                    ));
+                }
+                Terminator::Ret(rets)
+            }
+            TERM_TRAP => Terminator::Trap,
+            _ => Terminator::Unreachable,
+        };
+
+        new_blocks.push(Block {
+            phis,
+            insts,
+            term,
+            loop_depth: fb.loop_depth,
+            is_cold: (fb.flags & BB_FLAG_COLD) != 0,
+        });
+    }
+
+    out.blocks = new_blocks;
+}
+
 /// Unpacks an optimized [`FlatSsaBatch`] back into the corresponding `SsaFn`s in-place, pruning
 /// dead instructions, dead phis, and unreachable blocks while preserving exact SSA validity.
 pub fn unpack_into_fns(batch: &FlatSsaBatch, fns: &mut [SsaFn]) {
@@ -996,143 +1849,55 @@ pub fn unpack_into_fns(batch: &FlatSsaBatch, fns: &mut [SsaFn]) {
     let bb_s = batch.blocks.as_slice();
     let inst_s = batch.insts.as_slice();
     let phi_s = batch.phis.as_slice();
+    let n_fns = batch.orig_indices.len();
 
-    for (slot, &orig_idx) in batch.orig_indices.iter().enumerate() {
-        let desc = fn_s[slot];
-        let bb_base = desc.bb_off as usize;
-        let bb_len = desc.bb_len as usize;
-
-        let mut old_to_new = [INVALID_BB; MAX_BLOCKS];
-        let mut new_count = 0u8;
-        for b in 0..bb_len {
-            if bb_s[bb_base + b].reachable != 0 {
-                old_to_new[b] = new_count;
-                new_count += 1;
-            }
+    if n_fns >= PAR_PACK_THRESHOLD {
+        let orig_ref: &[usize] = &batch.orig_indices;
+        let fns_ptr = DisjointPtr::new(fns);
+        shared_pool().for_each_claimed(n_fns, 64, |slot| {
+            // SAFETY: every `orig_ref[slot]` is strictly unique.
+            let target = unsafe { fns_ptr.get_mut(orig_ref[slot]) };
+            unpack_one_fn(fn_s[slot], bb_s, inst_s, phi_s, target);
+        });
+    } else {
+        for (slot, &orig_idx) in batch.orig_indices.iter().enumerate() {
+            unpack_one_fn(fn_s[slot], bb_s, inst_s, phi_s, &mut fns[orig_idx]);
         }
+    }
+}
 
-        // Compute surviving predecessor bitmasks (indexed by old block id) so pruned branches
-        // never leave dangling predecessor entries inside surviving `Phi` nodes.
-        let mut pred_mask = [0u8; MAX_BLOCKS];
-        for b in 0..bb_len {
-            let fb = &bb_s[bb_base + b];
-            if fb.reachable == 0 {
+fn unpack_scratch_into_opt_fns(scratch: &ScratchBatch, fns: &mut [Option<SsaFn>]) {
+    let n_fns = scratch.n_fns;
+    if n_fns == 0 {
+        return;
+    }
+    let fn_s = &scratch.fns.as_ref().unwrap().as_slice()[..n_fns];
+    let bb_s = &scratch.blocks.as_ref().unwrap().as_slice()[..scratch.n_blocks];
+    let inst_s = &scratch.insts.as_ref().unwrap().as_slice()[..scratch.n_insts];
+    let phi_s = &scratch.phis.as_ref().unwrap().as_slice()[..scratch.n_phis];
+    let stat_s = &scratch.stats.as_ref().unwrap().as_slice()[..n_fns];
+
+    if n_fns >= PAR_PACK_THRESHOLD {
+        let orig_ref: &[usize] = &scratch.orig_indices;
+        let fns_ptr = DisjointPtr::new(fns);
+        shared_pool().for_each_claimed(n_fns, 64, |slot| {
+            if stat_s[slot].changed == 0 {
+                return;
+            }
+            // SAFETY: every `orig_ref[slot]` is strictly unique.
+            if let Some(target) = unsafe { fns_ptr.get_mut(orig_ref[slot]) } {
+                unpack_one_fn(fn_s[slot], bb_s, inst_s, phi_s, target);
+            }
+        });
+    } else {
+        for (slot, &orig_idx) in scratch.orig_indices.iter().enumerate() {
+            if stat_s[slot].changed == 0 {
                 continue;
             }
-            match fb.term_kind {
-                TERM_JUMP => {
-                    if (fb.succ0 as usize) < bb_len {
-                        pred_mask[fb.succ0 as usize] |= 1u8 << b;
-                    }
-                }
-                TERM_BR_IF | TERM_BR_ICMP | TERM_BR_ICMP_IMM => {
-                    if (fb.succ0 as usize) < bb_len {
-                        pred_mask[fb.succ0 as usize] |= 1u8 << b;
-                    }
-                    if (fb.succ1 as usize) < bb_len {
-                        pred_mask[fb.succ1 as usize] |= 1u8 << b;
-                    }
-                }
-                _ => {}
+            if let Some(ref mut target) = fns[orig_idx] {
+                unpack_one_fn(fn_s[slot], bb_s, inst_s, phi_s, target);
             }
         }
-
-        let mut new_blocks = Vec::with_capacity(new_count as usize);
-        for b in 0..bb_len {
-            let fb = &bb_s[bb_base + b];
-            if fb.reachable == 0 {
-                continue;
-            }
-            let mut phis = Vec::new();
-            let mut insts = Vec::new();
-
-            let p0 = fb.phi_off as usize;
-            let p1 = p0 + fb.phi_len as usize;
-            for fp in &phi_s[p0..p1] {
-                if (fp.flags & PHI_FLAG_DEAD) != 0 {
-                    continue;
-                }
-                if (fp.flags & PHI_FLAG_FOLDED_CONST) != 0 {
-                    insts.push(Inst::Const {
-                        dst: Val(fp.dst as u32),
-                        ty: decode_ty(fp.ty),
-                        val: fp.folded_const,
-                    });
-                    continue;
-                }
-                let mut args = Vec::with_capacity(fp.n_args as usize);
-                let mut seen_preds = 0u8;
-                for k in 0..(fp.n_args as usize) {
-                    let old_p = fp.pred_bb[k] as usize;
-                    if old_p < bb_len && (pred_mask[b] & (1u8 << old_p)) != 0 {
-                        let bit = 1u8 << old_p;
-                        if (seen_preds & bit) == 0 {
-                            seen_preds |= bit;
-                            args.push((BlockId(old_to_new[old_p] as u32), Val(fp.arg_val[k] as u32)));
-                        }
-                    }
-                }
-                phis.push(Phi { dst: Val(fp.dst as u32), ty: decode_ty(fp.ty), args });
-            }
-
-            let i0 = fb.inst_off as usize;
-            let i1 = i0 + fb.inst_len as usize;
-            for fi in &inst_s[i0..i1] {
-                if (fi.flags & INST_FLAG_DEAD) != 0 {
-                    continue;
-                }
-                insts.push(unpack_inst(fi));
-            }
-
-            let map_bb = |old: u8| BlockId(old_to_new[old as usize] as u32);
-            let term = match fb.term_kind {
-                TERM_JUMP => Terminator::Jump(map_bb(fb.succ0)),
-                TERM_BR_IF => Terminator::BrIf {
-                    cond: Val(fb.term_a as u32),
-                    then_bb: map_bb(fb.succ0),
-                    else_bb: map_bb(fb.succ1),
-                },
-                TERM_BR_ICMP => Terminator::BrICmp {
-                    ty: decode_ty(fb.term_ty),
-                    op: decode_icmp(fb.term_op),
-                    lhs: Val(fb.term_a as u32),
-                    rhs: Val(fb.term_b as u32),
-                    then_bb: map_bb(fb.succ0),
-                    else_bb: map_bb(fb.succ1),
-                },
-                TERM_BR_ICMP_IMM => Terminator::BrICmpImm {
-                    ty: decode_ty(fb.term_ty),
-                    op: decode_icmp(fb.term_op),
-                    lhs: Val(fb.term_a as u32),
-                    imm: fb.term_imm,
-                    then_bb: map_bb(fb.succ0),
-                    else_bb: map_bb(fb.succ1),
-                },
-                TERM_RET => {
-                    let mut rets = Vec::with_capacity(fb.ret_len as usize);
-                    for k in 0..(fb.ret_len as usize) {
-                        rets.push((
-                            decode_abi_reg(fb.ret_regs[k]),
-                            decode_ty(fb.ret_tys[k]),
-                            Val(fb.ret_vals[k] as u32),
-                        ));
-                    }
-                    Terminator::Ret(rets)
-                }
-                TERM_TRAP => Terminator::Trap,
-                _ => Terminator::Unreachable,
-            };
-
-            new_blocks.push(Block {
-                phis,
-                insts,
-                term,
-                loop_depth: fb.loop_depth,
-                is_cold: (fb.flags & BB_FLAG_COLD) != 0,
-            });
-        }
-
-        fns[orig_idx].blocks = new_blocks;
     }
 }
 
@@ -1161,6 +1926,98 @@ pub fn dispatch_gpu(ctx: &mut MetalContext, batch: &mut FlatSsaBatch) -> Result<
         cmd.dispatch_threads(batch.num_fns(), TG_SIZE);
     }
 
+    cmd.commit_and_wait()
+}
+
+fn dispatch_scratch_gpu(ctx: &mut MetalContext, scratch: &mut ScratchBatch) -> Result<f64, String> {
+    if scratch.is_empty() {
+        return Ok(0.0);
+    }
+    if !ctx.has_device() {
+        return Err("MetalContext has no GPU device".to_string());
+    }
+    register(ctx)?;
+    let n_fns = scratch.n_fns as u32;
+    let cmd = ctx.begin_batch()?;
+    let fns = scratch.fns.as_ref().unwrap();
+    let blocks = scratch.blocks.as_ref().unwrap();
+    let insts = scratch.insts.as_ref().unwrap();
+    let phis = scratch.phis.as_ref().unwrap();
+    let val_tys = scratch.val_tys.as_ref().unwrap();
+    let stats = scratch.stats.as_ref().unwrap();
+
+    for kernel in ["sccp_const_fold", "instcombine", "dce_liveness"] {
+        cmd.bind_pipeline(ctx.pipeline(kernel));
+        cmd.set_buffer(0, fns);
+        cmd.set_buffer(1, blocks);
+        cmd.set_buffer(2, insts);
+        cmd.set_buffer(3, phis);
+        cmd.set_buffer(4, val_tys);
+        cmd.set_buffer(5, stats);
+        cmd.set_bytes(6, &n_fns);
+        cmd.dispatch_threads(scratch.n_fns, TG_SIZE);
+    }
+
+    cmd.commit_and_wait()
+}
+
+/// Dispatches the Phase-3 `arm64_codegen_small_fns` Metal compute kernel over `batch`, emitting
+/// ARM64 machine-code words directly in unified memory for straight-line pure leaf functions.
+pub fn dispatch_arm64_codegen_gpu(
+    ctx: &mut MetalContext,
+    batch: &FlatSsaBatch,
+) -> Result<(FlatCodegenOut, f64), String> {
+    let n = batch.num_fns();
+    if n == 0 {
+        let mut descs = ctx.alloc_buffer::<FlatCodegenDesc>(1)?;
+        let mut words = ctx.alloc_buffer::<u32>(1)?;
+        descs.truncate(0);
+        words.truncate(0);
+        return Ok((FlatCodegenOut { descs, words }, 0.0));
+    }
+    if !ctx.has_device() {
+        return Err("MetalContext has no GPU device".to_string());
+    }
+    register(ctx)?;
+    let descs = ctx.alloc_buffer::<FlatCodegenDesc>(n)?;
+    let words = ctx.alloc_buffer::<u32>(n.saturating_mul(MAX_CODEGEN_WORDS))?;
+    let n_fns = n as u32;
+    let cmd = ctx.begin_batch()?;
+    cmd.bind_pipeline(ctx.pipeline("arm64_codegen_small_fns"));
+    cmd.set_buffer(0, &batch.fns);
+    cmd.set_buffer(1, &batch.blocks);
+    cmd.set_buffer(2, &batch.insts);
+    cmd.set_buffer(3, &batch.val_tys);
+    cmd.set_buffer(4, &descs);
+    cmd.set_buffer(5, &words);
+    cmd.set_bytes(6, &n_fns);
+    cmd.dispatch_threads(n, TG_SIZE);
+    let ms = cmd.commit_and_wait()?;
+    Ok((FlatCodegenOut { descs, words }, ms))
+}
+
+fn dispatch_scratch_arm64_codegen_gpu(
+    ctx: &mut MetalContext,
+    scratch: &mut ScratchBatch,
+) -> Result<f64, String> {
+    if scratch.is_empty() {
+        return Ok(0.0);
+    }
+    if !ctx.has_device() {
+        return Err("MetalContext has no GPU device".to_string());
+    }
+    register(ctx)?;
+    let n_fns = scratch.n_fns as u32;
+    let cmd = ctx.begin_batch()?;
+    cmd.bind_pipeline(ctx.pipeline("arm64_codegen_small_fns"));
+    cmd.set_buffer(0, scratch.fns.as_ref().unwrap());
+    cmd.set_buffer(1, scratch.blocks.as_ref().unwrap());
+    cmd.set_buffer(2, scratch.insts.as_ref().unwrap());
+    cmd.set_buffer(3, scratch.val_tys.as_ref().unwrap());
+    cmd.set_buffer(4, scratch.cg_descs.as_ref().unwrap());
+    cmd.set_buffer(5, scratch.cg_words.as_ref().unwrap());
+    cmd.set_bytes(6, &n_fns);
+    cmd.dispatch_threads(scratch.n_fns, TG_SIZE);
     cmd.commit_and_wait()
 }
 
@@ -2392,6 +3249,1054 @@ pub fn optimize_small_fns_auto(
     optimize_small_fns_cpu(fns)
 }
 
+/// Live `-O3` pipeline entrypoint for `concorde-opt/src/lib.rs` (Stage 3).
+///
+/// Packs eligible small acyclic functions from `fns` in parallel into thread-local reusable
+/// unified-memory buffers (`StorageModeShared`, zero buffer reallocations after warmup), runs
+/// `sccp_const_fold -> instcombine -> dce_liveness` in a single Metal `CommandBatch`, and unpacks
+/// modified functions back in-place. Returns immediately with zero GPU work when disabled
+/// (`CONCORDE_NO_GPU_BATCH=1` / `CONCORDE_UNITS=no-gpu`) or fewer than [`MIN_PIPELINE_BATCH`]
+/// functions are eligible.
+pub fn optimize_small_fns_pipeline(fns: &mut [Option<SsaFn>]) -> GpuBatchPipelineResult {
+    optimize_small_fns_pipeline_with_min(fns, MIN_PIPELINE_BATCH)
+}
+
+struct ReleaseGpuLockGuard;
+
+impl Drop for ReleaseGpuLockGuard {
+    fn drop(&mut self) {
+        concorde_gpu::release_lock_when_idle();
+    }
+}
+
+/// Same as [`optimize_small_fns_pipeline`] with an explicit minimum batch threshold (for tests).
+pub fn optimize_small_fns_pipeline_with_min(
+    fns: &mut [Option<SsaFn>],
+    min_batch: usize,
+) -> GpuBatchPipelineResult {
+    let n_total = fns.len();
+    if !gpu_batch_pipeline_enabled() || n_total < min_batch {
+        return GpuBatchPipelineResult {
+            report: GpuBatchReport { total_fns: n_total, ..Default::default() },
+            ..Default::default()
+        };
+    }
+
+    let _release_lock = ReleaseGpuLockGuard;
+    let t_total = Instant::now();
+    let res = with_gpu_session(|sess| {
+        if !sess.ctx.has_device() {
+            return Ok(GpuBatchPipelineResult {
+                report: GpuBatchReport { total_fns: n_total, ..Default::default() },
+                ..Default::default()
+            });
+        }
+        let t_pack = Instant::now();
+        let allow_all = |_: usize| true;
+        let ready = pack_opt_fns_into(&sess.ctx, fns, &mut sess.scratch, false, &allow_all, min_batch)?;
+        let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+        if !ready {
+            return Ok(GpuBatchPipelineResult {
+                report: GpuBatchReport {
+                    total_fns: n_total,
+                    eligible_fns: 0,
+                    used_gpu: false,
+                    pack_ms,
+                    total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+
+        let exec_ms = dispatch_scratch_gpu(&mut sess.ctx, &mut sess.scratch)?;
+        concorde_gpu::release_lock_when_idle();
+        let (consts_folded, insts_simplified, insts_killed, branches_folded, phis_folded, fns_changed) =
+            sess.scratch.aggregate_stats();
+        let eligible_fns = sess.scratch.num_fns();
+
+        let t_unpack = Instant::now();
+        unpack_scratch_into_opt_fns(&sess.scratch, fns);
+        let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
+
+        let mut gpu_optimized = vec![false; n_total];
+        let mut pure_complete = vec![false; n_total];
+        for (&orig_idx, &pure) in sess.scratch.orig_indices.iter().zip(&sess.scratch.pure_flags) {
+            gpu_optimized[orig_idx] = true;
+            pure_complete[orig_idx] = pure;
+        }
+
+        Ok(GpuBatchPipelineResult {
+            report: GpuBatchReport {
+                total_fns: n_total,
+                eligible_fns,
+                used_gpu: true,
+                pack_ms,
+                exec_ms,
+                unpack_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+                consts_folded,
+                insts_simplified,
+                insts_killed,
+                branches_folded,
+                phis_folded,
+                fns_changed,
+            },
+            gpu_optimized,
+            pure_complete,
+        })
+    });
+
+    res.unwrap_or_else(|_| GpuBatchPipelineResult {
+        report: GpuBatchReport { total_fns: n_total, ..Default::default() },
+        ..Default::default()
+    })
+}
+
+// ============================================================================
+// P1-3 Phase 3: Bit-Exact CPU ARM64 Codegen Oracle (mirrors MSL kernel 1-for-1)
+// ============================================================================
+
+struct A64Emit<'a> {
+    out: &'a mut [u32],
+    len: usize,
+    clobber_mask: u32,
+    overflow: bool,
+}
+
+impl<'a> A64Emit<'a> {
+    #[inline]
+    fn push(&mut self, word: u32) {
+        if self.len < MAX_CODEGEN_WORDS {
+            self.out[self.len] = word;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    #[inline]
+    fn mark(&mut self, rd: u32) {
+        if rd < 31 {
+            self.clobber_mask |= 1u32 << rd;
+        }
+    }
+
+    #[inline]
+    fn mov_reg(&mut self, is64: bool, rd: u32, rm: u32) {
+        if is64 && rd == rm {
+            return;
+        }
+        let sf = u32::from(is64);
+        self.push((sf << 31) | 0x2A00_03E0 | (rm << 16) | rd);
+        self.mark(rd);
+    }
+
+    #[inline]
+    fn uxtb(&mut self, rd: u32, rn: u32) {
+        self.push(0x5300_1C00 | (rn << 5) | rd);
+        self.mark(rd);
+    }
+
+    #[inline]
+    fn uxth(&mut self, rd: u32, rn: u32) {
+        self.push(0x5300_3C00 | (rn << 5) | rd);
+        self.mark(rd);
+    }
+
+    #[inline]
+    fn sxtb(&mut self, is64: bool, rd: u32, rn: u32) {
+        let base = if is64 { 0x9340_1C00 } else { 0x1300_1C00 };
+        self.push(base | (rn << 5) | rd);
+        self.mark(rd);
+    }
+
+    #[inline]
+    fn sxth(&mut self, is64: bool, rd: u32, rn: u32) {
+        let base = if is64 { 0x9340_3C00 } else { 0x1300_3C00 };
+        self.push(base | (rn << 5) | rd);
+        self.mark(rd);
+    }
+
+    #[inline]
+    fn sxtw(&mut self, rd: u32, rn: u32) {
+        self.push(0x9340_7C00 | (rn << 5) | rd);
+        self.mark(rd);
+    }
+
+    fn mov_imm(&mut self, rd: u32, is64: bool, val: u64) {
+        let sf = u32::from(is64);
+        let v = if is64 { val } else { val & 0xFFFF_FFFF };
+        if v == 0 {
+            self.push(0x5280_0000 | rd);
+            self.mark(rd);
+            return;
+        }
+        let chunks = if is64 { 4u32 } else { 2u32 };
+        let mut nz = 0u32;
+        let mut nf = 0u32;
+        for hw in 0..chunks {
+            let p = ((v >> (hw * 16)) & 0xFFFF) as u32;
+            if p != 0 {
+                nz += 1;
+            }
+            if p != 0xFFFF {
+                nf += 1;
+            }
+        }
+        if nf == 0 {
+            self.push((sf << 31) | 0x1280_0000 | rd); // movn xd/wd, #0 -> all ones
+            self.mark(rd);
+            return;
+        }
+        if nf < nz {
+            let mut first = true;
+            for hw in 0..chunks {
+                let p = ((v >> (hw * 16)) & 0xFFFF) as u32;
+                if p != 0xFFFF {
+                    if first {
+                        let inv = (!p) & 0xFFFF;
+                        self.push((sf << 31) | 0x1280_0000 | (hw << 21) | (inv << 5) | rd);
+                        first = false;
+                    } else {
+                        self.push((sf << 31) | 0x7280_0000 | (hw << 21) | (p << 5) | rd);
+                    }
+                }
+            }
+        } else {
+            let mut first = true;
+            for hw in 0..chunks {
+                let p = ((v >> (hw * 16)) & 0xFFFF) as u32;
+                if p != 0 {
+                    let opc = if first { 0x5280_0000 } else { 0x7280_0000 };
+                    self.push((sf << 31) | opc | (hw << 21) | (p << 5) | rd);
+                    first = false;
+                }
+            }
+        }
+        self.mark(rd);
+    }
+
+    #[inline]
+    fn ext_for_ret(&mut self, ty: u8, rd: u32, rs: u32) {
+        match ty {
+            0 => self.uxtb(rd, rs),
+            1 => self.uxth(rd, rs),
+            2 => self.mov_reg(false, rd, rs),
+            _ => self.mov_reg(true, rd, rs),
+        }
+    }
+}
+
+#[inline]
+fn icmp_to_a64_cond(op: u8) -> u32 {
+    match op {
+        0 => 0,  // Eq
+        1 => 1,  // Ne
+        2 => 3,  // ULt -> Lo
+        3 => 9,  // ULe -> Ls
+        4 => 8,  // UGt -> Hi
+        5 => 2,  // UGe -> Hs
+        6 => 11, // SLt -> Lt
+        7 => 13, // SLe -> Le
+        8 => 12, // SGt -> Gt
+        _ => 10, // SGe -> Ge
+    }
+}
+
+#[inline]
+fn cpu_cg_alloc_reg(free_mask: &mut u16, pref: u8) -> Option<u8> {
+    if pref < ALLOC_GPRS && (*free_mask & (1u16 << pref)) != 0 {
+        *free_mask &= !(1u16 << pref);
+        return Some(pref);
+    }
+    if *free_mask == 0 {
+        return None;
+    }
+    let r = free_mask.trailing_zeros() as u8;
+    *free_mask &= !(1u16 << r);
+    Some(r)
+}
+
+fn cpu_cg_emit_int_bin(
+    em: &mut A64Emit<'_>,
+    ty: u8,
+    op: u8,
+    rd: u32,
+    ra: u32,
+    rb: u32,
+    is_imm: bool,
+    raw_imm: u64,
+) {
+    let is64 = ty == 3 || ty == 7;
+    let sf = u32::from(is64);
+    let mask = ty_mask(ty);
+    let imm = raw_imm & mask;
+
+    // Fast 1-word immediate forms for Add/Sub and 32/64-bit shifts.
+    if is_imm {
+        if (op == 0 || op == 1) && imm <= 4095 {
+            let base = if op == 1 { 0x5100_0000 } else { 0x1100_0000 };
+            em.push((sf << 31) | base | ((imm as u32) << 10) | (ra << 5) | rd);
+            em.mark(rd);
+            return;
+        }
+        if (ty == 2 || ty == 3 || ty == 7) && (op == 10 || op == 11 || op == 12 || op == 15) {
+            let w = if is64 { 64u32 } else { 32u32 };
+            let s = (imm as u32) & (w - 1);
+            if s == 0 {
+                em.mov_reg(is64, rd, ra);
+            } else if op == 10 {
+                let immr = (w - s) & 63;
+                let imms = (w - 1 - s) & 63;
+                em.push((sf << 31) | 0x5300_0000 | (sf << 22) | (immr << 16) | (imms << 10) | (ra << 5) | rd);
+                em.mark(rd);
+            } else if op == 11 {
+                em.push((sf << 31) | 0x5300_0000 | (sf << 22) | (s << 16) | ((w - 1) << 10) | (ra << 5) | rd);
+                em.mark(rd);
+            } else if op == 12 {
+                em.push((sf << 31) | 0x1300_0000 | (sf << 22) | (s << 16) | ((w - 1) << 10) | (ra << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push((sf << 31) | 0x1380_0000 | (sf << 22) | (ra << 16) | (s << 10) | (ra << 5) | rd);
+                em.mark(rd);
+            }
+            return;
+        }
+    }
+
+    let mut rhs = rb;
+    if is_imm {
+        em.mov_imm(TMP1, is64, imm);
+        rhs = TMP1;
+    }
+
+    match op {
+        0 => {
+            em.push((sf << 31) | 0x0B00_0000 | (rhs << 16) | (ra << 5) | rd);
+            em.mark(rd);
+        }
+        1 => {
+            em.push((sf << 31) | 0x4B00_0000 | (rhs << 16) | (ra << 5) | rd);
+            em.mark(rd);
+        }
+        2 => {
+            em.push((sf << 31) | 0x1B00_7C00 | (rhs << 16) | (ra << 5) | rd);
+            em.mark(rd);
+        }
+        3 | 5 => {
+            // UDiv / URem
+            let mut ea = ra;
+            let mut eb = rhs;
+            if ty == 0 {
+                em.uxtb(TMP0, ra);
+                em.uxtb(TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            } else if ty == 1 {
+                em.uxth(TMP0, ra);
+                em.uxth(TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            }
+            if op == 3 {
+                em.push((sf << 31) | 0x1AC0_0800 | (eb << 16) | (ea << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push((sf << 31) | 0x1AC0_0800 | (eb << 16) | (ea << 5) | TMP2);
+                em.mark(TMP2);
+                em.push((sf << 31) | 0x1B00_8000 | (eb << 16) | (ea << 10) | (TMP2 << 5) | rd);
+                em.mark(rd);
+            }
+        }
+        4 | 6 => {
+            // SDiv / SRem
+            let mut ea = ra;
+            let mut eb = rhs;
+            if ty == 0 {
+                em.sxtb(false, TMP0, ra);
+                em.sxtb(false, TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            } else if ty == 1 {
+                em.sxth(false, TMP0, ra);
+                em.sxth(false, TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            }
+            if op == 4 {
+                em.push((sf << 31) | 0x1AC0_0C00 | (eb << 16) | (ea << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push((sf << 31) | 0x1AC0_0C00 | (eb << 16) | (ea << 5) | TMP2);
+                em.mark(TMP2);
+                em.push((sf << 31) | 0x1B00_8000 | (eb << 16) | (ea << 10) | (TMP2 << 5) | rd);
+                em.mark(rd);
+            }
+        }
+        7 => {
+            em.push((sf << 31) | 0x0A00_0000 | (rhs << 16) | (ra << 5) | rd);
+            em.mark(rd);
+        }
+        8 => {
+            em.push((sf << 31) | 0x2A00_0000 | (rhs << 16) | (ra << 5) | rd);
+            em.mark(rd);
+        }
+        9 => {
+            em.push((sf << 31) | 0x4A00_0000 | (rhs << 16) | (ra << 5) | rd);
+            em.mark(rd);
+        }
+        10 => {
+            // Shl
+            if ty == 0 || ty == 1 {
+                let imms = if ty == 0 { 2u32 } else { 3u32 }; // & 7 or & 15
+                em.push(0x1200_0000 | (imms << 10) | (rhs << 5) | TMP1);
+                em.mark(TMP1);
+                em.push(0x1AC0_2000 | (TMP1 << 16) | (ra << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push((sf << 31) | 0x1AC0_2000 | (rhs << 16) | (ra << 5) | rd);
+                em.mark(rd);
+            }
+        }
+        11 => {
+            // LShr
+            if ty == 0 || ty == 1 {
+                if ty == 0 {
+                    em.uxtb(TMP0, ra);
+                } else {
+                    em.uxth(TMP0, ra);
+                }
+                let imms = if ty == 0 { 2u32 } else { 3u32 };
+                em.push(0x1200_0000 | (imms << 10) | (rhs << 5) | TMP1);
+                em.mark(TMP1);
+                em.push(0x1AC0_2400 | (TMP1 << 16) | (TMP0 << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push((sf << 31) | 0x1AC0_2400 | (rhs << 16) | (ra << 5) | rd);
+                em.mark(rd);
+            }
+        }
+        12 => {
+            // AShr
+            if ty == 0 || ty == 1 {
+                if ty == 0 {
+                    em.sxtb(false, TMP0, ra);
+                } else {
+                    em.sxth(false, TMP0, ra);
+                }
+                let imms = if ty == 0 { 2u32 } else { 3u32 };
+                em.push(0x1200_0000 | (imms << 10) | (rhs << 5) | TMP1);
+                em.mark(TMP1);
+                em.push(0x1AC0_2800 | (TMP1 << 16) | (TMP0 << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push((sf << 31) | 0x1AC0_2800 | (rhs << 16) | (ra << 5) | rd);
+                em.mark(rd);
+            }
+        }
+        13 => {
+            // MulHU (I32 / I64 / Ptr)
+            if is64 {
+                em.push(0x9BC0_7C00 | (rhs << 16) | (ra << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push(0x9BA0_7C00 | (rhs << 16) | (ra << 5) | TMP2);
+                em.mark(TMP2);
+                em.push(0xD360_FC00 | (TMP2 << 5) | rd);
+                em.mark(rd);
+            }
+        }
+        14 => {
+            // MulHS (I32 / I64 / Ptr)
+            if is64 {
+                em.push(0x9B40_7C00 | (rhs << 16) | (ra << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push(0x9B20_7C00 | (rhs << 16) | (ra << 5) | TMP2);
+                em.mark(TMP2);
+                em.push(0xD360_FC00 | (TMP2 << 5) | rd);
+                em.mark(rd);
+            }
+        }
+        _ => {
+            // Ror (15)
+            if ty == 0 {
+                em.uxtb(TMP0, ra);
+                em.push(0x2A00_0000 | (TMP0 << 16) | (8 << 10) | (TMP0 << 5) | TMP0); // orr w14, w14, w14, lsl #8
+                em.push(0x2A00_0000 | (TMP0 << 16) | (16 << 10) | (TMP0 << 5) | TMP0); // orr w14, w14, w14, lsl #16
+                em.push(0x1200_0800 | (rhs << 5) | TMP1); // and w15, w_rhs, #7
+                em.mark(TMP1);
+                em.push(0x1AC0_2C00 | (TMP1 << 16) | (TMP0 << 5) | rd);
+                em.mark(rd);
+            } else if ty == 1 {
+                em.uxth(TMP0, ra);
+                em.push(0x2A00_0000 | (TMP0 << 16) | (16 << 10) | (TMP0 << 5) | TMP0); // orr w14, w14, w14, lsl #16
+                em.push(0x1200_0C00 | (rhs << 5) | TMP1); // and w15, w_rhs, #15
+                em.mark(TMP1);
+                em.push(0x1AC0_2C00 | (TMP1 << 16) | (TMP0 << 5) | rd);
+                em.mark(rd);
+            } else {
+                em.push((sf << 31) | 0x1AC0_2C00 | (rhs << 16) | (ra << 5) | rd);
+                em.mark(rd);
+            }
+        }
+    }
+}
+
+fn codegen_leaf_fn_cpu(
+    desc: FlatFnDesc,
+    blocks: &[FlatBlock],
+    insts: &[FlatInst],
+    val_tys: &[u8],
+    word_off: u32,
+    words_out: &mut [u32],
+) -> FlatCodegenDesc {
+    if desc.bb_len != 1 || desc.phi_len != 0 || desc.val_len as usize > MAX_VALS {
+        return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_INELIGIBLE };
+    }
+    let fb = &blocks[desc.bb_off as usize];
+    if fb.term_kind != TERM_RET || fb.ret_len as usize > MAX_RETS {
+        return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_INELIGIBLE };
+    }
+
+    let i0 = fb.inst_off as usize;
+    let i_len = fb.inst_len as usize;
+    let val_base = desc.val_off as usize;
+
+    // 1. Compute exact last-use index per SSA value (`0..i_len`, `i_len` for `Ret`, `u8::MAX` = unused).
+    let mut last_use = [INVALID_BB; MAX_VALS];
+    let mut ret_pref = [INVALID_BB; MAX_VALS];
+    let ret_pos = i_len as u8;
+    for k in 0..(fb.ret_len as usize) {
+        let v = fb.ret_vals[k];
+        if v < MAX_VALS as u16 {
+            last_use[v as usize] = ret_pos;
+            let r = (fb.ret_regs[k] & 0xFF) as u8;
+            if r < 2 {
+                ret_pref[v as usize] = r;
+            }
+        }
+    }
+
+    for local_i in (0..i_len).rev() {
+        let fi = &insts[i0 + local_i];
+        if (fi.flags & INST_FLAG_DEAD) != 0 {
+            continue;
+        }
+        let has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0;
+        let dst_used = fi.dst < MAX_VALS as u16 && last_use[fi.dst as usize] != INVALID_BB;
+        if !has_se && !dst_used {
+            continue;
+        }
+        let pos = local_i as u8;
+        let mut mark_u = |v: u16| {
+            if v < MAX_VALS as u16 && last_use[v as usize] == INVALID_BB {
+                last_use[v as usize] = pos;
+            }
+        };
+        match fi.opcode {
+            OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
+            | OP_BITCAST => mark_u(fi.a),
+            OP_INT_BIN | OP_ICMP => {
+                mark_u(fi.a);
+                mark_u(fi.b);
+            }
+            OP_SELECT => {
+                mark_u(fi.a);
+                mark_u(fi.b);
+                mark_u(fi.c);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Initialize caller-saved register pool `x0..=x13`, reserving live incoming Param regs first.
+    let mut free_mask: u16 = (1u16 << ALLOC_GPRS) - 1;
+    let mut val_reg = [INVALID_BB; MAX_VALS];
+    for local_i in 0..i_len {
+        let fi = &insts[i0 + local_i];
+        if (fi.flags & INST_FLAG_DEAD) != 0 || fi.opcode != OP_PARAM {
+            continue;
+        }
+        let r = (fi.aux & 0xFF) as u8;
+        if r >= 8 || fi.dst >= MAX_VALS as u16 {
+            return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_INELIGIBLE };
+        }
+        if last_use[fi.dst as usize] != INVALID_BB {
+            val_reg[fi.dst as usize] = r;
+            free_mask &= !(1u16 << r);
+        }
+    }
+
+    let mut em = A64Emit { out: words_out, len: 0, clobber_mask: 0, overflow: false };
+
+    // 3. Linear-scan allocation + direct ARM64 machine-word emission.
+    for local_i in 0..i_len {
+        let fi = &insts[i0 + local_i];
+        if (fi.flags & INST_FLAG_DEAD) != 0 || fi.opcode == OP_PARAM {
+            continue;
+        }
+        let has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0;
+        let dst_used = fi.dst < MAX_VALS as u16 && last_use[fi.dst as usize] != INVALID_BB;
+        if !has_se && !dst_used {
+            continue;
+        }
+
+        let pos = local_i as u8;
+        let ra = if fi.a < MAX_VALS as u16 { val_reg[fi.a as usize] as u32 } else { 0 };
+        let rb = if fi.b < MAX_VALS as u16 { val_reg[fi.b as usize] as u32 } else { 0 };
+        let rc = if fi.c < MAX_VALS as u16 { val_reg[fi.c as usize] as u32 } else { 0 };
+
+        // Free registers of operands whose last use is this instruction (safe because every op writes
+        // `rd` strictly as its final instruction, using `TMP0/TMP1/TMP2` for intermediates!).
+        let mut release_if_last = |v: u16| {
+            if v < MAX_VALS as u16 && last_use[v as usize] == pos {
+                let r = val_reg[v as usize];
+                if r < ALLOC_GPRS {
+                    free_mask |= 1u16 << r;
+                }
+            }
+        };
+        match fi.opcode {
+            OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
+            | OP_BITCAST => release_if_last(fi.a),
+            OP_INT_BIN | OP_ICMP => {
+                release_if_last(fi.a);
+                release_if_last(fi.b);
+            }
+            OP_SELECT => {
+                release_if_last(fi.a);
+                release_if_last(fi.b);
+                release_if_last(fi.c);
+            }
+            _ => {}
+        }
+
+        let rd: u32 = if dst_used {
+            let pref = ret_pref[fi.dst as usize];
+            let Some(r) = cpu_cg_alloc_reg(&mut free_mask, pref) else {
+                return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_SPILL };
+            };
+            val_reg[fi.dst as usize] = r;
+            r as u32
+        } else {
+            TMP2
+        };
+
+        let is64 = fi.ty == 3 || fi.ty == 7;
+        let sf = u32::from(is64);
+
+        match fi.opcode {
+            OP_CONST => {
+                em.mov_imm(rd, is64, fi.imm & ty_mask(fi.ty));
+            }
+            OP_COPY => {
+                em.mov_reg(is64, rd, ra);
+            }
+            OP_INT_BIN => {
+                cpu_cg_emit_int_bin(&mut em, fi.ty, fi.subop, rd, ra, rb, false, 0);
+            }
+            OP_INT_BIN_IMM => {
+                cpu_cg_emit_int_bin(&mut em, fi.ty, fi.subop, rd, ra, 0, true, fi.imm);
+            }
+            OP_INT_UN => match fi.subop {
+                0 => {
+                    // Neg
+                    em.push((sf << 31) | 0x4B00_03E0 | (ra << 16) | rd);
+                    em.mark(rd);
+                }
+                1 => {
+                    // Not
+                    em.push((sf << 31) | 0x2A20_03E0 | (ra << 16) | rd);
+                    em.mark(rd);
+                }
+                2 => {
+                    // Clz
+                    if fi.ty == 0 {
+                        em.push(0x5308_1C00 | (ra << 5) | TMP0); // lsl w14, wa, #24
+                        em.mark(TMP0);
+                        em.push(0x52A0_1000 | TMP1); // movz w15, #0x0080, lsl #16 -> 0x0080_0000
+                        em.mark(TMP1);
+                        em.push(0x2A00_0000 | (TMP1 << 16) | (TMP0 << 5) | TMP0);
+                        em.push(0x5AC0_1000 | (TMP0 << 5) | rd);
+                        em.mark(rd);
+                    } else if fi.ty == 1 {
+                        em.push(0x5310_3C00 | (ra << 5) | TMP0); // lsl w14, wa, #16
+                        em.mark(TMP0);
+                        em.push(0x5290_0000 | TMP1); // movz w15, #0x8000
+                        em.mark(TMP1);
+                        em.push(0x2A00_0000 | (TMP1 << 16) | (TMP0 << 5) | TMP0);
+                        em.push(0x5AC0_1000 | (TMP0 << 5) | rd);
+                        em.mark(rd);
+                    } else {
+                        em.push((sf << 31) | 0x5AC0_1000 | (ra << 5) | rd);
+                        em.mark(rd);
+                    }
+                }
+                3 => {
+                    // Rbit
+                    if fi.ty == 0 {
+                        em.push(0x5AC0_0000 | (ra << 5) | TMP0);
+                        em.mark(TMP0);
+                        em.push(0x5318_7C00 | (TMP0 << 5) | rd); // lsr wd, w14, #24
+                        em.mark(rd);
+                    } else if fi.ty == 1 {
+                        em.push(0x5AC0_0000 | (ra << 5) | TMP0);
+                        em.mark(TMP0);
+                        em.push(0x5310_7C00 | (TMP0 << 5) | rd); // lsr wd, w14, #16
+                        em.mark(rd);
+                    } else {
+                        em.push((sf << 31) | 0x5AC0_0000 | (ra << 5) | rd);
+                        em.mark(rd);
+                    }
+                }
+                4 => {
+                    // Bswap
+                    if fi.ty == 0 {
+                        em.uxtb(rd, ra);
+                    } else if fi.ty == 1 {
+                        em.push(0x5AC0_0400 | (ra << 5) | TMP0); // rev16 w14, wa
+                        em.mark(TMP0);
+                        em.uxth(rd, TMP0);
+                    } else if fi.ty == 2 {
+                        em.push(0x5AC0_0800 | (ra << 5) | rd); // rev wd, wa
+                        em.mark(rd);
+                    } else {
+                        em.push(0xDAC0_0C00 | (ra << 5) | rd); // rev xd, xa
+                        em.mark(rd);
+                    }
+                }
+                _ => {
+                    return FlatCodegenDesc {
+                        word_off,
+                        word_len: 0,
+                        clobber_mask: 0,
+                        status: CODEGEN_STATUS_INELIGIBLE,
+                    };
+                }
+            },
+            OP_ICMP => {
+                let signed = fi.subop >= 6;
+                let mut ea = ra;
+                let mut eb = rb;
+                if fi.ty == 0 {
+                    if signed {
+                        em.sxtb(false, TMP0, ra);
+                        em.sxtb(false, TMP1, rb);
+                    } else {
+                        em.uxtb(TMP0, ra);
+                        em.uxtb(TMP1, rb);
+                    }
+                    ea = TMP0;
+                    eb = TMP1;
+                } else if fi.ty == 1 {
+                    if signed {
+                        em.sxth(false, TMP0, ra);
+                        em.sxth(false, TMP1, rb);
+                    } else {
+                        em.uxth(TMP0, ra);
+                        em.uxth(TMP1, rb);
+                    }
+                    ea = TMP0;
+                    eb = TMP1;
+                }
+                em.push((sf << 31) | 0x6B00_001F | (eb << 16) | (ea << 5));
+                let cond = icmp_to_a64_cond(fi.subop);
+                em.push(0x1A9F_07E0 | ((cond ^ 1) << 12) | rd);
+                em.mark(rd);
+            }
+            OP_ICMP_IMM => {
+                let signed = fi.subop >= 6;
+                let imm = fi.imm & ty_mask(fi.ty);
+                if fi.ty == 0 || fi.ty == 1 {
+                    if signed {
+                        if fi.ty == 0 {
+                            em.sxtb(false, TMP0, ra);
+                        } else {
+                            em.sxth(false, TMP0, ra);
+                        }
+                        let simm = (cpu_sext_i64(fi.ty, imm) as u64) & 0xFFFF_FFFF;
+                        em.mov_imm(TMP1, false, simm);
+                        em.push(0x6B00_001F | (TMP1 << 16) | (TMP0 << 5));
+                    } else {
+                        if fi.ty == 0 {
+                            em.uxtb(TMP0, ra);
+                        } else {
+                            em.uxth(TMP0, ra);
+                        }
+                        if imm <= 4095 {
+                            em.push(0x7100_001F | ((imm as u32) << 10) | (TMP0 << 5));
+                        } else {
+                            em.mov_imm(TMP1, false, imm);
+                            em.push(0x6B00_001F | (TMP1 << 16) | (TMP0 << 5));
+                        }
+                    }
+                } else if imm <= 4095 {
+                    em.push((sf << 31) | 0x7100_001F | ((imm as u32) << 10) | (ra << 5));
+                } else {
+                    em.mov_imm(TMP1, is64, imm);
+                    em.push((sf << 31) | 0x6B00_001F | (TMP1 << 16) | (ra << 5));
+                }
+                let cond = icmp_to_a64_cond(fi.subop);
+                em.push(0x1A9F_07E0 | ((cond ^ 1) << 12) | rd);
+                em.mark(rd);
+            }
+            OP_SELECT => {
+                let cond_ty = if fi.a < MAX_VALS as u16 { val_tys[val_base + fi.a as usize] } else { 0 };
+                let cmp_r = if cond_ty == 0 {
+                    em.uxtb(TMP0, ra);
+                    TMP0
+                } else if cond_ty == 1 {
+                    em.uxth(TMP0, ra);
+                    TMP0
+                } else {
+                    ra
+                };
+                let c_sf = u32::from(cond_ty == 3 || cond_ty == 7);
+                em.push((c_sf << 31) | 0x7100_001F | (cmp_r << 5)); // cmp cond, #0
+                em.push((sf << 31) | 0x1A80_0000 | (rc << 16) | (1u32 << 12) | (rb << 5) | rd); // csel ne
+                em.mark(rd);
+            }
+            OP_ZEXT => match fi.src_ty {
+                0 => em.uxtb(rd, ra),
+                1 => em.uxth(rd, ra),
+                2 => em.mov_reg(false, rd, ra),
+                _ => em.mov_reg(true, rd, ra),
+            },
+            OP_SEXT => match fi.src_ty {
+                0 => em.sxtb(is64, rd, ra),
+                1 => em.sxth(is64, rd, ra),
+                2 => {
+                    if is64 {
+                        em.sxtw(rd, ra);
+                    } else {
+                        em.mov_reg(false, rd, ra);
+                    }
+                }
+                _ => em.mov_reg(true, rd, ra),
+            },
+            OP_TRUNC | OP_BITCAST => match fi.ty {
+                0 => em.uxtb(rd, ra),
+                1 => em.uxth(rd, ra),
+                2 => em.mov_reg(false, rd, ra),
+                _ => em.mov_reg(true, rd, ra),
+            },
+            _ => {
+                return FlatCodegenDesc {
+                    word_off,
+                    word_len: 0,
+                    clobber_mask: 0,
+                    status: CODEGEN_STATUS_INELIGIBLE,
+                };
+            }
+        }
+    }
+
+    // 4. Emit parallel return moves (`x0`, `x1`) with ABI width zero-extension + `ret`.
+    if fb.ret_len == 1 {
+        let dst = (fb.ret_regs[0] & 0xFF) as u32;
+        let rs = val_reg[fb.ret_vals[0] as usize] as u32;
+        em.ext_for_ret(fb.ret_tys[0], dst, rs);
+    } else if fb.ret_len == 2 {
+        let r0 = (fb.ret_regs[0] & 0xFF) as u32;
+        let (s0, t0, s1, t1) = if r0 == 0 {
+            (
+                val_reg[fb.ret_vals[0] as usize] as u32,
+                fb.ret_tys[0],
+                val_reg[fb.ret_vals[1] as usize] as u32,
+                fb.ret_tys[1],
+            )
+        } else {
+            (
+                val_reg[fb.ret_vals[1] as usize] as u32,
+                fb.ret_tys[1],
+                val_reg[fb.ret_vals[0] as usize] as u32,
+                fb.ret_tys[0],
+            )
+        };
+        if s0 == 1 && s1 == 0 {
+            em.mov_reg(true, TMP0, 0);
+            em.ext_for_ret(t0, 0, 1);
+            em.ext_for_ret(t1, 1, TMP0);
+        } else if s1 == 0 {
+            em.ext_for_ret(t1, 1, 0);
+            em.ext_for_ret(t0, 0, s0);
+        } else {
+            em.ext_for_ret(t0, 0, s0);
+            em.ext_for_ret(t1, 1, s1);
+        }
+    }
+    em.push(0xD65F_03C0); // ret
+
+    if em.overflow {
+        FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_OVERFLOW }
+    } else {
+        FlatCodegenDesc {
+            word_off,
+            word_len: em.len as u32,
+            clobber_mask: em.clobber_mask,
+            status: CODEGEN_STATUS_OK,
+        }
+    }
+}
+
+/// Runs the bit-exact CPU reference ARM64 leaf codegen oracle over `batch`.
+pub fn codegen_batch_cpu(
+    ctx: &MetalContext,
+    batch: &FlatSsaBatch,
+) -> Result<(FlatCodegenOut, f64), String> {
+    let n = batch.num_fns();
+    let mut descs = ctx.alloc_buffer::<FlatCodegenDesc>(n.max(1))?;
+    let mut words = ctx.alloc_buffer::<u32>(n.max(1).saturating_mul(MAX_CODEGEN_WORDS))?;
+    descs.truncate(n);
+    words.truncate(n.saturating_mul(MAX_CODEGEN_WORDS));
+    if n == 0 {
+        return Ok((FlatCodegenOut { descs, words }, 0.0));
+    }
+
+    let t0 = Instant::now();
+    let fns_s = batch.fns.as_slice();
+    let bb_s = batch.blocks.as_slice();
+    let inst_s = batch.insts.as_slice();
+    let val_s = batch.val_tys.as_slice();
+    let desc_s = descs.as_mut_slice();
+    let word_s = words.as_mut_slice();
+
+    for i in 0..n {
+        let off = i * MAX_CODEGEN_WORDS;
+        desc_s[i] = codegen_leaf_fn_cpu(
+            fns_s[i],
+            bb_s,
+            inst_s,
+            val_s,
+            off as u32,
+            &mut word_s[off..off + MAX_CODEGEN_WORDS],
+        );
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok((FlatCodegenOut { descs, words }, ms))
+}
+
+/// Unpacks compiled [`NativeFn`]s from `descs`/`words`, returning `(compiled, spilled, overflow, words)`.
+fn unpack_codegen_results(
+    orig_indices: &[usize],
+    descs: &[FlatCodegenDesc],
+    words: &[u32],
+) -> (Vec<(usize, NativeFn, u32)>, usize, usize, u64) {
+    let mut compiled = Vec::with_capacity(orig_indices.len());
+    let mut spilled = 0usize;
+    let mut overflow = 0usize;
+    let mut total_words = 0u64;
+    for (slot, &orig_idx) in orig_indices.iter().enumerate() {
+        let d = descs[slot];
+        match d.status {
+            CODEGEN_STATUS_OK if d.word_len > 0 => {
+                let start = d.word_off as usize;
+                let end = start + d.word_len as usize;
+                total_words += d.word_len as u64;
+                compiled.push((
+                    orig_idx,
+                    NativeFn {
+                        words: words[start..end].to_vec(),
+                        unwind: NativeUnwind { frameless: true, ..Default::default() },
+                        ..Default::default()
+                    },
+                    d.clobber_mask,
+                ));
+            }
+            CODEGEN_STATUS_SPILL => spilled += 1,
+            CODEGEN_STATUS_OVERFLOW => overflow += 1,
+            _ => {}
+        }
+    }
+    (compiled, spilled, overflow, total_words)
+}
+
+/// Live Stage-5 pipeline entrypoint for `concorde-opt/src/lib.rs` (ARM64 targets only).
+///
+/// Compiles straight-line pure scalar GPR leaf functions directly on the Apple Silicon Metal GPU
+/// into `NativeFn` ARM64 machine words (`0` spills, frameless `ret`, exact `clobber_gpr_mask`).
+pub fn codegen_small_leaf_fns_pipeline(
+    fns: &[Option<SsaFn>],
+    allow_fid: impl Fn(usize) -> bool + Sync,
+) -> GpuCodegenPipelineResult {
+    codegen_small_leaf_fns_pipeline_with_min(fns, allow_fid, MIN_PIPELINE_BATCH)
+}
+
+/// Same as [`codegen_small_leaf_fns_pipeline`] with an explicit minimum batch threshold.
+pub fn codegen_small_leaf_fns_pipeline_with_min(
+    fns: &[Option<SsaFn>],
+    allow_fid: impl Fn(usize) -> bool + Sync,
+    min_batch: usize,
+) -> GpuCodegenPipelineResult {
+    let n_total = fns.len();
+    if !gpu_codegen_pipeline_enabled() || n_total < min_batch {
+        return GpuCodegenPipelineResult {
+            report: GpuCodegenReport { total_fns: n_total, ..Default::default() },
+            compiled: Vec::new(),
+        };
+    }
+
+    let _release_lock = ReleaseGpuLockGuard;
+    let t_total = Instant::now();
+    let res = with_gpu_session(|sess| {
+        if !sess.ctx.has_device() {
+            return Ok(GpuCodegenPipelineResult {
+                report: GpuCodegenReport { total_fns: n_total, ..Default::default() },
+                compiled: Vec::new(),
+            });
+        }
+        let t_pack = Instant::now();
+        let ready = pack_opt_fns_into(&sess.ctx, fns, &mut sess.scratch, true, &allow_fid, min_batch)?;
+        let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+        if !ready {
+            return Ok(GpuCodegenPipelineResult {
+                report: GpuCodegenReport {
+                    total_fns: n_total,
+                    pack_ms,
+                    total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
+                },
+                compiled: Vec::new(),
+            });
+        }
+
+        let eligible_fns = sess.scratch.num_fns();
+        let exec_ms = dispatch_scratch_arm64_codegen_gpu(&mut sess.ctx, &mut sess.scratch)?;
+        concorde_gpu::release_lock_when_idle();
+
+        let t_unpack = Instant::now();
+        let descs = &sess.scratch.cg_descs.as_ref().unwrap().as_slice()[..eligible_fns];
+        let words = sess.scratch.cg_words.as_ref().unwrap().as_slice();
+        let (compiled, spilled_fns, overflow_fns, total_words) =
+            unpack_codegen_results(&sess.scratch.orig_indices, descs, words);
+        let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(GpuCodegenPipelineResult {
+            report: GpuCodegenReport {
+                total_fns: n_total,
+                eligible_fns,
+                compiled_fns: compiled.len(),
+                spilled_fns,
+                overflow_fns,
+                total_words,
+                used_gpu: true,
+                pack_ms,
+                exec_ms,
+                unpack_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+            },
+            compiled,
+        })
+    });
+
+    res.unwrap_or_else(|_| GpuCodegenPipelineResult {
+        report: GpuCodegenReport { total_fns: n_total, ..Default::default() },
+        compiled: Vec::new(),
+    })
+}
+
 // ============================================================================
 // Metal Shading Language (MSL) Compute Kernels
 // ============================================================================
@@ -3565,6 +5470,751 @@ kernel void dce_liveness(
 
     stats[tid] = st;
 }
+
+// ============================================================================
+// P1-3 Phase 3: Metal GPU Direct ARM64 Machine-Code Generator (Leaf Functions)
+// ============================================================================
+
+constant uint MAX_CODEGEN_WORDS = 256u;
+constant uint32_t CODEGEN_STATUS_OK = 0u;
+constant uint32_t CODEGEN_STATUS_INELIGIBLE = 1u;
+constant uint32_t CODEGEN_STATUS_SPILL = 2u;
+constant uint32_t CODEGEN_STATUS_OVERFLOW = 3u;
+
+constant uint8_t OP_PARAM = 2u;
+constant uint8_t ALLOC_GPRS = 14u;
+constant uint32_t TMP0 = 14u;
+constant uint32_t TMP1 = 15u;
+constant uint32_t TMP2 = 16u;
+
+struct FlatCodegenDesc {
+    uint32_t word_off;
+    uint32_t word_len;
+    uint32_t clobber_mask;
+    uint32_t status;
+};
+
+struct A64Emit {
+    device uint32_t* out;
+    uint32_t len;
+    uint32_t clobber_mask;
+    bool overflow;
+};
+
+inline void cg_push(thread A64Emit& em, uint32_t word) {
+    if (em.len < MAX_CODEGEN_WORDS) {
+        em.out[em.len] = word;
+        em.len += 1u;
+    } else {
+        em.overflow = true;
+    }
+}
+
+inline void cg_mark(thread A64Emit& em, uint32_t rd) {
+    if (rd < 31u) em.clobber_mask |= (1u << rd);
+}
+
+inline void cg_mov_reg(thread A64Emit& em, bool is64, uint32_t rd, uint32_t rm) {
+    if (is64 && rd == rm) return;
+    uint32_t sf = is64 ? 1u : 0u;
+    cg_push(em, (sf << 31u) | 0x2A0003E0u | (rm << 16u) | rd);
+    cg_mark(em, rd);
+}
+
+inline void cg_uxtb(thread A64Emit& em, uint32_t rd, uint32_t rn) {
+    cg_push(em, 0x53001C00u | (rn << 5u) | rd);
+    cg_mark(em, rd);
+}
+
+inline void cg_uxth(thread A64Emit& em, uint32_t rd, uint32_t rn) {
+    cg_push(em, 0x53003C00u | (rn << 5u) | rd);
+    cg_mark(em, rd);
+}
+
+inline void cg_sxtb(thread A64Emit& em, bool is64, uint32_t rd, uint32_t rn) {
+    uint32_t base = is64 ? 0x93401C00u : 0x13001C00u;
+    cg_push(em, base | (rn << 5u) | rd);
+    cg_mark(em, rd);
+}
+
+inline void cg_sxth(thread A64Emit& em, bool is64, uint32_t rd, uint32_t rn) {
+    uint32_t base = is64 ? 0x93403C00u : 0x13003C00u;
+    cg_push(em, base | (rn << 5u) | rd);
+    cg_mark(em, rd);
+}
+
+inline void cg_sxtw(thread A64Emit& em, uint32_t rd, uint32_t rn) {
+    cg_push(em, 0x93407C00u | (rn << 5u) | rd);
+    cg_mark(em, rd);
+}
+
+inline void cg_mov_imm(thread A64Emit& em, uint32_t rd, bool is64, uint64_t val) {
+    uint32_t sf = is64 ? 1u : 0u;
+    uint64_t v = is64 ? val : (val & 0xFFFFFFFFull);
+    if (v == 0ull) {
+        cg_push(em, 0x52800000u | rd);
+        cg_mark(em, rd);
+        return;
+    }
+    uint32_t chunks = is64 ? 4u : 2u;
+    uint32_t nz = 0u;
+    uint32_t nf = 0u;
+    for (uint32_t hw = 0u; hw < chunks; ++hw) {
+        uint32_t p = uint32_t((v >> (hw * 16u)) & 0xFFFFull);
+        if (p != 0u) nz += 1u;
+        if (p != 0xFFFFu) nf += 1u;
+    }
+    if (nf == 0u) {
+        cg_push(em, (sf << 31u) | 0x12800000u | rd);
+        cg_mark(em, rd);
+        return;
+    }
+    if (nf < nz) {
+        bool first = true;
+        for (uint32_t hw = 0u; hw < chunks; ++hw) {
+            uint32_t p = uint32_t((v >> (hw * 16u)) & 0xFFFFull);
+            if (p != 0xFFFFu) {
+                if (first) {
+                    uint32_t inv = (~p) & 0xFFFFu;
+                    cg_push(em, (sf << 31u) | 0x12800000u | (hw << 21u) | (inv << 5u) | rd);
+                    first = false;
+                } else {
+                    cg_push(em, (sf << 31u) | 0x72800000u | (hw << 21u) | (p << 5u) | rd);
+                }
+            }
+        }
+    } else {
+        bool first = true;
+        for (uint32_t hw = 0u; hw < chunks; ++hw) {
+            uint32_t p = uint32_t((v >> (hw * 16u)) & 0xFFFFull);
+            if (p != 0u) {
+                uint32_t opc = first ? 0x52800000u : 0x72800000u;
+                cg_push(em, (sf << 31u) | opc | (hw << 21u) | (p << 5u) | rd);
+                first = false;
+            }
+        }
+    }
+    cg_mark(em, rd);
+}
+
+inline void cg_ext_for_ret(thread A64Emit& em, uint8_t ty, uint32_t rd, uint32_t rs) {
+    if (ty == 0u) cg_uxtb(em, rd, rs);
+    else if (ty == 1u) cg_uxth(em, rd, rs);
+    else if (ty == 2u) cg_mov_reg(em, false, rd, rs);
+    else cg_mov_reg(em, true, rd, rs);
+}
+
+inline uint32_t cg_icmp_to_cond(uint8_t op) {
+    switch (op) {
+        case 0u: return 0u;
+        case 1u: return 1u;
+        case 2u: return 3u;
+        case 3u: return 9u;
+        case 4u: return 8u;
+        case 5u: return 2u;
+        case 6u: return 11u;
+        case 7u: return 13u;
+        case 8u: return 12u;
+        default: return 10u;
+    }
+}
+
+inline uint8_t cg_alloc_reg(thread uint16_t& free_mask, uint8_t pref) {
+    if (pref < ALLOC_GPRS && ((free_mask & uint16_t(1u << pref)) != 0u)) {
+        free_mask &= uint16_t(~(1u << pref));
+        return pref;
+    }
+    if (free_mask == 0u) return INVALID_BB;
+    uint8_t r = uint8_t(ctz(uint32_t(free_mask)));
+    free_mask &= uint16_t(~(1u << r));
+    return r;
+}
+
+inline void cg_emit_int_bin(
+    thread A64Emit& em,
+    uint8_t ty,
+    uint8_t op,
+    uint32_t rd,
+    uint32_t ra,
+    uint32_t rb,
+    bool is_imm,
+    uint64_t raw_imm
+) {
+    bool is64 = (ty == 3u || ty == 7u);
+    uint32_t sf = is64 ? 1u : 0u;
+    uint64_t mask = ty_mask(ty);
+    uint64_t imm = raw_imm & mask;
+
+    if (is_imm) {
+        if ((op == 0u || op == 1u) && imm <= 4095ull) {
+            uint32_t base = (op == 1u) ? 0x51000000u : 0x11000000u;
+            cg_push(em, (sf << 31u) | base | (uint32_t(imm) << 10u) | (ra << 5u) | rd);
+            cg_mark(em, rd);
+            return;
+        }
+        if ((ty == 2u || ty == 3u || ty == 7u) && (op == 10u || op == 11u || op == 12u || op == 15u)) {
+            uint32_t w = is64 ? 64u : 32u;
+            uint32_t s = uint32_t(imm) & (w - 1u);
+            if (s == 0u) {
+                cg_mov_reg(em, is64, rd, ra);
+            } else if (op == 10u) {
+                uint32_t immr = (w - s) & 63u;
+                uint32_t imms = (w - 1u - s) & 63u;
+                cg_push(em, (sf << 31u) | 0x53000000u | (sf << 22u) | (immr << 16u) | (imms << 10u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else if (op == 11u) {
+                cg_push(em, (sf << 31u) | 0x53000000u | (sf << 22u) | (s << 16u) | ((w - 1u) << 10u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else if (op == 12u) {
+                cg_push(em, (sf << 31u) | 0x13000000u | (sf << 22u) | (s << 16u) | ((w - 1u) << 10u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, (sf << 31u) | 0x13800000u | (sf << 22u) | (ra << 16u) | (s << 10u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            return;
+        }
+    }
+
+    uint32_t rhs = rb;
+    if (is_imm) {
+        cg_mov_imm(em, TMP1, is64, imm);
+        rhs = TMP1;
+    }
+
+    switch (op) {
+        case 0u:
+            cg_push(em, (sf << 31u) | 0x0B000000u | (rhs << 16u) | (ra << 5u) | rd);
+            cg_mark(em, rd);
+            break;
+        case 1u:
+            cg_push(em, (sf << 31u) | 0x4B000000u | (rhs << 16u) | (ra << 5u) | rd);
+            cg_mark(em, rd);
+            break;
+        case 2u:
+            cg_push(em, (sf << 31u) | 0x1B007C00u | (rhs << 16u) | (ra << 5u) | rd);
+            cg_mark(em, rd);
+            break;
+        case 3u:
+        case 5u: {
+            uint32_t ea = ra;
+            uint32_t eb = rhs;
+            if (ty == 0u) {
+                cg_uxtb(em, TMP0, ra);
+                cg_uxtb(em, TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            } else if (ty == 1u) {
+                cg_uxth(em, TMP0, ra);
+                cg_uxth(em, TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            }
+            if (op == 3u) {
+                cg_push(em, (sf << 31u) | 0x1AC00800u | (eb << 16u) | (ea << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, (sf << 31u) | 0x1AC00800u | (eb << 16u) | (ea << 5u) | TMP2);
+                cg_mark(em, TMP2);
+                cg_push(em, (sf << 31u) | 0x1B008000u | (eb << 16u) | (ea << 10u) | (TMP2 << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+        }
+        case 4u:
+        case 6u: {
+            uint32_t ea = ra;
+            uint32_t eb = rhs;
+            if (ty == 0u) {
+                cg_sxtb(em, false, TMP0, ra);
+                cg_sxtb(em, false, TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            } else if (ty == 1u) {
+                cg_sxth(em, false, TMP0, ra);
+                cg_sxth(em, false, TMP1, rhs);
+                ea = TMP0;
+                eb = TMP1;
+            }
+            if (op == 4u) {
+                cg_push(em, (sf << 31u) | 0x1AC00C00u | (eb << 16u) | (ea << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, (sf << 31u) | 0x1AC00C00u | (eb << 16u) | (ea << 5u) | TMP2);
+                cg_mark(em, TMP2);
+                cg_push(em, (sf << 31u) | 0x1B008000u | (eb << 16u) | (ea << 10u) | (TMP2 << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+        }
+        case 7u:
+            cg_push(em, (sf << 31u) | 0x0A000000u | (rhs << 16u) | (ra << 5u) | rd);
+            cg_mark(em, rd);
+            break;
+        case 8u:
+            cg_push(em, (sf << 31u) | 0x2A000000u | (rhs << 16u) | (ra << 5u) | rd);
+            cg_mark(em, rd);
+            break;
+        case 9u:
+            cg_push(em, (sf << 31u) | 0x4A000000u | (rhs << 16u) | (ra << 5u) | rd);
+            cg_mark(em, rd);
+            break;
+        case 10u:
+            if (ty == 0u || ty == 1u) {
+                uint32_t imms = (ty == 0u) ? 2u : 3u;
+                cg_push(em, 0x12000000u | (imms << 10u) | (rhs << 5u) | TMP1);
+                cg_mark(em, TMP1);
+                cg_push(em, 0x1AC02000u | (TMP1 << 16u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, (sf << 31u) | 0x1AC02000u | (rhs << 16u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+        case 11u:
+            if (ty == 0u || ty == 1u) {
+                if (ty == 0u) cg_uxtb(em, TMP0, ra);
+                else cg_uxth(em, TMP0, ra);
+                uint32_t imms = (ty == 0u) ? 2u : 3u;
+                cg_push(em, 0x12000000u | (imms << 10u) | (rhs << 5u) | TMP1);
+                cg_mark(em, TMP1);
+                cg_push(em, 0x1AC02400u | (TMP1 << 16u) | (TMP0 << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, (sf << 31u) | 0x1AC02400u | (rhs << 16u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+        case 12u:
+            if (ty == 0u || ty == 1u) {
+                if (ty == 0u) cg_sxtb(em, false, TMP0, ra);
+                else cg_sxth(em, false, TMP0, ra);
+                uint32_t imms = (ty == 0u) ? 2u : 3u;
+                cg_push(em, 0x12000000u | (imms << 10u) | (rhs << 5u) | TMP1);
+                cg_mark(em, TMP1);
+                cg_push(em, 0x1AC02800u | (TMP1 << 16u) | (TMP0 << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, (sf << 31u) | 0x1AC02800u | (rhs << 16u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+        case 13u:
+            if (is64) {
+                cg_push(em, 0x9BC07C00u | (rhs << 16u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, 0x9BA07C00u | (rhs << 16u) | (ra << 5u) | TMP2);
+                cg_mark(em, TMP2);
+                cg_push(em, 0xD360FC00u | (TMP2 << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+        case 14u:
+            if (is64) {
+                cg_push(em, 0x9B407C00u | (rhs << 16u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, 0x9B207C00u | (rhs << 16u) | (ra << 5u) | TMP2);
+                cg_mark(em, TMP2);
+                cg_push(em, 0xD360FC00u | (TMP2 << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+        default:
+            if (ty == 0u) {
+                cg_uxtb(em, TMP0, ra);
+                cg_push(em, 0x2A000000u | (TMP0 << 16u) | (8u << 10u) | (TMP0 << 5u) | TMP0);
+                cg_push(em, 0x2A000000u | (TMP0 << 16u) | (16u << 10u) | (TMP0 << 5u) | TMP0);
+                cg_push(em, 0x12000800u | (rhs << 5u) | TMP1);
+                cg_mark(em, TMP1);
+                cg_push(em, 0x1AC02C00u | (TMP1 << 16u) | (TMP0 << 5u) | rd);
+                cg_mark(em, rd);
+            } else if (ty == 1u) {
+                cg_uxth(em, TMP0, ra);
+                cg_push(em, 0x2A000000u | (TMP0 << 16u) | (16u << 10u) | (TMP0 << 5u) | TMP0);
+                cg_push(em, 0x12000C00u | (rhs << 5u) | TMP1);
+                cg_mark(em, TMP1);
+                cg_push(em, 0x1AC02C00u | (TMP1 << 16u) | (TMP0 << 5u) | rd);
+                cg_mark(em, rd);
+            } else {
+                cg_push(em, (sf << 31u) | 0x1AC02C00u | (rhs << 16u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            }
+            break;
+    }
+}
+
+kernel void arm64_codegen_small_fns(
+    device const FlatFnDesc* fns [[buffer(0)]],
+    device const FlatBlock* blocks [[buffer(1)]],
+    device const FlatInst* insts [[buffer(2)]],
+    device const uint8_t* val_tys [[buffer(3)]],
+    device FlatCodegenDesc* cg_descs [[buffer(4)]],
+    device uint32_t* cg_words [[buffer(5)]],
+    constant uint32_t& num_fns [[buffer(6)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= num_fns) return;
+    FlatFnDesc desc = fns[tid];
+    uint32_t word_off = tid * MAX_CODEGEN_WORDS;
+
+    if (desc.bb_len != 1u || desc.phi_len != 0u || desc.val_len > MAX_VALS) {
+        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+        return;
+    }
+    device const FlatBlock& fb = blocks[desc.bb_off];
+    if (fb.term_kind != TERM_RET || fb.ret_len > 2u) {
+        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+        return;
+    }
+
+    uint32_t i0 = fb.inst_off;
+    uint32_t i_len = fb.inst_len;
+    uint32_t val_base = desc.val_off;
+
+    uint8_t last_use[MAX_VALS];
+    uint8_t ret_pref[MAX_VALS];
+    uint8_t val_reg[MAX_VALS];
+    for (uint i = 0u; i < desc.val_len; ++i) {
+        last_use[i] = INVALID_BB;
+        ret_pref[i] = INVALID_BB;
+        val_reg[i] = INVALID_BB;
+    }
+
+    uint8_t ret_pos = uint8_t(i_len);
+    for (uint k = 0u; k < fb.ret_len; ++k) {
+        uint16_t v = fb.ret_vals[k];
+        if (v < MAX_VALS) {
+            last_use[v] = ret_pos;
+            uint8_t r = uint8_t(fb.ret_regs[k] & 0xFFu);
+            if (r < 2u) ret_pref[v] = r;
+        }
+    }
+
+    for (int li = int(i_len) - 1; li >= 0; --li) {
+        device const FlatInst& fi = insts[i0 + uint32_t(li)];
+        if ((fi.flags & INST_FLAG_DEAD) != 0u) continue;
+        bool has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0u;
+        bool dst_used = (fi.dst < MAX_VALS) && (last_use[fi.dst] != INVALID_BB);
+        if (!has_se && !dst_used) continue;
+        uint8_t pos = uint8_t(li);
+        switch (fi.opcode) {
+            case OP_COPY:
+            case OP_INT_BIN_IMM:
+            case OP_INT_UN:
+            case OP_ICMP_IMM:
+            case OP_ZEXT:
+            case OP_SEXT:
+            case OP_TRUNC:
+            case OP_BITCAST:
+                if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
+                break;
+            case OP_INT_BIN:
+            case OP_ICMP:
+                if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
+                if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
+                break;
+            case OP_SELECT:
+                if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
+                if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
+                if (fi.c < MAX_VALS && last_use[fi.c] == INVALID_BB) last_use[fi.c] = pos;
+                break;
+            default:
+                break;
+        }
+    }
+
+    uint16_t free_mask = uint16_t((1u << ALLOC_GPRS) - 1u);
+    for (uint32_t li = 0u; li < i_len; ++li) {
+        device const FlatInst& fi = insts[i0 + li];
+        if ((fi.flags & INST_FLAG_DEAD) != 0u || fi.opcode != OP_PARAM) continue;
+        uint8_t r = uint8_t(fi.aux & 0xFFull);
+        if (r >= 8u || fi.dst >= MAX_VALS) {
+            cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+            return;
+        }
+        if (last_use[fi.dst] != INVALID_BB) {
+            val_reg[fi.dst] = r;
+            free_mask &= uint16_t(~(1u << r));
+        }
+    }
+
+    A64Emit em;
+    em.out = cg_words + word_off;
+    em.len = 0u;
+    em.clobber_mask = 0u;
+    em.overflow = false;
+
+    for (uint32_t li = 0u; li < i_len; ++li) {
+        device const FlatInst& fi = insts[i0 + li];
+        if ((fi.flags & INST_FLAG_DEAD) != 0u || fi.opcode == OP_PARAM) continue;
+        bool has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0u;
+        bool dst_used = (fi.dst < MAX_VALS) && (last_use[fi.dst] != INVALID_BB);
+        if (!has_se && !dst_used) continue;
+
+        uint8_t pos = uint8_t(li);
+        uint32_t ra = (fi.a < MAX_VALS) ? uint32_t(val_reg[fi.a]) : 0u;
+        uint32_t rb = (fi.b < MAX_VALS) ? uint32_t(val_reg[fi.b]) : 0u;
+        uint32_t rc = (fi.c < MAX_VALS) ? uint32_t(val_reg[fi.c]) : 0u;
+
+        switch (fi.opcode) {
+            case OP_COPY:
+            case OP_INT_BIN_IMM:
+            case OP_INT_UN:
+            case OP_ICMP_IMM:
+            case OP_ZEXT:
+            case OP_SEXT:
+            case OP_TRUNC:
+            case OP_BITCAST:
+                if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
+                    free_mask |= uint16_t(1u << val_reg[fi.a]);
+                }
+                break;
+            case OP_INT_BIN:
+            case OP_ICMP:
+                if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
+                    free_mask |= uint16_t(1u << val_reg[fi.a]);
+                }
+                if (fi.b < MAX_VALS && last_use[fi.b] == pos && val_reg[fi.b] < ALLOC_GPRS) {
+                    free_mask |= uint16_t(1u << val_reg[fi.b]);
+                }
+                break;
+            case OP_SELECT:
+                if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
+                    free_mask |= uint16_t(1u << val_reg[fi.a]);
+                }
+                if (fi.b < MAX_VALS && last_use[fi.b] == pos && val_reg[fi.b] < ALLOC_GPRS) {
+                    free_mask |= uint16_t(1u << val_reg[fi.b]);
+                }
+                if (fi.c < MAX_VALS && last_use[fi.c] == pos && val_reg[fi.c] < ALLOC_GPRS) {
+                    free_mask |= uint16_t(1u << val_reg[fi.c]);
+                }
+                break;
+            default:
+                break;
+        }
+
+        uint32_t rd = TMP2;
+        if (dst_used) {
+            uint8_t r = cg_alloc_reg(free_mask, ret_pref[fi.dst]);
+            if (r == INVALID_BB) {
+                cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_SPILL};
+                return;
+            }
+            val_reg[fi.dst] = r;
+            rd = uint32_t(r);
+        }
+
+        bool is64 = (fi.ty == 3u || fi.ty == 7u);
+        uint32_t sf = is64 ? 1u : 0u;
+        uint8_t opc = fi.opcode;
+
+        if (opc == OP_CONST) {
+            cg_mov_imm(em, rd, is64, fi.imm & ty_mask(fi.ty));
+        } else if (opc == OP_COPY) {
+            cg_mov_reg(em, is64, rd, ra);
+        } else if (opc == OP_INT_BIN) {
+            cg_emit_int_bin(em, fi.ty, fi.subop, rd, ra, rb, false, 0ull);
+        } else if (opc == OP_INT_BIN_IMM) {
+            cg_emit_int_bin(em, fi.ty, fi.subop, rd, ra, 0u, true, fi.imm);
+        } else if (opc == OP_INT_UN) {
+            if (fi.subop == 0u) {
+                cg_push(em, (sf << 31u) | 0x4B0003E0u | (ra << 16u) | rd);
+                cg_mark(em, rd);
+            } else if (fi.subop == 1u) {
+                cg_push(em, (sf << 31u) | 0x2A2003E0u | (ra << 16u) | rd);
+                cg_mark(em, rd);
+            } else if (fi.subop == 2u) {
+                if (fi.ty == 0u) {
+                    cg_push(em, 0x53081C00u | (ra << 5u) | TMP0);
+                    cg_mark(em, TMP0);
+                    cg_push(em, 0x52A01000u | TMP1);
+                    cg_mark(em, TMP1);
+                    cg_push(em, 0x2A000000u | (TMP1 << 16u) | (TMP0 << 5u) | TMP0);
+                    cg_push(em, 0x5AC01000u | (TMP0 << 5u) | rd);
+                    cg_mark(em, rd);
+                } else if (fi.ty == 1u) {
+                    cg_push(em, 0x53103C00u | (ra << 5u) | TMP0);
+                    cg_mark(em, TMP0);
+                    cg_push(em, 0x52900000u | TMP1);
+                    cg_mark(em, TMP1);
+                    cg_push(em, 0x2A000000u | (TMP1 << 16u) | (TMP0 << 5u) | TMP0);
+                    cg_push(em, 0x5AC01000u | (TMP0 << 5u) | rd);
+                    cg_mark(em, rd);
+                } else {
+                    cg_push(em, (sf << 31u) | 0x5AC01000u | (ra << 5u) | rd);
+                    cg_mark(em, rd);
+                }
+            } else if (fi.subop == 3u) {
+                if (fi.ty == 0u) {
+                    cg_push(em, 0x5AC00000u | (ra << 5u) | TMP0);
+                    cg_mark(em, TMP0);
+                    cg_push(em, 0x53187C00u | (TMP0 << 5u) | rd);
+                    cg_mark(em, rd);
+                } else if (fi.ty == 1u) {
+                    cg_push(em, 0x5AC00000u | (ra << 5u) | TMP0);
+                    cg_mark(em, TMP0);
+                    cg_push(em, 0x53107C00u | (TMP0 << 5u) | rd);
+                    cg_mark(em, rd);
+                } else {
+                    cg_push(em, (sf << 31u) | 0x5AC00000u | (ra << 5u) | rd);
+                    cg_mark(em, rd);
+                }
+            } else if (fi.subop == 4u) {
+                if (fi.ty == 0u) {
+                    cg_uxtb(em, rd, ra);
+                } else if (fi.ty == 1u) {
+                    cg_push(em, 0x5AC00400u | (ra << 5u) | TMP0);
+                    cg_mark(em, TMP0);
+                    cg_uxth(em, rd, TMP0);
+                } else if (fi.ty == 2u) {
+                    cg_push(em, 0x5AC00800u | (ra << 5u) | rd);
+                    cg_mark(em, rd);
+                } else {
+                    cg_push(em, 0xDAC00C00u | (ra << 5u) | rd);
+                    cg_mark(em, rd);
+                }
+            } else {
+                cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                return;
+            }
+        } else if (opc == OP_ICMP) {
+            bool is_signed = (fi.subop >= 6u);
+            uint32_t ea = ra;
+            uint32_t eb = rb;
+            if (fi.ty == 0u) {
+                if (is_signed) {
+                    cg_sxtb(em, false, TMP0, ra);
+                    cg_sxtb(em, false, TMP1, rb);
+                } else {
+                    cg_uxtb(em, TMP0, ra);
+                    cg_uxtb(em, TMP1, rb);
+                }
+                ea = TMP0;
+                eb = TMP1;
+            } else if (fi.ty == 1u) {
+                if (is_signed) {
+                    cg_sxth(em, false, TMP0, ra);
+                    cg_sxth(em, false, TMP1, rb);
+                } else {
+                    cg_uxth(em, TMP0, ra);
+                    cg_uxth(em, TMP1, rb);
+                }
+                ea = TMP0;
+                eb = TMP1;
+            }
+            cg_push(em, (sf << 31u) | 0x6B00001Fu | (eb << 16u) | (ea << 5u));
+            uint32_t cond = cg_icmp_to_cond(fi.subop);
+            cg_push(em, 0x1A9F07E0u | ((cond ^ 1u) << 12u) | rd);
+            cg_mark(em, rd);
+        } else if (opc == OP_ICMP_IMM) {
+            bool is_signed = (fi.subop >= 6u);
+            uint64_t imm = fi.imm & ty_mask(fi.ty);
+            if (fi.ty == 0u || fi.ty == 1u) {
+                if (is_signed) {
+                    if (fi.ty == 0u) cg_sxtb(em, false, TMP0, ra);
+                    else cg_sxth(em, false, TMP0, ra);
+                    uint64_t simm = uint64_t(sext_i64(fi.ty, imm)) & 0xFFFFFFFFull;
+                    cg_mov_imm(em, TMP1, false, simm);
+                    cg_push(em, 0x6B00001Fu | (TMP1 << 16u) | (TMP0 << 5u));
+                } else {
+                    if (fi.ty == 0u) cg_uxtb(em, TMP0, ra);
+                    else cg_uxth(em, TMP0, ra);
+                    if (imm <= 4095ull) {
+                        cg_push(em, 0x7100001Fu | (uint32_t(imm) << 10u) | (TMP0 << 5u));
+                    } else {
+                        cg_mov_imm(em, TMP1, false, imm);
+                        cg_push(em, 0x6B00001Fu | (TMP1 << 16u) | (TMP0 << 5u));
+                    }
+                }
+            } else if (imm <= 4095ull) {
+                cg_push(em, (sf << 31u) | 0x7100001Fu | (uint32_t(imm) << 10u) | (ra << 5u));
+            } else {
+                cg_mov_imm(em, TMP1, is64, imm);
+                cg_push(em, (sf << 31u) | 0x6B00001Fu | (TMP1 << 16u) | (ra << 5u));
+            }
+            uint32_t cond = cg_icmp_to_cond(fi.subop);
+            cg_push(em, 0x1A9F07E0u | ((cond ^ 1u) << 12u) | rd);
+            cg_mark(em, rd);
+        } else if (opc == OP_SELECT) {
+            uint8_t cond_ty = (fi.a < MAX_VALS) ? val_tys[val_base + uint32_t(fi.a)] : 0u;
+            uint32_t cmp_r = ra;
+            if (cond_ty == 0u) {
+                cg_uxtb(em, TMP0, ra);
+                cmp_r = TMP0;
+            } else if (cond_ty == 1u) {
+                cg_uxth(em, TMP0, ra);
+                cmp_r = TMP0;
+            }
+            uint32_t c_sf = (cond_ty == 3u || cond_ty == 7u) ? 1u : 0u;
+            cg_push(em, (c_sf << 31u) | 0x7100001Fu | (cmp_r << 5u));
+            cg_push(em, (sf << 31u) | 0x1A800000u | (rc << 16u) | (1u << 12u) | (rb << 5u) | rd);
+            cg_mark(em, rd);
+        } else if (opc == OP_ZEXT) {
+            if (fi.src_ty == 0u) cg_uxtb(em, rd, ra);
+            else if (fi.src_ty == 1u) cg_uxth(em, rd, ra);
+            else if (fi.src_ty == 2u) cg_mov_reg(em, false, rd, ra);
+            else cg_mov_reg(em, true, rd, ra);
+        } else if (opc == OP_SEXT) {
+            if (fi.src_ty == 0u) cg_sxtb(em, is64, rd, ra);
+            else if (fi.src_ty == 1u) cg_sxth(em, is64, rd, ra);
+            else if (fi.src_ty == 2u) {
+                if (is64) cg_sxtw(em, rd, ra);
+                else cg_mov_reg(em, false, rd, ra);
+            } else {
+                cg_mov_reg(em, true, rd, ra);
+            }
+        } else if (opc == OP_TRUNC || opc == OP_BITCAST) {
+            if (fi.ty == 0u) cg_uxtb(em, rd, ra);
+            else if (fi.ty == 1u) cg_uxth(em, rd, ra);
+            else if (fi.ty == 2u) cg_mov_reg(em, false, rd, ra);
+            else cg_mov_reg(em, true, rd, ra);
+        } else {
+            cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+            return;
+        }
+    }
+
+    if (fb.ret_len == 1u) {
+        uint32_t dst = uint32_t(fb.ret_regs[0] & 0xFFu);
+        uint32_t rs = uint32_t(val_reg[fb.ret_vals[0]]);
+        cg_ext_for_ret(em, fb.ret_tys[0], dst, rs);
+    } else if (fb.ret_len == 2u) {
+        uint32_t r0 = uint32_t(fb.ret_regs[0] & 0xFFu);
+        uint32_t s0, s1;
+        uint8_t t0, t1;
+        if (r0 == 0u) {
+            s0 = uint32_t(val_reg[fb.ret_vals[0]]);
+            t0 = fb.ret_tys[0];
+            s1 = uint32_t(val_reg[fb.ret_vals[1]]);
+            t1 = fb.ret_tys[1];
+        } else {
+            s0 = uint32_t(val_reg[fb.ret_vals[1]]);
+            t0 = fb.ret_tys[1];
+            s1 = uint32_t(val_reg[fb.ret_vals[0]]);
+            t1 = fb.ret_tys[0];
+        }
+        if (s0 == 1u && s1 == 0u) {
+            cg_mov_reg(em, true, TMP0, 0u);
+            cg_ext_for_ret(em, t0, 0u, 1u);
+            cg_ext_for_ret(em, t1, 1u, TMP0);
+        } else if (s1 == 0u) {
+            cg_ext_for_ret(em, t1, 1u, 0u);
+            cg_ext_for_ret(em, t0, 0u, s0);
+        } else {
+            cg_ext_for_ret(em, t0, 0u, s0);
+            cg_ext_for_ret(em, t1, 1u, s1);
+        }
+    }
+    cg_push(em, 0xD65F03C0u);
+
+    if (em.overflow) {
+        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_OVERFLOW};
+    } else {
+        cg_descs[tid] = FlatCodegenDesc{word_off, em.len, em.clobber_mask, CODEGEN_STATUS_OK};
+    }
+}
 "#;
 
 #[cfg(test)]
@@ -4171,5 +6821,564 @@ mod tests {
              pack: {pack_ms:.2} ms | folded={cf} simp={simp} killed={kill} br={br} phi={phi} chg={chg}",
             cpu_ms / gpu_ms.max(1e-6),
         );
+    }
+
+    /// Generates a randomized straight-line pure scalar GPR leaf function (1 block, 0 phis, 0 slots)
+    /// exercising all 16 `IntBinOp`s, 5 GPR `IntUnOp`s, 10 `ICmpOp`s, `Select`, `ZExt`/`SExt`/`Trunc`,
+    /// arbitrary 64-bit constants, and 1- or 2-value `Ret` while staying safe against div-by-zero traps.
+    fn build_random_leaf_codegen_fn(rng: &mut Rng, id: u32, two_rets: bool) -> SsaFn {
+        let mut f = SsaFn::new(id, format!("_gpu_leaf_{id}"));
+        let tys = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
+        let main_ty = tys[rng.range(tys.len())];
+        let p0 = f.new_val(main_ty);
+        let p1 = f.new_val(main_ty);
+        f.params.push((AbiReg::Gpr(0), main_ty, p0));
+        f.params.push((AbiReg::Gpr(1), main_ty, p1));
+        let mut bb = Block::empty();
+        bb.insts.push(Inst::Param { dst: p0, ty: main_ty, reg: AbiReg::Gpr(0) });
+        bb.insts.push(Inst::Param { dst: p1, ty: main_ty, reg: AbiReg::Gpr(1) });
+        let mut pool = vec![p0, p1];
+
+        let edge_consts: [u64; 10] = [
+            0,
+            1,
+            3,
+            7,
+            16,
+            0x7F,
+            0x8000,
+            0xFFFF_FFFF,
+            0xFFFF_0000_FFFF_0000,
+            0xFFFF_FFFF_FFFF_FFFF,
+        ];
+        let n_consts = 2 + rng.range(3);
+        for _ in 0..n_consts {
+            let v = f.new_val(main_ty);
+            let raw = if rng.range(2) == 0 { edge_consts[rng.range(edge_consts.len())] } else { rng.next() };
+            bb.insts.push(Inst::Const { dst: v, ty: main_ty, val: raw & main_ty.mask_u64() });
+            pool.push(v);
+        }
+
+        let safe_divs: [u64; 5] = [1, 2, 3, 7, 13];
+        let bin_ops = [
+            IntBinOp::Add,
+            IntBinOp::Sub,
+            IntBinOp::Mul,
+            IntBinOp::And,
+            IntBinOp::Or,
+            IntBinOp::Xor,
+            IntBinOp::Shl,
+            IntBinOp::LShr,
+            IntBinOp::AShr,
+            IntBinOp::Ror,
+            IntBinOp::UDiv,
+            IntBinOp::SDiv,
+            IntBinOp::URem,
+            IntBinOp::SRem,
+            IntBinOp::MulHU,
+            IntBinOp::MulHS,
+        ];
+        let un_ops = [IntUnOp::Neg, IntUnOp::Not, IntUnOp::Clz, IntUnOp::Rbit, IntUnOp::Bswap];
+        let cmp_ops = [
+            ICmpOp::Eq,
+            ICmpOp::Ne,
+            ICmpOp::ULt,
+            ICmpOp::ULe,
+            ICmpOp::UGt,
+            ICmpOp::UGe,
+            ICmpOp::SLt,
+            ICmpOp::SLe,
+            ICmpOp::SGt,
+            ICmpOp::SGe,
+        ];
+
+        let n_ops = 8 + rng.range(12);
+        for _ in 0..n_ops {
+            if f.val_ty.len() >= 36 || bb.insts.len() >= 48 {
+                break;
+            }
+            let a = pool[rng.range(pool.len())];
+            let b = pool[rng.range(pool.len())];
+            match rng.range(7) {
+                0 => {
+                    let mut op = bin_ops[rng.range(bin_ops.len())];
+                    if matches!(op, IntBinOp::MulHU | IntBinOp::MulHS | IntBinOp::Ror)
+                        && !matches!(main_ty, Ty::I32 | Ty::I64)
+                    {
+                        op = IntBinOp::Xor;
+                    }
+                    let dst = f.new_val(main_ty);
+                    if matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem) {
+                        let d = safe_divs[rng.range(safe_divs.len())];
+                        bb.insts.push(Inst::IntBinImm { dst, ty: main_ty, op, lhs: a, imm: d });
+                    } else if matches!(op, IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr)
+                        && matches!(main_ty, Ty::I8 | Ty::I16)
+                    {
+                        let sh_m = f.new_val(main_ty);
+                        let m = (main_ty.bits() - 1) as u64;
+                        bb.insts.push(Inst::IntBinImm { dst: sh_m, ty: main_ty, op: IntBinOp::And, lhs: b, imm: m });
+                        bb.insts.push(Inst::IntBin { dst, ty: main_ty, op, lhs: a, rhs: sh_m });
+                    } else {
+                        bb.insts.push(Inst::IntBin { dst, ty: main_ty, op, lhs: a, rhs: b });
+                    }
+                    pool.push(dst);
+                }
+                1 => {
+                    let mut op = bin_ops[rng.range(bin_ops.len())];
+                    if matches!(op, IntBinOp::MulHU | IntBinOp::MulHS | IntBinOp::Ror)
+                        && !matches!(main_ty, Ty::I32 | Ty::I64)
+                    {
+                        op = IntBinOp::Add;
+                    }
+                    let dst = f.new_val(main_ty);
+                    let imm = if matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem) {
+                        safe_divs[rng.range(safe_divs.len())]
+                    } else if matches!(op, IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr) {
+                        rng.next() & (main_ty.bits() as u64 - 1)
+                    } else if rng.range(2) == 0 {
+                        edge_consts[rng.range(edge_consts.len())] & main_ty.mask_u64()
+                    } else {
+                        rng.next() & main_ty.mask_u64()
+                    };
+                    bb.insts.push(Inst::IntBinImm { dst, ty: main_ty, op, lhs: a, imm });
+                    pool.push(dst);
+                }
+                2 => {
+                    let mut op = un_ops[rng.range(un_ops.len())];
+                    if matches!(op, IntUnOp::Clz | IntUnOp::Rbit) && !matches!(main_ty, Ty::I32 | Ty::I64) {
+                        op = IntUnOp::Bswap;
+                    }
+                    let dst = f.new_val(main_ty);
+                    bb.insts.push(Inst::IntUn { dst, ty: main_ty, op, src: a });
+                    pool.push(dst);
+                }
+                3 => {
+                    let op = cmp_ops[rng.range(cmp_ops.len())];
+                    let cond = f.new_val(Ty::I8);
+                    let dst = f.new_val(main_ty);
+                    if rng.range(2) == 0 {
+                        bb.insts.push(Inst::ICmp { dst: cond, ty: main_ty, op, lhs: a, rhs: b });
+                    } else {
+                        let imm = edge_consts[rng.range(edge_consts.len())] & main_ty.mask_u64();
+                        bb.insts.push(Inst::ICmpImm { dst: cond, ty: main_ty, op, lhs: a, imm });
+                    }
+                    let tv = pool[rng.range(pool.len())];
+                    let fv = pool[rng.range(pool.len())];
+                    bb.insts.push(Inst::Select { dst, ty: main_ty, cond, tval: tv, fval: fv });
+                    pool.push(dst);
+                }
+                4 => {
+                    // ZExt/SExt -> I64 -> Trunc back to main_ty.
+                    let wide = f.new_val(Ty::I64);
+                    if main_ty == Ty::I64 {
+                        bb.insts.push(Inst::Copy { dst: wide, ty: Ty::I64, src: a });
+                    } else if rng.range(2) == 0 {
+                        bb.insts.push(Inst::ZExt { dst: wide, dst_ty: Ty::I64, src_ty: main_ty, src: a });
+                    } else {
+                        bb.insts.push(Inst::SExt { dst: wide, dst_ty: Ty::I64, src_ty: main_ty, src: a });
+                    }
+                    let back = f.new_val(main_ty);
+                    if main_ty == Ty::I64 {
+                        bb.insts.push(Inst::Bitcast { dst: back, dst_ty: Ty::I64, src: wide });
+                    } else {
+                        bb.insts.push(Inst::Trunc { dst: back, dst_ty: main_ty, src_ty: Ty::I64, src: wide });
+                    }
+                    pool.push(back);
+                }
+                5 => {
+                    let dst = f.new_val(main_ty);
+                    bb.insts.push(Inst::Copy { dst, ty: main_ty, src: a });
+                    pool.push(dst);
+                }
+                _ => {
+                    // Explicit non-zero register-register UDiv/SDiv/URem/SRem via `b | 1` (odd & != -1 if masked).
+                    let mask_val = f.new_val(main_ty);
+                    let safe_rhs = f.new_val(main_ty);
+                    let dst = f.new_val(main_ty);
+                    let half_mask = (main_ty.mask_u64() >> 1).max(1);
+                    bb.insts.push(Inst::IntBinImm {
+                        dst: mask_val,
+                        ty: main_ty,
+                        op: IntBinOp::And,
+                        lhs: b,
+                        imm: half_mask,
+                    });
+                    bb.insts.push(Inst::IntBinImm {
+                        dst: safe_rhs,
+                        ty: main_ty,
+                        op: IntBinOp::Or,
+                        lhs: mask_val,
+                        imm: 1,
+                    });
+                    let div_ops = [IntBinOp::UDiv, IntBinOp::SDiv, IntBinOp::URem, IntBinOp::SRem];
+                    let op = div_ops[rng.range(div_ops.len())];
+                    bb.insts.push(Inst::IntBin { dst, ty: main_ty, op, lhs: a, rhs: safe_rhs });
+                    pool.push(dst);
+                }
+            }
+        }
+
+        let r0 = *pool.last().unwrap();
+        if two_rets {
+            let r1 = pool[pool.len().saturating_sub(2)];
+            bb.term = Terminator::Ret(vec![
+                (AbiReg::Gpr(0), main_ty, r0),
+                (AbiReg::Gpr(1), main_ty, r1),
+            ]);
+        } else {
+            bb.term = Terminator::Ret(vec![(AbiReg::Gpr(0), main_ty, r0)]);
+        }
+        f.blocks.push(bb);
+        f.verify().unwrap();
+        f
+    }
+
+    #[test]
+    fn benchmark_parallel_pack_and_pipeline_16384_fns() {
+        const N: usize = 16_384;
+        let mut rng = Rng(0xA5A5_1320_BEEF_CAFE);
+        let orig: Vec<SsaFn> = (0..N as u32).map(|i| build_random_small_fn(&mut rng, i)).collect();
+
+        let mut ctx = MetalContext::empty().expect("MetalContext::empty");
+        if !ctx.has_device() {
+            return;
+        }
+        register(&mut ctx).unwrap();
+        ctx.prewarm_all().unwrap();
+
+        let mut scratch = ScratchBatch::default();
+        // Cold pack allocates reusable unified-memory buffers once; warm pack does 0 MTLBuffer allocs.
+        pack_small_fns_into(&ctx, &orig, &mut scratch).unwrap();
+        let t_warm = Instant::now();
+        pack_small_fns_into(&ctx, &orig, &mut scratch).unwrap();
+        let warm_pack_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ms = dispatch_scratch_gpu(&mut ctx, &mut scratch).unwrap();
+        assert_eq!(scratch.num_fns(), N);
+
+        // Verify live `optimize_small_fns_pipeline` on `&mut [Option<SsaFn>]` (256 fns).
+        let mut opt_fns: Vec<Option<SsaFn>> = orig[..256].iter().cloned().map(Some).collect();
+        let mut cpu_fns: Vec<SsaFn> = orig[..256].to_vec();
+        let pipe = optimize_small_fns_pipeline_with_min(&mut opt_fns, 16);
+        let cpu_rep = optimize_small_fns_cpu(&mut cpu_fns);
+        if gpu_batch_pipeline_enabled() {
+            assert!(pipe.report.used_gpu);
+            assert_eq!(pipe.report.eligible_fns, 256);
+            assert_eq!(pipe.report.consts_folded, cpu_rep.consts_folded);
+            assert_eq!(pipe.report.insts_killed, cpu_rep.insts_killed);
+            assert_eq!(pipe.gpu_optimized.iter().filter(|&&b| b).count(), 256);
+            assert_eq!(pipe.pure_complete.iter().filter(|&&b| b).count(), 256);
+            for (g_opt, c) in opt_fns.iter().zip(&cpu_fns) {
+                let g = g_opt.as_ref().unwrap();
+                g.verify().unwrap();
+                assert_eq!(g.blocks.len(), c.blocks.len());
+                for (bg, bc) in g.blocks.iter().zip(&c.blocks) {
+                    assert_eq!(bg.insts, bc.insts);
+                    assert_eq!(bg.term, bc.term);
+                }
+            }
+        }
+        eprintln!(
+            "[gpu_batch] W132 parallel warm ScratchBatch pack 16,384 fns: {warm_pack_ms:.2} ms | \
+             GPU exec: {gpu_ms:.3} ms | pipeline 256-fn total: {:.2} ms",
+            pipe.report.total_ms,
+        );
+    }
+
+    #[test]
+    fn arm64_gpu_codegen_2048_leaf_fns_live_map_jit_vs_emit_a64_and_interp() {
+        use crate::emit_a64;
+        use concorde_codegen::patch::sym_hash;
+
+        const N: usize = 2048;
+        let mut rng = Rng(0x2026_1229_0132_A640);
+        let fns: Vec<SsaFn> = (0..N as u32).map(|i| build_random_leaf_codegen_fn(&mut rng, i, false)).collect();
+        for f in &fns {
+            assert!(is_codegen_leaf_eligible(f), "leaf fn {} must be eligible", f.name);
+        }
+
+        let host = MetalContext::host_only();
+        let cpu_batch = pack_small_fns(&host, &fns).unwrap();
+        let (cpu_out, cpu_ms) = codegen_batch_cpu(&host, &cpu_batch).unwrap();
+
+        let mut ctx = MetalContext::empty().expect("MetalContext::empty");
+        let (active_out, gpu_ms, used_gpu) = if ctx.has_device() {
+            let gpu_batch = pack_small_fns(&ctx, &fns).unwrap();
+            let (gpu_out, ms) = dispatch_arm64_codegen_gpu(&mut ctx, &gpu_batch).expect("arm64_codegen_small_fns");
+            // 1. Assert 100.00% word-for-word ARM64 machine-code equality: Metal GPU == CPU oracle!
+            assert_eq!(gpu_out.descs.as_slice(), cpu_out.descs.as_slice(), "FlatCodegenDesc GPU != CPU");
+            for (i, d) in gpu_out.descs.as_slice().iter().enumerate() {
+                if d.status == CODEGEN_STATUS_OK {
+                    let s = d.word_off as usize;
+                    let e = s + d.word_len as usize;
+                    assert_eq!(
+                        &gpu_out.words.as_slice()[s..e],
+                        &cpu_out.words.as_slice()[s..e],
+                        "fn {i} ARM64 machine words GPU != CPU"
+                    );
+                }
+            }
+            (gpu_out, ms, true)
+        } else {
+            (cpu_out, cpu_ms, false)
+        };
+
+        // 2. Load ALL GPU-compiled functions + CPU `emit_a64::compile_fn` functions LIVE into Apple M5 MAP_JIT!
+        let (compiled, spilled, overflow, total_words) = unpack_codegen_results(
+            &cpu_batch.orig_indices,
+            active_out.descs.as_slice(),
+            active_out.words.as_slice(),
+        );
+        assert_eq!(overflow, 0, "no leaf fn should overflow MAX_CODEGEN_WORDS");
+        assert!(compiled.len() >= N * 9 / 10, "expected >= 90% compiled without spill, got {}/{N}", compiled.len());
+
+        // Deduplicate identical machine-code word slices before `JitImage::load` so `native.rs` ICF
+        // never merges two test symbols away from `nlayout.order` (when GPU & `emit_a64` emit identical bytes!).
+        let mut unique_words: std::collections::HashMap<Vec<u32>, usize> = std::collections::HashMap::new();
+        let mut unique_names: Vec<String> = Vec::new();
+        let mut unique_nfs: Vec<NativeFn> = Vec::new();
+        let mut gpu_sym_hashes: Vec<u64> = Vec::with_capacity(compiled.len());
+        let mut a64_sym_hashes: Vec<u64> = Vec::with_capacity(compiled.len());
+
+        let mut intern_nf = |nf: NativeFn| -> u64 {
+            if let Some(&id) = unique_words.get(&nf.words) {
+                sym_hash(&unique_names[id])
+            } else {
+                let id = unique_nfs.len();
+                let name = format!("_jit_u_{id}");
+                let h = sym_hash(&name);
+                unique_words.insert(nf.words.clone(), id);
+                unique_names.push(name);
+                unique_nfs.push(nf);
+                h
+            }
+        };
+
+        for &(idx, ref gpu_nf, _) in &compiled {
+            gpu_sym_hashes.push(intern_nf(gpu_nf.clone()));
+            let a64_nf = emit_a64::compile_fn(&fns[idx]).expect("emit_a64::compile_fn");
+            a64_sym_hashes.push(intern_nf(a64_nf));
+        }
+
+        let jit_entries: Vec<(&str, NativeFn)> = unique_names
+            .iter()
+            .zip(unique_nfs)
+            .map(|(n, nf)| (n.as_str(), nf))
+            .collect();
+        let mut jit = emit_a64::tests::load_native_jit(jit_entries);
+        let test_inputs: [(u64, u64); 4] = [
+            (0, 0),
+            (1, 0xFFFF_FFFF_FFFF_FFFF),
+            (0x1234_5678_9ABC_DEF0, 0x0F0F_F0F0_5555_AAAA),
+            (42, 7),
+        ];
+
+        let mut checks = 0usize;
+        for (k, &(idx, ..)) in compiled.iter().enumerate() {
+            let f = &fns[idx];
+            let ret_ty = match &f.blocks[0].term {
+                Terminator::Ret(v) => v[0].1,
+                _ => unreachable!(),
+            };
+            let mask = ret_ty.mask_u64();
+            let hg = gpu_sym_hashes[k];
+            let ha = a64_sym_hashes[k];
+            for &(a0, a1) in &test_inputs {
+                let got_gpu = jit.call_i64(hg, a0 as i64, a1 as i64).unwrap() as u64;
+                let got_a64 = jit.call_i64(ha, a0 as i64, a1 as i64).unwrap() as u64;
+                let ir_res = interp::run_with(f, &[a0, a1], 16, |_, _| {});
+                let want = match ir_res.end {
+                    interp::End::Ret(ref vs) => vs[0] & mask,
+                    other => panic!("fn {idx} unexpected interp end: {other:?}"),
+                };
+                assert_eq!(
+                    got_gpu, want,
+                    "fn {idx} ({ret_ty:?}) GPU MAP_JIT mismatch on ({a0:#x}, {a1:#x}): gpu={got_gpu:#x} want={want:#x}"
+                );
+                assert_eq!(
+                    got_gpu,
+                    got_a64 & mask,
+                    "fn {idx} ({ret_ty:?}) GPU MAP_JIT != emit_a64 MAP_JIT on ({a0:#x}, {a1:#x})"
+                );
+                checks += 1;
+            }
+        }
+        eprintln!(
+            "[gpu_batch] arm64_codegen_small_fns 2048-fn LIVE M5 MAP_JIT 100% BIT-EXACT! \
+             compiled={}/{N} spilled={spilled} words={total_words} live_calls={checks} \
+             (used_gpu={used_gpu}, {gpu_ms:.3} ms)",
+            compiled.len(),
+        );
+    }
+
+    #[test]
+    fn arm64_gpu_codegen_hostile_edges_and_spill_fallback() {
+        use crate::emit_a64;
+        use concorde_codegen::patch::sym_hash;
+
+        // 1. Register pressure > 14 simultaneous live vals -> MUST cleanly report CODEGEN_STATUS_SPILL!
+        let mut f_spill = SsaFn::new(0, "_spill_16".to_string());
+        let p0 = f_spill.new_val(Ty::I64);
+        let mut bb = Block::empty();
+        bb.insts.push(Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        let mut live_vs = Vec::new();
+        for k in 1..=16u64 {
+            let v = f_spill.new_val(Ty::I64);
+            bb.insts.push(Inst::IntBinImm { dst: v, ty: Ty::I64, op: IntBinOp::Add, lhs: p0, imm: k });
+            live_vs.push(v);
+        }
+        let mut acc = live_vs[0];
+        for &v in &live_vs[1..] {
+            let nxt = f_spill.new_val(Ty::I64);
+            bb.insts.push(Inst::IntBin { dst: nxt, ty: Ty::I64, op: IntBinOp::Xor, lhs: acc, rhs: v });
+            acc = nxt;
+        }
+        bb.term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        f_spill.blocks.push(bb);
+        f_spill.verify().unwrap();
+        assert!(is_codegen_leaf_eligible(&f_spill));
+
+        // 2. 2-value return register swap cycle `(x0, x1) -> (x1, x0)`!
+        let mut f_swap = SsaFn::new(1, "_swap_pair".to_string());
+        let a = f_swap.new_val(Ty::I64);
+        let b = f_swap.new_val(Ty::I64);
+        let mut bb_sw = Block::empty();
+        bb_sw.insts.push(Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        bb_sw.insts.push(Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) });
+        bb_sw.term = Terminator::Ret(vec![
+            (AbiReg::Gpr(0), Ty::I64, b),
+            (AbiReg::Gpr(1), Ty::I64, a),
+        ]);
+        f_swap.blocks.push(bb_sw);
+        f_swap.verify().unwrap();
+
+        // 3. Dirty upper bits on I8 param: `clz(0) == 8`, `ror(x, 0) == x & 0xFF`, `sdiv(-128, 2) == -64`!
+        let mut f_dirty_i8 = SsaFn::new(2, "_dirty_i8".to_string());
+        let x8 = f_dirty_i8.new_val(Ty::I8);
+        let y8 = f_dirty_i8.new_val(Ty::I8);
+        let c_clz = f_dirty_i8.new_val(Ty::I8);
+        let c_ror = f_dirty_i8.new_val(Ty::I8);
+        let c_sum = f_dirty_i8.new_val(Ty::I8);
+        let mut bb_d8 = Block::empty();
+        bb_d8.insts.push(Inst::Param { dst: x8, ty: Ty::I8, reg: AbiReg::Gpr(0) });
+        bb_d8.insts.push(Inst::Param { dst: y8, ty: Ty::I8, reg: AbiReg::Gpr(1) });
+        bb_d8.insts.push(Inst::IntUn { dst: c_clz, ty: Ty::I8, op: IntUnOp::Clz, src: x8 });
+        bb_d8.insts.push(Inst::IntBin { dst: c_ror, ty: Ty::I8, op: IntBinOp::Ror, lhs: y8, rhs: x8 });
+        bb_d8.insts.push(Inst::IntBin { dst: c_sum, ty: Ty::I8, op: IntBinOp::Add, lhs: c_clz, rhs: c_ror });
+        bb_d8.term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, c_sum)]);
+        f_dirty_i8.blocks.push(bb_d8);
+        f_dirty_i8.verify().unwrap();
+
+        let all = vec![f_spill, f_swap, f_dirty_i8];
+        let mut ctx = MetalContext::empty().unwrap_or_else(|_| MetalContext::host_only());
+        let batch = pack_small_fns(&ctx, &all).unwrap();
+        let (out, _) = if ctx.has_device() {
+            dispatch_arm64_codegen_gpu(&mut ctx, &batch).unwrap()
+        } else {
+            codegen_batch_cpu(&ctx, &batch).unwrap()
+        };
+        let descs = out.descs.as_slice();
+        assert_eq!(descs[0].status, CODEGEN_STATUS_SPILL, "16 live vals must cleanly spill-fallback");
+        assert_eq!(descs[1].status, CODEGEN_STATUS_OK, "swap pair must compile");
+        assert_eq!(descs[2].status, CODEGEN_STATUS_OK, "dirty i8 must compile");
+
+        let (compiled, spilled, overflow, _) =
+            unpack_codegen_results(&batch.orig_indices, descs, out.words.as_slice());
+        assert_eq!(spilled, 1);
+        assert_eq!(overflow, 0);
+        assert_eq!(compiled.len(), 2);
+
+        let mut jit = emit_a64::tests::load_native_jit(vec![
+            ("_swap_pair", compiled[0].1.clone()),
+            ("_dirty_i8", compiled[1].1.clone()),
+        ]);
+
+        // Live hardware call for 2-register swap pair `(x0, x1) -> (x1, x0)`.
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct Pair(u64, u64);
+        let addr = jit.fn_addr(sym_hash("_swap_pair")).expect("swap addr");
+        // SAFETY: `addr` points to valid executable AAPCS64 machine code emitted by `arm64_codegen_small_fns`.
+        let swap_fn: extern "C" fn(u64, u64) -> Pair = unsafe { std::mem::transmute(addr as usize) };
+        assert_eq!(
+            swap_fn(0x1111_2222_3333_4444, 0xAAAA_BBBB_CCCC_DDDD),
+            Pair(0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444),
+        );
+
+        // Live hardware call with dirty upper 56 bits in x0 (low=0 -> clz=8) & x1 (low=0xA5, ror 0 = 0xA5).
+        let got_d8 = jit
+            .call_i64(sym_hash("_dirty_i8"), 0xDEAD_BEEF_CAFE_0000u64 as i64, 0xFFFF_FFFF_FFFF_FFA5u64 as i64)
+            .unwrap() as u64;
+        assert_eq!(got_d8, (8u64 + 0xA5u64) & 0xFF, "dirty upper bits must not corrupt I8 clz/ror");
+    }
+
+    #[test]
+    fn benchmark_16384_leaf_fns_arm64_gpu_codegen_m5_throughput() {
+        const N: usize = 16_384;
+        let mut rng = Rng(0xC0DE_A640_2026_0132);
+        let fns: Vec<SsaFn> = (0..N as u32).map(|i| build_random_leaf_codegen_fn(&mut rng, i, false)).collect();
+
+        let mut ctx = MetalContext::empty().expect("MetalContext::empty");
+        if !ctx.has_device() {
+            return;
+        }
+        register(&mut ctx).unwrap();
+        ctx.prewarm_all().unwrap();
+
+        let gpu_batch = pack_small_fns(&ctx, &fns).unwrap();
+        let (gpu_out, gpu_ms) = dispatch_arm64_codegen_gpu(&mut ctx, &gpu_batch).expect("16384 GPU codegen");
+
+        let host = MetalContext::host_only();
+        let cpu_batch = pack_small_fns(&host, &fns).unwrap();
+        let (cpu_out, cpu_ms) = codegen_batch_cpu(&host, &cpu_batch).expect("16384 CPU codegen");
+
+        assert_eq!(gpu_out.descs.as_slice(), cpu_out.descs.as_slice(), "16384-fn codegen descs GPU != CPU");
+        let mut compiled = 0usize;
+        let mut total_words = 0u64;
+        for (i, d) in gpu_out.descs.as_slice().iter().enumerate() {
+            if d.status == CODEGEN_STATUS_OK {
+                compiled += 1;
+                total_words += d.word_len as u64;
+                let s = d.word_off as usize;
+                let e = s + d.word_len as usize;
+                assert_eq!(
+                    &gpu_out.words.as_slice()[s..e],
+                    &cpu_out.words.as_slice()[s..e],
+                    "16384-fn codegen words mismatch at fn {i}"
+                );
+            }
+        }
+
+        let gpu_fns_per_ms = N as f64 / gpu_ms.max(1e-6);
+        let cpu_fns_per_ms = N as f64 / cpu_ms.max(1e-6);
+        eprintln!(
+            "[gpu_batch] 16,384 leaf fns ARM64 GPU Codegen: {gpu_ms:.3} ms ({gpu_fns_per_ms:.0} fns/ms, \
+             {total_words} ARM64 words, {compiled}/{N} compiled) | CPU 1T: {cpu_ms:.3} ms \
+             ({cpu_fns_per_ms:.0} fns/ms) | speedup: {:.2}x",
+            cpu_ms / gpu_ms.max(1e-6),
+        );
+    }
+
+    #[test]
+    fn pipeline_releases_gpu_lock_when_idle() {
+        let mut rng = Rng(0x10C4_2026_1229_0132);
+        let mut opt_fns: Vec<Option<SsaFn>> = (0..32u32)
+            .map(|i| Some(build_random_leaf_codegen_fn(&mut rng, i, false)))
+            .collect();
+
+        // 1. Active GPU optimize batch must release `concorde-gpu.lock` before returning.
+        let _ = optimize_small_fns_pipeline_with_min(&mut opt_fns, 16);
+        assert!(concorde_gpu::lock_held().now.is_zero(), "optimize_small_fns_pipeline leaked concorde-gpu.lock");
+
+        // 2. Active GPU codegen batch must release `concorde-gpu.lock` before returning.
+        let cg = codegen_small_leaf_fns_pipeline_with_min(&opt_fns, |_| true, 16);
+        assert!(concorde_gpu::lock_held().now.is_zero(), "codegen_small_leaf_fns_pipeline leaked concorde-gpu.lock");
+        if gpu_codegen_pipeline_enabled() && cg.report.used_gpu {
+            assert_eq!(cg.compiled.len(), 32);
+        }
+
+        // 3. Early return (`eligible < min_batch`) after lazy session init must also not hold the lock.
+        let mut none_fns: Vec<Option<SsaFn>> = vec![None; 64];
+        let _ = optimize_small_fns_pipeline_with_min(&mut none_fns, 16);
+        assert!(concorde_gpu::lock_held().now.is_zero(), "early-return pipeline leaked concorde-gpu.lock");
     }
 }

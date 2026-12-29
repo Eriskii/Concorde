@@ -39,6 +39,9 @@ fn clear_stub_manifest(m: &mut Manifest, stub: PathBuf) {
     m.link.clear();
     m.framework_search.clear();
     m.frameworks.clear();
+    // A generated stub file (`stub_N.rs`) contains only `pub macro` placeholders and never links `extern crate
+    // proc_macro` or `test`, so clear stale flags inherited from the original proc-macro crate manifest.
+    m.sysroot_externs = Some((false, false));
 }
 
 pub fn is_pm(m: &Manifest) -> bool {
@@ -461,13 +464,12 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
     let o2 = needs_o2_host(graph, pms);
     let pm_debug = pm_debug_enabled();
     let host_ovf = if pm_debug { pm_overflow_checks(graph, pms) } else { false };
-    let cache_slot =
-        cache::cache_dir(cfg).and_then(|dir| cache::compute_key(cfg, &host_graph, o2, host_ovf).map(|key| (dir, key)));
+    let cache_slot = cache::resolve_slot(cfg, &host_graph, o2, host_ovf);
 
-    // Fast path: verified cached proc-macro host binary in `<cargo_cache_root>/concorde-pm-cache/` — skip writing
-    // host sources and skip compiling the host completely (`~1-2 ms` `posix_spawn` beside the program's front end).
-    if let Some((ref cdir, ckey)) = cache_slot
-        && let Some(cached) = cache::lookup(cdir, ckey)
+    // Fast path: verified cached proc-macro host binary in `<store>/pm/` or `<cargo_cache_root>/concorde-pm-cache/` —
+    // skip writing host sources and skip compiling the host completely (`~1-2 ms` `posix_spawn` beside `front`).
+    if let Some(ref slot) = cache_slot
+        && let Some(cached) = cache::lookup(&slot.dir, slot.key)
     {
         let scratch = make_scratch_dir()?;
         let dir = scratch.0.clone();
@@ -528,7 +530,8 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
             let _span = trace::span("proc-macro host (build and start)");
             let th = Instant::now();
             let mut cfg = host_cfg;
-            let cache_inputs = cache_slot.as_ref().map(|_| cache::collect_host_input_paths(&host_graph));
+            let cache_inputs =
+                cache_slot.as_ref().map(|s| cache::collect_host_input_paths_for(&host_graph, s.global_immutable));
             // A panic of the build fails it as an error does (the program's build waits for this thread's answer).
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::pipeline::build_host(&cfg, Some(host_graph), t0)
@@ -556,10 +559,10 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
                     }
                     _ => Ok(h),
                 });
-            if let (Ok(h), Some((cdir, ckey)), Some(inputs), Some(serial)) =
+            if let (Ok(h), Some(slot), Some(inputs), Some(serial)) =
                 (&r, &cache_slot, cache_inputs.as_deref(), built_serial.as_deref())
             {
-                cache::store_if_missing_paths(cdir, *ckey, &exe, h.decls(), serial, inputs);
+                cache::store_slot_if_missing_paths(slot, &exe, h.decls(), serial, inputs);
             }
             // Nothing more is listed (a build that failed before its list ends the program's wait for it).
             cfg.pm_decls = None;

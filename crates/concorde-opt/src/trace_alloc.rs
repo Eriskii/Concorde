@@ -18,11 +18,18 @@
 //!    `Terminator::TailCall` sites in-place and exhaustively verify ABI consistency across the
 //!    entire module.
 
-use concorde_cpu::{FxMap, FxSet};
+use concorde_codegen::ir::{ModuleBuf, NativeFn, RelocTarget};
+use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_PROLOGUE, OP_TAILCALL};
+use concorde_cpu::{FxMap, FxSet, Pool};
 
+use crate::alloc_opt::env_default_on_at_o3;
 use crate::attrs::FnAttrs;
-use crate::ir::{AbiReg, BlockId, CallTarget, Inst, SsaFn, Terminator, Ty, Val};
-use crate::pgo_profile::ProfileData;
+use crate::ir::{
+    AbiReg, AtomicRmwOp, BlockId, CallTarget, GlobalKind, Inst, IntBinOp, IntUnOp, SsaFn,
+    Terminator, Ty, Val, VecBinOp, VecElem,
+};
+use crate::pgo_profile::{ProfileData, active_profile};
+use crate::OptTarget;
 
 /// Maximum GPR register index usable for custom internal trace ABIs (`x0..=x8`).
 ///
@@ -37,6 +44,21 @@ pub const MAX_TRACE_GPR_SEXT: u8 = 7;
 ///
 /// Matches `verify.rs:274` and `isel.rs` (`arg_fpr_mask: u8`, `ret_fpr_mask: u8` cover bits `0..=7`).
 pub const MAX_TRACE_FPR: u8 = 7;
+
+/// Returns `true` iff `P2-3` interprocedural trace allocation is enabled for `(opt_mode, target)`.
+///
+/// - **Default-ON at `-O3`+ on ARM64** (`Arm64Macos` / `Arm64Linux`).
+/// - **Opt-out** via `CONCORDE_NO_TRACE_ALLOC=1` or `CONCORDE_TRACE_ALLOC=0|false|off|no`.
+/// - **Opt-in at `-O2`** via `CONCORDE_TRACE_ALLOC=1`.
+/// - **Always OFF** at `-O0`/`-O1`/`-Os`/`-Oz` and on x86_64 (SysV AMD64 maps only 6 GPR arg regs).
+pub fn trace_alloc_enabled_for_opt_mode(opt_mode: u8, target: OptTarget) -> bool {
+    if !matches!(target, OptTarget::Arm64Macos | OptTarget::Arm64Linux) {
+        return false;
+    }
+    let val = std::env::var("CONCORDE_TRACE_ALLOC").ok();
+    let disable = std::env::var("CONCORDE_NO_TRACE_ALLOC").ok();
+    env_default_on_at_o3(opt_mode, val.as_deref(), disable.as_deref())
+}
 
 /// Tuning knobs for `P2-3` interprocedural trace allocation.
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +104,8 @@ pub enum TraceBoundaryExclusion {
     NoInternalCallers,
     CallerArityOrTypeMismatch,
     TailCallAbiMismatch,
+    ColdFunction,
+    NotNativeIselSafe,
 }
 
 /// Custom internal calling convention assigned to one non-exported `nounwind` cluster member.
@@ -119,6 +143,9 @@ pub struct TraceAllocPlan {
     pub clusters: Vec<TraceCluster>,
     pub custom_abis: FxMap<u32, CustomFnAbi>,
     pub excluded: FxMap<u32, TraceBoundaryExclusion>,
+    /// Exact set of callers that invoke at least one customized callee (enables O(cluster) rewriting
+    /// with ZERO overhead on non-cluster functions!).
+    pub affected_callers: Vec<u32>,
     pub estimated_arg_moves_saved: usize,
     pub depth_partitioned_edges: usize,
 }
@@ -164,9 +191,11 @@ struct ModuleCallGraph {
     incoming: Vec<Vec<CallEdgeInfo>>,
     has_outgoing_lpad: Vec<bool>,
     has_incoming_lpad: Vec<bool>,
+    has_any_tail_call: Vec<bool>,
     has_external_or_indirect: Vec<bool>,
     has_trap: Vec<bool>,
     in_recursive_scc: Vec<bool>,
+    ssa_addr_taken: Vec<bool>,
     ret_shapes: Vec<Option<Vec<(AbiReg, Ty)>>>,
     has_inconsistent_ret: Vec<bool>,
 }
@@ -284,88 +313,163 @@ fn build_call_graph(
     fns: &[Option<SsaFn>],
     canon: &[u32],
     profile: Option<&ProfileData>,
+    pool: Option<&Pool>,
 ) -> ModuleCallGraph {
-    let n = fns.len();
-    let mut outgoing = vec![Vec::new(); n];
-    let mut incoming = vec![Vec::new(); n];
-    let mut has_outgoing_lpad = vec![false; n];
-    let mut has_incoming_lpad = vec![false; n];
-    let mut has_external_or_indirect = vec![false; n];
-    let mut has_trap = vec![false; n];
-    let mut ret_shapes = vec![None; n];
-    let mut has_inconsistent_ret = vec![false; n];
+    #[derive(Default)]
+    struct FnScanRow {
+        outgoing: Vec<CallEdgeInfo>,
+        addr_refs: Vec<u32>,
+        has_outgoing_lpad: bool,
+        has_any_tail_call: bool,
+        has_external_or_indirect: bool,
+        has_trap: bool,
+        ret_shape: Option<Vec<(AbiReg, Ty)>>,
+        has_inconsistent_ret: bool,
+    }
 
-    for (fid, opt_f) in fns.iter().enumerate() {
-        let Some(f) = opt_f.as_ref() else { continue };
+    let n = fns.len();
+    let scan_one = |fid: usize| -> FnScanRow {
+        let mut row = FnScanRow::default();
+        let Some(f) = fns[fid].as_ref() else { return row };
         match extract_uniform_ret_shape(f) {
-            Ok(shape) => ret_shapes[fid] = Some(shape),
-            Err(()) => has_inconsistent_ret[fid] = true,
+            Ok(shape) => row.ret_shape = Some(shape),
+            Err(()) => row.has_inconsistent_ret = true,
         }
         for b in &f.blocks {
             for inst in &b.insts {
-                if let Inst::Call(ci) = inst {
-                    let has_lpad = ci.lpad.is_some();
-                    if has_lpad {
-                        has_outgoing_lpad[fid] = true;
+                match inst {
+                    Inst::GlobalAddr { kind: GlobalKind::Func(raw), .. } => {
+                        row.addr_refs.push(*raw);
+                        if let Some(c) = resolve_canon(canon, *raw) {
+                            row.addr_refs.push(c);
+                        }
                     }
-                    match ci.target {
+                    Inst::Call(ci) => {
+                        let has_lpad = ci.lpad.is_some();
+                        if has_lpad {
+                            row.has_outgoing_lpad = true;
+                        }
+                        match ci.target {
+                            CallTarget::Direct(raw) => {
+                                if let Some(callee) = resolve_canon(canon, raw)
+                                    && (callee as usize) < n
+                                {
+                                    let callee_name = fns[callee as usize]
+                                        .as_ref()
+                                        .map_or("", |cf| cf.name.as_str());
+                                    let w =
+                                        edge_weight(&f.name, callee_name, b.loop_depth, profile);
+                                    row.outgoing.push(CallEdgeInfo {
+                                        caller: fid as u32,
+                                        callee,
+                                        is_tail: false,
+                                        weight: w,
+                                    });
+                                } else {
+                                    row.has_external_or_indirect = true;
+                                }
+                            }
+                            CallTarget::Ext(_) | CallTarget::Indirect(_) => {
+                                row.has_external_or_indirect = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Terminator::TailCall { target, .. } => {
+                    row.has_any_tail_call = true;
+                    match *target {
                         CallTarget::Direct(raw) => {
                             if let Some(callee) = resolve_canon(canon, raw)
                                 && (callee as usize) < n
                             {
-                                if has_lpad {
-                                    has_incoming_lpad[callee as usize] = true;
-                                }
-                                let callee_name =
-                                    fns[callee as usize].as_ref().map_or("", |cf| cf.name.as_str());
+                                let callee_name = fns[callee as usize]
+                                    .as_ref()
+                                    .map_or("", |cf| cf.name.as_str());
                                 let w = edge_weight(&f.name, callee_name, b.loop_depth, profile);
-                                let edge = CallEdgeInfo {
+                                row.outgoing.push(CallEdgeInfo {
                                     caller: fid as u32,
                                     callee,
-                                    is_tail: false,
+                                    is_tail: true,
                                     weight: w,
-                                };
-                                outgoing[fid].push(edge);
-                                incoming[callee as usize].push(edge);
+                                });
                             } else {
-                                has_external_or_indirect[fid] = true;
+                                row.has_external_or_indirect = true;
                             }
                         }
                         CallTarget::Ext(_) | CallTarget::Indirect(_) => {
-                            has_external_or_indirect[fid] = true;
+                            row.has_external_or_indirect = true;
                         }
                     }
                 }
-            }
-            match &b.term {
-                Terminator::TailCall { target, .. } => match *target {
-                    CallTarget::Direct(raw) => {
-                        if let Some(callee) = resolve_canon(canon, raw)
-                            && (callee as usize) < n
-                        {
-                            let callee_name =
-                                fns[callee as usize].as_ref().map_or("", |cf| cf.name.as_str());
-                            let w = edge_weight(&f.name, callee_name, b.loop_depth, profile);
-                            let edge = CallEdgeInfo {
-                                caller: fid as u32,
-                                callee,
-                                is_tail: true,
-                                weight: w,
-                            };
-                            outgoing[fid].push(edge);
-                            incoming[callee as usize].push(edge);
-                        } else {
-                            has_external_or_indirect[fid] = true;
-                        }
-                    }
-                    CallTarget::Ext(_) | CallTarget::Indirect(_) => {
-                        has_external_or_indirect[fid] = true;
-                    }
-                },
-                Terminator::Trap => has_trap[fid] = true,
+                Terminator::Trap => row.has_trap = true,
                 _ => {}
             }
         }
+        row
+    };
+
+    let mut rows: Vec<FnScanRow> = (0..n).map(|_| FnScanRow::default()).collect();
+    if let Some(p) = pool
+        && n >= 128
+    {
+        let rows_raw = crate::DisjointMut::new(&mut rows);
+        p.for_each_claimed(n, 32, |fid| {
+            let r = scan_one(fid);
+            // SAFETY: each `fid` in `0..n` is claimed by at most one worker thread.
+            unsafe { *rows_raw.get_mut(fid) = r };
+        });
+    } else {
+        for (fid, slot) in rows.iter_mut().enumerate() {
+            *slot = scan_one(fid);
+        }
+    }
+
+    let mut outgoing = vec![Vec::new(); n];
+    let mut incoming = vec![Vec::new(); n];
+    let mut has_outgoing_lpad = vec![false; n];
+    let mut has_incoming_lpad = vec![false; n];
+    let mut has_any_tail_call = vec![false; n];
+    let mut has_external_or_indirect = vec![false; n];
+    let mut has_trap = vec![false; n];
+    let mut ssa_addr_taken = vec![false; n];
+    let mut ret_shapes = vec![None; n];
+    let mut has_inconsistent_ret = vec![false; n];
+
+    for (fid, row) in rows.into_iter().enumerate() {
+        has_outgoing_lpad[fid] = row.has_outgoing_lpad;
+        has_any_tail_call[fid] = row.has_any_tail_call;
+        has_external_or_indirect[fid] = row.has_external_or_indirect;
+        has_trap[fid] = row.has_trap;
+        ret_shapes[fid] = row.ret_shape;
+        has_inconsistent_ret[fid] = row.has_inconsistent_ret;
+        for r in row.addr_refs {
+            if (r as usize) < n {
+                ssa_addr_taken[r as usize] = true;
+            }
+        }
+        for edge in &row.outgoing {
+            incoming[edge.callee as usize].push(*edge);
+        }
+        if row.has_outgoing_lpad
+            && let Some(f) = fns[fid].as_ref()
+        {
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Inst::Call(ci) = inst
+                        && ci.lpad.is_some()
+                        && let CallTarget::Direct(raw) = ci.target
+                        && let Some(callee) = resolve_canon(canon, raw)
+                        && (callee as usize) < n
+                    {
+                        has_incoming_lpad[callee as usize] = true;
+                    }
+                }
+            }
+        }
+        outgoing[fid] = row.outgoing;
     }
 
     let in_recursive_scc = compute_recursive_sccs(n, &outgoing);
@@ -374,9 +478,11 @@ fn build_call_graph(
         incoming,
         has_outgoing_lpad,
         has_incoming_lpad,
+        has_any_tail_call,
         has_external_or_indirect,
         has_trap,
         in_recursive_scc,
+        ssa_addr_taken,
         ret_shapes,
         has_inconsistent_ret,
     }
@@ -463,6 +569,217 @@ fn supports_trace_abi_types(
     Ok(())
 }
 
+/// Returns `true` if `f` contains any construct that can cause ARM64 `isel.rs`, `isel_vec.rs`,
+/// `regalloc.rs`, or `emit_a64.rs` to return `None` and fall back to `-O0` standard-ABI stencils.
+///
+/// Crucial for `#3951` soundness: if ANY lifted function `F` inlined a callee `G` in Stage 2 (so
+/// `F`'s SSA no longer references `G`) and then falls back to `-O0` stencils in Stage 5,
+/// `concorde-codegen` resurrects `F`'s dormant pre-opt `m.ops`, which still calls `G` using
+/// standard AAPCS64 (`x0..x7`). Quarantining `m.ops` targets of every function where this returns
+/// `true` prevents any native-vs-stencil ABI mismatch across resurrected pre-opt calls.
+pub fn may_arm64_backend_bailout(f: &SsaFn) -> bool {
+    if f.blocks.is_empty() {
+        return true;
+    }
+    let total_slot_bytes: u64 = f.slots.iter().filter(|s| !s.dead).map(|s| s.size as u64).sum();
+    if total_slot_bytes > (15 << 20) {
+        return true;
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            match *inst {
+                Inst::Param { reg, .. } if bi != 0 && !matches!(reg, AbiReg::Gpr(_)) => {
+                    return true;
+                }
+                Inst::Const { ty: Ty::V128, .. } => return true,
+                Inst::Const128 { dst, .. } if f.val_ty(dst) != Ty::I128 => return true,
+                Inst::IntBin { ty, op, .. } | Inst::IntBinImm { ty, op, .. } => {
+                    let bad_narrow_bitop =
+                        matches!(op, IntBinOp::Ror | IntBinOp::MulHU | IntBinOp::MulHS)
+                            && !matches!(ty, Ty::I32 | Ty::I64);
+                    let bad_i128 = ty == Ty::I128
+                        && matches!(
+                            op,
+                            IntBinOp::UDiv
+                                | IntBinOp::SDiv
+                                | IntBinOp::URem
+                                | IntBinOp::SRem
+                                | IntBinOp::Shl
+                                | IntBinOp::LShr
+                                | IntBinOp::AShr
+                                | IntBinOp::Ror
+                                | IntBinOp::MulHU
+                                | IntBinOp::MulHS
+                        );
+                    if bad_narrow_bitop || bad_i128 {
+                        return true;
+                    }
+                }
+                Inst::IntUn { ty, op, .. } => {
+                    if (ty == Ty::I128 && !matches!(op, IntUnOp::Neg | IntUnOp::Not))
+                        || (matches!(op, IntUnOp::Clz | IntUnOp::Rbit)
+                            && !matches!(ty, Ty::I32 | Ty::I64))
+                    {
+                        return true;
+                    }
+                }
+                Inst::MAdd { ty, .. } if !(ty.is_float() || ty.is_scalar_gpr()) => {
+                    return true;
+                }
+                Inst::ICmpImm { ty: Ty::I128, .. }
+                | Inst::Select { ty: Ty::V128, .. }
+                | Inst::IntToFlt { src_ty: Ty::I128, .. }
+                | Inst::FltToInt { dst_ty: Ty::I128, .. } => return true,
+                Inst::Bitcast { dst_ty, src, .. }
+                    if matches!(dst_ty, Ty::I128 | Ty::V128)
+                        || matches!(f.val_ty(src), Ty::I128 | Ty::V128) =>
+                {
+                    return true;
+                }
+                Inst::IntOvf { ty, .. } if !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) => {
+                    return true;
+                }
+                Inst::PtrIdx { scale, .. } | Inst::LoadIdx { scale, .. } if scale > 4 => {
+                    return true;
+                }
+                Inst::Call(ref ci) => {
+                    if ci.rets.iter().any(|&(r, _, _)| matches!(r, AbiReg::Stack { .. })) {
+                        return true;
+                    }
+                }
+                Inst::AtomicLoad { ty, .. }
+                | Inst::AtomicStore { ty, .. }
+                | Inst::AtomicCas { ty, .. } => {
+                    if !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr) {
+                        return true;
+                    }
+                }
+                Inst::AtomicRmw { ty, op, .. } => {
+                    if op == AtomicRmwOp::Nand
+                        || !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr)
+                    {
+                        return true;
+                    }
+                }
+                Inst::VecBin { elem, op, .. } => {
+                    if matches!(op, VecBinOp::MaddUbs | VecBinOp::MaddWd | VecBinOp::MulHiU)
+                        || (op == VecBinOp::AvgU && (elem == VecElem::I64 || elem.is_float()))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &b.term {
+            Terminator::Ret(vals) => {
+                if vals.iter().any(|&(r, _, _)| matches!(r, AbiReg::Stack { .. })) {
+                    return true;
+                }
+            }
+            Terminator::TailCall { args, .. } => {
+                if args.iter().any(|&(r, _, _)| matches!(r, AbiReg::Stack { .. })) {
+                    return true;
+                }
+            }
+            Terminator::BrICmp { ty: Ty::I128, .. }
+            | Terminator::BrICmpImm { ty: Ty::I128, .. }
+            | Terminator::Switch { ty: Ty::I128, .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` if `f` contains a direct `Terminator::TailCall`, which `isel.rs` can bail out on
+/// after `I-02` global-base pinning (`global_pins.should_block_tail_call`).
+#[inline]
+fn has_direct_tail_call(f: &SsaFn) -> bool {
+    f.blocks.iter().any(|b| {
+        matches!(b.term, Terminator::TailCall { target: CallTarget::Direct(_), .. })
+    })
+}
+
+/// Conservative static guarantee that `f` will compile natively via ARM64 `isel`/`regalloc`/`emit_a64`
+/// without EVER falling back to `-O0` standard-ABI stencils.
+///
+/// Checked on BOTH every customized callee AND every caller targeting a customized callee so a
+/// customized call edge can never cross a native-vs-stencil boundary!
+pub fn is_trace_native_safe(f: &SsaFn) -> bool {
+    if f.blocks.is_empty() || f.blocks.len() > 256 || f.val_ty.len() > 4096 || f.out_args > 1024 {
+        return false;
+    }
+    if !f.blocks.iter().any(|b| matches!(b.term, Terminator::Ret(_))) {
+        return false;
+    }
+    let total_slot_bytes: u64 = f.slots.iter().filter(|s| !s.dead).map(|s| s.size as u64).sum();
+    if total_slot_bytes > 32768 {
+        return false;
+    }
+    if may_arm64_backend_bailout(f) {
+        return false;
+    }
+    for &(_, ty, _) in &f.params {
+        if matches!(ty, Ty::I128 | Ty::V128) {
+            return false;
+        }
+    }
+    for b in &f.blocks {
+        let last_ii = b.insts.len().saturating_sub(1);
+        for (ii, inst) in b.insts.iter().enumerate() {
+            match *inst {
+                Inst::Const128 { .. }
+                | Inst::Select { ty: Ty::I128, .. }
+                | Inst::IntBin { ty: Ty::I128, .. }
+                | Inst::IntBinImm { ty: Ty::I128, .. }
+                | Inst::IntUn { ty: Ty::I128, .. }
+                | Inst::Param { ty: Ty::I128 | Ty::V128, .. }
+                | Inst::VecSplat { .. }
+                | Inst::VecConst { .. }
+                | Inst::VecLoad { .. }
+                | Inst::VecStore { .. }
+                | Inst::VecBin { .. }
+                | Inst::VecUn { .. }
+                | Inst::VecBsl { .. }
+                | Inst::VecExtract { .. }
+                | Inst::VecInsert { .. }
+                | Inst::VecLow { .. }
+                | Inst::VecReduceAdd { .. }
+                | Inst::VecReduce { .. }
+                | Inst::VecAnyTrue { .. }
+                | Inst::VecFirstTrue { .. }
+                | Inst::VecExt { .. }
+                | Inst::VecTbl { .. } => return false,
+                Inst::Call(ref ci) => {
+                    if ci.lpad.is_some() && ii != last_ii {
+                        return false;
+                    }
+                    if ci.args.iter().any(|&(_, ty, _)| matches!(ty, Ty::I128 | Ty::V128))
+                        || ci.rets.iter().any(|&(_, ty, _)| matches!(ty, Ty::I128 | Ty::V128))
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &b.term {
+            Terminator::Ret(vals) => {
+                if vals.iter().any(|&(_, ty, _)| matches!(ty, Ty::I128 | Ty::V128)) {
+                    return false;
+                }
+            }
+            Terminator::TailCall { args, .. } => {
+                if args.iter().any(|&(_, ty, _)| matches!(ty, Ty::I128 | Ty::V128)) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn verify_all_callers_match_signature(
     callee_fid: u32,
     callee_fn: &SsaFn,
@@ -475,6 +792,9 @@ fn verify_all_callers_match_signature(
         let Some(caller) = fns[edge.caller as usize].as_ref() else {
             return false;
         };
+        if !is_trace_native_safe(caller) {
+            return false;
+        }
         for b in &caller.blocks {
             for inst in &b.insts {
                 if let Inst::Call(ci) = inst
@@ -644,20 +964,40 @@ pub fn plan_trace_allocation(
     profile: Option<&ProfileData>,
     cfg: &TraceAllocConfig,
 ) -> TraceAllocPlan {
+    plan_trace_allocation_with_pool(None, fns, canon, exports, addr_taken, fn_attrs, profile, cfg)
+}
+
+/// Parallel whole-module planner for [`plan_trace_allocation`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_trace_allocation_with_pool(
+    pool: Option<&Pool>,
+    fns: &[Option<SsaFn>],
+    canon: &[u32],
+    exports: &[u32],
+    addr_taken: &[u32],
+    fn_attrs: Option<&[FnAttrs]>,
+    profile: Option<&ProfileData>,
+    cfg: &TraceAllocConfig,
+) -> TraceAllocPlan {
     let mut plan = TraceAllocPlan::default();
     let n = fns.len();
     if n == 0 {
         return plan;
     }
 
-    let cg = build_call_graph(fns, canon, profile);
+    let cg = build_call_graph(fns, canon, profile, pool);
     let mut export_set: FxSet<u32> = exports.iter().copied().collect();
     for (fid, opt_f) in fns.iter().enumerate() {
         if opt_f.as_ref().is_some_and(|f| f.is_exported) {
             export_set.insert(fid as u32);
         }
     }
-    let addr_taken_set: FxSet<u32> = addr_taken.iter().copied().collect();
+    let mut addr_taken_set: FxSet<u32> = addr_taken.iter().copied().collect();
+    for (fid, &taken) in cg.ssa_addr_taken.iter().enumerate() {
+        if taken {
+            addr_taken_set.insert(fid as u32);
+        }
+    }
     let mut nounwind_memo = vec![0u8; n];
     let mut eligible = vec![false; n];
 
@@ -668,6 +1008,10 @@ pub fn plan_trace_allocation(
             plan.excluded.insert(fid_u32, TraceBoundaryExclusion::MissingBody);
             continue;
         };
+        if f.is_cold {
+            plan.excluded.insert(fid_u32, TraceBoundaryExclusion::ColdFunction);
+            continue;
+        }
         if export_set.contains(&fid_u32) {
             plan.excluded.insert(fid_u32, TraceBoundaryExclusion::Exported);
             continue;
@@ -691,6 +1035,10 @@ pub fn plan_trace_allocation(
         let ret_shape = cg.ret_shapes[fid].as_deref().unwrap_or(&[]);
         if let Err(reason) = supports_trace_abi_types(f, ret_shape, cfg.allow_fpr_custom_abi) {
             plan.excluded.insert(fid_u32, reason);
+            continue;
+        }
+        if !is_trace_native_safe(f) {
+            plan.excluded.insert(fid_u32, TraceBoundaryExclusion::NotNativeIselSafe);
             continue;
         }
         if cg.incoming[fid].is_empty() {
@@ -802,14 +1150,11 @@ pub fn plan_trace_allocation(
                 &plan.custom_abis,
             );
 
-            // Detect tail-call return constraints: if an uncustomized caller tail-calls `fid`,
-            // or `fid` tail-calls an uncustomized callee, pin `ret_regs` to standard AAPCS64!
-            let pin_standard_rets = cg.incoming[fid as usize]
-                .iter()
-                .any(|e| e.is_tail && !plan.custom_abis.contains_key(&e.caller))
-                || cg.outgoing[fid as usize]
-                    .iter()
-                    .any(|e| e.is_tail && !members.contains(&e.callee));
+            // Strict tail-call return constraint: if `fid` executes ANY `TailCall` (including
+            // `CallTarget::Ext` like `_calloc` or `CallTarget::Indirect`!) OR has any incoming
+            // `TailCall`, pin `ret_regs` to its original standard AAPCS64 return registers!
+            let pin_standard_rets = cg.has_any_tail_call[fid as usize]
+                || cg.incoming[fid as usize].iter().any(|e| e.is_tail);
 
             let pref_gprs = if cfg.enable_depth_bank_partition {
                 depth_preferred_gprs(d)
@@ -855,12 +1200,23 @@ pub fn plan_trace_allocation(
 
             // Second pass: assign remaining non-passthrough params to depth-disjoint bank regs
             // avoiding `caller_live_mask` first so IPRA keeps caller values live without spills!
-            for (pi, &(orig_reg, _, _)) in f.params.iter().enumerate() {
+            // Also preserve `Gpr(0)` for a `Ty::Ptr` param 0 when unused so `I-02` context pinning
+            // keeps 100% of its `x28`/`x27`/`x26` context-register pinning opportunities!
+            for (pi, &(orig_reg, pty, _)) in f.params.iter().enumerate() {
                 if assigned[pi] {
                     continue;
                 }
                 match orig_reg {
                     AbiReg::Gpr(_) | AbiReg::GprSext(_) => {
+                        if pi == 0
+                            && orig_reg == AbiReg::Gpr(0)
+                            && pty == Ty::Ptr
+                            && (used_param_gpr & 1u32) == 0
+                        {
+                            param_regs[pi] = AbiReg::Gpr(0);
+                            used_param_gpr |= 1u32;
+                            continue;
+                        }
                         let max_r = if matches!(orig_reg, AbiReg::GprSext(_)) {
                             MAX_TRACE_GPR_SEXT
                         } else {
@@ -955,28 +1311,49 @@ pub fn plan_trace_allocation(
                 }
             }
 
-            plan.custom_abis.insert(
-                fid,
-                CustomFnAbi {
+            let changed_param =
+                f.params.iter().zip(&param_regs).any(|(&(orig_r, _, _), &new_r)| orig_r != new_r);
+            let changed_ret =
+                ret_shape.iter().zip(&ret_regs).any(|(&(orig_r, _), &new_r)| orig_r != new_r);
+            if changed_param || changed_ret {
+                plan.custom_abis.insert(
                     fid,
-                    depth: d,
-                    param_regs,
-                    ret_regs,
-                    bank_gpr_mask: depth_bank_mask(d),
-                    bank_fpr_mask: if d == 1 { 0xF0 } else { 0xCF },
-                },
-            );
+                    CustomFnAbi {
+                        fid,
+                        depth: d,
+                        param_regs,
+                        ret_regs,
+                        bank_gpr_mask: depth_bank_mask(d),
+                        bank_fpr_mask: if d == 1 { 0xF0 } else { 0xCF },
+                    },
+                );
+            }
         }
 
-        plan.clusters.push(TraceCluster {
-            cluster_id: next_cluster_id,
-            root_fids,
-            members,
-            hot_score,
-            max_depth,
-        });
-        next_cluster_id += 1;
+        let mut active_members: Vec<u32> =
+            members.into_iter().filter(|m| plan.custom_abis.contains_key(m)).collect();
+        if !active_members.is_empty() {
+            active_members.sort_by_key(|&fid| (depth[fid as usize], fid));
+            plan.clusters.push(TraceCluster {
+                cluster_id: next_cluster_id,
+                root_fids,
+                members: active_members,
+                hot_score,
+                max_depth,
+            });
+            next_cluster_id += 1;
+        }
     }
+
+    let mut caller_set: FxSet<u32> = FxSet::default();
+    for &callee in plan.custom_abis.keys() {
+        for edge in &cg.incoming[callee as usize] {
+            caller_set.insert(edge.caller);
+        }
+    }
+    let mut affected: Vec<u32> = caller_set.into_iter().collect();
+    affected.sort_unstable();
+    plan.affected_callers = affected;
 
     plan
 }
@@ -1148,9 +1525,9 @@ pub fn apply_trace_allocation(
         }
     }
 
-    // 2. Rewrite every direct `Call` and `TailCall` edge targeting any customized callee.
-    for opt_f in fns.iter_mut() {
-        let Some(f) = opt_f.as_mut() else { continue };
+    // 2. Rewrite ONLY callers known to invoke a customized callee (O(cluster), zero scan overhead
+    //    on non-cluster functions in 236k-fn modules!).
+    let rewrite_caller = |f: &mut SsaFn, stats: &mut TraceAllocStats| {
         for b in &mut f.blocks {
             for inst in &mut b.insts {
                 if let Inst::Call(ci) = inst
@@ -1177,9 +1554,435 @@ pub fn apply_trace_allocation(
                 stats.tail_calls_rewritten += 1;
             }
         }
+    };
+    if !plan.affected_callers.is_empty() {
+        for &caller_fid in &plan.affected_callers {
+            if let Some(f) = fns.get_mut(caller_fid as usize).and_then(|o| o.as_mut()) {
+                rewrite_caller(f, &mut stats);
+            }
+        }
+    } else {
+        for opt_f in fns.iter_mut() {
+            if let Some(f) = opt_f.as_mut() {
+                rewrite_caller(f, &mut stats);
+            }
+        }
     }
 
     stats
+}
+
+/// Compact rollback journal returned by [`run_trace_allocation_module_tracked`] so Stage 5 can
+/// enforce a 100% sound `trace_alloc × Stencil-Fallback` fixed point (matching `I-02` `ctx_pin`!).
+///
+/// If ANY lifted function `F` fails native ARM64 `compile_one` (`fns[F].is_some() &&
+/// native[F].is_none()`), `concorde-codegen` resurrects `F`'s dormant pre-opt `m.ops`. Calling
+/// [`TraceAllocUndo::revert_for_stencil_fallbacks`] reverts every customized callee `G` referenced
+/// by `F` (in either `m.ops` or SSA) — plus all callers of `G` — back to standard AAPCS64 and
+/// returns the exact set of dirty function IDs to recompile.
+#[derive(Clone, Debug, Default)]
+pub struct TraceAllocUndo {
+    /// Original pre-rewrite `(param_regs, ret_regs)` for each still-customized callee `fid`.
+    orig_abis: FxMap<u32, (Vec<AbiReg>, Vec<AbiReg>)>,
+    /// Sorted deduplicated caller `fid`s for each still-customized callee `fid`.
+    callee_callers: FxMap<u32, Vec<u32>>,
+    /// Canonical ICF map captured at Stage-5 `trace_alloc` time.
+    canon: Vec<u32>,
+}
+
+impl TraceAllocUndo {
+    /// Returns `true` iff at least one function currently holds a customized `trace_alloc` ABI.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        !self.orig_abis.is_empty()
+    }
+
+    /// Reverts any customized callee that either fell back to `-O0` stencils itself OR is called
+    /// (in dormant pre-opt `m.ops` OR in SSA `fns[fid]`) by ANY stencil-fallback function
+    /// (`fns[fid].is_some() && native[fid].is_none()`).
+    ///
+    /// Returns the sorted deduplicated list of mutated function IDs (reverted callees + their
+    /// native callers) whose machine code must be recompiled. Returns empty when no conflict exists.
+    pub fn revert_for_stencil_fallbacks(
+        &mut self,
+        fns: &mut [Option<SsaFn>],
+        m: &ModuleBuf,
+        fn_ranges: &[(u32, u32)],
+        native: &[Option<NativeFn>],
+    ) -> Vec<usize> {
+        if self.orig_abis.is_empty() {
+            return Vec::new();
+        }
+        let canon = self.canon.as_slice();
+        let n_funcs = fns.len();
+        let mut poisoned: FxSet<u32> = FxSet::default();
+        for fid in 0..n_funcs {
+            let Some(f) = fns[fid].as_ref() else { continue };
+            if native.get(fid).is_some_and(Option::is_some) {
+                continue;
+            }
+            poisoned.insert(fid as u32);
+            if let Some(c) = resolve_canon(canon, fid as u32) {
+                poisoned.insert(c);
+            }
+            collect_stencil_call_targets(m, fn_ranges, canon, fid, n_funcs, |t| {
+                poisoned.insert(t);
+            });
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    match *inst {
+                        Inst::Call(ref ci) => {
+                            if let CallTarget::Direct(raw) = ci.target
+                                && (raw as usize) < n_funcs
+                            {
+                                poisoned.insert(raw);
+                                if let Some(c) = resolve_canon(canon, raw) {
+                                    poisoned.insert(c);
+                                }
+                            }
+                        }
+                        Inst::GlobalAddr { kind: GlobalKind::Func(raw), .. }
+                            if (raw as usize) < n_funcs =>
+                        {
+                            poisoned.insert(raw);
+                            if let Some(c) = resolve_canon(canon, raw) {
+                                poisoned.insert(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Terminator::TailCall { target: CallTarget::Direct(raw), .. } = b.term
+                    && (raw as usize) < n_funcs
+                {
+                    poisoned.insert(raw);
+                    if let Some(c) = resolve_canon(canon, raw) {
+                        poisoned.insert(c);
+                    }
+                }
+            }
+        }
+
+        let mut to_revert: Vec<u32> =
+            self.orig_abis.keys().copied().filter(|fid| poisoned.contains(fid)).collect();
+        if to_revert.is_empty() {
+            return Vec::new();
+        }
+        to_revert.sort_unstable();
+
+        let mut dirty: Vec<usize> = Vec::new();
+        let mut reverted_map: FxMap<u32, (Vec<AbiReg>, Vec<AbiReg>)> = FxMap::default();
+        let mut caller_set: FxSet<u32> = FxSet::default();
+        for &callee in &to_revert {
+            let Some((orig_params, orig_rets)) = self.orig_abis.remove(&callee) else { continue };
+            if let Some(f) = fns.get_mut(callee as usize).and_then(|o| o.as_mut()) {
+                let mut param_val_to_reg: FxMap<Val, AbiReg> = FxMap::default();
+                for (pi, p) in f.params.iter_mut().enumerate() {
+                    if let Some(&old_r) = orig_params.get(pi) {
+                        p.0 = old_r;
+                        param_val_to_reg.insert(p.2, old_r);
+                    }
+                }
+                if let Some(entry) = f.blocks.get_mut(BlockId::ENTRY.index()) {
+                    for inst in &mut entry.insts {
+                        if let Inst::Param { dst, reg, .. } = inst
+                            && let Some(&old_r) = param_val_to_reg.get(dst)
+                        {
+                            *reg = old_r;
+                        }
+                    }
+                }
+                for b in &mut f.blocks {
+                    if let Terminator::Ret(vals) = &mut b.term {
+                        for (ri, r) in vals.iter_mut().enumerate() {
+                            if let Some(&old_r) = orig_rets.get(ri) {
+                                r.0 = old_r;
+                            }
+                        }
+                    }
+                }
+                dirty.push(callee as usize);
+            }
+            if let Some(callers) = self.callee_callers.remove(&callee) {
+                for c in callers {
+                    caller_set.insert(c);
+                }
+            }
+            reverted_map.insert(callee, (orig_params, orig_rets));
+        }
+
+        for &caller_fid in &caller_set {
+            let Some(f) = fns.get_mut(caller_fid as usize).and_then(|o| o.as_mut()) else {
+                continue;
+            };
+            let mut touched = false;
+            for b in &mut f.blocks {
+                for inst in &mut b.insts {
+                    if let Inst::Call(ci) = inst
+                        && let CallTarget::Direct(raw) = ci.target
+                        && let Some(callee) = resolve_canon(canon, raw)
+                        && let Some((orig_params, orig_rets)) = reverted_map.get(&callee)
+                    {
+                        for (ai, a) in ci.args.iter_mut().enumerate() {
+                            if let Some(&old_r) = orig_params.get(ai) {
+                                a.0 = old_r;
+                            }
+                        }
+                        for (ri, r) in ci.rets.iter_mut().enumerate() {
+                            if let Some(&old_r) = orig_rets.get(ri) {
+                                r.0 = old_r;
+                            }
+                        }
+                        touched = true;
+                    }
+                }
+                if let Terminator::TailCall { target: CallTarget::Direct(raw), args } = &mut b.term
+                    && let Some(callee) = resolve_canon(canon, *raw)
+                    && let Some((orig_params, _)) = reverted_map.get(&callee)
+                {
+                    for (ai, a) in args.iter_mut().enumerate() {
+                        if let Some(&old_r) = orig_params.get(ai) {
+                            a.0 = old_r;
+                        }
+                    }
+                    touched = true;
+                }
+            }
+            if touched {
+                dirty.push(caller_fid as usize);
+            }
+        }
+
+        dirty.sort_unstable();
+        dirty.dedup();
+        if std::env::var_os("CONCORDE_TRACE_ALLOC_STATS").is_some() {
+            eprintln!(
+                "[trace-alloc-repair] reverted_callees={} dirty_fns={}",
+                to_revert.len(),
+                dirty.len(),
+            );
+        }
+        dirty
+    }
+}
+
+/// Scans `fid`'s pre-opt stencil op range in `m.ops` (falling back through `canon[fid]` and
+/// `m.func_first_op[fid]` if `fn_ranges[fid]` is empty) and invokes `visit` on every direct call,
+/// tail-call, or function-address target (and its canonical representative).
+fn collect_stencil_call_targets(
+    m: &ModuleBuf,
+    fn_ranges: &[(u32, u32)],
+    canon: &[u32],
+    fid: usize,
+    n_funcs: usize,
+    mut visit: impl FnMut(u32),
+) {
+    let ops = m.ops.as_slice();
+    let ops_len = m.n_ops.min(ops.len());
+    let range = if let Some(&(st, en)) = fn_ranges.get(fid)
+        && en > st
+        && (en as usize) <= ops_len
+    {
+        Some((st as usize, en as usize))
+    } else if let Some(&c) = canon.get(fid)
+        && c as usize != fid
+        && let Some(&(st, en)) = fn_ranges.get(c as usize)
+        && en > st
+        && (en as usize) <= ops_len
+    {
+        Some((st as usize, en as usize))
+    } else if let Some(&st_u32) = m.func_first_op.as_slice().get(fid) {
+        let st = st_u32 as usize;
+        if st < ops_len && ops[st].code == OP_PROLOGUE {
+            let mut en = st + 1;
+            while en < ops_len && ops[en].code != OP_PROLOGUE {
+                en += 1;
+            }
+            (en > st).then_some((st, en))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((st, en)) = range {
+        for op in &ops[st..en] {
+            if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
+                visit(op.a);
+                if let Some(c) = resolve_canon(canon, op.a) {
+                    visit(c);
+                }
+            }
+        }
+    }
+}
+
+/// Whole-module production driver for **P2-3 Interprocedural Trace Allocation**, ready for direct
+/// Stage-5 integration in `concorde-opt/src/lib.rs` right before `ctx_pin_state` and `ipra`.
+///
+/// - Default-ON at `-O3`+ on ARM64 (opt-out via `CONCORDE_NO_TRACE_ALLOC=1`, opt-in at `-O2` via
+///   `CONCORDE_TRACE_ALLOC=1`, automatically skipped on x86_64 and `-O0`/`-O1`/`-Os`/`-Oz`).
+/// - Quarantines exports, entry/personality, `.data`/`.rodata`/`.tdata` function relocs, SSA
+///   `GlobalKind::Func` address-taken functions, ICF aliases (`canon[fid] != fid`), unlifted `-O0`
+///   callers/callees, disallowed bisect FIDs, recursive SCCs, and unwind/landing-pad boundaries.
+/// - Zero rewrite overhead on non-cluster functions; optional `CONCORDE_TRACE_ALLOC_STATS=1` log.
+#[allow(clippy::too_many_arguments)]
+pub fn run_trace_allocation_module(
+    pool: &Pool,
+    fns: &mut [Option<SsaFn>],
+    m: &ModuleBuf,
+    fn_ranges: &[(u32, u32)],
+    canon: &[u32],
+    fn_attrs: Option<&[FnAttrs]>,
+    opt_mode: u8,
+    target: OptTarget,
+    allow_fid: impl Fn(usize) -> bool + Sync,
+) -> TraceAllocStats {
+    run_trace_allocation_module_tracked(
+        pool, fns, m, fn_ranges, canon, fn_attrs, opt_mode, target, allow_fid,
+    )
+    .0
+}
+
+/// Tracked variant of [`run_trace_allocation_module`] that also returns a [`TraceAllocUndo`]
+/// journal for post-Stage-5 exact stencil-fallback rollback (`#3951`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_trace_allocation_module_tracked(
+    pool: &Pool,
+    fns: &mut [Option<SsaFn>],
+    m: &ModuleBuf,
+    fn_ranges: &[(u32, u32)],
+    canon: &[u32],
+    fn_attrs: Option<&[FnAttrs]>,
+    opt_mode: u8,
+    target: OptTarget,
+    allow_fid: impl Fn(usize) -> bool + Sync,
+) -> (TraceAllocStats, TraceAllocUndo) {
+    if !trace_alloc_enabled_for_opt_mode(opt_mode, target) || fns.len() < 2 {
+        return (TraceAllocStats::default(), TraceAllocUndo::default());
+    }
+
+    let n_funcs = fns.len();
+    let mut exports: Vec<u32> = Vec::with_capacity(m.exports.len() + 2);
+    exports.push(m.entry_func);
+    for &(_, fid) in &m.exports {
+        exports.push(fid);
+    }
+    if let Some((pfid, _)) = m.personality {
+        exports.push(pfid.0);
+    }
+
+    let mut addr_taken: Vec<u32> = Vec::new();
+    for rel in m.relocs.iter().chain(m.tdata_relocs.iter()) {
+        if let RelocTarget::Func(fid) = rel.target {
+            addr_taken.push(fid.0);
+            if let Some(c) = resolve_canon(canon, fid.0) {
+                addr_taken.push(c);
+            }
+        }
+    }
+    let mut bailout_quarantined = 0usize;
+    for fid in 0..n_funcs {
+        let disallowed = !allow_fid(fid);
+        let backend_bailout = fns[fid]
+            .as_ref()
+            .is_some_and(|f| may_arm64_backend_bailout(f) || has_direct_tail_call(f));
+        if disallowed || backend_bailout {
+            addr_taken.push(fid as u32);
+            if let Some(c) = resolve_canon(canon, fid as u32) {
+                addr_taken.push(c);
+            }
+        }
+        if let Some(&c) = canon.get(fid)
+            && c as usize != fid
+        {
+            addr_taken.push(fid as u32);
+            addr_taken.push(c);
+        }
+        if fns[fid].is_none() || disallowed || backend_bailout {
+            if backend_bailout {
+                bailout_quarantined += 1;
+            }
+            collect_stencil_call_targets(m, fn_ranges, canon, fid, n_funcs, |t| {
+                addr_taken.push(t);
+            });
+        }
+    }
+
+    let prof_arc = active_profile();
+    let cfg = TraceAllocConfig::default();
+    let plan = plan_trace_allocation_with_pool(
+        Some(pool),
+        fns,
+        canon,
+        &exports,
+        &addr_taken,
+        fn_attrs,
+        prof_arc.as_deref(),
+        &cfg,
+    );
+    if plan.custom_abis.is_empty() {
+        return (TraceAllocStats::default(), TraceAllocUndo::default());
+    }
+    if verify_trace_allocation_plan(fns, canon, &exports, &addr_taken, &plan).is_err() {
+        return (TraceAllocStats::default(), TraceAllocUndo::default());
+    }
+
+    // Snapshot original ABIs and caller lists BEFORE mutating `fns` for O(fallbacks) rollback.
+    let mut undo = TraceAllocUndo { canon: canon.to_vec(), ..TraceAllocUndo::default() };
+    for &fid in plan.custom_abis.keys() {
+        if let Some(f) = fns.get(fid as usize).and_then(|o| o.as_ref()) {
+            let orig_params: Vec<AbiReg> = f.params.iter().map(|p| p.0).collect();
+            let orig_rets: Vec<AbiReg> = extract_uniform_ret_shape(f)
+                .map(|v| v.into_iter().map(|(r, _)| r).collect())
+                .unwrap_or_default();
+            undo.orig_abis.insert(fid, (orig_params, orig_rets));
+        }
+    }
+    for &caller_fid in &plan.affected_callers {
+        let Some(f) = fns.get(caller_fid as usize).and_then(|o| o.as_ref()) else { continue };
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::Call(ci) = inst
+                    && let CallTarget::Direct(raw) = ci.target
+                    && let Some(callee) = resolve_canon(canon, raw)
+                    && plan.custom_abis.contains_key(&callee)
+                {
+                    undo.callee_callers.entry(callee).or_default().push(caller_fid);
+                }
+            }
+            if let Terminator::TailCall { target: CallTarget::Direct(raw), .. } = b.term
+                && let Some(callee) = resolve_canon(canon, raw)
+                && plan.custom_abis.contains_key(&callee)
+            {
+                undo.callee_callers.entry(callee).or_default().push(caller_fid);
+            }
+        }
+    }
+    for callers in undo.callee_callers.values_mut() {
+        callers.sort_unstable();
+        callers.dedup();
+    }
+
+    let stats = apply_trace_allocation(fns, canon, &plan);
+    if std::env::var_os("CONCORDE_OPT_VERIFY").is_some() {
+        verify_trace_rewritten_module(fns, canon, &exports, &addr_taken, &plan)
+            .expect("P2-3 trace_alloc post-rewrite verification failed");
+    }
+    if std::env::var_os("CONCORDE_TRACE_ALLOC_STATS").is_some() {
+        eprintln!(
+            "[trace-alloc] clusters={} funcs={} calls={} tail={} moves_saved={} disjoint={} bail_q={}",
+            stats.clusters_selected,
+            stats.funcs_customized,
+            stats.calls_rewritten,
+            stats.tail_calls_rewritten,
+            stats.arg_moves_eliminated_est,
+            stats.depth_disjoint_callees,
+            bailout_quarantined,
+        );
+    }
+    (stats, undo)
 }
 
 /// Post-rewrite whole-module soundness verifier confirming 100% SSA validity and exact caller-callee
@@ -1193,10 +1996,14 @@ pub fn verify_trace_rewritten_module(
 ) -> Result<(), TraceVerifyError> {
     verify_trace_allocation_plan(fns, canon, exports, addr_taken, plan)?;
 
+    let affected_set: FxSet<u32> = plan.affected_callers.iter().copied().collect();
     for (fid, opt_f) in fns.iter().enumerate() {
         let Some(f) = opt_f.as_ref() else { continue };
-        if let Err(msg) = f.verify() {
-            return Err(TraceVerifyError::SsaVerifyFailed { fid: fid as u32, msg });
+        let fid_u32 = fid as u32;
+        if (plan.custom_abis.contains_key(&fid_u32) || affected_set.contains(&fid_u32))
+            && let Err(msg) = f.verify()
+        {
+            return Err(TraceVerifyError::SsaVerifyFailed { fid: fid_u32, msg });
         }
         for (bi, b) in f.blocks.iter().enumerate() {
             let bb = BlockId(bi as u32);
@@ -1204,6 +2011,7 @@ pub fn verify_trace_rewritten_module(
                 if let Inst::Call(ci) = inst
                     && let CallTarget::Direct(raw) = ci.target
                     && let Some(callee_id) = resolve_canon(canon, raw)
+                    && plan.custom_abis.contains_key(&callee_id)
                     && let Some(callee_fn) = fns.get(callee_id as usize).and_then(|o| o.as_ref())
                 {
                     if ci.args.len() != callee_fn.params.len() {
@@ -1248,6 +2056,7 @@ pub fn verify_trace_rewritten_module(
             }
             if let Terminator::TailCall { target: CallTarget::Direct(raw), args } = &b.term
                 && let Some(callee_id) = resolve_canon(canon, *raw)
+                && plan.custom_abis.contains_key(&callee_id)
                 && let Some(callee_fn) = fns.get(callee_id as usize).and_then(|o| o.as_ref())
             {
                 if args.len() != callee_fn.params.len()
@@ -1801,5 +2610,712 @@ mod tests {
         assert_eq!(st.calls_rewritten, 1);
         verify_trace_rewritten_module(&fns, &canon, &exports, &addr_taken, &plan)
             .expect("verify unwind + addr_taken quarantined module");
+    }
+
+    /// Wave 132 adversarial test mirroring `/tmp/concorde2_adversarial/05_p2_3_trace_alloc_clusters.rs`:
+    /// - Diamond `root_a -> mid_b, mid_c -> leaf_d` with mixed `(u64, f64)` multi-reg returns,
+    /// - `hybrid_fn` whose address is taken via `GlobalKind::Func` AND called directly,
+    /// - `cluster_unwind_wrapper` calling `leaf_d` + unwinding `may_throw` (`lpad: Some(...)`),
+    /// run end-to-end through `run_trace_allocation_module` + real IPRA + live Apple M5 `MAP_JIT`!
+    #[test]
+    fn wave132_trace_alloc_adversarial_diamond_mixed_gpr_fpr_live_m5_jit() {
+        use crate::ir::FltBinOp;
+
+        // fid 0: exported `root_a(a: u64, b: u64, f: f64, out_f: *mut f64) -> u64`
+        // Calls `mid_b(b, a, f) -> (u64, f64)` + `hybrid_fn(a, b)` + `GlobalKind::Func(3)`,
+        // keeping `a, b, f, out_f` live across every call!
+        let mut f_root = SsaFn::new(0, "_adv_root_a".into());
+        f_root.is_exported = true;
+        {
+            let b0 = f_root.new_block();
+            let a = f_root.new_val(Ty::I64);
+            let b = f_root.new_val(Ty::I64);
+            let fv = f_root.new_val(Ty::F64);
+            let out_fp = f_root.new_val(Ty::Ptr);
+            f_root.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, a),
+                (AbiReg::Gpr(1), Ty::I64, b),
+                (AbiReg::Fpr(0), Ty::F64, fv),
+                (AbiReg::Gpr(2), Ty::Ptr, out_fp),
+            ]);
+            let mr = f_root.new_val(Ty::I64);
+            let mf = f_root.new_val(Ty::F64);
+            let h_ptr = f_root.new_val(Ty::Ptr);
+            let hr_dir = f_root.new_val(Ty::I64);
+            let hr_ind = f_root.new_val(Ty::I64);
+            let s1 = f_root.new_val(Ty::I64);
+            let s2 = f_root.new_val(Ty::I64);
+            let s3 = f_root.new_val(Ty::I64);
+            let sout = f_root.new_val(Ty::I64);
+            let fout = f_root.new_val(Ty::F64);
+            f_root.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: a, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+                Inst::Param { dst: b, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+                Inst::Param { dst: fv, reg: AbiReg::Fpr(0), ty: Ty::F64 },
+                Inst::Param { dst: out_fp, reg: AbiReg::Gpr(2), ty: Ty::Ptr },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::I64, b),
+                        (AbiReg::Gpr(1), Ty::I64, a),
+                        (AbiReg::Fpr(0), Ty::F64, fv),
+                    ],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, mr), (AbiReg::Fpr(0), Ty::F64, mf)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(3),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, a), (AbiReg::Gpr(1), Ty::I64, b)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, hr_dir)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::GlobalAddr { dst: h_ptr, kind: GlobalKind::Func(3) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Indirect(h_ptr),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, a), (AbiReg::Gpr(1), Ty::I64, b)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, hr_ind)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: mr, rhs: hr_dir },
+                Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: hr_ind },
+                Inst::IntBin { dst: s3, ty: Ty::I64, op: IntBinOp::Add, lhs: s2, rhs: a },
+                Inst::IntBin { dst: sout, ty: Ty::I64, op: IntBinOp::Add, lhs: s3, rhs: b },
+                Inst::FltBin { dst: fout, ty: Ty::F64, op: FltBinOp::FAdd, lhs: mf, rhs: fv },
+                Inst::Store { ty: Ty::F64, ptr: out_fp, off: 0, val: fout },
+            ]);
+            f_root.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sout)]);
+        }
+
+        // fid 1: internal `mid_b(p0, p1, pf) -> (u64, f64)` calling `leaf_d` twice!
+        let mut f_mid = SsaFn::new(1, "_adv_mid_b".into());
+        {
+            let b0 = f_mid.new_block();
+            let p0 = f_mid.new_val(Ty::I64);
+            let p1 = f_mid.new_val(Ty::I64);
+            let pf = f_mid.new_val(Ty::F64);
+            f_mid.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, p0),
+                (AbiReg::Gpr(1), Ty::I64, p1),
+                (AbiReg::Fpr(0), Ty::F64, pf),
+            ]);
+            let x1 = f_mid.new_val(Ty::I64);
+            let f1 = f_mid.new_val(Ty::F64);
+            let x2 = f_mid.new_val(Ty::I64);
+            let f2 = f_mid.new_val(Ty::F64);
+            let s1 = f_mid.new_val(Ty::I64);
+            let sout = f_mid.new_val(Ty::I64);
+            let fout = f_mid.new_val(Ty::F64);
+            f_mid.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: p0, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+                Inst::Param { dst: p1, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+                Inst::Param { dst: pf, reg: AbiReg::Fpr(0), ty: Ty::F64 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::I64, p1),
+                        (AbiReg::Gpr(1), Ty::I64, p0),
+                        (AbiReg::Fpr(0), Ty::F64, pf),
+                    ],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, x1), (AbiReg::Fpr(0), Ty::F64, f1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::I64, x1),
+                        (AbiReg::Gpr(1), Ty::I64, p1),
+                        (AbiReg::Fpr(0), Ty::F64, f1),
+                    ],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, x2), (AbiReg::Fpr(0), Ty::F64, f2)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: x1, rhs: x2 },
+                Inst::IntBin { dst: sout, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: p0 },
+                Inst::FltBin { dst: fout, ty: Ty::F64, op: FltBinOp::FAdd, lhs: f1, rhs: f2 },
+            ]);
+            f_mid.blocks[b0.index()].term = Terminator::Ret(vec![
+                (AbiReg::Gpr(0), Ty::I64, sout),
+                (AbiReg::Fpr(0), Ty::F64, fout),
+            ]);
+        }
+
+        // fid 2: internal `leaf_d(x, y, df) -> (u64, f64)`
+        let mut f_leaf = SsaFn::new(2, "_adv_leaf_d".into());
+        {
+            let b0 = f_leaf.new_block();
+            let x = f_leaf.new_val(Ty::I64);
+            let y = f_leaf.new_val(Ty::I64);
+            let df = f_leaf.new_val(Ty::F64);
+            let x31 = f_leaf.new_val(Ty::I64);
+            let out = f_leaf.new_val(Ty::I64);
+            let half = f_leaf.new_val(Ty::F64);
+            let fout = f_leaf.new_val(Ty::F64);
+            f_leaf.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, x),
+                (AbiReg::Gpr(1), Ty::I64, y),
+                (AbiReg::Fpr(0), Ty::F64, df),
+            ]);
+            f_leaf.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: x, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+                Inst::Param { dst: y, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+                Inst::Param { dst: df, reg: AbiReg::Fpr(0), ty: Ty::F64 },
+                Inst::IntBinImm { dst: x31, ty: Ty::I64, op: IntBinOp::Mul, lhs: x, imm: 31 },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: x31, rhs: y },
+                Inst::Const { dst: half, ty: Ty::F64, val: 0.5f64.to_bits() },
+                Inst::FltBin { dst: fout, ty: Ty::F64, op: FltBinOp::FAdd, lhs: df, rhs: half },
+            ]);
+            f_leaf.blocks[b0.index()].term = Terminator::Ret(vec![
+                (AbiReg::Gpr(0), Ty::I64, out),
+                (AbiReg::Fpr(0), Ty::F64, fout),
+            ]);
+        }
+
+        // fid 3: `hybrid_fn(a, b) -> u64` (called BOTH directly AND via `GlobalKind::Func(3)`!)
+        let mut f_hyb = SsaFn::new(3, "_adv_hybrid_fn".into());
+        {
+            let b0 = f_hyb.new_block();
+            let a = f_hyb.new_val(Ty::I64);
+            let b = f_hyb.new_val(Ty::I64);
+            let a7 = f_hyb.new_val(Ty::I64);
+            let out = f_hyb.new_val(Ty::I64);
+            f_hyb.params.extend([(AbiReg::Gpr(0), Ty::I64, a), (AbiReg::Gpr(1), Ty::I64, b)]);
+            f_hyb.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: a, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+                Inst::Param { dst: b, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+                Inst::IntBinImm { dst: a7, ty: Ty::I64, op: IntBinOp::Mul, lhs: a, imm: 7 },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: a7, rhs: b },
+            ]);
+            f_hyb.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        }
+
+        let mut fns = vec![Some(f_root), Some(f_mid), Some(f_leaf), Some(f_hyb)];
+        let canon = [0u32, 1, 2, 3];
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m =
+            ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 8, blocks: 16 }).expect("ModuleBuf");
+        m.entry_func = 0;
+        let pool = Pool::new(1);
+
+        let st = run_trace_allocation_module(
+            &pool,
+            &mut fns,
+            &m,
+            &[],
+            &canon,
+            None,
+            3,
+            OptTarget::Arm64Macos,
+            |_| true,
+        );
+        // `mid_b` (1) and `leaf_d` (2) customized; `hybrid_fn` (3) MUST stay standard AAPCS64
+        // because `GlobalKind::Func(3)` was taken inside `root_a`!
+        assert_eq!(st.funcs_customized, 2, "mid_b + leaf_d customized, hybrid_fn quarantined");
+        assert_eq!(
+            fns[3].as_ref().unwrap().params[0].0,
+            AbiReg::Gpr(0),
+            "address-taken hybrid_fn MUST keep standard Gpr(0)!"
+        );
+        assert_eq!(
+            fns[3].as_ref().unwrap().params[1].0,
+            AbiReg::Gpr(1),
+            "address-taken hybrid_fn MUST keep standard Gpr(1)!"
+        );
+
+        // Compile & execute LIVE on Apple Silicon M5 via `MAP_JIT`!
+        let (_natives, jit) = compile_and_jit_with_ipra(&fns, &canon);
+        let run: extern "C" fn(u64, u64, f64, *mut f64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_adv_root_a")).unwrap() as usize)
+        };
+        let ref_leaf = |x: u64, y: u64, df: f64| -> (u64, f64) { (x.wrapping_mul(31).wrapping_add(y), df + 0.5) };
+        let ref_all = |a: u64, b: u64, fv: f64| -> (u64, f64) {
+            let (x1, f1) = ref_leaf(a, b, fv);
+            let (x2, f2) = ref_leaf(x1, a, f1);
+            let mr = x1.wrapping_add(x2).wrapping_add(b);
+            let mf = f1 + f2;
+            let hyb = a.wrapping_mul(7).wrapping_add(b);
+            (mr.wrapping_add(hyb).wrapping_add(hyb).wrapping_add(a).wrapping_add(b), mf + fv)
+        };
+        for k in 0..16u64 {
+            let (a, b, fv) = (k + 2, k * 5 + 1, (k as f64) * 1.25 + 0.25);
+            let mut got_f = 0.0f64;
+            let got_u = run(a, b, fv, &mut got_f);
+            let (exp_u, exp_f) = ref_all(a, b, fv);
+            assert_eq!(got_u, exp_u, "diamond u64 mismatch at k={k}");
+            assert_eq!(got_f.to_bits(), exp_f.to_bits(), "diamond f64 mismatch at k={k}");
+        }
+    }
+
+    /// Verifies target/opt-mode gating (ARM64 `-O3`+ default-ON, x86_64 always OFF), ICF alias
+    /// quarantine (`canon[a] != a`), and `RelocTarget::Func` quarantine in `run_trace_allocation_module`.
+    #[test]
+    fn wave132_trace_alloc_env_gates_and_icf_unlifted_quarantine() {
+        assert!(!trace_alloc_enabled_for_opt_mode(3, OptTarget::X86_64Linux));
+        assert!(!trace_alloc_enabled_for_opt_mode(3, OptTarget::X86_64Macos));
+        if std::env::var_os("CONCORDE_TRACE_ALLOC").is_none()
+            && std::env::var_os("CONCORDE_NO_TRACE_ALLOC").is_none()
+        {
+            assert!(!trace_alloc_enabled_for_opt_mode(0, OptTarget::Arm64Macos));
+            assert!(!trace_alloc_enabled_for_opt_mode(2, OptTarget::Arm64Macos));
+            assert!(trace_alloc_enabled_for_opt_mode(3, OptTarget::Arm64Macos));
+            assert!(trace_alloc_enabled_for_opt_mode(4, OptTarget::Arm64Linux));
+            assert!(!trace_alloc_enabled_for_opt_mode(5, OptTarget::Arm64Macos));
+        }
+
+        // ICF alias `canon[2] = 1` MUST quarantine BOTH fid 1 and fid 2!
+        let mut fns = build_three_level_cluster();
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m =
+            ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 8, blocks: 16 }).expect("ModuleBuf");
+        m.entry_func = 0;
+        let pool = Pool::new(1);
+        let st_icf = run_trace_allocation_module(
+            &pool,
+            &mut fns,
+            &m,
+            &[],
+            &[0, 1, 1], // fid 2 aliased to fid 1 -> both quarantined!
+            None,
+            3,
+            OptTarget::Arm64Macos,
+            |_| true,
+        );
+        assert_eq!(st_icf.funcs_customized, 0, "ICF-aliased functions must be quarantined");
+
+        // `RelocTarget::Func(2)` in `m.relocs` MUST quarantine fid 2 while still customizing fid 1!
+        let mut fns2 = build_three_level_cluster();
+        for _ in 0..3 {
+            let _ = m.declare_func();
+        }
+        let data_off = m.add_data(&[0u8; 8], 8);
+        m.add_reloc(data_off, RelocTarget::Func(concorde_codegen::ir::FuncId(2)), 0);
+        let st_rel = run_trace_allocation_module(
+            &pool,
+            &mut fns2,
+            &m,
+            &[],
+            &[0, 1, 2],
+            None,
+            3,
+            OptTarget::Arm64Macos,
+            |_| true,
+        );
+        assert_eq!(st_rel.funcs_customized, 1, "fid 2 quarantined via RelocTarget::Func, fid 1 ok");
+        assert_eq!(fns2[2].as_ref().unwrap().params[0].0, AbiReg::Gpr(0));
+    }
+
+    /// Wave 132 P0 regression (`#3924` `miniz_oxide`/`png` OOM): an internal `nounwind` callee
+    /// (like `___rdl_alloc_zeroed`) with BOTH a fast-path `Ret` AND a slow-path
+    /// `Terminator::TailCall(CallTarget::Ext(_calloc))` MUST pin `ret_regs` to standard `Gpr(0)`
+    /// (never `Gpr(7)`!), verified LIVE on Apple Silicon M5 `MAP_JIT` allocating a real 64 KiB buffer!
+    #[test]
+    fn wave132_trace_alloc_ext_tailcall_pins_standard_ret_live_m5_jit() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m =
+            ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 8, blocks: 16 }).expect("ModuleBuf");
+        let imp_calloc = m.import("_calloc").0;
+        let imp_free = m.import("_free").0;
+        m.entry_func = 0;
+
+        // fid 0: exported `entry(align: x0, size: x1) -> u64`
+        // Calls `alloc_zero_like(size, align)` (swapped args -> triggers custom param ABI!)
+        // and verifies the returned pointer is non-null & zeroed, then frees it!
+        let mut f0 = SsaFn::new(0, "_ext_tc_entry".into());
+        f0.is_exported = true;
+        {
+            let b0 = f0.new_block();
+            let b_ok = f0.new_block();
+            let b_oom = f0.new_block();
+            let align = f0.new_val(Ty::I64);
+            let size = f0.new_val(Ty::I64);
+            let ptr = f0.new_val(Ty::Ptr);
+            f0.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, align),
+                (AbiReg::Gpr(1), Ty::I64, size),
+            ]);
+            f0.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: align, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+                Inst::Param { dst: size, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::I64, size),
+                        (AbiReg::Gpr(1), Ty::I64, align),
+                    ],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ]);
+            f0.blocks[b0.index()].term = Terminator::BrICmpImm {
+                ty: Ty::Ptr,
+                op: ICmpOp::Eq,
+                lhs: ptr,
+                imm: 0,
+                then_bb: b_oom,
+                else_bb: b_ok,
+            };
+            let first_q = f0.new_val(Ty::I64);
+            let out_ok = f0.new_val(Ty::I64);
+            f0.blocks[b_ok.index()].insts.extend([
+                Inst::Load { dst: first_q, ty: Ty::I64, ptr, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_free),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBinImm { dst: out_ok, ty: Ty::I64, op: IntBinOp::Add, lhs: first_q, imm: 42 },
+            ]);
+            f0.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_ok)]);
+            let z0 = f0.new_val(Ty::I64);
+            f0.blocks[b_oom.index()].insts.push(Inst::Const { dst: z0, ty: Ty::I64, val: 0 });
+            f0.blocks[b_oom.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z0)]);
+        }
+
+        // fid 1: internal `alloc_zero_like(size: x0, align: x1) -> ptr`
+        // Fast path (`size == 0`) returns null via `Ret`; slow path (`size > 0`) executes
+        // `Terminator::TailCall(CallTarget::Ext(_calloc), [1, size])` — exact `___rdl_alloc_zeroed` shape!
+        let mut f1 = SsaFn::new(1, "_ext_tc_alloc_zero".into());
+        {
+            let b0 = f1.new_block();
+            let b_fast = f1.new_block();
+            let b_slow = f1.new_block();
+            let size = f1.new_val(Ty::I64);
+            let align = f1.new_val(Ty::I64);
+            f1.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, size),
+                (AbiReg::Gpr(1), Ty::I64, align),
+            ]);
+            f1.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: size, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+                Inst::Param { dst: align, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+            ]);
+            f1.blocks[b0.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: size,
+                imm: 0,
+                then_bb: b_fast,
+                else_bb: b_slow,
+            };
+            let null_p = f1.new_val(Ty::Ptr);
+            f1.blocks[b_fast.index()].insts.push(Inst::Const { dst: null_p, ty: Ty::Ptr, val: 0 });
+            f1.blocks[b_fast.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, null_p)]);
+
+            let one = f1.new_val(Ty::I64);
+            f1.blocks[b_slow.index()].insts.push(Inst::Const { dst: one, ty: Ty::I64, val: 1 });
+            f1.blocks[b_slow.index()].term = Terminator::TailCall {
+                target: CallTarget::Ext(imp_calloc),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, one), (AbiReg::Gpr(1), Ty::I64, size)],
+            };
+        }
+
+        let mut fns = vec![Some(f0), Some(f1)];
+        let canon = [0u32, 1];
+        let nu = FnAttrs { bits: FnAttrs::NO_UNWIND, ..FnAttrs::default() };
+        let attrs = [nu, nu];
+        let pool = Pool::new(1);
+        let st = run_trace_allocation_module(
+            &pool,
+            &mut fns,
+            &m,
+            &[],
+            &canon,
+            Some(&attrs),
+            3,
+            OptTarget::Arm64Macos,
+            |_| true,
+        );
+        // Params may still be swapped to match caller (`x1, x0`), but `ret_regs` MUST stay `Gpr(0)`!
+        assert_eq!(st.funcs_customized, 1, "caller-matched swapped params still customize safely");
+        if let Terminator::Ret(vals) = &fns[1].as_ref().unwrap().blocks[1].term {
+            assert_eq!(
+                vals[0].0,
+                AbiReg::Gpr(0),
+                "callee with TailCall(Ext(_calloc)) MUST keep standard Gpr(0) return!"
+            );
+        } else {
+            panic!("expected Ret in fast block");
+        }
+
+        // Compile & execute LIVE on Apple Silicon M5 via `MAP_JIT` with a real 64 KiB `_calloc`!
+        let mut m_jit =
+            ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 8, blocks: 16 }).expect("ModuleBuf");
+        let _ = m_jit.import("_calloc");
+        let _ = m_jit.import("_free");
+        let calls: Vec<Calls> =
+            fns.iter().map(|o| Calls::of(o.as_ref().unwrap(), &canon)).collect();
+        let order = Order::new(&calls);
+        let clobbers = Clobbers::new(&order, canon.to_vec());
+        let mut names = Vec::new();
+        let mut native_fns = Vec::new();
+        for (fid, opt_f) in fns.iter().enumerate() {
+            let f = opt_f.as_ref().unwrap();
+            let decl = m_jit.declare_func();
+            assert_eq!(decl.0 as usize, fid);
+            let mut fb = FuncBuilder::new(&mut m_jit, decl, 0);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            let nf = emit_a64::compile_fn_for_target_with_context_pin(
+                f,
+                emit_a64::A64Target::Macos,
+                true,
+                true,
+                Some(&clobbers),
+                None,
+            )
+            .expect("compile_fn");
+            names.push(f.name.clone().into_boxed_str());
+            native_fns.push(Some(nf));
+        }
+        m_jit.names = names;
+        m_jit.native_fns = native_fns;
+        let jit = JitImage::load(&m_jit, JitConfig { dead_strip: false, ..JitConfig::default() })
+            .expect("JitImage::load");
+        let run: extern "C" fn(u64, u64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_ext_tc_entry")).unwrap() as usize)
+        };
+        assert_eq!(run(8, 65536), 42, "64 KiB TailCall(Ext(_calloc)) must return valid ptr in x0!");
+        assert_eq!(run(8, 0), 0, "size=0 fast path returns null");
+    }
+
+    /// Wave 132 Stage-A hotfix regression (`#3933` §1): `verify_trace_rewritten_module` MUST only
+    /// run `f.verify()` on functions modified by `trace_alloc` (`custom_abis` / `affected_callers`),
+    /// never panicking on untouched functions that carry a pre-existing mid-block `lpad: Some(...)`.
+    #[test]
+    fn wave132_verify_skips_untouched_midblock_lpad_fn() {
+        let mut fns = build_three_level_cluster();
+        // Add an untouched fid 3 with a pre-existing mid-block `lpad: Some(...)` call.
+        let mut f_untouched = SsaFn::new(3, "_untouched_midblock_lpad".into());
+        f_untouched.is_exported = true;
+        let b0 = f_untouched.new_block();
+        let b_lp = f_untouched.new_block();
+        let x = f_untouched.new_val(Ty::I64);
+        let r = f_untouched.new_val(Ty::I64);
+        let z = f_untouched.new_val(Ty::I64);
+        let exc = f_untouched.new_val(Ty::Ptr);
+        f_untouched.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        f_untouched.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: x, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+                lpad: Some(b_lp),
+                lpad_catch: false,
+            })),
+            Inst::IntBinImm { dst: z, ty: Ty::I64, op: IntBinOp::Add, lhs: r, imm: 1 },
+        ]);
+        f_untouched.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+        f_untouched.blocks[b_lp.index()]
+            .insts
+            .push(Inst::Param { dst: exc, reg: AbiReg::Gpr(0), ty: Ty::Ptr });
+        f_untouched.blocks[b_lp.index()].term = Terminator::Trap;
+        assert!(f_untouched.verify().is_err(), "pre-condition: untouched fn fails strict verify");
+        fns.push(Some(f_untouched));
+
+        let canon = [0u32, 1, 2, 3];
+        let exports = [0u32, 3];
+        let plan = plan_trace_allocation(
+            &fns,
+            &canon,
+            &exports,
+            &[],
+            None,
+            None,
+            &TraceAllocConfig::default(),
+        );
+        assert_eq!(plan.custom_abis.len(), 2);
+        let st = apply_trace_allocation(&mut fns, &canon, &plan);
+        assert_eq!(st.funcs_customized, 2);
+        verify_trace_rewritten_module(&fns, &canon, &exports, &[], &plan)
+            .expect("verify_trace_rewritten_module must skip untouched fid 3!");
+    }
+
+    /// Wave 132 Stage-B2 P0 regression (`#3951`): if a lifted function `F` inlined callee `G` in
+    /// Stage 2 (so `F`'s SSA no longer references `G`), yet `F` can fall back to `-O0` stencils in
+    /// Stage 5 (e.g., `Switch(I128)` / `AtomicRmwOp::Nand`), `concorde-codegen` resurrects `F`'s
+    /// dormant pre-opt `m.ops` which still calls `G` with standard AAPCS64 (`x0`).
+    /// `run_trace_allocation_module` MUST scan `F`'s pre-opt `m.ops` and quarantine `G`!
+    #[test]
+    fn wave132_dormant_preopt_call_in_bailout_fn_quarantines_callee() {
+        use concorde_codegen::opcodes::{OP_CALL, OP_RET, TY_I8};
+
+        let mut fns = build_three_level_cluster();
+        // Fid 3: lifted function that inlined fid 2 (`_ta_leaf`) during Stage 2, so its SSA has
+        // NO Call to fid 2 — only an ARM64 backend bailout (`Switch { ty: Ty::I128 }`)!
+        let mut f_bail = SsaFn::new(3, "_ta_inlined_then_bailout".into());
+        f_bail.is_exported = true;
+        let b0 = f_bail.new_block();
+        let b_ret = f_bail.new_block();
+        let x = f_bail.new_val(Ty::I128);
+        let z = f_bail.new_val(Ty::I64);
+        f_bail.params.push((AbiReg::Gpr(0), Ty::I128, x));
+        f_bail.blocks[b0.index()]
+            .insts
+            .push(Inst::Param { dst: x, ty: Ty::I128, reg: AbiReg::Gpr(0) });
+        f_bail.blocks[b0.index()].term =
+            Terminator::Switch { val: x, ty: Ty::I128, default: b_ret, cases: vec![(1, b_ret)] };
+        f_bail.blocks[b_ret.index()].insts.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
+        f_bail.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+        assert!(may_arm64_backend_bailout(&f_bail));
+        fns.push(Some(f_bail));
+
+        // Build matching `ModuleBuf` whose dormant pre-opt `m.ops` for fid 3 calls fid 2 (`_ta_leaf`).
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m =
+            ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 8, blocks: 16 }).expect("ModuleBuf");
+        m.entry_func = 0;
+        m.exports = vec![("_ta_root".into(), 0), ("_ta_inlined_then_bailout".into(), 3)];
+        let fids: Vec<_> = (0..4).map(|_| m.declare_func()).collect();
+        let mut fn_ranges = vec![(0u32, 0u32); 4];
+        for (i, &fid) in fids.iter().enumerate() {
+            let st = m.n_ops as u32;
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            if i == 3 {
+                fb.op(OP_CALL, TY_I8, 0, 0, 2, 0);
+            }
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            fn_ranges[i] = (st, m.n_ops as u32);
+        }
+        let canon = [0u32, 1, 2, 3];
+        let pool = Pool::new(1);
+        let st = run_trace_allocation_module(
+            &pool,
+            &mut fns,
+            &m,
+            &fn_ranges,
+            &canon,
+            None,
+            3,
+            OptTarget::Arm64Macos,
+            |_| true,
+        );
+        // Fid 1 (`_ta_mid`) is still customized, while fid 2 (`_ta_leaf`) MUST stay standard AAPCS64!
+        assert_eq!(st.funcs_customized, 1, "only fid 1 may be customized; fid 2 must be quarantined");
+        let leaf = fns[2].as_ref().unwrap();
+        assert_eq!(
+            leaf.params.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec![AbiReg::Gpr(0), AbiReg::Gpr(1)],
+            "quarantined fid 2 must retain standard x0/x1 ABI for resurrected stencil calls"
+        );
+    }
+
+    /// Wave 132 Stage-B2 P0 Layer-2 regression (`#3951`): even when a lifted function `fid 3`
+    /// appears statically safe (passes `may_arm64_backend_bailout == false`) and inlined `fid 2` in
+    /// Stage 2 (no SSA call to `fid 2`), if `fid 3` later fails Stage-5 `compile_one` (`native[3]
+    /// == None`) and resurrects its dormant pre-opt `m.ops` `OP_CALL(2)`,
+    /// `TraceAllocUndo::revert_for_stencil_fallbacks` MUST cleanly revert `fid 2` AND all native
+    /// callers of `fid 2` (`fid 1`) back to standard AAPCS64 while preserving unrelated customized
+    /// callees (`fid 1`)!
+    #[test]
+    fn wave132_revert_for_stencil_fallbacks_restores_standard_abi() {
+        use concorde_codegen::opcodes::{OP_CALL, OP_RET, TY_I8};
+
+        let mut fns = build_three_level_cluster();
+        // Fid 3: statically safe lifted function (no I128/V128/Nand), NO SSA call to fid 2!
+        let mut f_late_fail = SsaFn::new(3, "_ta_late_emit_fail".into());
+        f_late_fail.is_exported = true;
+        let b0 = f_late_fail.new_block();
+        let x = f_late_fail.new_val(Ty::I64);
+        f_late_fail.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        f_late_fail.blocks[b0.index()]
+            .insts
+            .push(Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f_late_fail.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
+        assert!(!may_arm64_backend_bailout(&f_late_fail));
+        fns.push(Some(f_late_fail));
+
+        // Pre-opt `m.ops` of fid 3 still calls fid 2 (`_ta_leaf`) using standard AAPCS64!
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m =
+            ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 8, blocks: 16 }).expect("ModuleBuf");
+        m.entry_func = 0;
+        m.exports = vec![("_ta_root".into(), 0), ("_ta_late_emit_fail".into(), 3)];
+        let fids: Vec<_> = (0..4).map(|_| m.declare_func()).collect();
+        let mut fn_ranges = vec![(0u32, 0u32); 4];
+        for (i, &fid) in fids.iter().enumerate() {
+            let st = m.n_ops as u32;
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            if i == 3 {
+                fb.op(OP_CALL, TY_I8, 0, 0, 2, 0);
+            }
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            fn_ranges[i] = (st, m.n_ops as u32);
+        }
+        let canon = [0u32, 1, 2, 3];
+        let pool = Pool::new(1);
+        let (st, mut undo) = run_trace_allocation_module_tracked(
+            &pool,
+            &mut fns,
+            &m,
+            &fn_ranges,
+            &canon,
+            None,
+            3,
+            OptTarget::Arm64Macos,
+            |_| true,
+        );
+        assert_eq!(st.funcs_customized, 2, "both fid 1 and fid 2 customized before Stage-5");
+        assert!(undo.is_active());
+        assert_ne!(
+            fns[2].as_ref().unwrap().params.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec![AbiReg::Gpr(0), AbiReg::Gpr(1)],
+            "pre-condition: fid 2 received custom ABI before late fallback"
+        );
+
+        // Simulate Stage 5: fids 0, 1, 2 compiled natively (`Some`), while fid 3 fell back (`None`)!
+        let dummy_nf = NativeFn {
+            words: vec![0xD65F_03C0],
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            unwind: Default::default(),
+            call_sites: Vec::new(),
+        };
+        let native = vec![Some(dummy_nf.clone()), Some(dummy_nf.clone()), Some(dummy_nf), None];
+        let dirty = undo.revert_for_stencil_fallbacks(&mut fns, &m, &fn_ranges, &native);
+        assert_eq!(dirty, vec![1, 2], "must dirty reverted callee fid 2 and its caller fid 1");
+
+        // Fid 2 MUST now be back on standard AAPCS64 (`Gpr(0), Gpr(1)` -> `Gpr(0)`) AND SSA-valid!
+        let f2 = fns[2].as_ref().unwrap();
+        f2.verify().expect("reverted fid 2 SSA valid");
+        assert_eq!(
+            f2.params.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec![AbiReg::Gpr(0), AbiReg::Gpr(1)]
+        );
+        assert_eq!(
+            extract_uniform_ret_shape(f2).unwrap().iter().map(|&(r, _)| r).collect::<Vec<_>>(),
+            vec![AbiReg::Gpr(0)]
+        );
+
+        // Caller fid 1's `Call(Direct(2))` MUST ALSO be reverted to standard `Gpr(0), Gpr(1)` -> `Gpr(0)`!
+        let f1 = fns[1].as_ref().unwrap();
+        f1.verify().expect("reverted caller fid 1 SSA valid");
+        let call2 = f1
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| match i {
+                Inst::Call(ci) if ci.target == CallTarget::Direct(2) => Some(ci),
+                _ => None,
+            })
+            .expect("fid 1 calls fid 2");
+        assert_eq!(
+            call2.args.iter().map(|a| a.0).collect::<Vec<_>>(),
+            vec![AbiReg::Gpr(0), AbiReg::Gpr(1)]
+        );
+        assert_eq!(call2.rets.iter().map(|r| r.0).collect::<Vec<_>>(), vec![AbiReg::Gpr(0)]);
+
+        // Second call is an idempotent no-op (fixed point reached!).
+        assert!(undo.revert_for_stencil_fallbacks(&mut fns, &m, &fn_ranges, &native).is_empty());
     }
 }

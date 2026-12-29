@@ -191,6 +191,7 @@ pub fn wanted(args: &[String]) -> bool {
                     | "watch"
                     | "store"
                     | "pgo-sample"
+                    | "superopt-mine"
             )
         )
 }
@@ -582,9 +583,6 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     let test = cfg.test.is_some();
     let mut types = list(args, "--crate-type");
     validate_crate_types(&types).map_err(fail)?;
-    if types.is_empty() {
-        types.push("bin".into());
-    }
     // The crate's source text (standard input: read once, into a file next to the outputs).
     let out_dir = PathBuf::from(cfg.out_dir.clone().unwrap_or_else(|| ".".into()));
     let src = match input.as_deref() {
@@ -596,6 +594,11 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
         Some("-") | None => None,
         Some(f) => std::fs::read_to_string(f).ok(),
     };
+    if types.is_empty() {
+        let inferred = src.as_deref().map_or_else(|| "bin".into(), |s| libs::crate_type(s, None));
+        types.push(inferred);
+        validate_crate_types(&types).map_err(fail)?;
+    }
     let name = match input.as_deref() {
         Some("-") | None => cfg.crate_name.clone().unwrap_or_else(|| "rust_out".into()),
         Some(f) => libs::crate_name(Path::new(f), src.as_deref().unwrap_or(""), cfg.crate_name.as_deref()),
@@ -1023,6 +1026,31 @@ mod tests {
         let expanded = expand_response_files(&v(&["concorde", "build", &format!("@{}", rsp.display())])).unwrap();
         assert_eq!(expanded, v(&["concorde", "build", "--edition", "2024", "-O2", "main.rs"]));
         assert!(expand_response_files(&v(&["concorde", "@nonexistent-rsp-file-xyz.txt"])).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infers_inner_crate_type_when_cli_flag_omitted() {
+        let dir = std::env::temp_dir().join(format!("concorde-inner-ct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_cdylib = dir.join("test_helpers.rs");
+        let out_mod = dir.join("libtest_helpers.module");
+        std::fs::write(&src_cdylib, "#![crate_type = \"cdylib\"]\n#[no_mangle]\npub extern \"C\" fn f() -> u32 { 7 }\n")
+            .unwrap();
+        match job(&v(&[src_cdylib.to_str().unwrap(), "-o", out_mod.to_str().unwrap()])) {
+            Ok(Job::Build(cfg, _)) => assert_eq!(cfg.output_kind, OutputKind::Cdylib),
+            Ok(Job::Exit(c)) => panic!("expected Build(Cdylib), got Exit({c})"),
+            Err((_, e)) => panic!("cdylib inner attr job failed: {e}"),
+        }
+
+        let src_bin = dir.join("plain_bin.rs");
+        let out_bin = dir.join("plain_bin");
+        std::fs::write(&src_bin, "fn main() {}\n").unwrap();
+        match job(&v(&[src_bin.to_str().unwrap(), "-o", out_bin.to_str().unwrap()])) {
+            Ok(Job::Build(cfg, _)) => assert_eq!(cfg.output_kind, OutputKind::Bin),
+            Ok(Job::Exit(c)) => panic!("expected Build(Bin), got Exit({c})"),
+            Err((_, e)) => panic!("default bin job failed: {e}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

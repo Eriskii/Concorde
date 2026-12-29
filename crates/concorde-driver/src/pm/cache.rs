@@ -18,8 +18,47 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 const MAGIC: &[u8; 6] = b"CPMH\x00\x01";
+const MAGIC_GLOBAL: &[u8; 6] = b"CPMG\x00\x01";
 const MAX_CACHE_ENTRIES: usize = 24;
+const MAX_GLOBAL_CACHE_ENTRIES: usize = 64;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolved proc-macro host cache target (either global `<store>/pm/` for immutable registry hosts or per-target
+/// `<cargo_cache_root>/concorde-pm-cache/`).
+#[derive(Clone, Debug)]
+pub(super) struct CacheSlot {
+    pub dir: PathBuf,
+    pub key: u128,
+    pub global_immutable: bool,
+}
+
+/// Returns `true` when every crate in `host_graph` is an immutable pure-Rust registry/sysroot crate, making its
+/// compiled proc-macro host binary safely shareable across all workspaces via `~/.concorde/store/pm/`.
+pub(super) fn is_all_immutable_host_graph(host_graph: &Graph) -> bool {
+    !host_graph.libs.is_empty()
+        && host_graph.libs.iter().all(|m| {
+            crate::store::is_immutable_crate(&m.root)
+                && !inc::is_sysroot_crate_name(&m.name)
+                && m.link.is_empty()
+                && m.frameworks.is_empty()
+        })
+}
+
+/// Returns the global immutable proc-macro host cache directory (`<store>/pm/`) when enabled, else `None`.
+pub(super) fn global_pm_cache_dir(cfg: &Cfg) -> Option<PathBuf> {
+    if std::env::var_os("CONCORDE_NO_PM_CACHE").is_some_and(|v| v == "1")
+        || super::pm_debug_enabled()
+        || std::env::var_os("CONCORDE_PM_KEEP").is_some()
+    {
+        return None;
+    }
+    let active = inc::cargo_cache_root(cfg).is_some()
+        || std::env::var_os("CONCORDE_STORE_DIR").is_some_and(|v| !v.is_empty());
+    if !active {
+        return None;
+    }
+    crate::store::Store::open_default().map(|s| s.pm_dir())
+}
 
 /// A validated, ready-to-spawn cached proc-macro host binary and its metadata.
 #[derive(Clone, Debug)]
@@ -61,10 +100,26 @@ fn push_strs(buf: &mut Vec<u8>, xs: &[String]) {
 /// Computes a deterministic 128-bit cache key covering the compiler binary, sysroot `library/`, embedded `SERVER` +
 /// generated `abi.rs`, host optimization/logging flags, and the full sliced `host_graph` topology and manifests.
 pub(super) fn compute_key(cfg: &Cfg, host_graph: &Graph, o2: bool, overflow_checks: bool) -> Option<u128> {
+    compute_key_inner(cfg, host_graph, o2, overflow_checks, false)
+}
+
+/// Computes a target-dir-independent 128-bit key for an all-immutable proc-macro host stored in `<store>/pm/`:
+/// excludes ephemeral `CARGO_TARGET_DIR` paths (`host_graph.paths`, `m.search`) and hashes `OUT_DIR` file contents.
+pub(super) fn compute_global_key(cfg: &Cfg, host_graph: &Graph, o2: bool, overflow_checks: bool) -> Option<u128> {
+    compute_key_inner(cfg, host_graph, o2, overflow_checks, true)
+}
+
+fn compute_key_inner(
+    cfg: &Cfg,
+    host_graph: &Graph,
+    o2: bool,
+    overflow_checks: bool,
+    global_immutable: bool,
+) -> Option<u128> {
     let (lib_dir, _) = crate::sysroot::library_paths(cfg.sysroot.as_deref()).ok()?;
     let sysroot_hash = inc::std_sysroot_source_hash(Path::new(&lib_dir));
     let mut buf = Vec::with_capacity(8192);
-    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(if global_immutable { MAGIC_GLOBAL } else { MAGIC });
     buf.extend_from_slice(&inc::compiler_exe_id().to_le_bytes());
     buf.extend_from_slice(&sysroot_hash.to_le_bytes());
     buf.push(u8::from(o2));
@@ -97,15 +152,25 @@ pub(super) fn compute_key(cfg: &Cfg, host_graph: &Graph, o2: bool, overflow_chec
         push_strs(&mut buf, &m.metadata);
         push_strs(&mut buf, &m.link);
         push_strs(&mut buf, &m.frameworks);
-        push_strs(&mut buf, &m.search);
-        push_strs(&mut buf, &m.framework_search);
-        buf.extend_from_slice(&(m.env.len() as u32).to_le_bytes());
-        for (k, v) in &m.env {
-            push_str(&mut buf, k);
-            push_str(&mut buf, v);
-        }
-        if let Some(p) = host_graph.paths.get(i) {
-            push_path(&mut buf, p);
+        if !global_immutable {
+            push_strs(&mut buf, &m.search);
+            push_strs(&mut buf, &m.framework_search);
+            buf.extend_from_slice(&(m.env.len() as u32).to_le_bytes());
+            for (k, v) in &m.env {
+                push_str(&mut buf, k);
+                push_str(&mut buf, v);
+            }
+            if let Some(p) = host_graph.paths.get(i) {
+                push_path(&mut buf, p);
+            }
+        } else {
+            let mut env = crate::store::sanitize_prefix_env(&m.env);
+            env.sort_unstable();
+            buf.extend_from_slice(&(env.len() as u32).to_le_bytes());
+            for (k, v) in &env {
+                push_str(&mut buf, k);
+                push_str(&mut buf, v);
+            }
         }
         if let Some(deps) = host_graph.deps.get(i) {
             buf.extend_from_slice(&(deps.len() as u32).to_le_bytes());
@@ -116,6 +181,20 @@ pub(super) fn compute_key(cfg: &Cfg, host_graph: &Graph, o2: bool, overflow_chec
         }
     }
     Some(inc::hash_bytes_128(&buf))
+}
+
+/// Resolves the best proc-macro host cache slot for `host_graph`: prefers the global immutable `<store>/pm/` cache
+/// when every crate in `host_graph` is an immutable pure-Rust registry crate, falling back to per-target cache.
+pub(super) fn resolve_slot(cfg: &Cfg, host_graph: &Graph, o2: bool, overflow_checks: bool) -> Option<CacheSlot> {
+    if is_all_immutable_host_graph(host_graph)
+        && let Some(gdir) = global_pm_cache_dir(cfg)
+        && let Some(key) = compute_global_key(cfg, host_graph, o2, overflow_checks)
+    {
+        return Some(CacheSlot { dir: gdir, key, global_immutable: true });
+    }
+    let dir = cache_dir(cfg)?;
+    let key = compute_key(cfg, host_graph, o2, overflow_checks)?;
+    Some(CacheSlot { dir, key, global_immutable: false })
 }
 
 fn entry_paths(dir: &Path, key: u128) -> (PathBuf, PathBuf, PathBuf) {
@@ -177,9 +256,16 @@ fn collect_out_dir_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Collects all tracked source, `include_*!`, manifest, and `OUT_DIR` files referenced by `host_graph` so callers
-/// can move `host_graph` into `build_host` without cloning it and still stamp every host input cleanly.
+/// Collects all tracked source, `include_*!`, manifest, and `OUT_DIR` files referenced by `host_graph`.
+#[cfg(test)]
 pub(super) fn collect_host_input_paths(host_graph: &Graph) -> Vec<PathBuf> {
+    collect_host_input_paths_for(host_graph, false)
+}
+
+/// Collects all tracked source, `include_*!`, and (for per-target caches) manifest/`OUT_DIR` files referenced by
+/// `host_graph`. Global immutable store entries exclude ephemeral `CARGO_TARGET_DIR` manifest/`OUT_DIR` paths
+/// (whose `OUT_DIR` file contents are already cryptographically hashed into the global key).
+pub(super) fn collect_host_input_paths_for(host_graph: &Graph, global_immutable: bool) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::with_capacity(host_graph.libs.len() * 4);
     for (i, m) in host_graph.libs.iter().enumerate() {
         let (rs_files, data_files) = crate::modwalk::crate_files_with_data(&m.root, None, false);
@@ -188,18 +274,20 @@ pub(super) fn collect_host_input_paths(host_graph: &Graph) -> Vec<PathBuf> {
         if m.root.is_file() {
             paths.push(m.root.clone());
         }
-        if let Some(p) = host_graph.paths.get(i)
-            && !p.as_os_str().is_empty()
-            && p.is_file()
-        {
-            paths.push(p.clone());
-        }
-        // Stamp `OUT_DIR` files (e.g. `build.rs`-generated `.rs`/data included via `include!(concat!(env!("OUT_DIR"), ...))`)
-        // so an in-place `build.rs` rerun invalidates the cached proc-macro host immediately.
-        if let Some((_, out_dir)) = m.env.iter().find(|(k, _)| k == "OUT_DIR") {
-            let od = Path::new(out_dir);
-            if od.is_dir() {
-                collect_out_dir_files(od, 0, &mut paths);
+        if !global_immutable {
+            if let Some(p) = host_graph.paths.get(i)
+                && !p.as_os_str().is_empty()
+                && p.is_file()
+            {
+                paths.push(p.clone());
+            }
+            // Stamp `OUT_DIR` files (e.g. `build.rs`-generated `.rs`/data included via
+            // `include!(concat!(env!("OUT_DIR"), ...))`) so an in-place `build.rs` rerun invalidates immediately.
+            if let Some((_, out_dir)) = m.env.iter().find(|(k, _)| k == "OUT_DIR") {
+                let od = Path::new(out_dir);
+                if od.is_dir() {
+                    collect_out_dir_files(od, 0, &mut paths);
+                }
             }
         }
     }
@@ -425,8 +513,8 @@ fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Keeps at most `MAX_CACHE_ENTRIES` host binaries in `dir`, evicting the oldest entries by mtime.
-fn prune_old_entries(dir: &Path, keep_key: u128) {
+/// Keeps at most `max_entries` host binaries in `dir`, evicting the oldest entries by mtime.
+fn prune_old_entries(dir: &Path, keep_key: u128, max_entries: usize) {
     let keep_stem = format!("{keep_key:032x}");
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<(u128, String)> = Vec::new();
@@ -445,11 +533,11 @@ fn prune_old_entries(dir: &Path, keep_key: u128) {
             .map_or(0, |d| d.as_nanos());
         entries.push((mtime, stem.to_owned()));
     }
-    if entries.len() <= MAX_CACHE_ENTRIES {
+    if entries.len() <= max_entries {
         return;
     }
     entries.sort_by_key(|(mt, _)| *mt);
-    let to_drop = entries.len() - MAX_CACHE_ENTRIES;
+    let to_drop = entries.len() - max_entries;
     for (_, stem) in entries.into_iter().take(to_drop) {
         if stem == keep_stem {
             continue;
@@ -461,14 +549,15 @@ fn prune_old_entries(dir: &Path, keep_key: u128) {
 }
 
 /// Atomically publishes a freshly built proc-macro host binary and its metadata into `dir`.
-/// Callers should hold [`lock_key`] (or call [`store_if_missing`]) to serialize concurrent writers.
-pub(super) fn store(
+/// Callers should hold [`try_lock_key`] (or call [`store_slot_if_missing`]) to serialize concurrent writers.
+pub(super) fn store_with_cap(
     dir: &Path,
     key: u128,
     src_exe: &Path,
     decls: &[(u32, PmDecl)],
     serial_crates: &[bool],
     input_paths: &[PathBuf],
+    max_entries: usize,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (host_path, meta_path, _) = entry_paths(dir, key);
@@ -477,7 +566,7 @@ pub(super) fn store(
     let host_stamp = FileStamp::from_output(&host_path)?;
     let meta_bytes = encode_meta(key, inc::compiler_exe_id(), &host_stamp, decls, serial_crates, &inputs);
     atomic_write_bytes(&meta_path, &meta_bytes)?;
-    prune_old_entries(dir, key);
+    prune_old_entries(dir, key, max_entries);
     if std::env::var_os("CONCORDE_PM_LOG").is_some() {
         eprintln!(
             "[pm-cache] STORE {key:032x} ({} macros, {} tracked inputs, {} bytes)",
@@ -489,8 +578,53 @@ pub(super) fn store(
     Ok(())
 }
 
-/// Non-blockingly publishes the host binary if not already published (or being published) by a concurrent worker.
+#[cfg(test)]
+pub(super) fn store(
+    dir: &Path,
+    key: u128,
+    src_exe: &Path,
+    decls: &[(u32, PmDecl)],
+    serial_crates: &[bool],
+    input_paths: &[PathBuf],
+) -> Result<(), String> {
+    store_with_cap(dir, key, src_exe, decls, serial_crates, input_paths, MAX_CACHE_ENTRIES)
+}
+
+/// Non-blockingly publishes the host binary for `slot` if not already published by a concurrent worker.
 /// Never blocks on any lock, so holding or awaiting `concorde-gpu.lock` can never AB-BA deadlock.
+pub(super) fn store_slot_if_missing_paths(
+    slot: &CacheSlot,
+    src_exe: &Path,
+    decls: &[(u32, PmDecl)],
+    serial_crates: &[bool],
+    input_paths: &[PathBuf],
+) {
+    let Some(_guard) = try_lock_key(&slot.dir, slot.key) else { return };
+    if lookup(&slot.dir, slot.key).is_some() {
+        return;
+    }
+    let cap = if slot.global_immutable { MAX_GLOBAL_CACHE_ENTRIES } else { MAX_CACHE_ENTRIES };
+    let _ = store_with_cap(&slot.dir, slot.key, src_exe, decls, serial_crates, input_paths, cap);
+}
+
+/// Non-blockingly publishes the host binary for `slot` from `host_graph` if not already published.
+pub(super) fn store_slot_if_missing(
+    slot: &CacheSlot,
+    src_exe: &Path,
+    decls: &[(u32, PmDecl)],
+    serial_crates: &[bool],
+    host_graph: &Graph,
+) {
+    let Some(_guard) = try_lock_key(&slot.dir, slot.key) else { return };
+    if lookup(&slot.dir, slot.key).is_some() {
+        return;
+    }
+    let input_paths = collect_host_input_paths_for(host_graph, slot.global_immutable);
+    let cap = if slot.global_immutable { MAX_GLOBAL_CACHE_ENTRIES } else { MAX_CACHE_ENTRIES };
+    let _ = store_with_cap(&slot.dir, slot.key, src_exe, decls, serial_crates, &input_paths, cap);
+}
+
+#[cfg(test)]
 pub(super) fn store_if_missing_paths(
     dir: &Path,
     key: u128,
@@ -499,14 +633,11 @@ pub(super) fn store_if_missing_paths(
     serial_crates: &[bool],
     input_paths: &[PathBuf],
 ) {
-    let Some(_guard) = try_lock_key(dir, key) else { return };
-    if lookup(dir, key).is_some() {
-        return;
-    }
-    let _ = store(dir, key, src_exe, decls, serial_crates, input_paths);
+    let slot = CacheSlot { dir: dir.to_path_buf(), key, global_immutable: false };
+    store_slot_if_missing_paths(&slot, src_exe, decls, serial_crates, input_paths);
 }
 
-/// Non-blockingly publishes the host binary from `host_graph` if not already published by a concurrent worker.
+#[cfg(test)]
 pub(super) fn store_if_missing(
     dir: &Path,
     key: u128,
@@ -515,10 +646,6 @@ pub(super) fn store_if_missing(
     serial_crates: &[bool],
     host_graph: &Graph,
 ) {
-    let Some(_guard) = try_lock_key(dir, key) else { return };
-    if lookup(dir, key).is_some() {
-        return;
-    }
-    let input_paths = collect_host_input_paths(host_graph);
-    let _ = store(dir, key, src_exe, decls, serial_crates, &input_paths);
+    let slot = CacheSlot { dir: dir.to_path_buf(), key, global_immutable: false };
+    store_slot_if_missing(&slot, src_exe, decls, serial_crates, host_graph);
 }

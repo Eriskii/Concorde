@@ -15,7 +15,7 @@
 
 use std::cell::RefCell;
 
-use concorde_codegen::ir::NativeFn;
+use concorde_codegen::ir::{ModuleBuf, NativeFn};
 
 use crate::ir::{
     AbiReg, BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp,
@@ -205,6 +205,20 @@ fn fit_i32(val: u64, is64: bool) -> Option<i32> {
     }
 }
 
+/// Summary statistics returned by [`compile_module_tpde_x64`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TpdeX64Stats {
+    pub total_fns: usize,
+    pub compiled_fns: usize,
+    pub fallback_fns: usize,
+}
+
+/// Returns `true` when the user opted into TPDE 2-pass `-O0` baseline codegen via `CONCORDE_TPDE=1`.
+#[inline]
+pub fn tpde_enabled() -> bool {
+    std::env::var_os("CONCORDE_TPDE").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
 /// Compiles `f` via the 2-pass TPDE zero-MachineIR baseline backend.
 /// Returns `None` cleanly for unsupported IR constructs so callers fall back seamlessly.
 pub fn compile_fn(f: &SsaFn, _target: &X64Target, abi: TpdeAbi) -> Option<X64CompiledFn> {
@@ -217,6 +231,77 @@ pub fn compile_fn(f: &SsaFn, _target: &X64Target, abi: TpdeAbi) -> Option<X64Com
 /// Convenience wrapper producing a linker-ready SysV [`NativeFn`] directly via TPDE.
 pub fn compile_native(f: &SsaFn, target: &X64Target) -> Option<NativeFn> {
     compile_fn(f, target, TpdeAbi::SysV).map(into_native_fn)
+}
+
+/// Compiles all eligible functions in `m` directly via TPDE x86_64 (`-O0` `CONCORDE_TPDE=1` mode),
+/// leaving unsupported functions (e.g. `I128`, atomics, landing pads, oversized frames) as `None`
+/// for seamless x86_64 stencil fallback.
+pub fn compile_module_tpde_x64(m: &mut ModuleBuf, target: &X64Target) -> TpdeX64Stats {
+    let n_funcs = m.n_funcs;
+    if n_funcs == 0 {
+        return TpdeX64Stats::default();
+    }
+    let view = crate::lift::LiftView::from_module(m);
+    let existing = m.native_fns.len();
+    let already_native: Vec<bool> = (0..n_funcs)
+        .map(|fi| fi < existing && m.native_fns[fi].is_some())
+        .collect();
+
+    let n_threads = if n_funcs >= 32 {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    } else {
+        1
+    };
+
+    let mut results: Vec<Option<NativeFn>> = vec![None; n_funcs];
+    if n_threads <= 1 {
+        for fi in 0..n_funcs {
+            if already_native[fi] {
+                continue;
+            }
+            if let Some(ssa) = crate::lift::lift_fn_from_view(&view, fi as u32) {
+                results[fi] = compile_native(&ssa, target);
+            }
+        }
+    } else {
+        let chunk = n_funcs.div_ceil(n_threads);
+        std::thread::scope(|sc| {
+            for (ci, slice) in results.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                let view_ref = &view;
+                let already_ref = &already_native;
+                sc.spawn(move || {
+                    for (off, slot) in slice.iter_mut().enumerate() {
+                        let fi = start + off;
+                        if already_ref[fi] {
+                            continue;
+                        }
+                        if let Some(ssa) = crate::lift::lift_fn_from_view(view_ref, fi as u32) {
+                            *slot = compile_native(&ssa, target);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    if m.native_fns.len() < n_funcs {
+        m.native_fns.resize_with(n_funcs, || None);
+    }
+    let mut compiled_fns = 0usize;
+    let mut fallback_fns = 0usize;
+    for (fi, nf) in results.into_iter().enumerate() {
+        if let Some(native) = nf {
+            m.native_fns[fi] = Some(native);
+            compiled_fns += 1;
+        } else if !already_native[fi] {
+            fallback_fns += 1;
+        }
+    }
+    if compiled_fns > 0 {
+        m.strip_plan = None;
+    }
+    TpdeX64Stats { total_fns: n_funcs, compiled_fns, fallback_fns }
 }
 
 struct Pass1Plan {
@@ -305,7 +390,7 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
             pos += 1;
         }
         for inst in &blk.insts {
-            if !check_inst_supported(inst, abi, &mut out_args, &mut has_calls) {
+            if !check_inst_supported(f, inst, abi, &mut out_args, &mut has_calls) {
                 return None;
             }
             inst.for_each_def(|v| {
@@ -373,9 +458,7 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
                         if term_pos > s.last_use[vi] {
                             s.last_use[vi] = term_pos;
                         }
-                        if s.def_blk[vi] != bi_u32 {
-                            s.cross_blk[vi] = 1;
-                        }
+                        s.cross_blk[vi] = 1;
                     }
                 }
             }
@@ -432,7 +515,7 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
     Some(Pass1Plan { init_local_bytes: local_bytes, out_args })
 }
 
-fn check_inst_supported(inst: &Inst, abi: TpdeAbi, out_args: &mut u32, has_calls: &mut bool) -> bool {
+fn check_inst_supported(f: &SsaFn, inst: &Inst, abi: TpdeAbi, out_args: &mut u32, has_calls: &mut bool) -> bool {
     match inst {
         Inst::Const { ty, .. }
         | Inst::Copy { ty, .. }
@@ -450,9 +533,10 @@ fn check_inst_supported(inst: &Inst, abi: TpdeAbi, out_args: &mut u32, has_calls
         | Inst::LoadIdx { ty, .. }
         | Inst::Store { ty, .. }
         | Inst::StoreIdx { ty, .. }
-        | Inst::SlotLoad { ty, .. }
-        | Inst::SlotStore { ty, .. }
         | Inst::IntOvf { ty, .. } => is_supported_ty(*ty),
+        Inst::SlotLoad { ty, slot, .. } | Inst::SlotStore { ty, slot, .. } => {
+            is_supported_ty(*ty) && f.slots.get(slot.index()).is_some_and(|sl| !sl.dead && sl.size > 0)
+        }
         Inst::Param { ty, reg, .. } => {
             if !is_supported_ty(*ty) {
                 return false;
@@ -463,11 +547,15 @@ fn check_inst_supported(inst: &Inst, abi: TpdeAbi, out_args: &mut u32, has_calls
                 AbiReg::Stack { .. } => true,
             }
         }
-        Inst::StackAddr { .. }
-        | Inst::ParamAddr { .. }
+        Inst::StackAddr { slot, .. } => f.slots.get(slot.index()).is_some_and(|sl| !sl.dead && sl.size > 0),
+        Inst::SlotCopy { dst_slot, src_slot, len, .. } => {
+            *len <= 256
+                && f.slots.get(dst_slot.index()).is_some_and(|sl| !sl.dead && sl.size > 0)
+                && f.slots.get(src_slot.index()).is_some_and(|sl| !sl.dead && sl.size > 0)
+        }
+        Inst::MemCpy { len, .. } => *len <= 256,
+        Inst::ParamAddr { .. }
         | Inst::PtrIdx { .. }
-        | Inst::SlotCopy { .. }
-        | Inst::MemCpy { .. }
         | Inst::FpExt { .. }
         | Inst::FpTrunc { .. }
         | Inst::Prefetch { .. } => true,
@@ -2745,8 +2833,25 @@ fn codegen(f: &SsaFn, abi: TpdeAbi, plan: &Pass1Plan, s: &mut TpdeScratch) -> Op
         g.s.bb_pc[bi] = g.pc();
         g.clear_reg_state();
         let blk = &f.blocks[bi];
-        let mut pos = g.s.blk_start[bi] + blk.phis.len() as u32;
+        let base_pos = g.s.blk_start[bi] + blk.phis.len() as u32;
+        // In entry block `bb0`, bind all incoming register `Param`s FIRST so preceding stack-param loads
+        // or other instructions can never allocate and clobber an unread incoming argument register!
+        if bi == 0 {
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                if matches!(inst, Inst::Param { reg: AbiReg::Gpr(_) | AbiReg::GprSext(_) | AbiReg::Fpr(_), .. }) {
+                    g.cur_pos = base_pos + ii as u32;
+                    g.emit_inst(inst);
+                }
+            }
+        }
+        let mut pos = base_pos;
         for inst in &blk.insts {
+            if bi == 0
+                && matches!(inst, Inst::Param { reg: AbiReg::Gpr(_) | AbiReg::GprSext(_) | AbiReg::Fpr(_), .. })
+            {
+                pos += 1;
+                continue;
+            }
             g.cur_pos = pos;
             g.free_dead_regs();
             g.emit_inst(inst);
@@ -3131,5 +3236,105 @@ mod tests {
             full_bytes / N_ITERS,
             full_us as f64 / tpde_us as f64
         );
+    }
+
+    #[test]
+    fn tpde_interleaved_stack_and_reg_params_live_rosetta2() {
+        let t = X64Target::MACOS;
+        // Interleaves `Stack { off: 0 }` BEFORE `Gpr(4)`/`Gpr(5)` so a buggy allocator that allocates
+        // `R9`/`R8` for the stack param would clobber unread incoming register args!
+        let make_fn = |id: u32, name: &str| -> SsaFn {
+            let mut f = SsaFn::new(id, name.into());
+            let b0 = f.new_block();
+            let [a0, a1, a2, a3, a4, a5, a6, a7] = new_vals(&mut f, Ty::I64);
+            f.params = vec![
+                (AbiReg::Gpr(0), Ty::I64, a0),
+                (AbiReg::Gpr(1), Ty::I64, a1),
+                (AbiReg::Gpr(2), Ty::I64, a2),
+                (AbiReg::Gpr(3), Ty::I64, a3),
+                (AbiReg::Gpr(4), Ty::I64, a4),
+                (AbiReg::Gpr(5), Ty::I64, a5),
+                (AbiReg::Stack { off: 0, packed: false }, Ty::I64, a6),
+                (AbiReg::Stack { off: 8, packed: false }, Ty::I64, a7),
+            ];
+            let [s1, s2, s3, s4, s5, s6, s7] = new_vals(&mut f, Ty::I64);
+            f.blocks[b0.index()].insts = vec![
+                // Intentionally place Stack params BEFORE Gpr(4)/Gpr(5)!
+                Inst::Param { dst: a6, ty: Ty::I64, reg: AbiReg::Stack { off: 0, packed: false } },
+                Inst::Param { dst: a7, ty: Ty::I64, reg: AbiReg::Stack { off: 8, packed: false } },
+                Inst::Param { dst: a0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: a1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: a2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Param { dst: a3, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+                Inst::Param { dst: a4, ty: Ty::I64, reg: AbiReg::Gpr(4) },
+                Inst::Param { dst: a5, ty: Ty::I64, reg: AbiReg::Gpr(5) },
+                Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: a0, rhs: a1 },
+                Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: a2 },
+                Inst::IntBin { dst: s3, ty: Ty::I64, op: IntBinOp::Add, lhs: s2, rhs: a3 },
+                Inst::IntBin { dst: s4, ty: Ty::I64, op: IntBinOp::Add, lhs: s3, rhs: a4 },
+                Inst::IntBin { dst: s5, ty: Ty::I64, op: IntBinOp::Add, lhs: s4, rhs: a5 },
+                Inst::IntBin { dst: s6, ty: Ty::I64, op: IntBinOp::Add, lhs: s5, rhs: a6 },
+                Inst::IntBin { dst: s7, ty: Ty::I64, op: IntBinOp::Add, lhs: s6, rhs: a7 },
+            ];
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s7)]);
+            f
+        };
+        let f_tpde = make_fn(1, "_tpde_8args");
+        let f_full = make_fn(2, "_full_8args");
+        let n_tpde = compile_native(&f_tpde, &t).expect("tpde 8args");
+        let n_full = crate::x64::compile_fn(&f_full, &t).expect("full 8args");
+
+        let mut fm = SsaFn::new(0, "_main".into());
+        let bm = fm.new_block();
+        let ks = new_vals::<8>(&mut fm, Ty::I64);
+        let [r1, r2, eq, c88, c1, ret] = new_vals(&mut fm, Ty::I64);
+        let eq8 = fm.new_val(Ty::I8);
+        let mut insts = Vec::new();
+        for (i, &k) in ks.iter().enumerate() {
+            insts.push(Inst::Const { dst: k, ty: Ty::I64, val: (i as u64 + 1) * 11 });
+        }
+        let mk_args = || {
+            vec![
+                (AbiReg::Gpr(0), Ty::I64, ks[0]),
+                (AbiReg::Gpr(1), Ty::I64, ks[1]),
+                (AbiReg::Gpr(2), Ty::I64, ks[2]),
+                (AbiReg::Gpr(3), Ty::I64, ks[3]),
+                (AbiReg::Gpr(4), Ty::I64, ks[4]),
+                (AbiReg::Gpr(5), Ty::I64, ks[5]),
+                (AbiReg::Stack { off: 0, packed: false }, Ty::I64, ks[6]),
+                (AbiReg::Stack { off: 8, packed: false }, Ty::I64, ks[7]),
+            ]
+        };
+        insts.extend([
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: mk_args(),
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: mk_args(),
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::ICmp { dst: eq8, ty: Ty::I64, op: ICmpOp::Eq, lhs: r1, rhs: r2 },
+            Inst::ZExt { dst: eq, dst_ty: Ty::I64, src_ty: Ty::I8, src: eq8 },
+            Inst::Const { dst: c88, ty: Ty::I64, val: 88 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::Select { dst: ret, ty: Ty::I64, cond: eq, tval: c88, fval: c1 },
+        ]);
+        fm.blocks[bm.index()].insts = insts;
+        fm.blocks[bm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        let nm = compile_native(&fm, &t).expect("tpde main");
+        if let Some(code) = crate::x64::tests::run_rosetta_code_pub(
+            "tpde_8args",
+            &["_main", "_tpde_8args", "_full_8args"],
+            vec![Some(nm), Some(n_tpde), Some(n_full)],
+        ) {
+            assert_eq!(code, 88, "TPDE interleaved 8-arg Rosetta 2 mismatch: {code}");
+        }
     }
 }

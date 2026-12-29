@@ -13,10 +13,12 @@
 //!   inlining (`>= 95%` hot fast path vs `< 5%` cold slow path), and dominant
 //!   `dyn Trait` / indirect-call target peeling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+
+use crate::ir::{CallTarget, DomTree, Inst, SsaFn, Terminator};
 
 /// Portable binary magic header for Concorde `.ccprof` profile files.
 pub const CCPROF_MAGIC: [u8; 8] = *b"CCPROF01";
@@ -36,10 +38,12 @@ pub const FLAG_SAMPLE_BASED: u32 = 1 << 3;
 /// (e.g. from call-stack sampling without exact basic-block attribution).
 pub const CALLSITE_BB_UNKNOWN: u32 = u32::MAX;
 
-/// Canonicalizes a symbol name across Mach-O (leading `_`) and ELF/SSA names.
+/// Canonicalizes a symbol name across Mach-O (`__RNv...`), ELF (`_RNv...`), and sample-stripped
+/// (`RNv...`) symbol tables by stripping all leading `_` prefixes (idempotent).
 #[inline]
 pub fn canonical_symbol_name(name: &str) -> &str {
-    name.strip_prefix('_').unwrap_or(name)
+    let stripped = name.trim_start_matches('_');
+    if stripped.is_empty() { name } else { stripped }
 }
 
 /// Deterministic, cross-process 64-bit FNV-1a hash of a canonical symbol name.
@@ -792,6 +796,571 @@ impl ProfileData {
             std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         Self::decode(&bytes)
     }
+
+    /// Synthesizes per-block execution weights, conditional branch probabilities, and
+    /// indirect-call (`dyn Trait` / fn-ptr) targets for `f` from call-stack `ProfileData`
+    /// (`CALLSITE_BB_UNKNOWN`, `is_indirect = false` from plain macOS `sample` traces!).
+    ///
+    /// Uses `f`'s CFG, dominator tree, and reverse post-dominator tree to attribute
+    /// direct/indirect callsites to basic blocks and propagate exclusive-arm weights
+    /// cleanly with zero root privileges or hardware LBR required.
+    pub fn infer_cfg_profile(
+        &self,
+        f: &SsaFn,
+        fn_names: &[Box<str>],
+        imports: &[String],
+    ) -> Option<InferredFnProfile> {
+        let n = f.blocks.len();
+        if n == 0 || self.is_empty() {
+            return None;
+        }
+        let fp = self.func(&f.name)?;
+        let caller_inclusive = fp.entry_count.max(fp.total_samples);
+
+        // 1. Scan `f` for direct/external callees, per-callee site counts, and indirect callsites.
+        let mut direct_hashes: HashSet<u64> = HashSet::new();
+        let mut callee_site_counts: HashMap<u64, u32> = HashMap::new();
+        let mut blk_direct: Vec<Vec<(&str, u64)>> = vec![Vec::new(); n];
+        let mut blk_has_indirect = vec![false; n];
+        let mut n_indirect_blks = 0u32;
+
+        let resolve_target = |target: &CallTarget| -> Option<&str> {
+            match *target {
+                CallTarget::Direct(cid) => {
+                    fn_names.get(cid as usize).map(|s| canonical_symbol_name(s.as_ref()))
+                }
+                CallTarget::Ext(eid) => {
+                    imports.get(eid as usize).map(|s| canonical_symbol_name(s.as_str()))
+                }
+                CallTarget::Indirect(_) => None,
+            }
+        };
+
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let mut seen_in_blk: HashSet<u64> = HashSet::new();
+            for inst in &b.insts {
+                if let Inst::Call(ci) = inst {
+                    if let Some(cname) = resolve_target(&ci.target) {
+                        if !cname.is_empty() {
+                            let h = fn_name_hash(cname);
+                            direct_hashes.insert(h);
+                            if seen_in_blk.insert(h) {
+                                *callee_site_counts.entry(h).or_insert(0) += 1;
+                                blk_direct[bi].push((cname, h));
+                            }
+                        }
+                    } else if matches!(ci.target, CallTarget::Indirect(_)) {
+                        blk_has_indirect[bi] = true;
+                    }
+                }
+            }
+            if let Terminator::TailCall { ref target, .. } = b.term {
+                if let Some(cname) = resolve_target(target) {
+                    if !cname.is_empty() {
+                        let h = fn_name_hash(cname);
+                        direct_hashes.insert(h);
+                        if seen_in_blk.insert(h) {
+                            *callee_site_counts.entry(h).or_insert(0) += 1;
+                            blk_direct[bi].push((cname, h));
+                        }
+                    }
+                } else if matches!(target, CallTarget::Indirect(_)) {
+                    blk_has_indirect[bi] = true;
+                }
+            }
+            if blk_has_indirect[bi] {
+                n_indirect_blks += 1;
+            }
+        }
+
+        // 2. Separate indirect (`dyn Trait` / fn-ptr) targets from plain call-stack edges:
+        //    any edge from `f` whose callee is NOT a `CallTarget::Direct`/`Ext` in `f` (or is
+        //    already flagged `is_indirect`) is attributed to `f`'s `CallTarget::Indirect` sites.
+        let mut indirect_targets: Vec<(String, u64, u16)> = Vec::new();
+        let mut indirect_total: u64 = 0;
+        if n_indirect_blks > 0 && !fp.call_edges.is_empty() {
+            let mut ind_agg: HashMap<&str, u64> = HashMap::new();
+            for ce in &fp.call_edges {
+                if ce.count == 0 {
+                    continue;
+                }
+                if ce.is_indirect || !direct_hashes.contains(&ce.callee_hash) {
+                    *ind_agg.entry(ce.callee_name.as_str()).or_insert(0) += ce.count;
+                    indirect_total = indirect_total.saturating_add(ce.count);
+                }
+            }
+            if indirect_total > 0 {
+                indirect_targets = ind_agg
+                    .into_iter()
+                    .map(|(name, cnt)| {
+                        let share = ((cnt as u128 * 1000) / indirect_total as u128).min(1000) as u16;
+                        (name.to_string(), cnt, share)
+                    })
+                    .collect();
+                indirect_targets.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            }
+        }
+
+        // 3. Attribute raw callsite & explicit block counts to basic blocks.
+        let mut raw_blk_w = vec![0u64; n];
+        let mut has_call_blk = vec![false; n];
+        for &(bb, cnt) in &fp.block_counts {
+            let bi = bb as usize;
+            if bi < n {
+                raw_blk_w[bi] = raw_blk_w[bi].max(cnt);
+            }
+        }
+        for bi in 0..n {
+            if blk_has_indirect[bi] {
+                has_call_blk[bi] = true;
+                if indirect_total > 0 {
+                    let share = (indirect_total / u64::from(n_indirect_blks)).max(1);
+                    raw_blk_w[bi] = raw_blk_w[bi].max(share);
+                }
+            }
+            for &(cname, chash) in &blk_direct[bi] {
+                has_call_blk[bi] = true;
+                let mut w = self.call_edge_count(&f.name, cname);
+                // Frameless-leaf fallback: macOS `/usr/bin/sample` walks `[x29]` and can skip an
+                // immediate caller frame when a tiny leaf callee omits `stp x29, x30`. Credit the
+                // callee's own sample count (capped by `caller_inclusive`) when the caller is hot.
+                if w == 0 && caller_inclusive > 0 {
+                    let callee_cnt = self.entry_count(cname);
+                    if callee_cnt > 0 {
+                        let sites = u64::from(callee_site_counts.get(&chash).copied().unwrap_or(1));
+                        w = (callee_cnt / sites).min(caller_inclusive);
+                    }
+                }
+                if w > 0 {
+                    raw_blk_w[bi] = raw_blk_w[bi].max(w);
+                }
+            }
+        }
+
+        // 4. Compute dominator & immediate post-dominator trees and propagate block weights.
+        let dom = DomTree::compute(f);
+        let ipdom = compute_ipdom(f);
+        let mut block_weights = raw_blk_w.clone();
+        if caller_inclusive > 0 {
+            block_weights[0] = block_weights[0].max(caller_inclusive);
+        }
+        // Upward dominator propagation: every dominator executes >= any dominated block.
+        for bi in 0..n {
+            let w = raw_blk_w[bi];
+            if w == 0 {
+                continue;
+            }
+            let mut cur = bi;
+            let mut steps = 0usize;
+            while steps < n {
+                let id = dom.idom[cur];
+                if id == u32::MAX || id as usize == cur || id as usize >= n {
+                    break;
+                }
+                let di = id as usize;
+                block_weights[di] = block_weights[di].max(w);
+                cur = di;
+                steps += 1;
+            }
+        }
+        // Downward post-dominator propagation: if `pd` post-dominates `bi`, `pd` executes >= `bi`.
+        for bi in 0..n {
+            let w = block_weights[bi];
+            if w == 0 {
+                continue;
+            }
+            let mut cur = bi;
+            let mut steps = 0usize;
+            while steps < n {
+                let Some(pd) = ipdom[cur] else { break };
+                if pd >= n || pd == cur {
+                    break;
+                }
+                block_weights[pd] = block_weights[pd].max(w);
+                cur = pd;
+                steps += 1;
+            }
+        }
+
+        // 5. Infer branch probabilities for every 2-way conditional branch via exclusive-arm
+        //    dom/post-dom regions + entry-guard flow conservation.
+        let mut cond_then_probs: Vec<Option<u16>> = vec![None; n];
+        for bi in 0..n {
+            let (ti, ei) = match f.blocks[bi].term {
+                Terminator::BrIf { then_bb, else_bb, .. }
+                | Terminator::BrICmp { then_bb, else_bb, .. }
+                | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                    (then_bb.index(), else_bb.index())
+                }
+                _ => continue,
+            };
+            if ti == ei || ti >= n || ei >= n {
+                continue;
+            }
+            // Explicit LBR/block-count probability always takes top priority.
+            if let Some(explicit_p) =
+                self.branch_prob_permille(&f.name, bi as u32, ti as u32, ei as u32)
+            {
+                cond_then_probs[bi] = Some(explicit_p);
+                continue;
+            }
+            let stop = ipdom[bi];
+            let reg_t = collect_arm_region(f, bi, ti, ei, stop);
+            let reg_e = collect_arm_region(f, bi, ei, ti, stop);
+            let (w_t, call_t, loop_t, cold_t) =
+                summarize_exclusive_arm(f, &dom, &reg_t, &reg_e, &raw_blk_w, &has_call_blk, bi);
+            let (w_e, call_e, loop_e, cold_e) =
+                summarize_exclusive_arm(f, &dom, &reg_e, &reg_t, &raw_blk_w, &has_call_blk, bi);
+
+            let inferred_p: Option<u16> = if w_t > 0 && w_e > 0 {
+                let mut eff_t = w_t;
+                let mut eff_e = w_e;
+                // Conservation of flow at function entry guard (`bi == 0`): when one arm's
+                // total call weight is `< 10%` of `caller_inclusive` and contains no inner loop,
+                // the dominant arm accounts for the remaining `caller_inclusive - minor` samples!
+                if bi == 0 && caller_inclusive >= 20 {
+                    if w_e < w_t && !loop_e && w_e.saturating_mul(10) <= caller_inclusive {
+                        eff_t = eff_t.max(caller_inclusive.saturating_sub(w_e));
+                    } else if w_t < w_e && !loop_t && w_t.saturating_mul(10) <= caller_inclusive {
+                        eff_e = eff_e.max(caller_inclusive.saturating_sub(w_t));
+                    }
+                }
+                let tot = eff_t.saturating_add(eff_e);
+                let p = ((eff_t as u128 * 1000) / tot as u128) as u16;
+                Some(p.clamp(5, 995))
+            } else if w_t > 0 && w_e == 0 && call_e {
+                let p = ((w_t as u128 * 1000) / (w_t.saturating_add(1) as u128)) as u16;
+                Some(p.clamp(500, 995))
+            } else if w_e > 0 && w_t == 0 && call_t {
+                let pe = ((w_e as u128 * 1000) / (w_e.saturating_add(1) as u128)) as u16;
+                Some(1000u16.saturating_sub(pe.clamp(500, 995)))
+            } else if bi == 0 && caller_inclusive >= 20 {
+                // `Vec::push`-style entry guard: one arm is a call-free fast leaf (`!call_arm && !cold_arm`)
+                // while the sibling arm calls a slow helper with `0` or tiny (`< 10%`) samples!
+                if call_e && !call_t && !cold_t && !loop_e && w_e.saturating_mul(10) <= caller_inclusive {
+                    let eff_t = caller_inclusive.saturating_sub(w_e).max(1);
+                    let denom = eff_t.saturating_add(w_e.max(1));
+                    let p = ((eff_t as u128 * 1000) / denom as u128) as u16;
+                    Some(p.clamp(900, 995))
+                } else if call_t && !call_e && !cold_e && !loop_t && w_t.saturating_mul(10) <= caller_inclusive {
+                    let eff_e = caller_inclusive.saturating_sub(w_t).max(1);
+                    let denom = eff_e.saturating_add(w_t.max(1));
+                    let pe = ((eff_e as u128 * 1000) / denom as u128) as u16;
+                    Some(1000u16.saturating_sub(pe.clamp(900, 995)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            cond_then_probs[bi] = inferred_p;
+        }
+
+        Some(InferredFnProfile { block_weights, cond_then_probs, indirect_targets })
+    }
+
+    /// Convenience wrapper returning the inferred `then_bb` probability (`1..=999` permille)
+    /// for `(src_bb -> then_bb vs else_bb)` in `f`, combining explicit profile data with
+    /// call-stack-to-CFG dom/post-dom attribution.
+    pub fn inferred_branch_prob_permille(
+        &self,
+        f: &SsaFn,
+        fn_names: &[Box<str>],
+        imports: &[String],
+        src_bb: u32,
+        then_bb: u32,
+        else_bb: u32,
+    ) -> Option<u16> {
+        if let Some(p) = self.branch_prob_permille(&f.name, src_bb, then_bb, else_bb) {
+            return Some(p);
+        }
+        let inf = self.infer_cfg_profile(f, fn_names, imports)?;
+        let bi = src_bb as usize;
+        let p_raw = *inf.cond_then_probs.get(bi)?;
+        let p = p_raw?;
+        match f.blocks.get(bi)?.term {
+            Terminator::BrIf { then_bb: tb, else_bb: eb, .. }
+            | Terminator::BrICmp { then_bb: tb, else_bb: eb, .. }
+            | Terminator::BrICmpImm { then_bb: tb, else_bb: eb, .. } => {
+                if tb.0 == then_bb && eb.0 == else_bb {
+                    Some(p)
+                } else if tb.0 == else_bb && eb.0 == then_bb {
+                    Some(1000u16.saturating_sub(p))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns dominant inferred indirect-call (`dyn Trait` / fn-ptr) targets for `f` from
+    /// plain macOS `sample` call-stack profiles (`CALLSITE_BB_UNKNOWN`, `is_indirect = false`)
+    /// filtered to targets whose share is at least `min_share_permille` (`0..=1000`).
+    pub fn inferred_indirect_targets_for_fn(
+        &self,
+        f: &SsaFn,
+        fn_names: &[Box<str>],
+        imports: &[String],
+        min_share_permille: u16,
+    ) -> Vec<(String, u64, u16)> {
+        let Some(inf) = self.infer_cfg_profile(f, fn_names, imports) else {
+            return Vec::new();
+        };
+        inf.indirect_targets
+            .into_iter()
+            .filter(|&(_, _, share)| share >= min_share_permille)
+            .collect()
+    }
+}
+
+/// Call-stack-attributed per-function CFG profile synthesized by [`ProfileData::infer_cfg_profile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InferredFnProfile {
+    /// Propagated execution weight per basic block (`len == f.blocks.len()`).
+    pub block_weights: Vec<u64>,
+    /// Inferred `then_bb` branch probability (`1..=999` permille) per basic block.
+    pub cond_then_probs: Vec<Option<u16>>,
+    /// Inferred indirect-call (`dyn Trait` / fn-ptr) targets `(callee_name, count, share_permille)`.
+    pub indirect_targets: Vec<(String, u64, u16)>,
+}
+
+/// Computes immediate post-dominators (`ipdom[bi] = Some(pd)` with virtual exit `None`)
+/// on `f`'s reversed CFG via iterative Cooper-Harvey-Kennedy dataflow.
+fn compute_ipdom(f: &SsaFn) -> Vec<Option<usize>> {
+    let n = f.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let exit_node = n;
+    let total = n + 1;
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); total];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); total];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut any_succ = false;
+        b.term.for_each_succ(|s| {
+            let si = s.index();
+            if si < n {
+                succs[bi].push(si);
+                preds[si].push(bi);
+                any_succ = true;
+            }
+        });
+        if !any_succ {
+            succs[bi].push(exit_node);
+            preds[exit_node].push(bi);
+        }
+    }
+
+    // Reverse post-order from `exit_node` along reversed edges (`preds`).
+    let mut visited = vec![false; total];
+    let mut postorder = Vec::with_capacity(total);
+    let mut stack: Vec<(usize, usize)> = vec![(exit_node, 0)];
+    visited[exit_node] = true;
+    while let Some((u, idx)) = stack.pop() {
+        if idx < preds[u].len() {
+            let p = preds[u][idx];
+            stack.push((u, idx + 1));
+            if !visited[p] {
+                visited[p] = true;
+                stack.push((p, 0));
+            }
+        } else {
+            postorder.push(u);
+        }
+    }
+    postorder.reverse();
+    let mut rpo_num = vec![usize::MAX; total];
+    for (pos, &node) in postorder.iter().enumerate() {
+        rpo_num[node] = pos;
+    }
+
+    let mut idom = vec![usize::MAX; total];
+    idom[exit_node] = exit_node;
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize], rpo_num: &[usize]| -> usize {
+        while a != b {
+            while rpo_num[a] > rpo_num[b] {
+                a = idom[a];
+            }
+            while rpo_num[b] > rpo_num[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &u in &postorder {
+            if u == exit_node {
+                continue;
+            }
+            let mut new_idom = usize::MAX;
+            for &s in &succs[u] {
+                if idom[s] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        s
+                    } else {
+                        intersect(s, new_idom, &idom, &rpo_num)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && idom[u] != new_idom {
+                idom[u] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    (0..n)
+        .map(|bi| {
+            let d = idom[bi];
+            if d < n { Some(d) } else { None }
+        })
+        .collect()
+}
+
+/// Collects blocks reachable from `arm_head` without passing through `stop`, `src_bb`, or `other_arm`.
+fn collect_arm_region(
+    f: &SsaFn,
+    src_bb: usize,
+    arm_head: usize,
+    other_arm: usize,
+    stop: Option<usize>,
+) -> Vec<usize> {
+    let n = f.blocks.len();
+    let mut seen = vec![false; n];
+    let mut out = Vec::new();
+    let mut q = VecDeque::new();
+    if arm_head < n && Some(arm_head) != stop && arm_head != src_bb && arm_head != other_arm {
+        seen[arm_head] = true;
+        q.push_back(arm_head);
+    }
+    while let Some(u) = q.pop_front() {
+        out.push(u);
+        f.blocks[u].term.for_each_succ(|s| {
+            let si = s.index();
+            if si < n
+                && !seen[si]
+                && Some(si) != stop
+                && si != src_bb
+                && si != other_arm
+            {
+                seen[si] = true;
+                q.push_back(si);
+            }
+        });
+    }
+    out
+}
+
+/// Summarizes the strictly exclusive portion of `reg` (excluding any block also in `other_reg`),
+/// returning `(weight, has_callsite, has_deeper_loop, is_cold_arm)`.
+fn summarize_exclusive_arm(
+    f: &SsaFn,
+    dom: &DomTree,
+    reg: &[usize],
+    other_reg: &[usize],
+    raw_blk_w: &[u64],
+    has_call_blk: &[bool],
+    src_bb: usize,
+) -> (u64, bool, bool, bool) {
+    let mut excl: Vec<usize> = Vec::with_capacity(reg.len());
+    for &b in reg {
+        if !other_reg.contains(&b) {
+            excl.push(b);
+        }
+    }
+    if excl.is_empty() {
+        return (0, false, false, false);
+    }
+    let src_depth = f.blocks[src_bb].loop_depth;
+    let mut has_call = false;
+    let mut has_deeper_loop = false;
+    let head = excl[0];
+    let is_cold = f.blocks[head].is_cold
+        || matches!(f.blocks[head].term, Terminator::Trap | Terminator::Unreachable);
+    let mut pos_blks: Vec<usize> = Vec::new();
+    for &b in &excl {
+        if has_call_blk[b] {
+            has_call = true;
+        }
+        if f.blocks[b].loop_depth > src_depth {
+            has_deeper_loop = true;
+        }
+        if raw_blk_w[b] > 0 {
+            pos_blks.push(b);
+        }
+    }
+    // Sum weights of mutually non-dominating positive blocks in `excl` (sequential calls in the
+    // same chain take `max`; disjoint sibling sub-arms inside `excl` sum cleanly!).
+    let mut total_w = 0u64;
+    for &b in &pos_blks {
+        let b_id = crate::ir::BlockId(b as u32);
+        let dominated_by_higher = pos_blks.iter().any(|&other| {
+            other != b
+                && raw_blk_w[other] >= raw_blk_w[b]
+                && dom.dominates(crate::ir::BlockId(other as u32), b_id)
+        });
+        if !dominated_by_higher {
+            total_w = total_w.saturating_add(raw_blk_w[b]);
+        }
+    }
+    (total_w, has_call, has_deeper_loop, is_cold)
+}
+
+/// Process-wide module symbol-name table installed around `optimize_module` ONLY when PGO is
+/// active, enabling `prefetch.rs` and `layout.rs` to resolve `CallTarget::Direct(FuncId)` into
+/// canonical symbol names with zero signature churn and ~0.3 ns overhead when PGO is disabled.
+static HAS_ACTIVE_FN_NAMES: AtomicBool = AtomicBool::new(false);
+static ACTIVE_FN_NAMES: OnceLock<RwLock<Option<Arc<[Box<str>]>>>> = OnceLock::new();
+
+/// RAII guard installing `m.names` for call-stack-driven PGO attribution during one module run.
+pub struct ActiveFnNamesGuard {
+    installed: bool,
+}
+
+impl ActiveFnNamesGuard {
+    /// Installs `names` ONLY when an active [`ProfileData`] is present; no-op otherwise.
+    pub fn install(names: &[Box<str>]) -> Self {
+        if active_profile().is_none() || names.is_empty() {
+            return Self { installed: false };
+        }
+        let arc: Arc<[Box<str>]> = Arc::from(names.to_vec().into_boxed_slice());
+        let slot = ACTIVE_FN_NAMES.get_or_init(|| RwLock::new(None));
+        if let Ok(mut guard) = slot.write() {
+            *guard = Some(arc);
+            HAS_ACTIVE_FN_NAMES.store(true, Ordering::Release);
+            return Self { installed: true };
+        }
+        Self { installed: false }
+    }
+}
+
+impl Drop for ActiveFnNamesGuard {
+    fn drop(&mut self) {
+        if self.installed
+            && let Some(slot) = ACTIVE_FN_NAMES.get()
+            && let Ok(mut guard) = slot.write()
+        {
+            *guard = None;
+            HAS_ACTIVE_FN_NAMES.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Returns the active module function-name table if installed via [`ActiveFnNamesGuard`].
+pub fn active_fn_names() -> Option<Arc<[Box<str>]>> {
+    if !HAS_ACTIVE_FN_NAMES.load(Ordering::Acquire) {
+        return None;
+    }
+    ACTIVE_FN_NAMES
+        .get()?
+        .read()
+        .ok()?
+        .as_ref()
+        .map(Arc::clone)
 }
 
 /// Process-wide active profile (explicitly installed via [`set_active_profile`] or lazily
@@ -979,5 +1548,172 @@ mod tests {
         assert_eq!(a.entry_count("foo"), 350);
         assert_eq!(a.call_edge_count("foo", "bar"), 100);
         assert_eq!(a.entry_count("baz"), 50);
+    }
+
+    #[test]
+    fn wave132_callstack_sample_to_cfg_attribution_and_indirect_targets() {
+        use crate::ir::{AbiReg, CallInfo, ICmpOp, Ty};
+
+        // 1. Exact `eval_step` CFG from `/tmp/concorde2_bench/pgo` (static devirt + cold slow path):
+        //    bb0: if tag < 250 -> bb1 (fast_dispatch) else -> bb5 (cold_slow_path)
+        //    bb1: if fn_ptr == &FastAdd -> bb2 (Direct FastAdd::apply) else -> bb3
+        //    bb3: if fn_ptr == &RareMul -> bb4 (Direct RareMul::apply) else -> bb6 (Direct RareXor::apply)
+        //    bb2, bb4, bb6 -> ret; bb5 -> TailCall(cold_slow_path)
+        let fn_names: Vec<Box<str>> = vec![
+            "_RNvC3pgo9eval_step".into(),
+            "_RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply".into(),
+            "_RNvXC3pgoNtB2_7RareMulNtB2_2Op5apply".into(),
+            "_RNvXC3pgoNtB2_7RareXorNtB2_2Op5apply".into(),
+            "_RNvC3pgo14cold_slow_path".into(),
+        ];
+        let mut f = SsaFn::new(0, fn_names[0].to_string());
+        let x = f.new_val(Ty::I64);
+        let tag = f.new_val(Ty::I64);
+        let fptr = f.new_val(Ty::I64);
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::I64, x),
+            (AbiReg::Gpr(1), Ty::I64, tag),
+            (AbiReg::Gpr(2), Ty::I64, fptr),
+        ]);
+        let (b0, b1, b2, b3, b4, b5, b6) = (
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+        );
+        let r_fast = f.new_val(Ty::I64);
+        let r_mul = f.new_val(Ty::I64);
+        let r_xor = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: fptr, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        ]);
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: tag,
+            imm: 250,
+            then_bb: b1,
+            else_bb: b5,
+        };
+        f.blocks[b1.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: fptr,
+            imm: 1,
+            then_bb: b2,
+            else_bb: b3,
+        };
+        f.blocks[b2.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_fast)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_fast)]);
+        f.blocks[b3.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: fptr,
+            imm: 2,
+            then_bb: b4,
+            else_bb: b6,
+        };
+        f.blocks[b4.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(2),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_mul)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b4.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_mul)]);
+        f.blocks[b5.index()].term = Terminator::TailCall {
+            target: CallTarget::Direct(4),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+        };
+        f.blocks[b6.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(3),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_xor)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b6.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_xor)]);
+        f.verify().unwrap();
+
+        // Plain macOS `sample`-style profile: ZERO `block_counts`, ZERO `edge_probs`,
+        // frameless-leaf `FastAdd::apply` = 133 samples (no direct edge!), `cold_slow_path` = 19!
+        let mut prof = ProfileData::new();
+        prof.record_sample("__RNvC3pgo9eval_step", 721);
+        prof.record_sample("__RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply", 133);
+        prof.record_sample("__RNvC3pgo14cold_slow_path", 19);
+        prof.record_call_edge("__RNvC3pgo9eval_step", "__RNvC3pgo14cold_slow_path", 19, false);
+        prof.finalize();
+
+        let inf = prof.infer_cfg_profile(&f, &fn_names, &[]).expect("infer eval_step");
+        let p_entry = inf.cond_then_probs[b0.index()].expect("entry guard prob");
+        let p_fast_add = inf.cond_then_probs[b1.index()].expect("FastAdd check prob");
+        assert!(p_entry >= 950, "tag < 250 must infer >= 95% (got {p_entry})");
+        assert!(p_fast_add >= 980, "FastAdd arm must infer >= 98% (got {p_fast_add})");
+
+        // 2. Plain macOS `sample` (`is_indirect = false`) indirect `dyn Trait` target separation:
+        let mut f_dyn = SsaFn::new(0, "dyn_dispatch".into());
+        let fp_val = f_dyn.new_val(Ty::Ptr);
+        f_dyn.params.push((AbiReg::Gpr(0), Ty::Ptr, fp_val));
+        let d0 = f_dyn.new_block();
+        let d_fast = f_dyn.new_block();
+        let d_slow = f_dyn.new_block();
+        let r0 = f_dyn.new_val(Ty::I64);
+        f_dyn.blocks[d0.index()].insts.push(Inst::Param {
+            dst: fp_val,
+            ty: Ty::Ptr,
+            reg: AbiReg::Gpr(0),
+        });
+        f_dyn.blocks[d0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Ne,
+            lhs: fp_val,
+            imm: 0,
+            then_bb: d_fast,
+            else_bb: d_slow,
+        };
+        f_dyn.blocks[d_fast.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Indirect(fp_val),
+            args: Vec::new(),
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r0)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f_dyn.blocks[d_fast.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]);
+        f_dyn.blocks[d_slow.index()].term = Terminator::TailCall {
+            target: CallTarget::Direct(4),
+            args: Vec::new(),
+        };
+        f_dyn.verify().unwrap();
+
+        let mut prof_dyn = ProfileData::new();
+        prof_dyn.record_sample("dyn_dispatch", 1000);
+        // All edges recorded with `is_indirect = false` (just like macOS `/usr/bin/sample`!).
+        prof_dyn.record_call_edge("dyn_dispatch", "_RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply", 950, false);
+        prof_dyn.record_call_edge("dyn_dispatch", "_RNvXC3pgoNtB2_7RareMulNtB2_2Op5apply", 30, false);
+        prof_dyn.record_call_edge("dyn_dispatch", "_RNvC3pgo14cold_slow_path", 20, false);
+        prof_dyn.finalize();
+
+        let ind = prof_dyn.inferred_indirect_targets_for_fn(&f_dyn, &fn_names, &[], 700);
+        assert_eq!(ind.len(), 1, "only dominant indirect target (>= 70%) must be returned");
+        assert_eq!(ind[0].0, "RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply");
+        assert_eq!(ind[0].1, 950);
+        assert!(ind[0].2 >= 960 && ind[0].2 <= 975, "share excludes direct cold_slow_path: {}", ind[0].2);
+
+        // Mach-O (`__RNv...`), ELF (`_RNv...`), and sample-stripped (`RNv...`) names must hash identically.
+        assert_eq!(canonical_symbol_name("__RNvC3pgo9eval_step"), "RNvC3pgo9eval_step");
+        assert_eq!(canonical_symbol_name("_RNvC3pgo9eval_step"), "RNvC3pgo9eval_step");
+        assert_eq!(canonical_symbol_name("RNvC3pgo9eval_step"), "RNvC3pgo9eval_step");
+        assert_eq!(fn_name_hash("__RNvC3pgo9eval_step"), fn_name_hash("RNvC3pgo9eval_step"));
     }
 }

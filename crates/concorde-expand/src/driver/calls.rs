@@ -1135,19 +1135,26 @@ impl Expander {
                            prov_step: &[u16],
                            memo: &mut super::scope::ResolveCtxMemo<'_>|
          -> Option<u32> {
-            let dollar = if call.segs[0].0 == DOLLAR_CRATE {
-                let ctx = scratch.ctx[call.segs[0].1 as usize];
-                let m = if ctx & BODY_PROV != 0 {
+            let ctx_macro = |ctx: u32| -> Option<u32> {
+                if ctx & BODY_PROV != 0 {
                     let s = *prov_step.get((ctx & !BODY_PROV) as usize)? as usize;
-                    local_steps[s].m
+                    Some(local_steps[s].m)
                 } else {
-                    self.hyg.dollar_crate_macro(ctx)?
-                };
+                    self.hyg.dollar_crate_macro(ctx)
+                }
+            };
+            let dollar = if call.segs[0].0 == DOLLAR_CRATE {
+                let m = ctx_macro(scratch.ctx[call.segs[0].1 as usize])?;
                 Some(self.macros[m as usize].crate_id)
             } else {
                 None
             };
-            let m = self.resolve_path_global_memo(c.node, &call.segs, call.global, dollar, memo)?;
+            let local_inner_mid = if call.segs.len() == 1 && !call.global {
+                ctx_macro(scratch.ctx[call.segs[0].1 as usize])
+            } else {
+                None
+            };
+            let m = self.resolve_path_global_memo(c.node, &call.segs, call.global, dollar, local_inner_mid, memo)?;
             if self.macros[m as usize].builtin != 0 || self.pm_is(m) {
                 return None;
             }

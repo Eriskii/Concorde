@@ -1638,6 +1638,50 @@ fn run_backward_mov_pass_x64(
                         insts[i] = X64Inst::CmpMemImm { size: sz, mem: lmem, imm: 0 };
                         *any_nop = true;
                     }
+                } else {
+                    // Fuse `SetCc(r, set_cc); <flag-preserving not touching r>; Test(r, r); CMov+(E|Ne)`
+                    // into direct `CMov+(set_cc / set_cc.invert())` when `r` & flags are dead afterwards!
+                    let mut end_k = i + 1;
+                    while end_k < insts.len() {
+                        match insts[end_k] {
+                            X64Inst::Nop => end_k += 1,
+                            X64Inst::CMov { cc: X64Cc::E | X64Cc::Ne, .. }
+                            | X64Inst::CMovMem { cc: X64Cc::E | X64Cc::Ne, .. } => end_k += 1,
+                            _ => break,
+                        }
+                    }
+                    let has_cmov = insts[i + 1..end_k]
+                        .iter()
+                        .any(|ins| matches!(ins, X64Inst::CMov { .. } | X64Inst::CMovMem { .. }));
+                    if has_cmov && !flags_read(&insts[end_k..]) {
+                        let r_phys = lhs.phys_num();
+                        let mut set_idx = None;
+                        let scan_lo = i.saturating_sub(16);
+                        for p in (scan_lo..i).rev() {
+                            match insts[p] {
+                                X64Inst::Nop => continue,
+                                X64Inst::SetCc { dst: sd, cc: set_cc } if sd == lhs => {
+                                    set_idx = Some((p, set_cc));
+                                    break;
+                                }
+                                ref mid if preserves_flags(mid) && !inst_touches_gpr(mid, r_phys) => continue,
+                                _ => break,
+                            }
+                        }
+                        if let Some((p, set_cc)) = set_idx {
+                            insts[p] = X64Inst::Nop;
+                            insts[i] = X64Inst::Nop;
+                            for ins in &mut insts[i + 1..end_k] {
+                                match ins {
+                                    X64Inst::CMov { cc, .. } | X64Inst::CMovMem { cc, .. } => {
+                                        *cc = if *cc == X64Cc::Ne { set_cc } else { set_cc.invert() };
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            *any_nop = true;
+                        }
+                    }
                 }
             }
             &X64Inst::Alu { dst, is64, op, lhs, rhs }
@@ -1802,6 +1846,15 @@ fn run_backward_mov_pass_x64(
                 if let Some(prev_idx) = (0..i).rev().find(|&k| !matches!(insts[k], X64Inst::Nop))
                     && let Some((p, pmem_or_tls)) = match insts[prev_idx] {
                         X64Inst::Lea { dst: p, mem: pmem } if p.is_phys() && p.phys_num() < 16 => Some((p, Ok(pmem))),
+                        X64Inst::Mov { dst: p, src, class: X64RegClass::Gpr }
+                            if p.is_phys()
+                                && p.phys_num() < 16
+                                && src.is_phys()
+                                && src.phys_num() < 16
+                                && src.phys_num() != RSP =>
+                        {
+                            Some((p, Ok(X64Mem::BaseDisp { base: src, disp: 0 })))
+                        }
                         X64Inst::TlsAddr { dst: p, tlv } if p.is_phys() && p.phys_num() < 16 => Some((p, Err(tlv))),
                         _ => None,
                     }
@@ -4979,6 +5032,63 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
 /// stores exposed by store-to-load forwarding), reclaiming `frame_bytes = 0` on frameless leaves when no spills
 /// or local slots remain!
 fn eliminate_dead_spill_stores_x64(mf: &mut X64Func) {
+    // 0. Post-copy-prop/retarget redundant spill-reload elimination: if a spilled emergency save
+    //    `Store(R, Spill(off))` is followed by `Load(R, Spill(off))` with no intervening write to `R`
+    //    or `Spill(off)`, turn the `Load` into `Nop` so steps 1 & 2 delete the dead `Store` too!
+    for blk in &mut mf.blocks {
+        let mut live_spill: Vec<(i32, X64Reg, X64MemSize)> = Vec::new();
+        let mut any_nop = false;
+        for inst in &mut blk.insts {
+            if let X64Inst::Load { dst, size, mem: X64Mem::Spill { off } } = *inst
+                && dst.is_phys()
+                && live_spill.iter().any(|&(o, r, s)| o == off && r == dst && s == size)
+            {
+                *inst = X64Inst::Nop;
+                any_nop = true;
+                continue;
+            }
+            match *inst {
+                X64Inst::Store { src, size, mem: X64Mem::Spill { off } } if src.is_phys() => {
+                    let hi = off + size.bytes() as i32;
+                    live_spill.retain(|&(o, _, s)| o + s.bytes() as i32 <= off || hi <= o);
+                    live_spill.push((off, src, size));
+                }
+                X64Inst::Load { dst, size, mem: X64Mem::Spill { off } } if dst.is_phys() => {
+                    let is_xmm = size.class() == X64RegClass::Xmm;
+                    live_spill.retain(|&(_, r, s)| (s.class() == X64RegClass::Xmm) != is_xmm || r != dst);
+                    live_spill.push((off, dst, size));
+                }
+                X64Inst::StoreImm { size, mem: X64Mem::Spill { off }, .. }
+                | X64Inst::AluToMem { size, mem: X64Mem::Spill { off }, .. }
+                | X64Inst::AluToMemImm { size, mem: X64Mem::Spill { off }, .. } => {
+                    let hi = off + size.bytes() as i32;
+                    live_spill.retain(|&(o, _, s)| o + s.bytes() as i32 <= off || hi <= o);
+                }
+                ref other => {
+                    if other.is_call_like() || matches!(other, X64Inst::ParCopy(_)) {
+                        live_spill.clear();
+                    } else {
+                        let g_def = x64_gpr_def_mask(other);
+                        let x_def = x64_xmm_def_mask(other);
+                        if g_def != 0 || x_def != 0 {
+                            live_spill.retain(|&(_, r, s)| {
+                                let bit = 1u16 << r.phys_num();
+                                if s.class() == X64RegClass::Xmm {
+                                    (x_def & bit) == 0
+                                } else {
+                                    (g_def & bit) == 0
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if any_nop {
+            blk.insts.retain(|i| !matches!(i, X64Inst::Nop));
+        }
+    }
+
     // 1. Intra-block dead spill-store overwrite elimination.
     for blk in &mut mf.blocks {
         let mut overwritten: Vec<(i32, i32)> = Vec::new();

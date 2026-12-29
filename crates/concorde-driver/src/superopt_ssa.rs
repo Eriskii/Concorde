@@ -747,7 +747,7 @@ fn from_ssa_vun(op: SsaVecUnOp) -> VecUnOp {
 fn inst_to_ssa_node(inst: &Inst, val_ty: &[Ty]) -> SsaNode {
     match *inst {
         Inst::Const { dst, ty, val } => SsaNode::Const { dst: SsaVal(dst.0), ty: to_ssa_ty(ty), val },
-        Inst::Const128 { dst, lo, hi } => SsaNode::Const128 { dst: SsaVal(dst.0), lo, hi },
+        Inst::VecConst { dst, lo, hi } => SsaNode::Const128 { dst: SsaVal(dst.0), lo, hi },
         Inst::Copy { dst, ty, src } => SsaNode::Copy { dst: SsaVal(dst.0), ty: to_ssa_ty(ty), src: SsaVal(src.0) },
         Inst::Bitcast { dst, dst_ty, src }
             if matches!(dst_ty, Ty::I64 | Ty::Ptr)
@@ -2856,7 +2856,7 @@ fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool, call_heat: u32) ->
                         | Inst::VecBin { .. }
                         | Inst::VecUn { .. }
                         | Inst::VecBsl { .. }
-                        | Inst::Const128 { .. }
+                        | Inst::VecConst { .. }
                 ) {
                     pure_cnt += 1;
                     if pure_cnt >= 2 {
@@ -2958,7 +2958,7 @@ fn ssa_node_to_inst(
         }
         SsaNode::Const128 { dst, lo, hi } => {
             let d = alloc(f, val_map, dst, Ty::V128);
-            Some(Inst::Const128 { dst: d, lo, hi })
+            Some(Inst::VecConst { dst: d, lo, hi })
         }
         SsaNode::Copy { dst, ty, src } => {
             let t = from_ssa_ty(ty)?;
@@ -4639,6 +4639,108 @@ pub(crate) fn run_ssa_superopt(
         BudgetSpec::Duration(_) => 1,
     };
     run_ssa_superopt_multipass(fns, opt_cfg, pcfg, max_passes)
+}
+
+/// Parsed options for `concorde superopt-mine` (`R-5` + `P2-4B` AlphaEvolve offline lemma miner).
+#[derive(Clone, Debug)]
+pub(crate) struct SuperoptMineOpts {
+    pub db_path: Option<std::path::PathBuf>,
+    pub cfg: concorde_superopt::EvolveConfig,
+    pub status_only: bool,
+}
+
+pub(crate) fn parse_superopt_mine_args(args: &[String]) -> Result<SuperoptMineOpts, String> {
+    let mut db_path: Option<std::path::PathBuf> = None;
+    let mut cfg = concorde_superopt::EvolveConfig { population_size: 96, generations: 48, ..Default::default() };
+    let mut status_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next_val = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx).cloned().ok_or_else(|| format!("missing value for `{flag}`"))
+        };
+        if a == "--db" {
+            db_path = Some(std::path::PathBuf::from(next_val(&mut i, "--db")?));
+        } else if let Some(v) = a.strip_prefix("--db=") {
+            db_path = Some(std::path::PathBuf::from(v));
+        } else if a == "--generations" {
+            let v = next_val(&mut i, "--generations")?;
+            cfg.generations = v.parse::<usize>().map_err(|_| format!("invalid --generations `{v}`"))?;
+        } else if let Some(v) = a.strip_prefix("--generations=") {
+            cfg.generations = v.parse::<usize>().map_err(|_| format!("invalid --generations `{v}`"))?;
+        } else if a == "--population" {
+            let v = next_val(&mut i, "--population")?;
+            cfg.population_size = v.parse::<usize>().map_err(|_| format!("invalid --population `{v}`"))?;
+        } else if let Some(v) = a.strip_prefix("--population=") {
+            cfg.population_size = v.parse::<usize>().map_err(|_| format!("invalid --population `{v}`"))?;
+        } else if a == "--seed" {
+            let v = next_val(&mut i, "--seed")?;
+            cfg.seed = v.parse::<u64>().map_err(|_| format!("invalid --seed `{v}`"))?;
+        } else if let Some(v) = a.strip_prefix("--seed=") {
+            cfg.seed = v.parse::<u64>().map_err(|_| format!("invalid --seed `{v}`"))?;
+        } else if a == "--max-insts" {
+            let v = next_val(&mut i, "--max-insts")?;
+            cfg.max_insts = v.parse::<usize>().map_err(|_| format!("invalid --max-insts `{v}`"))?;
+        } else if let Some(v) = a.strip_prefix("--max-insts=") {
+            cfg.max_insts = v.parse::<usize>().map_err(|_| format!("invalid --max-insts `{v}`"))?;
+        } else if a == "--budget" {
+            let v = next_val(&mut i, "--budget")?;
+            cfg.sat_conflict_budget = v.parse::<u32>().map_err(|_| format!("invalid --budget `{v}`"))?;
+        } else if let Some(v) = a.strip_prefix("--budget=") {
+            cfg.sat_conflict_budget = v.parse::<u32>().map_err(|_| format!("invalid --budget `{v}`"))?;
+        } else if a == "--prefer-size" {
+            cfg.prefer_size = true;
+        } else if a == "--no-hw-oracle" {
+            cfg.use_hw_oracle = false;
+        } else if a == "--status" {
+            status_only = true;
+        } else {
+            return Err(format!("unknown `concorde superopt-mine` option `{a}`"));
+        }
+        i += 1;
+    }
+    if cfg.population_size < 4 {
+        return Err("--population must be >= 4".into());
+    }
+    if cfg.max_insts < 2 {
+        return Err("--max-insts must be >= 2".into());
+    }
+    Ok(SuperoptMineOpts { db_path, cfg, status_only })
+}
+
+/// CLI handler for `concorde superopt-mine` (`R-5` AlphaEvolve evolutionary miner + formal SAT certificates).
+pub fn run_superopt_mine_cli(args: &[String]) -> Result<(), String> {
+    let opts = parse_superopt_mine_args(args)?;
+    let target_path = opts
+        .db_path
+        .clone()
+        .unwrap_or_else(concorde_superopt::lemma_db::LemmaDb::default_cache_path);
+    if opts.status_only {
+        let db = concorde_superopt::lemma_db::LemmaDb::load_or_empty(&target_path)
+            .map_err(|e| format!("{}: {e}", target_path.display()))?;
+        println!("concorde superopt-mine db: {} ({} certified lemmas)", target_path.display(), db.len());
+        return Ok(());
+    }
+    let report = concorde_superopt::mine_hot_loops_into_lemma_db(
+        &[],
+        opts.db_path.as_deref(),
+        &opts.cfg,
+        true,
+    )
+    .map_err(|e| format!("superopt-mine failed: {e}"))?;
+    println!(
+        "concorde superopt-mine: db={} | seeds={} (cached={}) | certified={} | inserted={} | total={} | {} ms",
+        report.db_path.display(),
+        report.unique_specs,
+        report.cached_hits,
+        report.discoveries_certified,
+        report.lemmas_inserted,
+        report.db_total_entries,
+        report.elapsed_ms,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6728,6 +6830,72 @@ mod tests {
         assert_eq!((converted, memo.misses(), memo.hits()), (4, 2, 6));
         for f in fns.iter().flatten() {
             f.verify().expect("flattened diamond valid");
+        }
+    }
+
+    #[test]
+    fn superopt_mine_cli_parses_options_and_runs_status_and_mining() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let opts = parse_superopt_mine_args(&s(&[
+            "--db",
+            "/tmp/test_mine.db",
+            "--generations=8",
+            "--population",
+            "16",
+            "--seed=77",
+            "--max-insts=4",
+            "--budget=4096",
+            "--prefer-size",
+            "--no-hw-oracle",
+        ]))
+        .expect("parse superopt-mine opts");
+        assert_eq!(opts.db_path.as_deref(), Some(std::path::Path::new("/tmp/test_mine.db")));
+        assert_eq!(opts.cfg.generations, 8);
+        assert_eq!(opts.cfg.population_size, 16);
+        assert_eq!(opts.cfg.seed, 77);
+        assert_eq!(opts.cfg.max_insts, 4);
+        assert_eq!(opts.cfg.sat_conflict_budget, 4096);
+        assert!(opts.cfg.prefer_size);
+        assert!(!opts.cfg.use_hw_oracle);
+        assert!(!opts.status_only);
+
+        assert!(parse_superopt_mine_args(&s(&["--population=2"])).is_err());
+        assert!(parse_superopt_mine_args(&s(&["--bogus"])).is_err());
+        assert!(!crate::rustc::wanted(&s(&["concorde", "superopt-mine", "--status"])));
+
+        let db_path = std::env::temp_dir().join(format!("concorde_superopt_mine_cli_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let db_str = db_path.to_string_lossy().into_owned();
+        run_superopt_mine_cli(&s(&["--db", &db_str, "--generations=4", "--population=16", "--no-hw-oracle"]))
+            .expect("superopt-mine run");
+        assert!(db_path.is_file(), "lemmas.db v2 must be persisted atomically");
+        run_superopt_mine_cli(&s(&["--db", &db_str, "--status"])).expect("superopt-mine status");
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn wave132_v128_const128_patch_emits_vec_const_not_scalar_const128() {
+        // 1. `inst_to_ssa_node` must lift `Inst::VecConst` (V128) and NOT scalar `Inst::Const128` (I128).
+        let vc = Inst::VecConst { dst: Val(1), lo: u64::MAX, hi: u64::MAX };
+        assert!(matches!(
+            inst_to_ssa_node(&vc, &[Ty::V128, Ty::V128]),
+            SsaNode::Const128 { dst: SsaVal(1), lo: u64::MAX, hi: u64::MAX }
+        ));
+        let sc = Inst::Const128 { dst: Val(1), lo: 7, hi: 9 };
+        assert!(matches!(inst_to_ssa_node(&sc, &[Ty::I128, Ty::I128]), SsaNode::Opaque { .. }));
+
+        // 2. `ssa_node_to_inst` must emit `Inst::VecConst` (NEVER `Inst::Const128`) for `SsaNode::Const128`.
+        let mut f = SsaFn::new(0, "v128_const_patch".into());
+        let mut val_map = FxMap::default();
+        let node = SsaNode::Const128 { dst: SsaVal(42), lo: u64::MAX, hi: u64::MAX };
+        let inst = ssa_node_to_inst(&node, &mut f, &mut val_map, OptTarget::Arm64Macos)
+            .expect("lower SsaNode::Const128");
+        match inst {
+            Inst::VecConst { dst, lo, hi } => {
+                assert_eq!(f.val_ty[dst.index()], Ty::V128);
+                assert_eq!((lo, hi), (u64::MAX, u64::MAX));
+            }
+            other => panic!("expected Inst::VecConst for SsaNode::Const128, got {other:?}"),
         }
     }
 }

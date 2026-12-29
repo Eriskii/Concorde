@@ -2102,6 +2102,9 @@ impl<'a> SelCx<'a> {
                 }
             }
             Inst::Const128 { dst, lo, hi } => {
+                if self.f.val_ty.get(dst.index()).copied() != Some(Ty::I128) {
+                    return None;
+                }
                 out.push(MInst::MovImm { dst: self.vreg(dst), is64: true, val: lo });
                 out.push(MInst::MovImm { dst: self.vhi(dst), is64: true, val: hi });
             }

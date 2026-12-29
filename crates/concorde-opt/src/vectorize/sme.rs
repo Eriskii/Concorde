@@ -24,6 +24,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use concorde_codegen::ir::{NativeCallSite, NativeFn, NativeReloc};
@@ -183,6 +184,9 @@ pub struct SmePolicy {
     pub check_host_sme: bool,
     /// Optional address of a `u8` / `AtomicU8` runtime feature flag (`0` => fallback, non-zero => SME).
     pub runtime_flag_ptr: Option<usize>,
+    /// Permit non-IEEE-754 parallel reassociation for scalar FP reductions (`Dot` / `SumReduce`).
+    /// Disabled by default to preserve strict left-to-right Rust IEEE-754 floating-point semantics.
+    pub allow_fp_reassoc: bool,
 }
 
 impl Default for SmePolicy {
@@ -193,6 +197,7 @@ impl Default for SmePolicy {
             min_sve_f64_len: 128,
             check_host_sme: true,
             runtime_flag_ptr: None,
+            allow_fp_reassoc: false,
         }
     }
 }
@@ -200,31 +205,82 @@ impl Default for SmePolicy {
 impl SmePolicy {
     /// Test policy with zero size thresholds so small/odd dimensions exercise SME directly.
     pub const fn force_all_sizes() -> Self {
-        Self { min_gemm_ops: 0, min_sve_f32_len: 0, min_sve_f64_len: 0, check_host_sme: true, runtime_flag_ptr: None }
+        Self {
+            min_gemm_ops: 0,
+            min_sve_f32_len: 0,
+            min_sve_f64_len: 0,
+            check_host_sme: true,
+            runtime_flag_ptr: None,
+            allow_fp_reassoc: true,
+        }
     }
 }
 
-/// Fingerprint tying a pre-NEON detected [`SmeKernel`] to its exact [`SsaFn`] signature.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Fingerprint tying a pre-NEON detected [`SmeKernel`] to its exact [`SsaFn`] identity and ABI
+/// (`params` registers/types + reachable `Ret` registers/types) with zero heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FnKey {
     func_id: u32,
-    name: String,
-    params_len: usize,
+    name_hash: u64,
+    abi_hash: u64,
 }
+
+static RECORDED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn recorded_kernels() -> &'static Mutex<HashMap<FnKey, SmeKernel>> {
     static MAP: OnceLock<Mutex<HashMap<FnKey, SmeKernel>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[inline]
+fn fnv_mix(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x0100_0000_01b3)
+}
+
+#[inline]
+fn abi_reg_tag(reg: AbiReg) -> u64 {
+    match reg {
+        AbiReg::Gpr(r) => r as u64,
+        AbiReg::GprSext(r) => 0x300 | (r as u64),
+        AbiReg::Fpr(r) => 0x100 | (r as u64),
+        AbiReg::Stack { off, .. } => 0x200 | ((off as u64) << 16),
+    }
+}
+
+#[inline]
 fn fn_key(f: &SsaFn) -> FnKey {
-    FnKey { func_id: f.func_id, name: f.name.clone(), params_len: f.params.len() }
+    let mut nh = 0xcbf2_9ce4_8422_2325u64;
+    for &b in f.name.as_bytes() {
+        nh = fnv_mix(nh, b as u64);
+    }
+    let mut ah = fnv_mix(0xcbf2_9ce4_8422_2325u64, f.params.len() as u64);
+    for &(reg, ty, _) in &f.params {
+        ah = fnv_mix(ah, abi_reg_tag(reg) | ((ty as u64) << 48));
+    }
+    for b in &f.blocks {
+        if let Terminator::Ret(rets) = &b.term {
+            ah = fnv_mix(ah, 0x700 | (rets.len() as u64));
+            for &(reg, ty, _) in rets {
+                ah = fnv_mix(ah, abi_reg_tag(reg) | ((ty as u64) << 48));
+            }
+            break;
+        }
+    }
+    FnKey { func_id: f.func_id, name_hash: nh, abi_hash: ah }
+}
+
+/// O(1) fast pre-filter so non-FP, sret, or single-block functions pay ~0 ns and never contend
+/// on `recorded_kernels()` or build dominator trees.
+#[inline]
+fn fast_fp_loop_candidate(f: &SsaFn) -> bool {
+    !f.has_sret && f.blocks.len() >= 2 && f.val_ty.iter().any(|t| matches!(t, Ty::F32 | Ty::F64))
 }
 
 /// Records an [`SmeKernel`] detected before 128-bit NEON loop vectorization so the NEON pass can
 /// still optimize the fallback body while `emit_a64` wraps it with the SME/SME2 fast path.
 pub fn record_pre_neon_kernel(f: &SsaFn) -> Option<SmeKernel> {
-    if !emit_sme::sme_enabled() {
+    if !emit_sme::sme_enabled() || !fast_fp_loop_candidate(f) {
         return None;
     }
     let k = detect_sme_kernel(f)?;
@@ -232,13 +288,24 @@ pub fn record_pre_neon_kernel(f: &SsaFn) -> Option<SmeKernel> {
         return None;
     }
     if let Ok(mut map) = recorded_kernels().lock() {
-        map.insert(fn_key(f), k);
+        if map.len() >= 4096 {
+            map.clear();
+            RECORDED_COUNT.store(0, Ordering::Relaxed);
+        }
+        if map.insert(fn_key(f), k).is_none() {
+            RECORDED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
     }
     Some(k)
 }
 
-fn take_recorded_kernel(f: &SsaFn) -> Option<SmeKernel> {
-    recorded_kernels().lock().ok()?.remove(&fn_key(f))
+/// Looks up a previously recorded pre-NEON kernel without consuming it (Stage 5 may compile a
+/// function multiple times across `trace_alloc` speculative evaluation and final codegen).
+fn lookup_recorded_kernel(f: &SsaFn) -> Option<SmeKernel> {
+    if RECORDED_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    recorded_kernels().lock().ok()?.get(&fn_key(f)).copied()
 }
 
 thread_local! {
@@ -265,14 +332,24 @@ pub fn try_wrap_sme_fn(f: &SsaFn, fallback: &NativeFn) -> Option<NativeFn> {
 
 /// Same as [`try_wrap_sme_fn`], parameterized by [`SmePolicy`] for benchmarking and edge tests.
 pub fn try_wrap_sme_fn_with_policy(f: &SsaFn, fallback: &NativeFn, policy: SmePolicy) -> Option<NativeFn> {
-    if policy.check_host_sme && !emit_sme::sme_enabled() {
+    if (policy.check_host_sme && !emit_sme::sme_enabled())
+        || fallback.is_byte_code()
+        || !fast_fp_loop_candidate(f)
+        || !is_sme_safe_fn(f)
+    {
         return None;
     }
-    if !is_sme_safe_fn(f) || fallback.is_byte_code() || !fallback.call_sites.is_empty() {
-        return None;
-    }
-    let kernel = take_recorded_kernel(f).or_else(|| detect_sme_kernel(f))?;
+    let kernel = lookup_recorded_kernel(f).or_else(|| detect_sme_kernel(f))?;
     if policy.check_host_sme && kernel.needs_f64_za() && !emit_sme::has_apple_sme_f64f64() {
+        return None;
+    }
+    // Strict non-FMA `saxpy` (`y[i] += alpha * x[i]` without `MAdd`) is L2-bandwidth-bound and
+    // stays faster on 8-way unrolled 128-bit NEON than Streaming SVE `fmul+fadd` in production.
+    if matches!(kernel, SmeKernel::Saxpy { fused_fma: false, .. }) && policy.min_sve_f32_len > 0 {
+        return None;
+    }
+    // Preserve strict IEEE-754 left-to-right FP reduction semantics unless reassociation is allowed.
+    if matches!(kernel, SmeKernel::Dot { .. } | SmeKernel::SumReduce { .. }) && !policy.allow_fp_reassoc {
         return None;
     }
     emit_sme_wrapped_fn(kernel, fallback, policy)
@@ -287,11 +364,30 @@ fn is_cold_panic_block(b: &Block) -> bool {
     b.is_cold && matches!(b.term, Terminator::Trap | Terminator::Unreachable)
 }
 
+fn reachable_blocks(f: &SsaFn) -> Vec<bool> {
+    let mut vis = vec![false; f.blocks.len()];
+    if f.blocks.is_empty() {
+        return vis;
+    }
+    let mut stack = vec![BlockId(0)];
+    vis[0] = true;
+    while let Some(bb) = stack.pop() {
+        f.blocks[bb.index()].term.for_each_succ(|s| {
+            let si = s.index();
+            if si < vis.len() && !vis[si] {
+                vis[si] = true;
+                stack.push(s);
+            }
+        });
+    }
+    vis
+}
+
 /// Verifies `f` has zero calls, traps, atomics, stack escapes, globals, or stack params on non-cold paths.
 /// Cold panic blocks (`is_cold && Trap|Unreachable`, e.g. Rust slice bounds checks) are allowed here and
 /// strictly proven unreachable by verified slice-length guards inside `detect_gemm` / `detect_single_loop_sve`.
 pub fn is_sme_safe_fn(f: &SsaFn) -> bool {
-    if f.blocks.is_empty() || f.has_sret || f.slots.iter().any(|s| !s.dead) {
+    if f.blocks.is_empty() || f.has_sret {
         return false;
     }
     for &(reg, _, _) in &f.params {
@@ -300,8 +396,9 @@ pub fn is_sme_safe_fn(f: &SsaFn) -> bool {
             _ => return false,
         }
     }
-    for b in &f.blocks {
-        if is_cold_panic_block(b) {
+    let reach = reachable_blocks(f);
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !reach[bi] || is_cold_panic_block(b) {
             continue;
         }
         for inst in &b.insts {
@@ -533,6 +630,7 @@ fn match_bound_branch_imm(
 /// Matches a canonical counted loop `iv = 0; while iv < bound { ...; iv += 1 }` (pre-tested or guarded do-while).
 fn match_counted_loop(
     f: &SsaFn,
+    dom: &DomTree,
     forest: &LoopForest,
     preds: &[Vec<BlockId>],
     defs: &Defs,
@@ -547,8 +645,11 @@ fn match_counted_loop(
     let header = lp.header;
     let latch = lp.latches[0];
     let (exit_src, exit_bb) = non_cold_exits[0];
-    let outside_preds: Vec<BlockId> =
-        preds[header.index()].iter().copied().filter(|&p| !forest.contains(loop_id, p)).collect();
+    let outside_preds: Vec<BlockId> = preds[header.index()]
+        .iter()
+        .copied()
+        .filter(|&p| dom.rpo_idx[p.index()] != u32::MAX && !forest.contains(loop_id, p))
+        .collect();
     if outside_preds.len() != 1 {
         return None;
     }
@@ -600,14 +701,13 @@ fn match_counted_loop(
                 ));
             }
         }
-        // Case 2: Guarded do-while (`exit_src == latch`, compares `iv_next < bound`, preheader guards `0 < bound`).
+        // Case 2: Guarded do-while (`exit_src == latch`, compares `iv_next < bound`, dominating guard `0 < bound`).
         if exit_src == latch {
             let next_clean = strip_copy(f, defs, next_val);
             if let Some((bound, signed)) =
                 match_bound_branch(f, defs, &f.blocks[latch.index()].term, next_clean, header, exit_bb)
             {
-                // Verify preheader skips directly to `exit_bb` when `bound == 0` (or `bound <= 0`).
-                if preheader_guards_zero(f, defs, preheader, bound, header, exit_bb, signed) {
+                if preheader_guards_zero(f, dom, preds, defs, preheader, bound, header, exit_bb, signed) {
                     return Some((
                         CountedLoop { header, preheader, latch, exit_bb, iv: phi.dst, bound, signed_bound: signed },
                         None,
@@ -636,20 +736,23 @@ fn match_counted_loop(
     None
 }
 
-/// Checks that `preheader` branches to `header` iff `bound > 0` (and to `exit_bb` when `bound == 0`).
-fn preheader_guards_zero(
+/// Checks if `term` branches to `target_bb` only when `bound > 0` (and to `req_else`, if given, otherwise).
+fn branch_guards_gt_zero(
     f: &SsaFn,
     defs: &Defs,
-    preheader: BlockId,
+    term: &Terminator,
     bound: Val,
-    header: BlockId,
-    exit_bb: BlockId,
+    target_bb: BlockId,
+    req_else: Option<BlockId>,
     signed: bool,
 ) -> bool {
     let check = |op: ICmpOp, lhs: Val, imm: u64, then_bb: BlockId, else_bb: BlockId| -> bool {
-        let op = if then_bb == header && else_bb == exit_bb {
+        if then_bb == else_bb {
+            return false;
+        }
+        let op = if then_bb == target_bb && req_else.is_none_or(|e| else_bb == e) {
             op
-        } else if then_bb == exit_bb && else_bb == header {
+        } else if else_bb == target_bb && req_else.is_none_or(|e| then_bb == e) {
             op.invert()
         } else {
             return false;
@@ -659,7 +762,7 @@ fn preheader_guards_zero(
         }
         if signed { matches!(op, ICmpOp::SGt) } else { matches!(op, ICmpOp::UGt | ICmpOp::Ne) }
     };
-    match f.blocks[preheader.index()].term {
+    match *term {
         Terminator::BrICmpImm { ty: Ty::I64, op, lhs, imm, then_bb, else_bb } => check(op, lhs, imm, then_bb, else_bb),
         Terminator::BrICmp { ty: Ty::I64, op, lhs, rhs, then_bb, else_bb } => {
             if const_u64(f, defs, rhs) == Some(0) {
@@ -685,6 +788,58 @@ fn preheader_guards_zero(
         },
         _ => false,
     }
+}
+
+/// Checks that `bound > 0` holds on every path entering `header` (either directly via `preheader` /
+/// jump-chain to `exit_bb`, or via a dominating exclusive `0 < bound` branch edge such as `bb0 -> bb21`
+/// shared across all 3 rotated loops of Rust `for i in 0..n { for k in 0..n { for j in 0..n } }`).
+#[allow(clippy::too_many_arguments)]
+fn preheader_guards_zero(
+    f: &SsaFn,
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+    defs: &Defs,
+    preheader: BlockId,
+    bound: Val,
+    header: BlockId,
+    exit_bb: BlockId,
+    signed: bool,
+) -> bool {
+    let mut cur = preheader;
+    let mut child = header;
+    for _ in 0..6 {
+        if branch_guards_gt_zero(f, defs, &f.blocks[cur.index()].term, bound, child, Some(exit_bb), signed) {
+            return true;
+        }
+        if !matches!(f.blocks[cur.index()].term, Terminator::Jump(t) if t == child) {
+            break;
+        }
+        let rpreds: Vec<BlockId> =
+            preds[cur.index()].iter().copied().filter(|&p| dom.rpo_idx[p.index()] != u32::MAX).collect();
+        if rpreds.len() != 1 {
+            break;
+        }
+        child = cur;
+        cur = rpreds[0];
+    }
+    let mut node = header;
+    for _ in 0..f.blocks.len() {
+        let idom_raw = dom.idom[node.index()];
+        if idom_raw == u32::MAX || idom_raw == node.0 {
+            break;
+        }
+        let idom = BlockId(idom_raw);
+        let rpreds: Vec<BlockId> =
+            preds[node.index()].iter().copied().filter(|&p| dom.rpo_idx[p.index()] != u32::MAX).collect();
+        if rpreds.len() == 1
+            && rpreds[0] == idom
+            && branch_guards_gt_zero(f, defs, &f.blocks[idom.index()].term, bound, node, None, signed)
+        {
+            return true;
+        }
+        node = idom;
+    }
+    false
 }
 
 /// Checks whether integer expression `v` equals `row_iv * stride + col_iv` (or `row_iv * const_stride + col_iv`).
@@ -903,16 +1058,24 @@ fn match_fma_update(f: &SsaFn, defs: &Defs, val: Val, acc: Val, elem: SmeElemTy)
     }
 }
 
-fn fn_void_return(f: &SsaFn) -> bool {
-    f.blocks.iter().all(|b| match &b.term {
-        Terminator::Ret(rets) => rets.is_empty(),
-        _ => true,
+fn fn_void_return(f: &SsaFn, dom: &DomTree) -> bool {
+    f.blocks.iter().enumerate().all(|(bi, b)| {
+        if dom.rpo_idx[bi] == u32::MAX {
+            return true;
+        }
+        match &b.term {
+            Terminator::Ret(rets) => rets.is_empty(),
+            _ => true,
+        }
     })
 }
 
-fn fn_single_fp_return(f: &SsaFn, defs: &Defs) -> Option<(SmeElemTy, FpRetAbi, Val)> {
+fn fn_single_fp_return(f: &SsaFn, dom: &DomTree, defs: &Defs) -> Option<(SmeElemTy, FpRetAbi, Val)> {
     let mut ret_val = None;
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if dom.rpo_idx[bi] == u32::MAX {
+            continue;
+        }
         if let Terminator::Ret(rets) = &b.term {
             if rets.len() != 1 {
                 return None;
@@ -951,10 +1114,10 @@ fn fn_single_fp_return(f: &SsaFn, defs: &Defs) -> Option<(SmeElemTy, FpRetAbi, V
     ret_val
 }
 
-fn collect_all_stores(f: &SsaFn) -> Vec<(BlockId, usize)> {
+fn collect_all_stores(f: &SsaFn, dom: &DomTree) -> Vec<(BlockId, usize)> {
     let mut out = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        if is_cold_panic_block(b) {
+        if dom.rpo_idx[bi] == u32::MAX || is_cold_panic_block(b) {
             continue;
         }
         for (ii, inst) in b.insts.iter().enumerate() {
@@ -966,8 +1129,8 @@ fn collect_all_stores(f: &SsaFn) -> Vec<(BlockId, usize)> {
     out
 }
 
-fn has_any_cold_panic_block(f: &SsaFn) -> bool {
-    f.blocks.iter().any(is_cold_panic_block)
+fn has_any_cold_panic_block(f: &SsaFn, dom: &DomTree) -> bool {
+    f.blocks.iter().enumerate().any(|(bi, b)| dom.rpo_idx[bi] != u32::MAX && is_cold_panic_block(b))
 }
 
 /// Checks whether `v` equals `(iv + 1) * stride` (slice range upper bound in `&slice[iv*S..(iv+1)*S]`).
@@ -1018,6 +1181,7 @@ fn matches_slice_row_len(f: &SsaFn, defs: &Defs, v: Val, iv: Val, stride: DimSrc
 #[allow(clippy::too_many_arguments)]
 fn verify_gemm_cold_bounds(
     f: &SsaFn,
+    dom: &DomTree,
     defs: &Defs,
     i_iv: Val,
     j_iv: Val,
@@ -1044,8 +1208,8 @@ fn verify_gemm_cold_bounds(
     let row_shapes = [(i_iv, n, LenProd::MN), (i_iv, k, LenProd::MK), (k_iv, n, LenProd::KN)];
     let elem_checks = [(k_iv, i_iv, k), (j_iv, i_iv, n), (j_iv, k_iv, n)];
 
-    for b in &f.blocks {
-        if is_cold_panic_block(b) {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if dom.rpo_idx[bi] == u32::MAX || is_cold_panic_block(b) {
             continue;
         }
         let (op, lhs, rhs, ok_when_true) = match b.term {
@@ -1157,7 +1321,7 @@ fn verify_gemm_cold_bounds(
 /// Top-level SSA kernel recognizer: detects dense `f32`/`f64` GEMM (`i-j-k` and `i-k-j`) and
 /// 512-bit Streaming SVE (`dot`, `saxpy`/`daxpy`, `sum`, `vec_bin`) loops.
 pub fn detect_sme_kernel(f: &SsaFn) -> Option<SmeKernel> {
-    if !is_sme_safe_fn(f) {
+    if !fast_fp_loop_candidate(f) || !is_sme_safe_fn(f) {
         return None;
     }
     let (dom, preds) = DomTree::compute_with_preds(f);
@@ -1167,10 +1331,10 @@ pub fn detect_sme_kernel(f: &SsaFn) -> Option<SmeKernel> {
     }
     let defs = Defs::new(f);
     if forest.loops.len() == 3 {
-        return detect_gemm(f, &forest, &preds, &defs);
+        return detect_gemm(f, &dom, &forest, &preds, &defs);
     }
     if forest.loops.len() == 1 {
-        return detect_single_loop_sve(f, &forest, &preds, &defs);
+        return detect_single_loop_sve(f, &dom, &forest, &preds, &defs);
     }
     None
 }
@@ -1183,12 +1347,18 @@ fn resolve_dim(f: &SsaFn, defs: &Defs, cl: &CountedLoop, imm_k: Option<u64>) -> 
 }
 
 /// Detects triple-nested row-major `f32`/`f64` GEMM in both `i-j-k` and `i-k-j` loop orders.
-fn detect_gemm(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], defs: &Defs) -> Option<SmeKernel> {
-    if !fn_void_return(f) {
+fn detect_gemm(
+    f: &SsaFn,
+    dom: &DomTree,
+    forest: &LoopForest,
+    preds: &[Vec<BlockId>],
+    defs: &Defs,
+) -> Option<SmeKernel> {
+    if !fn_void_return(f, dom) {
         return None;
     }
-    // Must have exactly one memory store in the entire function (the `C[i*N + j]` store).
-    let stores = collect_all_stores(f);
+    // Must have exactly one memory store in the entire reachable function (the `C[i*N + j]` store).
+    let stores = collect_all_stores(f, dom);
     if stores.len() != 1 {
         return None;
     }
@@ -1207,9 +1377,9 @@ fn detect_gemm(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], defs: &De
     if forest.loops[outer_id].depth != 1 || forest.loops[mid_id].depth != 2 {
         return None;
     }
-    let (cl_outer, k_outer) = match_counted_loop(f, forest, preds, defs, outer_id)?;
-    let (cl_mid, k_mid) = match_counted_loop(f, forest, preds, defs, mid_id)?;
-    let (cl_inner, k_inner) = match_counted_loop(f, forest, preds, defs, inner_id)?;
+    let (cl_outer, k_outer) = match_counted_loop(f, dom, forest, preds, defs, outer_id)?;
+    let (cl_mid, k_mid) = match_counted_loop(f, dom, forest, preds, defs, mid_id)?;
+    let (cl_inner, k_inner) = match_counted_loop(f, dom, forest, preds, defs, inner_id)?;
 
     let d_outer = resolve_dim(f, defs, &cl_outer, k_outer)?;
     let d_mid = resolve_dim(f, defs, &cl_mid, k_mid)?;
@@ -1245,7 +1415,7 @@ fn detect_gemm(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], defs: &De
         } else {
             return None;
         };
-        let len_guards = verify_gemm_cold_bounds(f, defs, cl_outer.iv, cl_mid.iv, cl_inner.iv, m, n, k)?;
+        let len_guards = verify_gemm_cold_bounds(f, dom, defs, cl_outer.iv, cl_mid.iv, cl_inner.iv, m, n, k)?;
         return Some(SmeKernel::Gemm { elem, accum_c, c_reg, a_reg, b_reg, m, n, k, len_guards });
     }
 
@@ -1273,7 +1443,7 @@ fn detect_gemm(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], defs: &De
         } else {
             return None;
         };
-        let len_guards = verify_gemm_cold_bounds(f, defs, cl_outer.iv, cl_inner.iv, cl_mid.iv, m, n, k)?;
+        let len_guards = verify_gemm_cold_bounds(f, dom, defs, cl_outer.iv, cl_inner.iv, cl_mid.iv, m, n, k)?;
         return Some(SmeKernel::Gemm { elem, accum_c: true, c_reg, a_reg, b_reg, m, n, k, len_guards });
     }
     None
@@ -1337,17 +1507,23 @@ fn find_inner_acc_phi(
 }
 
 /// Detects single-loop 512-bit Streaming SVE kernels (`Dot`, `SumReduce`, `Saxpy`, `VecBin`).
-fn detect_single_loop_sve(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], defs: &Defs) -> Option<SmeKernel> {
-    if has_any_cold_panic_block(f) {
+fn detect_single_loop_sve(
+    f: &SsaFn,
+    dom: &DomTree,
+    forest: &LoopForest,
+    preds: &[Vec<BlockId>],
+    defs: &Defs,
+) -> Option<SmeKernel> {
+    if has_any_cold_panic_block(f, dom) {
         return None;
     }
-    let (cl, imm_n) = match_counted_loop(f, forest, preds, defs, 0)?;
+    let (cl, imm_n) = match_counted_loop(f, dom, forest, preds, defs, 0)?;
     let n = resolve_dim(f, defs, &cl, imm_n)?;
-    let stores = collect_all_stores(f);
+    let stores = collect_all_stores(f, dom);
 
     // Case 1: Pure reductions (`Dot` / `SumReduce`) — zero memory stores, returns scalar FP in `Fpr(0)` or `Gpr(0)`.
     if stores.is_empty() {
-        let (elem, ret_abi, ret_val) = fn_single_fp_return(f, defs)?;
+        let (elem, ret_abi, ret_val) = fn_single_fp_return(f, dom, defs)?;
         let (acc_phi, acc_init, acc_next) = find_inner_acc_phi(f, defs, &cl, ret_val, elem)?;
         let init_bits = const_u64(f, defs, acc_init)?;
         if let Some((p0, p1)) = match_fma_update(f, defs, acc_next, acc_phi, elem) {
@@ -1373,7 +1549,7 @@ fn detect_single_loop_sve(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>]
     }
 
     // Case 2: Single-store map (`Saxpy` / `VecBin`) — exactly one store in the loop, void return.
-    if stores.len() != 1 || !fn_void_return(f) {
+    if stores.len() != 1 || !fn_void_return(f, dom) {
         return None;
     }
     let (st_bb, st_ii) = stores[0];
@@ -1664,7 +1840,7 @@ impl GuardAsm {
 
 /// Emits a dual-path runtime-guarded SME/SME2 + NEON fallback [`NativeFn`] for `kernel`.
 pub fn emit_sme_wrapped_fn(kernel: SmeKernel, fallback: &NativeFn, policy: SmePolicy) -> Option<NativeFn> {
-    if fallback.is_byte_code() || !fallback.call_sites.is_empty() {
+    if fallback.is_byte_code() {
         return None;
     }
     let mut g = GuardAsm::new(224 + fallback.words.len());
@@ -3579,6 +3755,196 @@ mod tests {
         }
         for i in 0..n * n {
             assert!((c[i] - c_ref[i]).abs() <= 1e-4, "rust slice gemm[{i}]: got={} ref={}", c[i], c_ref[i]);
+        }
+
+        // Verify default policy gates strict non-FMA saxpy back to NEON (no 0.65x regression!)
+        // and preserves strict IEEE-754 left-to-right ordering on scalar FP dot reductions.
+        assert!(
+            try_wrap_sme_fn_with_policy(&f_sax, &sax_fb, SmePolicy::default()).is_none(),
+            "default policy must gate non-FMA saxpy back to NEON"
+        );
+        assert!(
+            try_wrap_sme_fn_with_policy(&f_dot, &dot_fb, SmePolicy::default()).is_none(),
+            "default policy must preserve strict IEEE-754 left-to-right ordering on scalar FP dot reductions"
+        );
+        // Verify rotated (bottom-tested) + dominating-guard + unreachable-peeled-block GEMM
+        // matching real Rust `loop_opt.rotate` + `loop_opt.peel` IR from `SME_GEMM_RS`!
+        let mut f_dw = SsaFn::new(13, "_rust_rotated_slice_gemm_f32".into());
+        for _ in 0..15 {
+            f_dw.blocks.push(Block::empty());
+        }
+        let dn = f_dw.new_val(Ty::I64);
+        let da0 = f_dw.new_val(Ty::I64);
+        let da = f_dw.new_val(Ty::Ptr);
+        let dal = f_dw.new_val(Ty::I64);
+        let db0 = f_dw.new_val(Ty::I64);
+        let db = f_dw.new_val(Ty::Ptr);
+        let dbl = f_dw.new_val(Ty::I64);
+        let dc0 = f_dw.new_val(Ty::I64);
+        let dc = f_dw.new_val(Ty::Ptr);
+        let dcl = f_dw.new_val(Ty::I64);
+        let dz = f_dw.new_val(Ty::I64);
+        f_dw.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, dn),
+            (AbiReg::Gpr(1), Ty::I64, da0),
+            (AbiReg::Gpr(2), Ty::I64, dal),
+            (AbiReg::Gpr(3), Ty::I64, db0),
+            (AbiReg::Gpr(4), Ty::I64, dbl),
+            (AbiReg::Gpr(5), Ty::I64, dc0),
+            (AbiReg::Gpr(6), Ty::I64, dcl),
+        ];
+        f_dw.blocks[0].insts.extend([
+            Inst::Param { dst: dn, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: da0, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: dal, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: db0, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::Param { dst: dbl, ty: Ty::I64, reg: AbiReg::Gpr(4) },
+            Inst::Param { dst: dc0, ty: Ty::I64, reg: AbiReg::Gpr(5) },
+            Inst::Param { dst: dcl, ty: Ty::I64, reg: AbiReg::Gpr(6) },
+            Inst::Const { dst: dz, ty: Ty::I64, val: 0 },
+        ]);
+        f_dw.blocks[0].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: dz,
+            rhs: dn,
+            then_bb: BlockId(1),
+            else_bb: BlockId(12),
+        };
+        f_dw.blocks[1].insts.extend([
+            Inst::Bitcast { dst: da, dst_ty: Ty::Ptr, src: da0 },
+            Inst::Bitcast { dst: db, dst_ty: Ty::Ptr, src: db0 },
+            Inst::Bitcast { dst: dc, dst_ty: Ty::Ptr, src: dc0 },
+        ]);
+        f_dw.blocks[1].term = Terminator::Jump(BlockId(2));
+        f_dw.blocks[2].term = Terminator::Jump(BlockId(3));
+        let di = f_dw.new_val(Ty::I64);
+        let di1 = f_dw.new_val(Ty::I64);
+        let din = f_dw.new_val(Ty::I64);
+        let di1n = f_dw.new_val(Ty::I64);
+        let drlen = f_dw.new_val(Ty::I64);
+        let dai_p = f_dw.new_val(Ty::Ptr);
+        let dci_p = f_dw.new_val(Ty::Ptr);
+        f_dw.blocks[3].phis.push(Phi { dst: di, ty: Ty::I64, args: vec![(BlockId(2), dz), (BlockId(11), di1)] });
+        f_dw.blocks[3].insts.extend([
+            Inst::IntBin { dst: din, ty: Ty::I64, op: IntBinOp::Mul, lhs: di, rhs: dn },
+            Inst::IntBinImm { dst: di1, ty: Ty::I64, op: IntBinOp::Add, lhs: di, imm: 1 },
+            Inst::IntBin { dst: di1n, ty: Ty::I64, op: IntBinOp::Mul, lhs: di1, rhs: dn },
+        ]);
+        f_dw.blocks[3].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULe,
+            lhs: di1n,
+            rhs: dal,
+            then_bb: BlockId(4),
+            else_bb: BlockId(13),
+        };
+        f_dw.blocks[4].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULe,
+            lhs: di1n,
+            rhs: dcl,
+            then_bb: BlockId(5),
+            else_bb: BlockId(13),
+        };
+        f_dw.blocks[5].insts.extend([
+            Inst::IntBin { dst: drlen, ty: Ty::I64, op: IntBinOp::Sub, lhs: di1n, rhs: din },
+            Inst::PtrIdx { dst: dai_p, base: da, idx: din, scale: 2 },
+            Inst::PtrIdx { dst: dci_p, base: dc, idx: din, scale: 2 },
+        ]);
+        f_dw.blocks[5].term = Terminator::Jump(BlockId(6));
+        let dk = f_dw.new_val(Ty::I64);
+        let dk1 = f_dw.new_val(Ty::I64);
+        let daik = f_dw.new_val(Ty::F32);
+        let dkn = f_dw.new_val(Ty::I64);
+        let dk1n = f_dw.new_val(Ty::I64);
+        let dbk_p = f_dw.new_val(Ty::Ptr);
+        f_dw.blocks[6].phis.push(Phi { dst: dk, ty: Ty::I64, args: vec![(BlockId(5), dz), (BlockId(10), dk1)] });
+        f_dw.blocks[6].insts.extend([
+            Inst::LoadIdx { dst: daik, ty: Ty::F32, base: dai_p, idx: dk, scale: 2 },
+            Inst::IntBin { dst: dkn, ty: Ty::I64, op: IntBinOp::Mul, lhs: dk, rhs: dn },
+            Inst::IntBinImm { dst: dk1, ty: Ty::I64, op: IntBinOp::Add, lhs: dk, imm: 1 },
+            Inst::IntBin { dst: dk1n, ty: Ty::I64, op: IntBinOp::Mul, lhs: dk1, rhs: dn },
+        ]);
+        f_dw.blocks[6].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULe,
+            lhs: dk1n,
+            rhs: dbl,
+            then_bb: BlockId(7),
+            else_bb: BlockId(13),
+        };
+        f_dw.blocks[7].insts.push(Inst::PtrIdx { dst: dbk_p, base: db, idx: dkn, scale: 2 });
+        f_dw.blocks[7].term = Terminator::Jump(BlockId(8));
+        let dj = f_dw.new_val(Ty::I64);
+        let dj1 = f_dw.new_val(Ty::I64);
+        f_dw.blocks[8].phis.push(Phi { dst: dj, ty: Ty::I64, args: vec![(BlockId(7), dz), (BlockId(9), dj1)] });
+        f_dw.blocks[8].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULe,
+            lhs: drlen,
+            rhs: dj,
+            then_bb: BlockId(13),
+            else_bb: BlockId(9),
+        };
+        let dbkj = f_dw.new_val(Ty::F32);
+        let dcold = f_dw.new_val(Ty::F32);
+        let dprd = f_dw.new_val(Ty::F32);
+        let dcnew = f_dw.new_val(Ty::F32);
+        f_dw.blocks[9].insts.extend([
+            Inst::LoadIdx { dst: dbkj, ty: Ty::F32, base: dbk_p, idx: dj, scale: 2 },
+            Inst::FltBin { dst: dprd, ty: Ty::F32, op: FltBinOp::FMul, lhs: daik, rhs: dbkj },
+            Inst::LoadIdx { dst: dcold, ty: Ty::F32, base: dci_p, idx: dj, scale: 2 },
+            Inst::FltBin { dst: dcnew, ty: Ty::F32, op: FltBinOp::FAdd, lhs: dcold, rhs: dprd },
+            Inst::StoreIdx { ty: Ty::F32, base: dci_p, idx: dj, scale: 2, val: dcnew },
+            Inst::IntBinImm { dst: dj1, ty: Ty::I64, op: IntBinOp::Add, lhs: dj, imm: 1 },
+        ]);
+        f_dw.blocks[9].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: dj1,
+            rhs: dn,
+            then_bb: BlockId(8),
+            else_bb: BlockId(10),
+        };
+        f_dw.blocks[10].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: dk1,
+            rhs: dn,
+            then_bb: BlockId(6),
+            else_bb: BlockId(11),
+        };
+        f_dw.blocks[11].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: di1,
+            rhs: dn,
+            then_bb: BlockId(3),
+            else_bb: BlockId(12),
+        };
+        f_dw.blocks[12].term = Terminator::Ret(Vec::new());
+        f_dw.blocks[13].is_cold = true;
+        f_dw.blocks[13].term = Terminator::Trap;
+        // bb14: unreachable peeled block with an extra store (must be ignored by reachability!).
+        f_dw.blocks[14].insts.push(Inst::StoreIdx { ty: Ty::F32, base: dci_p, idx: dz, scale: 2, val: dcnew });
+        f_dw.blocks[14].term = Terminator::Trap;
+        // Unmarked dead slot (common after SCCP/Mem2Reg removes all reachable Slot* ops).
+        f_dw.slots.push(crate::ir::StackSlot { size: 8, align: 8, orig_off: 0, escaped: false, dead: false });
+        assert!(
+            matches!(detect_sme_kernel(&f_dw), Some(SmeKernel::Gemm { c_reg: 5, a_reg: 1, b_reg: 3, .. })),
+            "must detect rotated dominating-guard Rust slice GEMM even with dead peeled blocks & unused slots!"
+        );
+        // Repeated Stage-5 wraps (e.g. trace_alloc speculative compile + final emit) must both hit the recorded kernel,
+        // while any ABI register mutation (e.g. custom calling convention) must invalidate `FnKey` cleanly.
+        if emit_sme::sme_enabled() {
+            let mut f_rec = f_dw.clone();
+            f_rec.func_id = 9991;
+            assert!(record_pre_neon_kernel(&f_rec).is_some());
+            assert!(lookup_recorded_kernel(&f_rec).is_some());
+            assert!(lookup_recorded_kernel(&f_rec).is_some(), "recorded kernel must survive repeated Stage-5 compiles");
+            f_rec.params[0].0 = AbiReg::Gpr(9);
+            assert!(lookup_recorded_kernel(&f_rec).is_none(), "ABI change must invalidate recorded SME kernel");
         }
     }
 }

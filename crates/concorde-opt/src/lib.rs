@@ -495,6 +495,9 @@ where
         return OptStats::default();
     }
 
+    // Wave 132 (`P2-1`): Install function-name table for call-stack-driven AutoFDO (0 ns no-op unless PGO is active).
+    let _pgo_names = pgo_profile::ActiveFnNamesGuard::install(&m.names);
+
     let bisect = OptBisect::from_env();
     let pool = shared_pool();
     let n_funcs = m.n_funcs;
@@ -938,6 +941,11 @@ where
             });
         }
     }
+    // Stage 2.745 (`P2-2 I-04b`): Provenance-checked closed-world AoS->SoA / Hot-Cold Splitting
+    // (default-ON at `-O3`+, `CONCORDE_NO_DATA_TRANSMUTE=1` escape hatch; atomic rollback on verify failure).
+    if cfg.opt_mode >= 3 {
+        let _dt_stats = data_transmute::run_module(&mut fns, m, cfg.opt_mode, fn_attrs_opt);
+    }
     // Stage 2.75 (`I-17` + `I-07`/`I-08`/`I-09`): Futamura Partial Evaluation + Compiler-Allocator Co-Design
     // (heap-to-stack promotion, dynamic SBO fast-path, & thread-escape atomic elision BEFORE Stage 3 SROA/Mem2Reg!).
     let (_pe_stats, pe_pending_ro) = if cfg.opt_mode >= 2 {
@@ -964,6 +972,14 @@ where
         .collect();
     let cold_fns_ref: &[bool] = &cold_fns;
     let imports_ref: &[String] = &m.imports;
+    // Wave 132 (`P1-3`): Batched Apple Silicon Metal GPU Flat-SoA small-fn optimizer (`sccp + instcombine + dce`
+    // in one unified-memory CommandBatch; honors `CONCORDE_NO_GPU_BATCH=1` / `CONCORDE_UNITS=no-gpu`).
+    let gpu_pipe = if cfg.opt_mode >= 2 && !bisect.skip_sccp && !bisect.skip_gvn {
+        gpu_batch::optimize_small_fns_pipeline(&mut fns)
+    } else {
+        gpu_batch::GpuBatchPipelineResult::default()
+    };
+    let gpu_pure_complete: &[bool] = &gpu_pipe.pure_complete;
     // Wave 125 (`#3076`): `I-10` ROB-aware automatic prefetching is ON BY DEFAULT at `-O3`+ (opt-out via
     // `CONCORDE_PREFETCH=0|off|false|no` or `CONCORDE_NO_PREFETCH=1`; opt-in at `-O2` via `CONCORDE_PREFETCH=1`).
     let run_prefetch = alloc_opt::prefetch_enabled_for_opt_mode(cfg.opt_mode);
@@ -1055,7 +1071,10 @@ where
                 prom_cnt.fetch_add(p_tot, Ordering::Relaxed);
             }
         }
-        let rounds = if alloc_opt::is_speed_o3_mode(cfg.opt_mode) && !f.is_cold {
+        let gpu_fast = gpu_pure_complete.get(fid).copied().unwrap_or(false);
+        let rounds = if gpu_fast {
+            1
+        } else if alloc_opt::is_speed_o3_mode(cfg.opt_mode) && !f.is_cold {
             3
         } else if cfg.opt_mode >= 2 && !f.is_cold {
             2
@@ -1320,8 +1339,27 @@ where
     let target = cfg.target;
     let run_peep = !bisect.skip_peep;
     let run_sched = !bisect.skip_sched && cfg.opt_mode >= 2;
-    // Compute `canon` ONCE for both IPRA and `I-02` Context Pinning (zero duplicate 236k-fn scan!).
+    // Compute `canon` ONCE for Trace Allocation, IPRA, and `I-02` Context Pinning (zero duplicate 236k-fn scan!).
     let canon_opt = (cfg.opt_mode >= 2).then(|| inline::compute_canon_of(m, &fns));
+    // Wave 132 (`P2-3`): Default-ON `-O3` ARM64 Interprocedural Trace Allocation (caller-matched arg alignment +
+    // depth-disjoint caller-saved banks; `CONCORDE_NO_TRACE_ALLOC=1` opt-out; 0 overhead on non-cluster/cold fns).
+    let mut trace_undo = canon_opt
+        .as_deref()
+        .map(|canon| {
+            trace_alloc::run_trace_allocation_module_tracked(
+                pool,
+                &mut fns,
+                m,
+                fn_ranges_ref,
+                canon,
+                fn_attrs_opt,
+                cfg.opt_mode,
+                target,
+                |fid| bisect.allow_native_fid(fid),
+            )
+            .1
+        })
+        .unwrap_or_default();
     // `I-02` Interprocedural Triple-Register Context Register Pinning (ARM64 `x28`/`x27`/`x26` + x86_64 `r15`/`r14`/`r13`):
     // Wave 118 (`#2766`): ON BY DEFAULT at `-O3`+ (`~32 ms` on 236k fns via `analyze_context_pinning_multi_with_pool`,
     // `-4.03M` insns!), opt-out via `CONCORDE_CONTEXT_PIN=0`, opt-in at `-O2` via `CONCORDE_CONTEXT_PIN=1`!
@@ -1390,9 +1428,9 @@ where
         (p, exports, addr_taken, pin_regs, canon.to_vec())
     });
     // Small callees first, so that a caller's register allocation knows what their code overwrites (ARM64 + x86-64 IPRA).
-    let ipra = canon_opt.map(|canon| {
-        let order = ipra::Order::of_program(pool, &fns, &canon);
-        let clobbers = ipra::Clobbers::new(&order, canon);
+    let ipra = canon_opt.as_ref().map(|canon| {
+        let order = ipra::Order::of_program(pool, &fns, canon);
+        let clobbers = ipra::Clobbers::new(&order, canon.clone());
         (order, clobbers)
     });
     let clobbers = ipra.as_ref().map(|(_, c)| c);
@@ -1432,15 +1470,43 @@ where
             }
         }
     };
+    // Wave 132 (`P1-3` Phase 3): Batched Apple Silicon Metal GPU ARM64 leaf codegen for straight-line pure
+    // frameless leaf functions (publishes exact `x0..x16` clobber mask into IPRA; `CONCORDE_NO_GPU_CODEGEN=1` opt-out).
+    let mut gpu_cg_done = vec![false; n_funcs];
+    if matches!(target, OptTarget::Arm64Macos | OptTarget::Arm64Linux) {
+        let gpu_cg = gpu_batch::codegen_small_leaf_fns_pipeline(&fns, |fid| {
+            bisect.allow_native_fid(fid)
+                && ctx_pin_state.as_ref().is_none_or(|(p, ..)| !ctx_pin_has_any_role(p, fid))
+        });
+        for (fid, nf, clobber_gpr) in gpu_cg.compiled {
+            if fid < n_funcs {
+                native[fid] = Some(nf);
+                gpu_cg_done[fid] = true;
+                native_cnt.fetch_add(1, Ordering::Relaxed);
+                if let Some(c) = clobbers {
+                    c.publish(fid as u32, ipra::RegSet { gpr: clobber_gpr, fpr: 0 });
+                }
+            }
+        }
+    }
+    let gpu_cg_done_ref: &[bool] = &gpu_cg_done;
     // Wave 127 (`FTLC #3` / `#3139`): Stream-release each `SsaFn` immediately after native backend emission
     // whenever `ctx_pin_state` won't need repair recompilation and `CONCORDE_OPT_RUN` is off (`-1.5..2.0 GiB`
     // `-O1`/`-O2` peak RSS on `rustc` by eliminating `SsaFn_all + NativeFn_all` residency overlap!).
-    let stream_release = ctx_pin_state.is_none() && std::env::var_os("CONCORDE_OPT_RUN").is_none();
+    let stream_release =
+        ctx_pin_state.is_none() && !trace_undo.is_active() && std::env::var_os("CONCORDE_OPT_RUN").is_none();
     {
         let fns_raw = DisjointMut::new(&mut fns);
         let nat_raw = DisjointMut::new(&mut native);
         let ctx_pin_ref = ctx_pin_state.as_ref().map(|(p, ..)| p);
         let compile = |fid: usize| {
+            if gpu_cg_done_ref[fid] {
+                if stream_release {
+                    // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
+                    let _ = unsafe { fns_raw.get_mut(fid) }.take();
+                }
+                return;
+            }
             if !bisect.allow_native_fid(fid) {
                 return;
             }
@@ -1466,35 +1532,96 @@ where
             None => pool.for_each_claimed(n_funcs, 4, |idx| compile(lpt_ref[idx])),
         }
     }
-    // Wave 122 (`#2980`): `I-02 × Stencil-Fallback` ABI soundness fixed-point!
-    // Functions where `fns[fid].is_some()` but the native backend returned `None` fall back to standard-ABI
-    // stencils (`x0..x7` / `rdi..r9`) and NEVER read/set `I-02` pinned regs (`x28/x27/x26` / `r15/r14/r13`).
-    // If ANY fallback `fid` received a non-`Unpinned` role (or calls a `PinnedCallee` via its stencil ops),
-    // mask all fallback `fid`s out (zero-clone), add them + their direct targets to `addr_taken`, re-run
-    // `analyze_context_pinning_with_slab`, recompile ONLY the affected native functions (plus any IPRA callers
-    // whose callee clobber mask grew), and assert the hard post-condition `native[fid].is_none() => Unpinned`!
-    if let Some((ref mut plan, ref exports, ref mut addr_taken, ref pin_regs, ref canon)) = ctx_pin_state {
-        repair_ctx_pin_for_stencil_fallbacks(
-            pool,
-            m,
-            &fn_ranges,
-            &mut fns,
-            &mut native,
-            &native_cnt,
-            plan,
-            exports,
-            addr_taken,
-            pin_regs,
-            canon,
-            slab_pin_meta,
-            clobbers,
-            &|fid, f, pin| {
-                if !bisect.allow_native_fid(fid) {
-                    return None;
+    // Wave 122 (`#2980`) + Wave 132 (`#3952`): Joint `(P2-3 Trace-Alloc × I-02 Context-Pin) × Stencil-Fallback`
+    // ABI soundness fixed-point! Any lifted function that fell back to pre-opt `-O0` stencils (`native[fid].is_none()`)
+    // executes standard-ABI calls (`x0..x7`), so we revert any trace-allocated callees reachable from fallback stencils
+    // AND repair `I-02` roles until BOTH reach a strict fixed point with zero ABI mismatches.
+    let mut trace_rev_callers: Option<Vec<Vec<usize>>> = None;
+    loop {
+        let mut any_repaired = false;
+        if trace_undo.is_active() {
+            let dirty = trace_undo.revert_for_stencil_fallbacks(&mut fns, m, &fn_ranges, &native);
+            if !dirty.is_empty() {
+                any_repaired = true;
+                let mut recompile_list = dirty;
+                if let Some((ref mut plan, ref exports, ref mut addr_taken, ref pin_regs, ref canon)) =
+                    ctx_pin_state
+                {
+                    for &fid in &recompile_list {
+                        addr_taken.push(fid as u32);
+                        if let Some(&cf) = canon.get(fid) {
+                            addr_taken.push(cf);
+                        }
+                    }
+                    let new_plan = prefetch::analyze_context_pinning_with_slab(
+                        Some(pool),
+                        &fns,
+                        exports,
+                        addr_taken,
+                        pin_regs,
+                        slab_pin_meta,
+                    );
+                    for fid in 0..n_funcs {
+                        if native[fid].is_some()
+                            && let Some(ref f) = fns[fid]
+                            && ctx_pin_fn_lowering_changed(plan, &new_plan, fid, f)
+                        {
+                            recompile_list.push(fid);
+                        }
+                    }
+                    *plan = new_plan;
                 }
-                compile_one(f, Some(pin))
-            },
-        );
+                recompile_list.sort_unstable();
+                recompile_list.dedup();
+                let pin_ref = ctx_pin_state.as_ref().map(|(p, ..)| p);
+                let canon_slice = canon_opt.as_deref().unwrap_or(&[]);
+                recompile_dirty_with_ipra(
+                    &fns,
+                    &mut native,
+                    &native_cnt,
+                    canon_slice,
+                    clobbers,
+                    &mut trace_rev_callers,
+                    recompile_list,
+                    &|fid, f| {
+                        if !bisect.allow_native_fid(fid) {
+                            return None;
+                        }
+                        compile_one(f, pin_ref)
+                    },
+                );
+            }
+        }
+        if let Some((ref mut plan, ref exports, ref mut addr_taken, ref pin_regs, ref canon)) = ctx_pin_state {
+            let before_native = native_cnt.load(Ordering::Relaxed);
+            repair_ctx_pin_for_stencil_fallbacks(
+                pool,
+                m,
+                &fn_ranges,
+                &mut fns,
+                &mut native,
+                &native_cnt,
+                plan,
+                exports,
+                addr_taken,
+                pin_regs,
+                canon,
+                slab_pin_meta,
+                clobbers,
+                &|fid, f, pin| {
+                    if !bisect.allow_native_fid(fid) {
+                        return None;
+                    }
+                    compile_one(f, Some(pin))
+                },
+            );
+            if native_cnt.load(Ordering::Relaxed) != before_native {
+                any_repaired = true;
+            }
+        }
+        if !any_repaired {
+            break;
+        }
     }
     stats.native_fns = native_cnt.load(Ordering::Relaxed);
     stats.fallback_fns = n_funcs.saturating_sub(stats.native_fns);
@@ -1697,6 +1824,98 @@ fn ctx_pin_fn_lowering_changed(
         }
     }
     false
+}
+
+/// Recompiles `initial_dirty` native functions after a late Stage-5 ABI repair (e.g. `TraceAllocUndo`),
+/// updating `native`, `native_cnt`, and propagating IPRA clobber-mask growth to affected callers.
+#[allow(clippy::too_many_arguments)]
+fn recompile_dirty_with_ipra(
+    fns: &[Option<SsaFn>],
+    native: &mut [Option<NativeFn>],
+    native_cnt: &AtomicUsize,
+    canon: &[u32],
+    clobbers: Option<&ipra::Clobbers>,
+    rev_callers: &mut Option<Vec<Vec<usize>>>,
+    initial_dirty: Vec<usize>,
+    compile_one: &dyn Fn(usize, &SsaFn) -> Option<NativeFn>,
+) {
+    let n_funcs = fns.len();
+    let mut wave = initial_dirty;
+    while !wave.is_empty() {
+        let mut grew: Vec<usize> = Vec::new();
+        for &fid in &wave {
+            if fid >= n_funcs || native[fid].is_none() {
+                continue;
+            }
+            let Some(ref f) = fns[fid] else { continue };
+            let old_clob = clobbers.map(|c| c.of_own(fid as u32));
+            if let Some(nf) = compile_one(fid, f) {
+                native[fid] = Some(nf);
+            } else {
+                native[fid] = None;
+                native_cnt.fetch_sub(1, Ordering::Relaxed);
+                if let Some(c) = clobbers {
+                    c.publish(fid as u32, ipra::RegSet::ALL);
+                }
+            }
+            if let (Some(c), Some(old_c)) = (clobbers, old_clob) {
+                let new_c = c.of_own(fid as u32);
+                if (new_c.gpr & !old_c.gpr) != 0 || (new_c.fpr & !old_c.fpr) != 0 {
+                    grew.push(fid);
+                }
+            }
+        }
+        if grew.is_empty() {
+            break;
+        }
+        let Some(c) = clobbers else { break };
+        let callers_map = rev_callers.get_or_insert_with(|| {
+            let mut rev = vec![Vec::new(); n_funcs];
+            for caller in 0..n_funcs {
+                let Some(ref f) = fns[caller] else { continue };
+                for b in &f.blocks {
+                    for inst in &b.insts {
+                        if let ir::Inst::Call(ci) = inst
+                            && let ir::CallTarget::Direct(callee) = ci.target
+                            && (callee as usize) < n_funcs
+                        {
+                            let cc = canon.get(callee as usize).copied().unwrap_or(callee) as usize;
+                            if cc < n_funcs {
+                                rev[cc].push(caller);
+                            }
+                        }
+                    }
+                    if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(callee), .. } = b.term
+                        && (callee as usize) < n_funcs
+                    {
+                        let cc = canon.get(callee as usize).copied().unwrap_or(callee) as usize;
+                        if cc < n_funcs {
+                            rev[cc].push(caller);
+                        }
+                    }
+                }
+            }
+            for v in &mut rev {
+                v.sort_unstable();
+                v.dedup();
+            }
+            rev
+        });
+        let mut next_wave: Vec<usize> = Vec::new();
+        for &callee in &grew {
+            for &caller in &callers_map[callee] {
+                if native[caller].is_some()
+                    && fns[caller].is_some()
+                    && c.of_call(caller as u32, callee as u32) != ipra::RegSet::ALL
+                {
+                    next_wave.push(caller);
+                }
+            }
+        }
+        next_wave.sort_unstable();
+        next_wave.dedup();
+        wave = next_wave;
+    }
 }
 
 /// Wave 122 (`#2980`): Post-compile `I-02 × Stencil-Fallback` ABI soundness fixed-point!

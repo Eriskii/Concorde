@@ -496,6 +496,11 @@ fn stages(
             return Ok(files);
         }
     }
+    let orig_pm_keys = if !used.is_empty() && !cfg.pm_host {
+        crate::store::capture_orig_pm_keys(cfg, &graph, &used)
+    } else {
+        concorde_cpu::FxMap::default()
+    };
     let mut pm = if !used.is_empty() {
         let span = trace::span("proc-macro host: wait for its macro list");
         let p = crate::pm::prepare(cfg, &abs, &mut graph, &used, t0)?;
@@ -516,6 +521,20 @@ fn stages(
         concorde_cpu::purge_alloc_caches();
         concorde_cpu::purge_page_cache();
         Some(waited)
+    } else {
+        None
+    };
+    let store_prefix_active = !cfg.pm_host
+        && cfg.std_pack.is_none()
+        && !cfg.precompiled_std
+        && !graph.libs.is_empty()
+        && !crate::store::Store::is_disabled()
+        && (crate::inc::cargo_cache_root(cfg).is_some()
+            || std::env::var_os("CONCORDE_STORE_DIR").is_some_and(|s| !s.is_empty()));
+    let immutable_prefix = if store_prefix_active {
+        let pm_crates: &mut [(usize, Vec<concorde_expand::procmacro::PmDecl>)] =
+            pm.as_mut().map_or(&mut [], |p| p.setup.crates.as_mut_slice());
+        Some(crate::store::partition_immutable_prefix(cfg, &mut graph, &orig_pm_keys, pm_crates))
     } else {
         None
     };
@@ -544,13 +563,20 @@ fn stages(
     let skip_preflat = crate::back::eager_own_only(cfg, false, false);
     let sj = side_job(cfg.threads, !skip_preflat);
     let mut used_std_pack: Option<std::path::PathBuf> = None;
-    let (mut front, side) = if let Some((snap, pack_path)) = crate::inc::load_front_snapshot_for(cfg, &opts) {
+    let (mut front, side) = if let Some((snap, pack_path)) =
+        crate::inc::load_front_snapshot_with_prefix(cfg, &opts, immutable_prefix.as_ref())
+    {
         used_std_pack = Some(pack_path);
         let p = snap.header.prefix_lib_count as usize;
         let extra = opts.libs.get(p..).unwrap_or(&[]);
         let res = concorde_front::run_from_snapshot_with(&snap, extra, &opts, t0, |ex| sj(ex, None))?;
         drop(span);
-        sc.stage("front (from .cpack snapshot + user) [cpu+gpu]", ms(t));
+        let label = if p > 0 {
+            "front (from .ccw registry prefix + user) [cpu+gpu]"
+        } else {
+            "front (from .cpack snapshot + user) [cpu+gpu]"
+        };
+        sc.stage(label, ms(t));
         res
     } else {
         let res = run_with(&opts, t0, |ex| sj(ex, None))?;

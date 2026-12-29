@@ -1914,24 +1914,34 @@ fn build_tables() -> X86Tables {
         cmpge.stf_rsp(0, true, S_D);
         b.def(OP_SIMD64, TY_I64, 3, cmpge);
 
-        // 128-bit SSE2/SSSE3 binary ops (`OP_SIMD64`, `ty = TY_I128`, `sub = 0..=7`):
-        // 0=pshufb, 1=psubusb, 2=pmaddubsw, 3=pmaddwd, 4=pavgb, 5=pmulhuw, 6=paddusb, 7=psubsb.
-        for &(sub, op_bytes) in &[
-            (0u8, &[0x66u8, 0x0F, 0x38, 0x00, 0xC1][..]), // pshufb xmm0, xmm1
-            (1, &[0x66, 0x0F, 0xD8, 0xC1][..]),           // psubusb xmm0, xmm1
-            (2, &[0x66, 0x0F, 0x38, 0x04, 0xC1][..]),     // pmaddubsw xmm0, xmm1
-            (3, &[0x66, 0x0F, 0xF5, 0xC1][..]),           // pmaddwd xmm0, xmm1
-            (4, &[0x66, 0x0F, 0xE0, 0xC1][..]),           // pavgb xmm0, xmm1
-            (5, &[0x66, 0x0F, 0xE4, 0xC1][..]),           // pmulhuw xmm0, xmm1
-            (6, &[0x66, 0x0F, 0xDC, 0xC1][..]),           // paddusb xmm0, xmm1
-            (7, &[0x66, 0x0F, 0xE8, 0xC1][..]),           // psubsb xmm0, xmm1
+        // 128-bit SSE2/SSSE3 binary ops (`OP_SIMD64`, `ty != TY_I64`, all 16-byte operands):
+        // - `TY_I128`: 0=pshufb, 1=psubusb, 2=pmaddubsw, 3=pmaddwd, 4=pavgb, 5=pmulhuw, 6=paddusb, 7=psubsb
+        // - `TY_I8`:   0=paddsb, 1=paddb, 2=pcmpgtb, 3=pcmpeqb, 4=psubb
+        // - `TY_I16`:  0=pmullw, 1=paddw, 2=psubw
+        for &(ty, sub, op_bytes) in &[
+            (TY_I128, 0u8, &[0x66u8, 0x0F, 0x38, 0x00, 0xC1][..]), // pshufb xmm0, xmm1
+            (TY_I128, 1, &[0x66, 0x0F, 0xD8, 0xC1][..]),           // psubusb xmm0, xmm1
+            (TY_I128, 2, &[0x66, 0x0F, 0x38, 0x04, 0xC1][..]),     // pmaddubsw xmm0, xmm1
+            (TY_I128, 3, &[0x66, 0x0F, 0xF5, 0xC1][..]),           // pmaddwd xmm0, xmm1
+            (TY_I128, 4, &[0x66, 0x0F, 0xE0, 0xC1][..]),           // pavgb xmm0, xmm1
+            (TY_I128, 5, &[0x66, 0x0F, 0xE4, 0xC1][..]),           // pmulhuw xmm0, xmm1
+            (TY_I128, 6, &[0x66, 0x0F, 0xDC, 0xC1][..]),           // paddusb xmm0, xmm1
+            (TY_I128, 7, &[0x66, 0x0F, 0xE8, 0xC1][..]),           // psubsb xmm0, xmm1
+            (TY_I8, 0, &[0x66, 0x0F, 0xEC, 0xC1][..]),             // paddsb xmm0, xmm1
+            (TY_I8, 1, &[0x66, 0x0F, 0xFC, 0xC1][..]),             // paddb xmm0, xmm1
+            (TY_I8, 2, &[0x66, 0x0F, 0x64, 0xC1][..]),             // pcmpgtb xmm0, xmm1
+            (TY_I8, 3, &[0x66, 0x0F, 0x74, 0xC1][..]),             // pcmpeqb xmm0, xmm1
+            (TY_I8, 4, &[0x66, 0x0F, 0xF8, 0xC1][..]),             // psubb xmm0, xmm1
+            (TY_I16, 0, &[0x66, 0x0F, 0xD5, 0xC1][..]),            // pmullw xmm0, xmm1
+            (TY_I16, 1, &[0x66, 0x0F, 0xFD, 0xC1][..]),            // paddw xmm0, xmm1
+            (TY_I16, 2, &[0x66, 0x0F, 0xF9, 0xC1][..]),            // psubw xmm0, xmm1
         ] {
             let mut v = XAsm::new();
             v.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(0, S_A); // movdqu xmm0, [rsp + S_A]
             v.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(1, S_B); // movdqu xmm1, [rsp + S_B]
             v.slice(op_bytes);
             v.b(0xF3).slice(&[0x0F, 0x7F]).mem_rsp_hole(0, S_D); // movdqu [rsp + S_D], xmm0
-            b.def(OP_SIMD64, TY_I128, sub, v);
+            b.def(OP_SIMD64, ty, sub, v);
         }
     }
 

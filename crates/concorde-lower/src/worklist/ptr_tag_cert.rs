@@ -26,6 +26,7 @@ pub mod poison {
     pub const REF_BORROW_PAYLOAD: u8 = 1 << 2;
     pub const FFI_ESCAPE: u8 = 1 << 3;
     pub const UNSAFE_TRANSMUTE: u8 = 1 << 4;
+    pub const UNSCANNED_DEP_KRATE: u8 = 1 << 5;
 }
 
 /// Whole-crate certification table mapping enum `DefId` -> `poison::*` bitmask.
@@ -56,7 +57,8 @@ impl PtrTagCertTable {
     /// portable `LowAlignBits` strips tag bits on every read and never needs hardware TBI!).
     pub(crate) fn cert_for(&self, enum_def: u32) -> ClosedWorldCert {
         let bits = self.poisons.get(&enum_def).copied().unwrap_or(0);
-        let safe_closed = self.is_closed_world && (bits & (poison::NOT_CLOSED_WORLD | poison::REPR_INHIBITED)) == 0;
+        let blocked = poison::NOT_CLOSED_WORLD | poison::REPR_INHIBITED | poison::UNSCANNED_DEP_KRATE;
+        let safe_closed = self.is_closed_world && (bits & blocked) == 0;
         ClosedWorldCert {
             is_closed_world: safe_closed,
             no_ref_borrow_of_payload: safe_closed
@@ -97,6 +99,12 @@ impl PtrTagCertTable {
         for d in 0..n_defs {
             match cx.w.kind(d) {
                 dk::ENUM => {
+                    // Only root-crate (`cx.user_krate`) enums have all concrete-referencing bodies pre-checked
+                    // in `cx.sess.typed`; dependency-crate bodies are checked lazily during lowering and cannot
+                    // be proved free of `ref` payload borrows or `transmute` here.
+                    if cx.user_krate != u32::MAX && cx.f.krate.get(d as usize) != Some(&cx.user_krate) {
+                        table.poison(d, poison::UNSCANNED_DEP_KRATE);
+                    }
                     if let Some(info) = cx.lc.tcx.table().adts.get(&d)
                         && info.repr.inhibit_enum_layout_opt()
                     {
@@ -430,5 +438,21 @@ mod tests {
                 table.poison_bits(bad)
             );
         }
+    }
+
+    #[test]
+    fn wave132_ptr_tag_cert_rejects_unscanned_dep_krate_enum() {
+        let mut table = PtrTagCertTable::new(true);
+        table.poison(42, poison::UNSCANNED_DEP_KRATE);
+        let cert = table.cert_for(42);
+        assert!(!cert.is_closed_world);
+        assert!(!cert.no_ref_borrow_of_payload);
+        assert!(!cert.no_ffi_escape);
+        let shapes = [
+            PtrVariantShape::NonNullThinPtr { pointee_align: 8 },
+            PtrVariantShape::NonNullThinPtr { pointee_align: 8 },
+            PtrVariantShape::Zst,
+        ];
+        assert!(plan_pointer_tagged_enum(&Repr::default(), &shapes, 16, LayoutTarget::X86_64, cert).is_none());
     }
 }

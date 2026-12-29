@@ -712,11 +712,28 @@ impl<'w> Chk<'w> {
     /// `steps`: the autoderef chain of `recv`, if the caller made it already.
     pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
         let mut ps = std::mem::take(&mut self.scratch_tmp.probe);
-        let res = self.probe_with(bi, g, recv, name, steps, &mut ps);
+        let res = self.probe_with(bi, g, recv, name, steps, false, &mut ps);
         self.scratch_tmp.probe = ps;
         res
     }
 
+    /// Probes trait candidates only (skipping inherent methods), used when an inherent primitive numeric method
+    /// mismatches call arity while an in-scope trait method matches (e.g. `{integer}::ilog()` -> `ILog::ilog(self)`).
+    pub fn probe_traits_only(
+        &mut self,
+        bi: usize,
+        g: u32,
+        recv: u32,
+        name: u32,
+        steps: Option<Vec<(u32, bool)>>,
+    ) -> Option<Pick> {
+        let mut ps = std::mem::take(&mut self.scratch_tmp.probe);
+        let res = self.probe_with(bi, g, recv, name, steps, true, &mut ps);
+        self.scratch_tmp.probe = ps;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn probe_with(
         &mut self,
         bi: usize,
@@ -724,6 +741,7 @@ impl<'w> Chk<'w> {
         recv: u32,
         name: u32,
         steps: Option<Vec<(u32, bool)>>,
+        skip_inherent: bool,
         ps: &mut ProbeScratch,
     ) -> Option<Pick> {
         let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
@@ -741,7 +759,8 @@ impl<'w> Chk<'w> {
         for s in steps.iter().map(|&(s, _)| s).chain(extra_steps) {
             let ss = self.shallow(s);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
-            if let Some(slice) = facts.inherent_methods.get(&(simp, name))
+            if !skip_inherent
+                && let Some(slice) = facts.inherent_methods.get(&(simp, name))
                 && !slice.is_empty()
             {
                 let sl = slice.as_slice();

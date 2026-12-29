@@ -1640,12 +1640,15 @@ fn run_with_budget(
         }
     };
     let fn_hints_ref: &[u8] = &m.fn_hints;
+    let fn_names_ref: &[Box<str>] = &m.names;
+    let imports_pre_ref: &[String] = &m.imports;
     let hint_of = |fid: u32| -> u8 { fn_hints_ref.get(fid as usize).copied().unwrap_or(0) };
-    // P2-1: Build a collision-checked canonical-symbol index ONLY when an active PGO profile carries indirect targets.
+    // P2-1: Build a collision-checked canonical-symbol index whenever an active PGO profile carries call edges
+    // (covers both explicit `is_indirect` targets AND plain macOS `sample` call-stack profiles!).
     let mut canon_by_hash: FxMap<u64, (u32, String)> = FxMap::default();
     if let Some(prof) = active_prof
         && ((prof.flags & crate::pgo_profile::FLAG_HAS_INDIRECT_TARGETS) != 0
-            || prof.funcs.iter().any(|fp| fp.call_edges.iter().any(|e| e.is_indirect)))
+            || prof.funcs.iter().any(|fp| !fp.call_edges.is_empty()))
     {
         for (fid, f_opt) in fns.iter().enumerate() {
             let Some(f) = f_opt.as_ref() else {
@@ -1668,11 +1671,16 @@ fn run_with_budget(
         }
     }
     let canon_by_hash_ref = &canon_by_hash;
+    let mut inferred_ind_targets: Vec<Vec<(u32, u16)>> =
+        if canon_by_hash.is_empty() { Vec::new() } else { vec![Vec::new(); n] };
+    let ind_targets_raw = DisjointMut::new(&mut inferred_ind_targets);
+    let has_ind_buf = !inferred_ind_targets.is_empty();
     let fns_ref: &[Option<SsaFn>] = fns;
     let callees_raw = DisjointMut::new(&mut callees);
     shared_pool().for_each_claimed(n, 32, |fid| {
         let mut edges: Vec<u32> = Vec::new();
         let mut all_callees: Vec<u32> = Vec::new();
+        let mut my_ind_targets: Vec<(u32, u16)> = Vec::new();
         if let Some(f) = fns_ref[fid].as_ref() {
             if f.is_exported {
                 addr_taken[fid].store(true, Ordering::Relaxed);
@@ -1739,19 +1747,46 @@ fn run_with_budget(
             }
             // P2-1: Add profiled dominant indirect targets as SCC ordering edges (without mutating direct
             // `call_counts`) so hot `dyn Trait` callees land strictly below their callers before peeling!
+            // Supports both explicit `is_indirect` profiles AND plain macOS `sample` call-stack profiles
+            // (`CALLSITE_BB_UNKNOWN`, `is_indirect = false`), including `#[inline(never)]` peel targets!
             if has_indirect_call
                 && caller_can_inline
+                && !caller_alloc_grow_only
                 && !canon_by_hash_ref.is_empty()
                 && let Some(prof) = active_prof
             {
-                for (target_name, _, _) in
-                    prof.hot_indirect_targets(&f.name, None, PGO_INDIRECT_PEEL_MIN_PERMILLE)
-                {
-                    if let Some(c) = resolve_pgo_indirect_target(target_name, canon_by_hash_ref)
-                        && c != fid as u32
-                        && callee_can_inline(c, c)
-                    {
-                        edges.push(c);
+                let mut push_ind_target = |target_name: &str, share: u16| {
+                    let Some(c) = resolve_pgo_indirect_target(target_name, canon_by_hash_ref) else {
+                        return;
+                    };
+                    let ci = c as usize;
+                    if c == fid as u32 || ci >= n || (hint_of(c) & FN_HINT_COLD) != 0 {
+                        return;
+                    }
+                    let Some(cf) = fns_ref[ci].as_ref() else {
+                        return;
+                    };
+                    if cf.is_cold || cf.blocks.is_empty() {
+                        return;
+                    }
+                    edges.push(c);
+                    if !my_ind_targets.iter().any(|&(prev, _)| prev == c) {
+                        my_ind_targets.push((c, share));
+                    }
+                };
+                let explicit = prof.hot_indirect_targets(&f.name, None, PGO_INDIRECT_PEEL_MIN_PERMILLE);
+                if !explicit.is_empty() {
+                    for (target_name, _, share) in explicit {
+                        push_ind_target(target_name, share);
+                    }
+                } else {
+                    for (target_name, _, share) in prof.inferred_indirect_targets_for_fn(
+                        f,
+                        fn_names_ref,
+                        imports_pre_ref,
+                        PGO_INDIRECT_PEEL_MIN_PERMILLE,
+                    ) {
+                        push_ind_target(&target_name, share);
                     }
                 }
             }
@@ -1795,8 +1830,12 @@ fn run_with_budget(
         // SAFETY: disjoint `fid` per worker.
         unsafe {
             *callees_raw.get_mut(fid) = edges;
+            if has_ind_buf {
+                *ind_targets_raw.get_mut(fid) = my_ind_targets;
+            }
         }
     });
+    let inferred_ind_targets_ref: &[Vec<(u32, u16)>] = &inferred_ind_targets;
 
     // 2. Iterative Tarjan SCC decomposition (callees appear in lower SCCs than callers).
     let (scc_of, n_sccs) = tarjan_sccs(n, &callees);
@@ -1987,7 +2026,9 @@ fn run_with_budget(
                     scc_summaries_ref.get(&c).is_some_and(|s| s.eligible && (track_vals || s.is_tiny_leaf()))
                 }
             });
-            if !has_any_eligible_callee || !crate::check::allows(fid, "inline") {
+            let has_pgo_peel_targets =
+                track_vals && inferred_ind_targets_ref.get(fid as usize).is_some_and(|v| !v.is_empty());
+            if (!has_any_eligible_callee && !has_pgo_peel_targets) || !crate::check::allows(fid, "inline") {
                 return;
             }
             let mut inlined_here = 0usize;
@@ -2267,7 +2308,7 @@ fn run_with_budget(
                         && !use_tiny_bypass
                         && !alloc_wrapper_ok
                         && sum.total_insts >= 64
-                        && let Some(plan) = find_pgo_partial_inline_plan(cal, prof, imports_ref)
+                        && let Some(plan) = find_pgo_partial_inline_plan(cal, prof, fn_names_ref, imports_ref)
                         && plan.fast_insts.saturating_mul(2) < sum.total_insts
                     {
                         return None;
@@ -2615,7 +2656,7 @@ fn run_with_budget(
                         if !is_hot_site {
                             continue;
                         }
-                        let Some(plan) = find_pgo_partial_inline_plan(cal, prof, imports_ref) else {
+                        let Some(plan) = find_pgo_partial_inline_plan(cal, prof, fn_names_ref, imports_ref) else {
                             continue;
                         };
                         if caller_insts + plan.fast_insts > budget.max_caller_insts
@@ -2724,12 +2765,27 @@ fn run_with_budget(
                         && !canon_by_hash_ref.is_empty()
                     {
                         // P2-1(c): Profile-Guided `dyn Trait` / Indirect-Call Hot-Target Peeling (`>= 70%` target).
+                        // Uses explicit per-BB targets first, then falls back to call-stack-inferred targets
+                        // (plain macOS `sample` profiles). Allows peeling `#[inline(never)]` targets to direct `bl`
+                        // while `eval_cand` continues honoring `#[inline(never)]` without inlining their body!
                         let orig_bb = orig_blk_id[bi];
                         let bb_filter = (orig_bb != u32::MAX).then_some(orig_bb);
-                        let hot_targets =
+                        let explicit_targets =
                             prof.hot_indirect_targets(&caller.name, bb_filter, PGO_INDIRECT_PEEL_MIN_PERMILLE);
+                        let mut resolved_targets: Vec<(u32, u16)> = Vec::new();
+                        if !explicit_targets.is_empty() {
+                            for &(target_name, _, share) in &explicit_targets {
+                                if let Some(hot_cid) =
+                                    resolve_pgo_indirect_target(target_name, canon_by_hash_ref)
+                                {
+                                    resolved_targets.push((hot_cid, share));
+                                }
+                            }
+                        } else if let Some(inferred) = inferred_ind_targets_ref.get(fid as usize) {
+                            resolved_targets.extend_from_slice(inferred);
+                        }
                         let mut peel_cand: Option<(usize, u32, bool, bool)> = None;
-                        if !hot_targets.is_empty() {
+                        if !resolved_targets.is_empty() {
                             'peel_scan: for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
                                 let Inst::Call(ci) = inst else {
                                     continue;
@@ -2737,19 +2793,12 @@ fn run_with_budget(
                                 if !matches!(ci.target, CallTarget::Indirect(_)) {
                                     continue;
                                 }
-                                for &(target_name, _, share) in &hot_targets {
-                                    let Some(hot_cid) =
-                                        resolve_pgo_indirect_target(target_name, canon_by_hash_ref)
-                                    else {
-                                        continue;
-                                    };
+                                for &(hot_cid, share) in &resolved_targets {
                                     let hcid = hot_cid as usize;
-                                    if hcid >= n
-                                        || hot_cid == fid
-                                        || (hint_of(hot_cid) & FN_HINT_INLINE_NEVER) != 0
-                                    {
+                                    if hcid >= n || hot_cid == fid || (hint_of(hot_cid) & FN_HINT_COLD) != 0 {
                                         continue;
                                     }
+                                    let is_inline_never = (hint_of(hot_cid) & FN_HINT_INLINE_NEVER) != 0;
                                     let hot_scc = scc_of_ref[hcid];
                                     let (sum, cal, is_same_scc) = if hot_scc == my_scc {
                                         if cur_scc_depth >= INTRA_SCC_MAX_DEPTH
@@ -2774,7 +2823,10 @@ fn run_with_budget(
                                         };
                                         (s, c, false)
                                     };
-                                    if !sum.eligible || cal.is_cold || sum.total_insts > 480 {
+                                    if cal.is_cold
+                                        || cal.blocks.is_empty()
+                                        || (!is_inline_never && (!sum.eligible || sum.total_insts > 480))
+                                    {
                                         continue;
                                     }
                                     let cal_rpo = cal.rpo();
@@ -4771,17 +4823,22 @@ const PGO_INDIRECT_COLD_FALLBACK_PERMILLE: u16 = 900;
 /// Maximum number of indirect call sites peeled per caller to prevent code-size bloat.
 const PGO_MAX_INDIRECT_PEELS_PER_CALLER: usize = 8;
 
-/// Queries `prof` for a `>= 95%` entry branch split on `cal` and validates its [`PartialInlinePlan`].
+/// Queries `prof` for a `>= 95%` entry branch split on `cal` (supporting both explicit LBR/`block_counts`
+/// and plain macOS `sample` call-stack-inferred CFG profiles) and validates its [`PartialInlinePlan`].
 fn find_pgo_partial_inline_plan(
     cal: &SsaFn,
     prof: &crate::pgo_profile::ProfileData,
+    fn_names: &[Box<str>],
     imports: &[String],
 ) -> Option<PartialInlinePlan> {
-    if cal.blocks.len() < 3 {
+    if cal.blocks.len() < 3 || !cal.blocks[0].phis.is_empty() {
         return None;
     }
     let (t_bb, e_bb) = entry_cond_succs(&cal.blocks[0].term)?;
-    let p_then = prof.branch_prob_permille(&cal.name, 0, t_bb.0, e_bb.0)?;
+    if !cal.blocks[0].insts.iter().all(is_partial_inline_entry_pure) {
+        return None;
+    }
+    let p_then = prof.inferred_branch_prob_permille(cal, fn_names, imports, 0, t_bb.0, e_bb.0)?;
     let (fast_bb, slow_bb) = if p_then >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
         (t_bb, e_bb)
     } else if 1000u16.saturating_sub(p_then) >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
@@ -7992,5 +8049,271 @@ mod tests {
         assert!(!has_direct_call(hot, 1), "hot PGO call edge must inline 130-inst shared leaf!");
         assert!(has_direct_call(hot, 3), "cold PGO callee must stay outlined in hot caller!");
         assert!(has_direct_call(cold, 4), "cold PGO caller must throttle 24-inst callee!");
+    }
+
+    #[test]
+    fn wave132_pgo_sample_callstack_dyn_trait_peeling_including_inline_never_live_jit() {
+        use crate::pgo_profile::ProfileData;
+
+        let make_dispatch = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let ps = f.gpr(b0, &[Ty::Ptr, Ty::I64]);
+            let rv = f.0.new_val(Ty::I64);
+            f.push(
+                b0,
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Indirect(ps[0]),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, ps[1])],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            );
+            let out = f.bin_imm(b0, Ty::I64, IntBinOp::Add, rv, 7);
+            f.ret_i64(b0, out);
+            f.finish()
+        };
+
+        let make_fast_add = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let x = f.param(b0, AbiReg::Gpr(0), Ty::I64);
+            let out = f.bin_imm(b0, Ty::I64, IntBinOp::Add, x, 13);
+            f.ret_i64(b0, out);
+            f.finish()
+        };
+
+        let make_rare_mul = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let x = f.param(b0, AbiReg::Gpr(0), Ty::I64);
+            let c7 = f.konst(b0, Ty::I64, 7);
+            let m7 = f.bin(b0, Ty::I64, IntBinOp::Mul, x, c7);
+            let out = f.bin_imm(b0, Ty::I64, IntBinOp::Xor, m7, 0x5A);
+            f.ret_i64(b0, out);
+            f.finish()
+        };
+
+        // Plain macOS `/usr/bin/sample`-style profile: `is_indirect = false`, `CALLSITE_BB_UNKNOWN`,
+        // ZERO `edge_probs`, ZERO `block_counts`!
+        let mut prof = ProfileData::new();
+        prof.record_sample("_w132_eval_dispatch", 1_000);
+        prof.record_sample("_w132_fast_add_apply", 977);
+        prof.record_sample("_w132_rare_mul_apply", 23);
+        prof.record_call_edge("_w132_eval_dispatch", "_w132_fast_add_apply", 977, false);
+        prof.record_call_edge("_w132_eval_dispatch", "_w132_rare_mul_apply", 23, false);
+        prof.finalize();
+
+        let cfg = OptConfig::for_mode(3);
+
+        // Case A: Normal `dyn Trait` impl -> peels AND immediately inlines `fast_add_apply`.
+        {
+            let mut fns = vec![
+                Some(make_dispatch(0, "_w132_eval_dispatch")),
+                Some(make_fast_add(1, "_w132_fast_add_apply")),
+                Some(make_rare_mul(2, "_w132_rare_mul_apply")),
+            ];
+            let mut m = empty_mod(3, 0);
+            m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            m.exports = vec![
+                ("_w132_eval_dispatch".into(), 0),
+                ("_w132_fast_add_apply".into(), 1),
+                ("_w132_rare_mul_apply".into(), 2),
+            ];
+
+            let inl = run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+            assert!(inl >= 2, "sample call-stack profile must peel + inline normal dyn Trait impl (got {inl})");
+            let disp = fns[0].as_ref().unwrap();
+            disp.verify().expect("peeled + inlined dispatcher must verify");
+            assert!(!has_direct_call(disp, 1), "peeled normal fast_add_apply must inline immediately");
+
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                use concorde_codegen::patch::sym_hash;
+                let nf0 = crate::emit_a64::compile_fn(fns[0].as_ref().unwrap()).expect("compile disp");
+                let nf1 = crate::emit_a64::compile_fn(fns[1].as_ref().unwrap()).expect("compile fast");
+                let nf2 = crate::emit_a64::compile_fn(fns[2].as_ref().unwrap()).expect("compile rare");
+                let jit = crate::emit_a64::tests::load_native_jit(vec![
+                    ("_w132_eval_dispatch", nf0),
+                    ("_w132_fast_add_apply", nf1),
+                    ("_w132_rare_mul_apply", nf2),
+                ]);
+                let fast_addr = jit.fn_addr(sym_hash("_w132_fast_add_apply")).unwrap() as usize;
+                let rare_addr = jit.fn_addr(sym_hash("_w132_rare_mul_apply")).unwrap() as usize;
+                let exec: extern "C" fn(usize, i64) -> i64 =
+                    unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w132_eval_dispatch")).unwrap() as usize) };
+                for x in [-42i64, 0, 1, 19, 1024] {
+                    assert_eq!(exec(fast_addr, x), x.wrapping_add(13).wrapping_add(7));
+                    assert_eq!(exec(rare_addr, x), (x.wrapping_mul(7) ^ 0x5A).wrapping_add(7));
+                }
+            }
+        }
+
+        // Case B: `#[inline(never)]` `dyn Trait` impl (PGO_DISPATCH_RS `FastAdd::apply` shape) ->
+        // peels `blr -> if fn_ptr == &fast_add { bl fast_add } else { cold blr }` while honoring `#[inline(never)]`!
+        {
+            let mut fns = vec![
+                Some(make_dispatch(0, "_w132_eval_dispatch")),
+                Some(make_fast_add(1, "_w132_fast_add_apply")),
+                Some(make_rare_mul(2, "_w132_rare_mul_apply")),
+            ];
+            let mut m = empty_mod(3, 0);
+            m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            m.set_fn_hint(1, FN_HINT_INLINE_NEVER);
+            m.set_fn_hint(2, FN_HINT_INLINE_NEVER);
+            m.exports = vec![
+                ("_w132_eval_dispatch".into(), 0),
+                ("_w132_fast_add_apply".into(), 1),
+                ("_w132_rare_mul_apply".into(), 2),
+            ];
+
+            let inl = run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+            assert_eq!(inl, 1, "#[inline(never)] dyn Trait target must peel to direct call without inlining body");
+            let disp = fns[0].as_ref().unwrap();
+            disp.verify().expect("peeled #[inline(never)] dispatcher must verify");
+            assert!(has_direct_call(disp, 1), "peeled #[inline(never)] target must stay Direct(1), not inlined");
+            let has_cold_indirect = disp.blocks.iter().any(|b| {
+                b.is_cold
+                    && b.insts
+                        .iter()
+                        .any(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, CallTarget::Indirect(_))))
+            });
+            assert!(has_cold_indirect, "97.7% peeled #[inline(never)] site must keep cold indirect fallback");
+
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                use concorde_codegen::patch::sym_hash;
+                let nf0 = crate::emit_a64::compile_fn(fns[0].as_ref().unwrap()).expect("compile disp");
+                let nf1 = crate::emit_a64::compile_fn(fns[1].as_ref().unwrap()).expect("compile fast");
+                let nf2 = crate::emit_a64::compile_fn(fns[2].as_ref().unwrap()).expect("compile rare");
+                let jit = crate::emit_a64::tests::load_native_jit(vec![
+                    ("_w132_eval_dispatch", nf0),
+                    ("_w132_fast_add_apply", nf1),
+                    ("_w132_rare_mul_apply", nf2),
+                ]);
+                let fast_addr = jit.fn_addr(sym_hash("_w132_fast_add_apply")).unwrap() as usize;
+                let rare_addr = jit.fn_addr(sym_hash("_w132_rare_mul_apply")).unwrap() as usize;
+                let exec: extern "C" fn(usize, i64) -> i64 =
+                    unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w132_eval_dispatch")).unwrap() as usize) };
+                for x in [-42i64, 0, 1, 19, 1024] {
+                    assert_eq!(exec(fast_addr, x), x.wrapping_add(13).wrapping_add(7));
+                    assert_eq!(exec(rare_addr, x), (x.wrapping_mul(7) ^ 0x5A).wrapping_add(7));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave132_pgo_sample_callstack_partial_inlining_without_lbr_live_jit() {
+        use crate::pgo_profile::ProfileData;
+
+        // Callee fid 1 (`_w132_cs_skewed`):
+        //   b0: if x < 250 { b_fast: hot_helper(x) + 5 } else { b_slow: 140 insts + cold_slow_helper(x) }
+        // Profile has ONLY plain macOS `sample` call-stack edges (ZERO `edge_probs`, ZERO `block_counts`)!
+        let (mut f_cal, b0) = FnB::new(1, "_w132_cs_skewed");
+        let b_fast = f_cal.blk();
+        let b_slow = f_cal.blk();
+        let b_merge = f_cal.blk();
+        let x = f_cal.param(b0, AbiReg::Gpr(0), Ty::I64);
+        f_cal.br_imm(b0, ICmpOp::SLt, Ty::I64, x, 250, b_fast, b_slow);
+
+        let hr = f_cal.call1(b_fast, 2, x);
+        let fast_v = f_cal.bin_imm(b_fast, Ty::I64, IntBinOp::Add, hr, 5);
+        f_cal.jump(b_fast, b_merge);
+
+        let slow_acc = f_cal.chain(b_slow, Ty::I64, IntBinOp::Add, x, 140, |i| (i as u64) + 1);
+        let slow_v = f_cal.call1(b_slow, 3, slow_acc);
+        f_cal.jump(b_slow, b_merge);
+
+        let merged = f_cal.0.new_val(Ty::I64);
+        f_cal.0.blocks[b_merge.index()].phis.push(Phi {
+            dst: merged,
+            ty: Ty::I64,
+            args: vec![(b_fast, fast_v), (b_slow, slow_v)],
+        });
+        f_cal.ret_i64(b_merge, merged);
+
+        // fid 2: hot_helper(x) = x * 3 (marked #[inline(never)] so it stays a distinct call edge)
+        let (mut f_hot_h, bh) = FnB::new(2, "_w132_cs_hot_helper");
+        let hx = f_hot_h.param(bh, AbiReg::Gpr(0), Ty::I64);
+        let c3 = f_hot_h.konst(bh, Ty::I64, 3);
+        let hm = f_hot_h.bin(bh, Ty::I64, IntBinOp::Mul, hx, c3);
+        f_hot_h.ret_i64(bh, hm);
+
+        // fid 3: cold_slow_helper(x) = x ^ 0x99 (marked #[inline(never)])
+        let (mut f_cold_h, bc) = FnB::new(3, "_w132_cs_cold_helper");
+        let cx = f_cold_h.param(bc, AbiReg::Gpr(0), Ty::I64);
+        let co = f_cold_h.bin_imm(bc, Ty::I64, IntBinOp::Xor, cx, 0x99);
+        f_cold_h.ret_i64(bc, co);
+
+        let mut fns: Vec<Option<SsaFn>> = vec![
+            Some(make_i64_caller(0, "_w132_cs_caller", 1)),
+            Some(f_cal.finish()),
+            Some(f_hot_h.finish()),
+            Some(f_cold_h.finish()),
+            Some(make_i64_caller(4, "_w132_cs_peer_a", 1)),
+            Some(make_i64_caller(5, "_w132_cs_peer_b", 1)),
+        ];
+        let mut m = empty_mod(fns.len(), 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.set_fn_hint(2, FN_HINT_INLINE_NEVER);
+        m.set_fn_hint(3, FN_HINT_INLINE_NEVER);
+        m.exports = vec![
+            ("_w132_cs_caller".into(), 0),
+            ("_w132_cs_peer_a".into(), 4),
+            ("_w132_cs_peer_b".into(), 5),
+        ];
+
+        // Pure call-stack profile (ZERO `edge_probs`, ZERO `block_counts`)!
+        let mut prof = ProfileData::new();
+        prof.record_sample("_w132_cs_caller", 1_000);
+        prof.record_sample("_w132_cs_skewed", 1_000);
+        prof.record_sample("_w132_cs_hot_helper", 980);
+        prof.record_sample("_w132_cs_cold_helper", 20);
+        prof.record_call_edge("_w132_cs_caller", "_w132_cs_skewed", 1_000, false);
+        prof.record_call_edge("_w132_cs_skewed", "_w132_cs_hot_helper", 980, false);
+        prof.record_call_edge("_w132_cs_skewed", "_w132_cs_cold_helper", 20, false);
+        prof.finalize();
+
+        let cfg = OptConfig::for_mode(3);
+        let inl = run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+        assert!(inl >= 1, "call-stack-inferred 98%/2% split must trigger partial inlining (got {inl})");
+
+        let caller = fns[0].as_ref().unwrap();
+        caller.verify().expect("call-stack partially inlined caller must verify");
+        assert!(
+            caller.inst_count() < 40,
+            "partial inline must keep caller compact (got {} insts)",
+            caller.inst_count()
+        );
+        let has_cold_fb = caller.blocks.iter().any(|b| {
+            b.is_cold
+                && b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(1)))
+        });
+        assert!(has_cold_fb, "call-stack partial inline must exile < 5% fallback call to cold block");
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf0 = crate::emit_a64::compile_fn(fns[0].as_ref().unwrap()).expect("compile caller");
+            let nf1 = crate::emit_a64::compile_fn(fns[1].as_ref().unwrap()).expect("compile skewed");
+            let nf2 = crate::emit_a64::compile_fn(fns[2].as_ref().unwrap()).expect("compile hot_h");
+            let nf3 = crate::emit_a64::compile_fn(fns[3].as_ref().unwrap()).expect("compile cold_h");
+            let jit = crate::emit_a64::tests::load_native_jit(vec![
+                ("_w132_cs_caller", nf0),
+                ("_w132_cs_skewed", nf1),
+                ("_w132_cs_hot_helper", nf2),
+                ("_w132_cs_cold_helper", nf3),
+            ]);
+            let exec: extern "C" fn(i64) -> i64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w132_cs_caller")).unwrap() as usize) };
+            let slow_sum: i64 = (1i64..=140).sum();
+            for x in [-10i64, 0, 1, 42, 249, 250, 251, 999] {
+                let want = if x < 250 {
+                    x.wrapping_mul(3).wrapping_add(5)
+                } else {
+                    x.wrapping_add(slow_sum) ^ 0x99
+                };
+                assert_eq!(exec(x), want, "live M5 MAP_JIT call-stack partial-inline mismatch at x={x}");
+            }
+        }
     }
 }

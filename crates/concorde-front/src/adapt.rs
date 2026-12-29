@@ -4,12 +4,12 @@
 //! symbol text index concurrently, compacts crate ids (`CrateMap`), and wires the `mod name;` file resolver.
 
 use crate::upload;
-use concorde_cpu::FxMap;
 use concorde_expand::arena::{Arena, NONE, k};
 use concorde_expand::cfg::CfgSet;
 use concorde_expand::driver::{CrateInfo, ExpandInput, Expander, FileMeta, ModResolver};
 use concorde_expand::tok::{Source, Symbols, Toks};
 use concorde_load::Loaded;
+use concorde_load::elastic_hash::FunnelMap;
 use concorde_load::output::FileKind;
 
 /// Compact expander crate id of each loader crate (`NONE` for crates that were not loaded) and back.
@@ -228,22 +228,37 @@ pub fn link_empty_roots(ld: &mut Loaded, map: &CrateMap, ex: &Expander) {
 
 /// `mod name;` node -> root `FILE` node of the loaded file, by the module the declaration sits in.
 pub(crate) fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<u32> + Send + 'static + use<> {
-    // Root `FILE` node of every module file -> its module.
-    let mut file_module: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(ld.files.len(), Default::default());
+    // Root `FILE` node of every module file -> its module (frozen 95%-dense FunnelMap, R-4).
+    let n_mod_files = ld
+        .files
+        .iter()
+        .enumerate()
+        .filter(|&(fi, f)| matches!(f.kind, FileKind::Root | FileKind::Module) && ld.file_node[fi] != NONE)
+        .count();
+    let mut file_module: FunnelMap<u32, u32> = FunnelMap::with_capacity_and_load(n_mod_files, 0.95);
     for (fi, f) in ld.files.iter().enumerate() {
         if matches!(f.kind, FileKind::Root | FileKind::Module) && ld.file_node[fi] != NONE {
             file_module.insert(ld.file_node[fi], f.module);
         }
     }
     // (parent module, name) -> module; skip cfg-false rows, and a loaded file wins over an unloaded one.
-    let mut child: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(ld.modules.len(), Default::default());
+    let n_live_mods = ld
+        .modules
+        .iter()
+        .filter(|m| m.parent != NONE && m.name != NONE && m.flags & concorde_load::found::mflag::CFG_FALSE == 0)
+        .count();
+    let mut child: FunnelMap<(u32, u32), u32> = FunnelMap::with_capacity_and_load(n_live_mods, 0.95);
     for (i, m) in ld.modules.iter().enumerate() {
         if m.parent == NONE || m.name == NONE || m.flags & concorde_load::found::mflag::CFG_FALSE != 0 {
             continue;
         }
-        let e = child.entry((m.parent, m.name)).or_insert(i as u32);
-        if ld.modules[*e as usize].body_file == NONE && m.body_file != NONE {
-            *e = i as u32;
+        let key = (m.parent, m.name);
+        if let Some(prev) = child.get_mut(&key) {
+            if ld.modules[*prev as usize].body_file == NONE && m.body_file != NONE {
+                *prev = i as u32;
+            }
+        } else {
+            child.insert_unique(key, i as u32);
         }
     }
     let body: Vec<(u32, bool)> = ld

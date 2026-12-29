@@ -954,10 +954,14 @@ fn decode_verdict(d: &mut Dec<'_>) -> Result<Verdict, String> {
 }
 
 pub(crate) fn encode_single_entry(ent: &CheckedEntry) -> Vec<u8> {
+    encode_single_entry_ref(ent.def, &ent.verdict, &ent.typed)
+}
+
+pub(crate) fn encode_single_entry_ref(def: u32, verdict: &Verdict, typed: &TypedBody) -> Vec<u8> {
     let mut e = Enc::new(512);
-    e.u32(ent.def);
-    encode_verdict(&mut e, &ent.verdict);
-    encode_typed_body(&mut e, &ent.typed);
+    e.u32(def);
+    encode_verdict(&mut e, verdict);
+    encode_typed_body(&mut e, typed);
     e.buf
 }
 

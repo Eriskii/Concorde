@@ -335,6 +335,7 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 self.cx.lc.tcx.coro_body.insert(cty, shape.clone());
+                self.cx.lc.remove_cached(cty);
             }
         }
         self.cx.coro.last = Some(shape.clone());

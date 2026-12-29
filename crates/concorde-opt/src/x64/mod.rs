@@ -6413,4 +6413,203 @@ mod tests {
             assert_eq!(code, 66, "Rosetta 2 Wave 131 glam test mismatch: {code}");
         }
     }
+
+    #[test]
+    fn w132_glam_bitcast_bypass_redundant_vecinsert_and_spill_cleanup() {
+        use crate::ir::{CallInfo, CallTarget, VecElem};
+        let t = X64Target::MACOS;
+
+        // 1. `glam` `(a | (a << 32)) >> 32 -> Bitcast(F32)` + redundant `VecInsert` on splatted lanes
+        //    must collapse to 1 `VecSplat` with 0 `VecInsert` and 0 `MovGprXmm`!
+        let mut fg = SsaFn::new(1, "_w132_glam_splat".into());
+        let b0 = fg.new_block();
+        let [fa, fb] = new_vals(&mut fg, Ty::F32);
+        fg.params = vec![(AbiReg::Fpr(0), Ty::F32, fa), (AbiReg::Fpr(1), Ty::F32, fb)];
+        let [ba, bb, t_lo] = new_vals(&mut fg, Ty::I32);
+        let [za, zb, sh1, pack1, sh2, pack2, shr2] = new_vals(&mut fg, Ty::I64);
+        let [f_back, out_f] = new_vals(&mut fg, Ty::F32);
+        let [v0, v1, v2, v3] = new_vals(&mut fg, Ty::V128);
+        fg.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: fa, ty: Ty::F32, reg: AbiReg::Fpr(0) },
+            Inst::Param { dst: fb, ty: Ty::F32, reg: AbiReg::Fpr(1) },
+            Inst::Bitcast { dst: ba, dst_ty: Ty::I32, src: fa },
+            Inst::Bitcast { dst: bb, dst_ty: Ty::I32, src: fb },
+            Inst::ZExt { dst: za, dst_ty: Ty::I64, src_ty: Ty::I32, src: ba },
+            Inst::ZExt { dst: zb, dst_ty: Ty::I64, src_ty: Ty::I32, src: bb },
+            Inst::IntBinImm { dst: sh1, ty: Ty::I64, op: IntBinOp::Shl, lhs: zb, imm: 32 },
+            Inst::IntBin { dst: pack1, ty: Ty::I64, op: IntBinOp::Or, lhs: za, rhs: sh1 },
+            Inst::IntBinImm { dst: sh2, ty: Ty::I64, op: IntBinOp::Shl, lhs: pack1, imm: 32 },
+            Inst::IntBin { dst: pack2, ty: Ty::I64, op: IntBinOp::Or, lhs: za, rhs: sh2 },
+            Inst::IntBinImm { dst: shr2, ty: Ty::I64, op: IntBinOp::LShr, lhs: pack2, imm: 32 },
+            Inst::Trunc { dst: t_lo, dst_ty: Ty::I32, src_ty: Ty::I64, src: shr2 },
+            Inst::Bitcast { dst: f_back, dst_ty: Ty::F32, src: t_lo },
+            Inst::VecSplat { dst: v0, elem: VecElem::F32, src: fa },
+            Inst::VecInsert { dst: v1, elem: VecElem::F32, vec: v0, lane: 1, val: f_back },
+            Inst::VecInsert { dst: v2, elem: VecElem::F32, vec: v1, lane: 2, val: fa },
+            Inst::VecInsert { dst: v3, elem: VecElem::F32, vec: v2, lane: 3, val: f_back },
+            Inst::VecExtract { dst: out_f, dst_ty: Ty::F32, elem: VecElem::F32, vec: v3, lane: 3 },
+        ];
+        fg.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Fpr(0), Ty::F32, out_f)]);
+        let mut mfg = isel::select_fn(&fg, &t).expect("isel w132 glam");
+        let n_ins = mfg.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, mir::X64Inst::VecInsert { .. }))
+            .count();
+        let n_gx = mfg.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, mir::X64Inst::MovGprXmm { .. }))
+            .count();
+        assert_eq!(n_ins, 0, "redundant VecInsert on splatted F32 lanes must vanish");
+        assert_eq!(n_gx, 0, "u64-packed Bitcast(F32) roundtrip must bypass GPR completely");
+        assert!(regalloc::allocate(&mut mfg));
+        peep::run(&mut mfg);
+        assert_eq!(check::undefined_read(&mfg), None);
+
+        // 2. Post-retarget dead emergency spill save/restore pair must be deleted by `peep::run`.
+        let mut mfp = mir::X64Func::test_new(
+            2,
+            vec![mir::X64Block::test_new(vec![
+                mir::X64Inst::Store {
+                    src: mir::X64Reg::phys(mir::R10),
+                    size: mir::X64MemSize::U64,
+                    mem: mir::X64Mem::Spill { off: 0x40 },
+                },
+                mir::X64Inst::Alu {
+                    dst: mir::X64Reg::phys(mir::RAX),
+                    is64: true,
+                    op: mir::X64AluOp::Add,
+                    lhs: mir::X64Reg::phys(mir::RAX),
+                    rhs: mir::X64Reg::phys(mir::RDI),
+                },
+                mir::X64Inst::Load {
+                    dst: mir::X64Reg::phys(mir::R10),
+                    size: mir::X64MemSize::U64,
+                    mem: mir::X64Mem::Spill { off: 0x40 },
+                },
+                mir::X64Inst::Ret { ret_gpr_mask: 1 << mir::RAX, ret_xmm_mask: 0 },
+            ])],
+            X64Features::MACOS,
+        );
+        mfp.frame_bytes = 0x50;
+        mfp.local_bytes = 0x48;
+        peep::run(&mut mfp);
+        let spill_ops = mfp.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, mir::X64Inst::Load { .. } | mir::X64Inst::Store { .. }))
+            .count();
+        assert_eq!(spill_ops, 0, "dead emergency spill save/restore pair must be eliminated");
+
+        // 3. Live Rosetta 2 check of `_w132_glam_splat(3.25, 9.5) == 3.25`.
+        let mut fm = SsaFn::new(0, "_main".into());
+        let bm = fm.new_block();
+        let [ca, cb, got] = new_vals(&mut fm, Ty::F32);
+        let [gb, exp] = new_vals(&mut fm, Ty::I32);
+        let [ok, c55, c1, ret] = new_vals(&mut fm, Ty::I64);
+        let ok8 = fm.new_val(Ty::I8);
+        fm.blocks[bm.index()].insts = vec![
+            Inst::Const { dst: ca, ty: Ty::F32, val: 3.25f32.to_bits() as u64 },
+            Inst::Const { dst: cb, ty: Ty::F32, val: 9.5f32.to_bits() as u64 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Fpr(0), Ty::F32, ca), (AbiReg::Fpr(1), Ty::F32, cb)],
+                rets: vec![(AbiReg::Fpr(0), Ty::F32, got)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Bitcast { dst: gb, dst_ty: Ty::I32, src: got },
+            Inst::Const { dst: exp, ty: Ty::I32, val: 3.25f32.to_bits() as u64 },
+            Inst::ICmp { dst: ok8, ty: Ty::I32, op: ICmpOp::Eq, lhs: gb, rhs: exp },
+            Inst::ZExt { dst: ok, dst_ty: Ty::I64, src_ty: Ty::I8, src: ok8 },
+            Inst::Const { dst: c55, ty: Ty::I64, val: 55 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::Select { dst: ret, ty: Ty::I64, cond: ok, tval: c55, fval: c1 },
+        ];
+        fm.blocks[bm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        let nm = compile_fn(&fm, &t).expect("main");
+        let ng = into_native_fn(emit::emit_fn_with_cold_split(&mfg, false).expect("emit g"));
+        if let Some(code) = run_rosetta_code("w132_glam", &["_main", "_w132_glam_splat"], vec![Some(nm), Some(ng)]) {
+            assert_eq!(code, 55, "Rosetta 2 Wave 132 glam test mismatch: {code}");
+        }
+    }
+
+    #[test]
+    fn w132_vecinsert_lo64_mov_load_and_setcc_multi_cmov() {
+        use crate::ir::VecElem;
+        let t = X64Target::MACOS;
+        // 1. `VecSplat(I64, lo) -> VecInsert(I64, lane=1, hi)` must emit `MovGprXmm` (0 `VecSplat` / `punpcklqdq`)!
+        let mut f = SsaFn::new(1, "_w132_pack2x64".into());
+        let b0 = f.new_block();
+        let [lo, hi] = new_vals(&mut f, Ty::I64);
+        let [sp, v] = new_vals(&mut f, Ty::V128);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: lo, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: hi, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::VecSplat { dst: sp, elem: VecElem::I64, src: lo },
+            Inst::VecInsert { dst: v, elem: VecElem::I64, vec: sp, lane: 1, val: hi },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Fpr(0), Ty::V128, v)]);
+        let mf = isel::select_fn(&f, &t).expect("select pack2x64");
+        let n_splats = mf.blocks[0].insts.iter().filter(|i| matches!(i, mir::X64Inst::VecSplat { .. })).count();
+        assert_eq!(n_splats, 0, "single-use VecSplat(I64) before VecInsert(lane=1) must skip punpcklqdq");
+
+        // 2. `Mov(R11, RDI); Load(R11, [R11+0x18])` folds to `Load(R11, [RDI+0x18])`, AND
+        //    `SetCc(RBX, A); FltBin; Test(RBX, RBX); 2x CMov(E)` fuses directly to `2x CMov(Be)`!
+        let mut mfp = mir::X64Func::test_new(
+            2,
+            vec![mir::X64Block::test_new(vec![
+                mir::X64Inst::Mov {
+                    dst: mir::X64Reg::phys(mir::R11),
+                    src: mir::X64Reg::phys(mir::RDI),
+                    class: mir::X64RegClass::Gpr,
+                },
+                mir::X64Inst::Load {
+                    dst: mir::X64Reg::phys(mir::R11),
+                    size: mir::X64MemSize::U32,
+                    mem: mir::X64Mem::BaseDisp { base: mir::X64Reg::phys(mir::R11), disp: 0x18 },
+                },
+                mir::X64Inst::UComi { is64: false, lhs: mir::X64Reg::phys(0), rhs: mir::X64Reg::phys(1) },
+                mir::X64Inst::SetCc { dst: mir::X64Reg::phys(mir::RBX), cc: mir::X64Cc::A },
+                mir::X64Inst::FltBin {
+                    dst: mir::X64Reg::phys(2),
+                    is64: false,
+                    op: crate::ir::FltBinOp::FMul,
+                    lhs: mir::X64Reg::phys(2),
+                    rhs: mir::X64Reg::phys(0),
+                },
+                mir::X64Inst::Test { is64: false, lhs: mir::X64Reg::phys(mir::RBX), rhs: mir::X64Reg::phys(mir::RBX) },
+                mir::X64Inst::CMov {
+                    dst: mir::X64Reg::phys(mir::RAX),
+                    is64: false,
+                    cc: mir::X64Cc::E,
+                    fval: mir::X64Reg::phys(mir::RAX),
+                    tval: mir::X64Reg::phys(mir::R11),
+                },
+                mir::X64Inst::CMov {
+                    dst: mir::X64Reg::phys(mir::RDX),
+                    is64: false,
+                    cc: mir::X64Cc::E,
+                    fval: mir::X64Reg::phys(mir::RDX),
+                    tval: mir::X64Reg::phys(mir::R11),
+                },
+                mir::X64Inst::Ret { ret_gpr_mask: (1 << mir::RAX) | (1 << mir::RDX), ret_xmm_mask: 1 << 2 },
+            ])],
+            X64Features::MACOS,
+        );
+        peep::run(&mut mfp);
+        let ins = &mfp.blocks[0].insts;
+        assert!(ins.iter().any(|i| matches!(
+            i,
+            mir::X64Inst::Load { mem: mir::X64Mem::BaseDisp { base, disp: 0x18 }, .. }
+                if *base == mir::X64Reg::phys(mir::RDI)
+        )));
+        assert!(!ins.iter().any(|i| matches!(i, mir::X64Inst::SetCc { .. } | mir::X64Inst::Test { .. })));
+        let n_be = ins
+            .iter()
+            .filter(|i| matches!(i, mir::X64Inst::CMov { cc: mir::X64Cc::Be, .. }))
+            .count();
+        assert_eq!(n_be, 2, "SetCc(A) + FltBin + Test + 2x CMov(E) must fuse into 2x CMov(Be)");
+    }
 }

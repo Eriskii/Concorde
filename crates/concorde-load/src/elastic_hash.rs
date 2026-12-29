@@ -864,6 +864,42 @@ impl<K: Eq + Hash, V> ElasticMap<K, V> {
         }
         probes
     }
+
+    /// Builds a dense [`ElasticMap`] from a known-unique iterator without duplicate-key probes.
+    pub fn from_unique_iter_dense<I>(iter: I, max_load_factor: f64) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let it = iter.into_iter();
+        let mut map = Self::with_capacity_and_load(it.len(), max_load_factor);
+        for (k, v) in it {
+            map.insert_unique(k, v);
+        }
+        map
+    }
+}
+
+impl<K: Eq + Hash, V: PartialEq> PartialEq for ElasticMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+impl<K: Eq + Hash, V: Eq> Eq for ElasticMap<K, V> {}
+
+impl<K: Eq + Hash, V> FromIterator<(K, V)> for ElasticMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        Self::from_iter_dense(iter, DEFAULT_LOAD_FACTOR)
+    }
+}
+
+impl<K: Eq + Hash, V> Extend<(K, V)> for ElasticMap<K, V> {
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,6 +1351,42 @@ impl<K: Eq + Hash, V> FunnelMap<K, V> {
             }
         }
         probes
+    }
+
+    /// Builds a dense [`FunnelMap`] from a known-unique exact-size iterator without duplicate-key probes.
+    pub fn from_unique_iter_dense<I>(iter: I, max_load_factor: f64) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let it = iter.into_iter();
+        let mut map = Self::with_capacity_and_load(it.len(), max_load_factor);
+        for (k, v) in it {
+            map.insert_unique(k, v);
+        }
+        map
+    }
+}
+
+impl<K: Eq + Hash, V: PartialEq> PartialEq for FunnelMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+impl<K: Eq + Hash, V: Eq> Eq for FunnelMap<K, V> {}
+
+impl<K: Eq + Hash, V> FromIterator<(K, V)> for FunnelMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        Self::from_iter_dense(iter, DEFAULT_LOAD_FACTOR)
+    }
+}
+
+impl<K: Eq + Hash, V> Extend<(K, V)> for FunnelMap<K, V> {
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
     }
 }
 

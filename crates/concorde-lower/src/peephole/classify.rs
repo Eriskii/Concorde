@@ -113,7 +113,7 @@ pub(crate) fn op_accesses(op: &Op) -> ([Access; 3], usize) {
         OP_MADD | OP_MSUB => a3(o(0, t), Access { field: 1, input: true, size: 2 * t, lim_k: 4 }, i(2, t)),
         OP_BITOP if sub == 3 => a3(o(0, t), i(1, t), i(2, t)),
         OP_BITOP => a2(o(0, t), i(1, t)),
-        OP_SIMD64 if op.ty == TY_I128 => a3(o(0, 16), i(1, 16), i(2, 16)),
+        OP_SIMD64 if op.ty != TY_I64 => a3(o(0, 16), i(1, 16), i(2, 16)),
         OP_SIMD64 if sub == 0 => a2(o(0, 8), i(1, 1)),
         OP_SIMD64 => a3(o(0, 8), i(1, 8), i(2, 8)),
         _ => ([z; 3], 0),

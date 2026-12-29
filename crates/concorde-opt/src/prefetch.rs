@@ -1228,6 +1228,25 @@ pub fn estimate_branch_probs_with_profile(
     f: &SsaFn,
     profile: Option<&crate::pgo_profile::ProfileData>,
 ) -> BranchProbInfo {
+    let active_names = if profile.is_some() {
+        crate::pgo_profile::active_fn_names()
+    } else {
+        None
+    };
+    let names_ref: &[Box<str>] = active_names.as_deref().unwrap_or(&[]);
+    estimate_branch_probs_with_profile_and_names(f, profile, names_ref, &[])
+}
+
+/// Like [`estimate_branch_probs_with_profile`], additionally passing module `fn_names` and
+/// `imports` so plain macOS `sample` call-stack profiles (`CALLSITE_BB_UNKNOWN`) automatically
+/// attribute hot/cold callsites onto `f`'s CFG and propagate branch probabilities through
+/// dominator and post-dominator trees.
+pub fn estimate_branch_probs_with_profile_and_names(
+    f: &SsaFn,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+    fn_names: &[Box<str>],
+    imports: &[String],
+) -> BranchProbInfo {
     let n = f.blocks.len();
     if n == 0 {
         return BranchProbInfo { cond_probs: Vec::new(), block_freq: Vec::new() };
@@ -1236,6 +1255,9 @@ pub fn estimate_branch_probs_with_profile(
         return BranchProbInfo { cond_probs: vec![None], block_freq: vec![1024] };
     }
     let fn_prof = profile.and_then(|p| p.func(&f.name));
+    let inferred_prof = profile
+        .filter(|_| fn_prof.is_some())
+        .and_then(|p| p.infer_cfg_profile(f, fn_names, imports));
 
     // 1. Identify landing pads, cold/trap blocks, calls, atomic RMW/CAS,
     // and structural backedge targets in one O(B+I) pass.
@@ -1495,7 +1517,13 @@ pub fn estimate_branch_probs_with_profile(
         let t_cold = reaches_cold(ti);
         let e_cold = reaches_cold(ei);
         let pgo_prob = if t_cold == e_cold && fn_prof.is_some() {
-            profile.and_then(|p| p.branch_prob_permille(&f.name, bi as u32, ti as u32, ei as u32))
+            profile
+                .and_then(|p| p.branch_prob_permille(&f.name, bi as u32, ti as u32, ei as u32))
+                .or_else(|| {
+                    inferred_prof
+                        .as_ref()
+                        .and_then(|inf| inf.cond_then_probs.get(bi).copied().flatten())
+                })
         } else {
             None
         };
@@ -1700,11 +1728,9 @@ pub fn estimate_branch_probs_with_profile(
         }
     }
 
-    // P2-1 AutoFDO: When measured per-block sample counts exist for `f`, normalize them onto
-    // the same `entry = 1024` scale for every non-cold profiled block.
-    if let Some(fp) = fn_prof
-        && !fp.block_counts.is_empty()
-    {
+    // P2-1 AutoFDO: When measured per-block sample counts (or call-stack-inferred block weights)
+    // exist for `f`, normalize them onto the same `entry = 1024` scale for non-cold blocks.
+    if let Some(fp) = fn_prof {
         let entry_raw = fp
             .block_count(0)
             .filter(|&c| c > 0)
@@ -1713,12 +1739,22 @@ pub fn estimate_branch_probs_with_profile(
                 (e > 0).then_some(e)
             });
         if let Some(entry_c) = entry_raw {
-            for &(bb, cnt) in &fp.block_counts {
-                let bi = bb as usize;
-                if bi < n && (!is_cold[bi] || bi == 0) {
-                    let scaled = ((cnt as u128 * 1024) / entry_c as u128)
-                        .clamp(1, 1 << 24) as u32;
-                    block_freq[bi] = scaled;
+            if !fp.block_counts.is_empty() {
+                for &(bb, cnt) in &fp.block_counts {
+                    let bi = bb as usize;
+                    if bi < n && (!is_cold[bi] || bi == 0) {
+                        let scaled = ((cnt as u128 * 1024) / entry_c as u128)
+                            .clamp(1, 1 << 24) as u32;
+                        block_freq[bi] = scaled;
+                    }
+                }
+            } else if let Some(ref inf) = inferred_prof {
+                for (bi, &cnt) in inf.block_weights.iter().enumerate().take(n) {
+                    if cnt > 0 && (!is_cold[bi] || bi == 0) {
+                        let scaled = ((cnt as u128 * 1024) / entry_c as u128)
+                            .clamp(1, 1 << 24) as u32;
+                        block_freq[bi] = scaled;
+                    }
                 }
             }
         }

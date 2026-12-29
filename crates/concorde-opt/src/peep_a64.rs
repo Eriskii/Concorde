@@ -5424,10 +5424,14 @@ pub(crate) fn run_with_opts_for_target(mf: &mut MFunc, run_sched: bool, is_macos
 fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: bool, psc: &mut PeepPassScratch) {
     let n_blocks = mf.blocks.len();
     let slot_offs = mf.slot_offs.clone();
+    let has_loop = n_blocks >= 2 && mf.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
+    let has_cold = n_blocks >= 2 && mf.blocks.iter().any(|b| b.is_cold);
     // Wave 120: Hoist loop-invariant multi-word `MovImm` (`movz+movk*`) & non-GOT `GlobalAddr` (`adrp+add`)
     // out of call-free hot loops into their sole single-successor preheader in a provably dead caller-saved GPR
     // (`x0..=x14`), letting Pass 1/2 copy-prop collapse 4i -> 0i inside the loop body!
-    hoist_loop_invariant_imms_a64(mf, &slot_offs);
+    if has_loop {
+        hoist_loop_invariant_imms_a64(mf, &slot_offs);
+    }
     let fwd_preds_p1 = compute_forward_preds_a64(mf);
     psc.reset(n_blocks);
     let exit_zero_gprs = &mut psc.exit_zero_gprs;
@@ -5441,6 +5445,10 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     // Pass 1 & 2 per block: delete Nop, self-moves, redundant extends, fuse sign-extending loads,
     // forward store-to-load, fuse `cmp #0; b.eq/ne` -> `cbz`/`cbnz`, and pair `ldp`/`stp` (incl. stack slots/spills!).
     let mut out: Vec<MInst> = Vec::new();
+    let mut has_spill_store = false;
+    let mut has_fpr_vec_mov = false;
+    let mut has_vec_splat_f64 = false;
+    let mut has_vec_bin = false;
     for bi in 0..n_blocks {
         let insts = &mut mf.blocks[bi].insts;
 
@@ -5496,6 +5504,16 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
 
         for idx in 0..n_old {
             let mut inst = std::mem::replace(&mut old[idx], MInst::Nop);
+            match inst {
+                MInst::StrSpill { .. } => has_spill_store = true,
+                MInst::Mov { class: RegClass::Vec | RegClass::Fpr, .. } => has_fpr_vec_mov = true,
+                MInst::VecSplat { .. } | MInst::VecInsert { .. } => {
+                    has_fpr_vec_mov = true;
+                    has_vec_splat_f64 = true;
+                }
+                MInst::VecBin { .. } => has_vec_bin = true,
+                _ => {}
+            }
             fold_zero_operands(&mut inst, zero_gprs);
             if !preserves_nzcv_a64(&inst)
                 && !matches!(
@@ -6941,7 +6959,9 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     // When a spill slot `[sp, #off]` is written ONLY once by `StrSpill(r, U64, off)` from a callee-saved GPR `r`
     // (`x19..=x28`) that is defined only once in the function, every `LdrSpill(_, U64, off)` (e.g. inside `intern_ty`'s
     // SwissTable probe loop!) forwards directly to `Mov(_, r)` and deletes the dead `StrSpill`!
-    forward_loop_invariant_spills_a64(mf);
+    if has_spill_store {
+        forward_loop_invariant_spills_a64(mf);
+    }
 
     // Pass 1.5 + Pass 2: Compute exact cross-block physical GPR liveness (`live_in_gpr: Vec<u32>`) + forward-DAG
     // multi-pred copy propagation across blocks so `mov x21, x1; ... [bb1] mov x0, x21` -> `mov x0, x1` (and kills
@@ -7034,18 +7054,28 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
             }
         }
         elim_swisstable_swar_00_ff(mf, &live_cur);
-        sink_cold_only_defs_a64(mf, &live_cur);
+        if has_cold {
+            sink_cold_only_defs_a64(mf, &live_cur);
+        }
     } else {
         elim_swisstable_swar_00_ff(mf, &live_in_gpr);
-        sink_cold_only_defs_a64(mf, &live_in_gpr);
+        if has_cold {
+            sink_cold_only_defs_a64(mf, &live_in_gpr);
+        }
     }
-    dead_spill_store_elim(mf, &slot_offs);
+    if has_spill_store {
+        dead_spill_store_elim(mf, &slot_offs);
+    }
     // Wave 117: Eliminate redundant 128-bit NEON `orr vD.16b, vS.16b, vS.16b` and scalar `fmov dD, dS` moves
     // (forward copy-prop + backward producer def-retargeting + dead-move DCE) BEFORE `ldp`/`stp` pairing!
-    eliminate_redundant_vec_fpr_movs_a64(mf);
+    if has_fpr_vec_mov {
+        eliminate_redundant_vec_fpr_movs_a64(mf);
+    }
     // Wave 123: Delete `dup.2d vD, vD[0]` (and convert `dup.2d vD, vS[0]` -> `fmov dD, dS`) whenever bits `64..128`
     // of `vD` are provably dead across ALL CFG paths (`hashbrown` / `rustc` `intern_*` 8-byte NEON probe: `ldr d16; cmeq; fmov`!).
-    elim_dead_hi64_splat_a64(mf);
+    if has_vec_splat_f64 {
+        elim_dead_hi64_splat_a64(mf);
+    }
     let (slot_addr_taken, slot_only_block) = compute_slot_addr_info(mf);
     let (entry_param_regs, bb0_no_preds) = compute_entry_param_regs(mf);
     for bi in 0..n_blocks {
@@ -7730,33 +7760,45 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
 
     // Pass 4.32 (Wave 128 + Wave 130): O(N) hash-bucketed, dirty-tracked identical tail-block merging
     // + cold-only common-suffix tail outlining (`__text` & `__text_cold` shrink with ZERO hot-path impact!).
-    merge_identical_tail_blocks_a64_with_scratch(mf, psc);
-    merge_common_cold_suffixes_a64(mf);
+    if n_blocks >= 2 {
+        merge_identical_tail_blocks_a64_with_scratch(mf, psc);
+    }
+    if has_cold && n_blocks >= 3 {
+        merge_common_cold_suffixes_a64(mf);
+    }
 
     // Pass 4.35: Tail-duplicate tiny hot loop latches (`<= 7` pure non-call insts ending in a backward branch to `hdr`)
     // into hot same-loop switch/match arms ending in `Jump(latch)` (`enum_dispatch_16` & `rustc` `match`-in-loop!),
     // eliminating 1 taken `b bb_latch` branch per iteration and exposing arm+latch ILP to `sched_a64` & `subs+b.ne`!
-    tail_dup_loop_latches_a64(mf);
+    if has_loop {
+        tail_dup_loop_latches_a64(mf);
+    }
 
     // Pass 4.4: Convert tail-position direct/external calls (`Call [+ Mov(tmp, x0)] + Ret`) into `MInst::TailCall`
     // whenever `out_args == 0` and no stack-slot pointer can reach the call (unlocking zero-frame `b _malloc`/`b _calloc`/`b _realloc`!).
-    convert_tail_calls_a64(mf);
+    if mf.has_calls {
+        convert_tail_calls_a64(mf);
+    }
 
     // Pass 4.48 (Wave 107 `I-13`): Apple Silicon M1+ ARMv8.2-SHA3 NEON `EOR3` (`a ^ b ^ c`) & `BCAX`
     // (`a ^ (b & ~c)`) 2-to-1 / 3-to-1 fusion (strictly gated on `is_macos`, NEVER emitted on Linux baseline!).
-    if is_macos {
+    if is_macos && has_vec_bin {
         fuse_apple_vec_ternary_a64(mf);
     }
 
     // Pass 4.49 (Wave 124): Deduplicate whole-function immutable callee-saved GPR aliases in `bb0` (e.g.
     // `mov x20, x0; ...; mov x22, x0` in `Parser::collect_tokens`, keeping `I-02` `x26..=x28` untouched when
     // `mf.has_calls`) AND shrink `mf.saved_gpr_mask`/`mf.frame_bytes` whenever a callee-saved pair is freed!
-    dedup_immutable_callee_saved_and_shrink_frame_a64(mf);
+    if mf.saved_gpr_mask.count_ones() >= 2 {
+        dedup_immutable_callee_saved_and_shrink_frame_a64(mf);
+    }
 
     // Pass 4.5: Prepare entry early-return / fast-tail-call paths for shrink-wrapping (`emit_a64::detect_entry_shrink_wrap_a64`):
     // tail-duplicate tiny shared return merge blocks into entry's fast-return target AND sink dead-on-fast-edge
     // callee-saved arg saves (`mov x20, x1; mov x19, x2`) from `bb0` into `main_bb` across 1-or-2-guard entry trees!
-    prep_entry_shrink_wrap_a64(mf, &slot_offs);
+    if n_blocks >= 2 {
+        prep_entry_shrink_wrap_a64(mf, &slot_offs);
+    }
 
     // Pass 5: Apple Silicon post-regalloc list instruction scheduling (hoist independent loads & interleave pipes).
     if run_sched {
@@ -7802,7 +7844,9 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     // Pass 6c: Cross-block single-predecessor redundant leading `CmpImm` elimination (e.g. `TyKind::hash`'s
     // `ldrb w9; cmp x9, #0xe; b.lo left; cmp w9, #0xe; b.eq mid` where `bb1` has sole pred `bb0`!).
     // Runs strictly LAST (after `sched_a64` and `fuse_sink_sub_cbnz`) so NZCV cannot be clobbered before `emit_a64`.
-    eliminate_cross_block_redundant_cmp_a64(mf, &slot_offs);
+    if n_blocks >= 2 {
+        eliminate_cross_block_redundant_cmp_a64(mf, &slot_offs);
+    }
 }
 
 #[inline]

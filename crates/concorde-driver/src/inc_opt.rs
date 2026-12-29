@@ -15,9 +15,10 @@
 //!    - **Miss**: runs selective SCC optimization (`mem2reg -> sroa -> sccp -> gvn -> inline ->
 //!      mem_opt -> loop_opt -> layout -> emit_a64/x64`), summarizes, and caches atomically.
 
-use crate::store::{Blake3Ext, Blake3Hasher, blake3_256, crc32c, hex_encode, write_file_atomic};
+use crate::store::{Blake3Ext, Blake3Hasher, blake3_256, crc32c, write_file_atomic};
 use concorde_codegen::ir::{ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
 use concorde_cpu::FxMap;
+use concorde_load::MappedFile;
 use concorde_opt::ir::{
     AbiReg, Block, CallTarget, GlobalKind, Inst, Phi, SsaFn, Terminator, ValSet,
 };
@@ -28,11 +29,17 @@ use std::time::Instant;
 /// Binary ABI & format version baked into every [`FnOptKey`].
 pub const INC_OPT_ABI_VERSION: u32 = 1;
 
-/// Magic header for `.ccopt` cached native function files (`CCOP` v1).
-const CCOPT_MAGIC: &[u8; 6] = b"CCOP\x00\x01";
+/// Magic header for batched `.ccoptpack` cache files (`CCOPK1`).
+const PACK_MAGIC: &[u8; 8] = b"CCOPK\x01\x00\x00";
 
-/// Fixed `.ccopt` framing header: 6B magic + 2B reserved + 4B payload_len + 4B crc32 = 16B.
-const CCOPT_HEADER_LEN: usize = 16;
+/// Fixed `.ccoptpack` header: 8B magic + 4B n_entries + 4B index_off + 4B reserved + 4B crc32c = 24B.
+const PACK_HEADER_LEN: usize = 24;
+
+/// Index entry size inside `.ccoptpack`: 32B key + 4B payload_off + 4B payload_len = 40B.
+const PACK_INDEX_ENTRY_LEN: usize = 40;
+
+/// Maximum cached entries retained per `.ccoptpack` before evicting oldest keys.
+const PACK_MAX_ENTRIES: usize = 100_000;
 
 // ---------------------------------------------------------------------------
 // Keys, Module Section Hashes & Summaries
@@ -45,16 +52,6 @@ pub struct FnBodyHash(pub [u8; 32]);
 /// Transitive 256-bit BLAKE3 cache key for one function inside its SCC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FnOptKey(pub [u8; 32]);
-
-impl FnOptKey {
-    pub fn to_hex(self) -> String {
-        hex_encode(&self.0)
-    }
-
-    pub fn shard_prefix(self) -> String {
-        format!("{:02x}", self.0[0])
-    }
-}
 
 /// Content hashes of module-level data sections referenced by `GlobalKind::{Rodata, Data, Tls}`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1026,18 +1023,11 @@ impl CallGraph {
             let mut edges = Vec::new();
             for b in &f.blocks {
                 for inst in &b.insts {
-                    match inst {
-                        Inst::Call(ci) => {
-                            if let CallTarget::Direct(cid) = ci.target
-                                && (cid as usize) < n
-                            {
-                                edges.push(cid as usize);
-                            }
-                        }
-                        Inst::GlobalAddr { kind: GlobalKind::Func(cid), .. } if (*cid as usize) < n => {
-                            edges.push(*cid as usize);
-                        }
-                        _ => {}
+                    if let Inst::Call(ci) = inst
+                        && let CallTarget::Direct(cid) = ci.target
+                        && (cid as usize) < n
+                    {
+                        edges.push(cid as usize);
                     }
                 }
                 if let Terminator::TailCall { target: CallTarget::Direct(cid), .. } = b.term
@@ -1431,26 +1421,10 @@ impl CachedNativeFn {
                 }
             }
         }
-        let checksum = crc32c(&p);
-        let mut out = Vec::with_capacity(CCOPT_HEADER_LEN + p.len());
-        out.extend_from_slice(CCOPT_MAGIC);
-        out.extend_from_slice(&[0u8; 2]);
-        out.extend_from_slice(&(p.len() as u32).to_le_bytes());
-        out.extend_from_slice(&checksum.to_le_bytes());
-        out.extend_from_slice(&p);
-        out
+        p
     }
 
-    pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < CCOPT_HEADER_LEN || &raw[..CCOPT_MAGIC.len()] != CCOPT_MAGIC {
-            return None;
-        }
-        let declared_len = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
-        let expected_crc = u32::from_le_bytes(raw[12..16].try_into().ok()?);
-        let p = raw.get(CCOPT_HEADER_LEN..)?;
-        if p.len() != declared_len || crc32c(p) != expected_crc {
-            return None;
-        }
+    pub fn decode(p: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
             let end = pos.checked_add(n)?;
@@ -1568,10 +1542,56 @@ impl CachedNativeFn {
 }
 
 // ---------------------------------------------------------------------------
-// Stateless On-Disk IncOptStore (`.concorde-inc-opt/`)
+// Stateless Batched `.ccoptpack` Store (`.concorde-inc-opt/pack.ccoptpack`)
 // ---------------------------------------------------------------------------
 
-/// Stateless disk-backed cache of per-function optimized machine code (`.concorde-inc-opt/`).
+/// Zero-copy `mmap`-backed view over a verified `.ccoptpack` file.
+/// Supports O(log N) binary-search lookups directly over the OS page-cache mapping with 0 heap allocations.
+pub struct LoadedPack {
+    mapped: MappedFile,
+    n_entries: usize,
+    index_off: usize,
+}
+
+impl LoadedPack {
+    #[inline]
+    fn entry_meta(&self, idx: usize) -> ([u8; 32], usize, usize) {
+        let base = self.index_off + idx * PACK_INDEX_ENTRY_LEN;
+        let bytes = self.mapped.as_slice();
+        let key: [u8; 32] = bytes[base..base + 32].try_into().unwrap();
+        let off = u32::from_le_bytes(bytes[base + 32..base + 36].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(bytes[base + 36..base + 40].try_into().unwrap()) as usize;
+        (key, off, len)
+    }
+
+    #[inline]
+    fn raw_slice(&self, off: usize, len: usize) -> Option<&[u8]> {
+        let end = off.checked_add(len)?;
+        if off < PACK_HEADER_LEN || end > self.index_off {
+            return None;
+        }
+        self.mapped.as_slice().get(off..end)
+    }
+
+    /// Binary-searches the sorted index in `mmap` and decodes the matching [`CachedNativeFn`].
+    pub fn get(&self, key: FnOptKey) -> Option<CachedNativeFn> {
+        let mut lo = 0usize;
+        let mut hi = self.n_entries;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (k, off, len) = self.entry_meta(mid);
+            match k.cmp(&key.0) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return CachedNativeFn::decode(self.raw_slice(off, len)?),
+            }
+        }
+        None
+    }
+}
+
+/// Stateless disk-backed batched cache of per-function optimized machine code (`.concorde-inc-opt/pack.ccoptpack`).
+/// Replaces hundreds of per-function files + `rename(2)`s with ONE zero-copy `mmap` read and ONE atomic write.
 #[derive(Clone, Debug)]
 pub struct IncOptStore {
     root: PathBuf,
@@ -1595,27 +1615,130 @@ impl IncOptStore {
         PathBuf::from(".concorde-inc-opt")
     }
 
-    pub fn entry_path(&self, key: FnOptKey) -> PathBuf {
-        self.root.join(key.shard_prefix()).join(format!("{}.ccopt", key.to_hex()))
+    pub fn pack_path(&self) -> PathBuf {
+        self.root.join("pack.ccoptpack")
     }
 
-    /// Reads and CRC32-verifies a cached entry. Automatically evicts corrupt files and returns `None`.
-    pub fn get(&self, key: FnOptKey) -> Option<CachedNativeFn> {
-        let path = self.entry_path(key);
-        let raw = std::fs::read(&path).ok()?;
-        match CachedNativeFn::decode(&raw) {
-            Some(entry) => Some(entry),
+    /// Memory-maps and hardware-CRC32C verifies `pack.ccoptpack`. Auto-evicts corrupt files and returns `None`.
+    pub fn load_pack(&self) -> Option<LoadedPack> {
+        let path = self.pack_path();
+        if !path.is_file() {
+            return None;
+        }
+        let Ok(mapped) = MappedFile::open(&path) else {
+            return None;
+        };
+        let bytes = mapped.as_slice();
+        let valid = (|| -> Option<(usize, usize)> {
+            if bytes.len() < PACK_HEADER_LEN || &bytes[..8] != PACK_MAGIC {
+                return None;
+            }
+            let n_entries = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+            let index_off = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+            let expected_crc = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+            let expected_end = index_off.checked_add(n_entries.checked_mul(PACK_INDEX_ENTRY_LEN)?)?;
+            if index_off < PACK_HEADER_LEN || expected_end != bytes.len() {
+                return None;
+            }
+            if crc32c(&bytes[PACK_HEADER_LEN..]) != expected_crc {
+                return None;
+            }
+            Some((n_entries, index_off))
+        })();
+        match valid {
+            Some((n_entries, index_off)) => Some(LoadedPack { mapped, n_entries, index_off }),
             None => {
+                drop(mapped);
                 let _ = std::fs::remove_file(&path);
                 None
             }
         }
     }
 
-    /// Atomically persists a cached entry via temp file + `rename(2)`.
-    pub fn put(&self, key: FnOptKey, entry: &CachedNativeFn) -> Result<PathBuf, String> {
-        let dest = self.entry_path(key);
-        write_file_atomic(&dest, &entry.encode())?;
+    /// Atomically merges `new_entries` with `existing` (copying unchanged payloads straight from `mmap` with
+    /// zero decode/re-encode!) and writes ONE single `pack.ccoptpack` via temp file + `rename(2)`.
+    pub fn save_pack_merged(
+        &self,
+        existing: Option<&LoadedPack>,
+        new_entries: &[(FnOptKey, Vec<u8>)],
+    ) -> Result<PathBuf, String> {
+        let dest = self.pack_path();
+        if new_entries.is_empty() {
+            return Ok(dest);
+        }
+        let mut sorted_new: Vec<([u8; 32], &[u8])> =
+            new_entries.iter().map(|(k, b)| (k.0, b.as_slice())).collect();
+        sorted_new.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        sorted_new.dedup_by(|a, b| a.0 == b.0);
+
+        let existing_n = existing.map_or(0, |p| p.n_entries);
+        let cap = (existing_n + sorted_new.len()).min(PACK_MAX_ENTRIES);
+        let mut merged: Vec<([u8; 32], &[u8])> = Vec::with_capacity(cap);
+        let mut ei = 0usize;
+        let mut ni = 0usize;
+        while ei < existing_n && ni < sorted_new.len() {
+            let (ek, eoff, elen) = existing.unwrap().entry_meta(ei);
+            let (nk, nbytes) = sorted_new[ni];
+            match ek.cmp(&nk) {
+                std::cmp::Ordering::Less => {
+                    if let Some(s) = existing.unwrap().raw_slice(eoff, elen) {
+                        merged.push((ek, s));
+                    }
+                    ei += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push((nk, nbytes));
+                    ni += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push((nk, nbytes));
+                    ei += 1;
+                    ni += 1;
+                }
+            }
+        }
+        while ei < existing_n {
+            let (ek, eoff, elen) = existing.unwrap().entry_meta(ei);
+            if let Some(s) = existing.unwrap().raw_slice(eoff, elen) {
+                merged.push((ek, s));
+            }
+            ei += 1;
+        }
+        while ni < sorted_new.len() {
+            merged.push(sorted_new[ni]);
+            ni += 1;
+        }
+        if merged.len() > PACK_MAX_ENTRIES {
+            merged.truncate(PACK_MAX_ENTRIES);
+        }
+
+        let payload_bytes: usize = merged.iter().map(|(_, s)| s.len()).sum();
+        let index_off = PACK_HEADER_LEN + payload_bytes;
+        let total_len = index_off + merged.len() * PACK_INDEX_ENTRY_LEN;
+        if u32::try_from(total_len).is_err() {
+            return Err("ccoptpack exceeded 4 GiB limit".into());
+        }
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(PACK_MAGIC);
+        buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(index_off as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // crc32c placeholder
+
+        let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(merged.len());
+        for &(_, slice) in &merged {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(slice);
+            offsets.push((off, slice.len() as u32));
+        }
+        for ((key, _), (off, len)) in merged.iter().zip(offsets) {
+            buf.extend_from_slice(key);
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+        }
+        let checksum = crc32c(&buf[PACK_HEADER_LEN..]);
+        buf[20..24].copy_from_slice(&checksum.to_le_bytes());
+        write_file_atomic(&dest, &buf)?;
         Ok(dest)
     }
 }
@@ -1770,8 +1893,181 @@ fn compile_native_fn(f: &SsaFn, cfg: &OptConfig) -> Option<NativeFn> {
     }
 }
 
+/// Groups bottom-up Tarjan SCCs into parallel topological waves: every SCC in wave `w` depends
+/// strictly on SCCs in waves `< w`, so all dirty SCCs in the same wave compile in parallel safely.
+fn compute_scc_waves(sccs: &[Vec<usize>], cg: &CallGraph, n_funcs: usize) -> Vec<Vec<usize>> {
+    let mut fn_to_scc = vec![usize::MAX; n_funcs];
+    for (si, scc) in sccs.iter().enumerate() {
+        for &fid in scc {
+            if fid < n_funcs {
+                fn_to_scc[fid] = si;
+            }
+        }
+    }
+    let mut scc_wave = vec![0usize; sccs.len()];
+    let mut max_wave = 0usize;
+    for (si, scc) in sccs.iter().enumerate() {
+        let mut w = 0usize;
+        for &fid in scc {
+            for &cid in &cg.callees[fid] {
+                let csi = fn_to_scc[cid];
+                if csi != si && csi < sccs.len() {
+                    w = w.max(scc_wave[csi] + 1);
+                }
+            }
+        }
+        scc_wave[si] = w;
+        max_wave = max_wave.max(w);
+    }
+    let mut waves: Vec<Vec<usize>> = vec![Vec::new(); max_wave + 1];
+    for (si, &w) in scc_wave.iter().enumerate() {
+        waves[w].push(si);
+    }
+    waves
+}
+
+struct CompiledMember {
+    fid: usize,
+    summary: FnOptSummary,
+    native: Option<NativeFn>,
+    encoded: Option<(FnOptKey, Vec<u8>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_dirty_scc(
+    live_members: &[usize],
+    member_keys: Option<&[(usize, FnOptKey)]>,
+    lifted: &[Option<SsaFn>],
+    body_hashes: &[Option<FnBodyHash>],
+    cg: &CallGraph,
+    m: &ModuleBuf,
+    syms: &SymbolTables<'_>,
+    sec_hashes: &ModuleSectionHashes,
+    cfg: &OptConfig,
+    mem_ids: concorde_opt::mem_opt::MemImportIds,
+    rodata_opt: Option<&[u8]>,
+    inline_scratch: &mut Vec<Option<SsaFn>>,
+) -> Vec<CompiledMember> {
+    let mut scc_fns: Vec<(usize, SsaFn)> = Vec::with_capacity(live_members.len());
+    for &fid in live_members {
+        if let Some(mut f) = lifted[fid].clone() {
+            pre_clean_fn(&mut f, cfg, mem_ids, rodata_opt);
+            scc_fns.push((fid, f));
+        }
+    }
+
+    if cfg.fat_lto_inline {
+        let mut small_callees: Vec<usize> = Vec::new();
+        for &(fid, _) in &scc_fns {
+            for &cid in &cg.callees[fid] {
+                if !live_members.contains(&cid)
+                    && !small_callees.contains(&cid)
+                    && let Some(cf) = lifted[cid].as_ref()
+                    && !cf.is_cold
+                    && cf.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= 96
+                {
+                    small_callees.push(cid);
+                }
+            }
+        }
+        if !small_callees.is_empty() || scc_fns.len() > 1 {
+            if inline_scratch.len() < m.n_funcs {
+                inline_scratch.resize_with(m.n_funcs, || None);
+            }
+            let mut placed = Vec::with_capacity(scc_fns.len() + small_callees.len());
+            for (fid, f) in scc_fns.drain(..) {
+                inline_scratch[fid] = Some(f);
+                placed.push(fid);
+            }
+            for &cid in &small_callees {
+                if let Some(mut cf) = lifted[cid].clone() {
+                    pre_clean_fn(&mut cf, cfg, mem_ids, rodata_opt);
+                    inline_scratch[cid] = Some(cf);
+                    placed.push(cid);
+                }
+            }
+            concorde_opt::inline::run(inline_scratch, m, cfg);
+            for &fid in live_members {
+                if let Some(f) = inline_scratch[fid].take() {
+                    scc_fns.push((fid, f));
+                }
+            }
+            for fid in placed {
+                inline_scratch[fid] = None;
+            }
+        }
+    }
+
+    let key_map: FxMap<usize, FnOptKey> = member_keys
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+    if scc_fns.len() >= 8 && workers > 1 {
+        let n_m = scc_fns.len();
+        let n_w = workers.min(n_m);
+        let slots: Vec<std::sync::OnceLock<CompiledMember>> =
+            (0..n_m).map(|_| std::sync::OnceLock::new()).collect();
+        let slots_ref = &slots;
+        let key_map_ref = &key_map;
+        let mut scc_opts: Vec<Option<(usize, SsaFn)>> = scc_fns.into_iter().map(Some).collect();
+        let chunk_sz = n_m.div_ceil(n_w);
+        std::thread::scope(|s| {
+            for (ci, chunk) in scc_opts.chunks_mut(chunk_sz).enumerate() {
+                let base = ci * chunk_sz;
+                s.spawn(move || {
+                    for (off, item) in chunk.iter_mut().enumerate() {
+                        let Some((fid, mut f)) = item.take() else {
+                            continue;
+                        };
+                        post_mid_opt_fn(&mut f, cfg, rodata_opt);
+                        let post_hash = hash_ssa_fn_with_syms(&f, syms, sec_hashes);
+                        let bh = body_hashes[fid].unwrap_or_default();
+                        let compiled = compile_native_fn(&f, cfg);
+                        let unwind = compiled.as_ref().map(|nf| nf.unwind);
+                        let summary = summarize_ssa_fn(&f, bh, post_hash, unwind);
+                        let encoded = compiled.as_ref().and_then(|nf| {
+                            let key = *key_map_ref.get(&fid)?;
+                            let cached = CachedNativeFn::from_native(nf, summary, syms)?;
+                            Some((key, cached.encode()))
+                        });
+                        let _ = slots_ref[base + off].set(CompiledMember {
+                            fid,
+                            summary,
+                            native: compiled,
+                            encoded,
+                        });
+                    }
+                });
+            }
+        });
+        return slots.into_iter().map(|s| s.into_inner().unwrap()).collect();
+    }
+
+    let mut out = Vec::with_capacity(scc_fns.len());
+    for (fid, mut f) in scc_fns {
+        post_mid_opt_fn(&mut f, cfg, rodata_opt);
+        let post_hash = hash_ssa_fn_with_syms(&f, syms, sec_hashes);
+        let bh = body_hashes[fid].unwrap_or_default();
+        let compiled = compile_native_fn(&f, cfg);
+        let unwind = compiled.as_ref().map(|nf| nf.unwind);
+        let summary = summarize_ssa_fn(&f, bh, post_hash, unwind);
+        let encoded = compiled.as_ref().and_then(|nf| {
+            let key = *key_map.get(&fid)?;
+            let cached = CachedNativeFn::from_native(nf, summary, syms)?;
+            Some((key, cached.encode()))
+        });
+        out.push(CompiledMember { fid, summary, native: compiled, encoded });
+    }
+    out
+}
+
 /// Runs stateless bottom-up SCC incremental optimization on `m`, skipping `inline` + `mid` + `back`
 /// for every unchanged SCC whose cached [`CachedNativeFn`] rebinds cleanly against `m`.
+/// Parallelizes lifting, hashing, and independent topological SCC waves across `shared_pool()`,
+/// persisting all newly compiled functions in ONE atomic `.ccoptpack` write.
 pub fn optimize_incremental_sccs(
     m: &mut ModuleBuf,
     cfg: OptConfig,
@@ -1794,11 +2090,30 @@ pub fn optimize_incremental_sccs_with_compiler_id(
         return IncOptReport { total_fns: n_funcs, ..Default::default() };
     }
 
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+    let pool = concorde_cpu::shared_pool();
+
     // 1. Lift all functions from `ModuleBuf` in parallel.
     let lift_view = concorde_opt::lift::LiftView::from_module(m);
-    let mut lifted: Vec<Option<SsaFn>> = (0..n_funcs)
-        .map(|fid| concorde_opt::lift::lift_fn_from_view(&lift_view, fid as u32))
-        .collect();
+    let mut lifted: Vec<Option<SsaFn>> = if n_funcs < 16 || workers <= 1 {
+        (0..n_funcs)
+            .map(|fid| concorde_opt::lift::lift_fn_from_view(&lift_view, fid as u32))
+            .collect()
+    } else {
+        const CHUNK: usize = 16;
+        let slots: Vec<std::sync::OnceLock<Option<SsaFn>>> =
+            (0..n_funcs).map(|_| std::sync::OnceLock::new()).collect();
+        let n_chunks = n_funcs.div_ceil(CHUNK);
+        let lv = &lift_view;
+        pool.for_each_claimed(n_chunks, workers, |ci| {
+            let lo = ci * CHUNK;
+            let hi = (lo + CHUNK).min(n_funcs);
+            for fid in lo..hi {
+                let _ = slots[fid].set(concorde_opt::lift::lift_fn_from_view(lv, fid as u32));
+            }
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+    };
     let fn_ranges = lift_view.fn_ranges;
     concorde_opt::inline::mark_cold_fns(&mut lifted, m);
 
@@ -1810,136 +2125,200 @@ pub fn optimize_incremental_sccs_with_compiler_id(
     let mem_ids = concorde_opt::mem_opt::MemImportIds::from_module(m);
     let rodata_opt = (!m.rodata.is_empty()).then_some(m.rodata.as_slice());
 
-    // 2. Build direct call graph + bottom-up Tarjan SCCs + canonical pre-opt body hashes.
+    // 2. Build direct call graph + bottom-up Tarjan SCC waves + parallel canonical body hashes.
     let cg = CallGraph::from_ssa_fns(&lifted);
     let sccs = cg.compute_sccs();
-    let body_hashes: Vec<Option<FnBodyHash>> = lifted
-        .iter()
-        .map(|opt_f| opt_f.as_ref().map(|f| hash_ssa_fn_with_syms(f, &syms, &sec_hashes)))
-        .collect();
+    let waves = compute_scc_waves(&sccs, &cg, n_funcs);
+    let body_hashes: Vec<Option<FnBodyHash>> = if n_funcs < 16 || workers <= 1 {
+        lifted
+            .iter()
+            .map(|opt_f| opt_f.as_ref().map(|f| hash_ssa_fn_with_syms(f, &syms, &sec_hashes)))
+            .collect()
+    } else {
+        const CHUNK: usize = 16;
+        let slots: Vec<std::sync::OnceLock<Option<FnBodyHash>>> =
+            (0..n_funcs).map(|_| std::sync::OnceLock::new()).collect();
+        let n_chunks = n_funcs.div_ceil(CHUNK);
+        let lifted_ref = &lifted;
+        let syms_ref = &syms;
+        let sec_ref = &sec_hashes;
+        pool.for_each_claimed(n_chunks, workers, |ci| {
+            let lo = ci * CHUNK;
+            let hi = (lo + CHUNK).min(n_funcs);
+            for fid in lo..hi {
+                let h = lifted_ref[fid]
+                    .as_ref()
+                    .map(|f| hash_ssa_fn_with_syms(f, syms_ref, sec_ref));
+                let _ = slots[fid].set(h);
+            }
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+    };
 
-    // 3. Walk SCCs strictly bottom-up: probe cache first, compile ONLY dirty SCCs.
+    // 3. Zero-copy mmap open of batched `pack.ccoptpack` (single syscall + hardware CRC32C).
+    let loaded_pack = store.load_pack();
+
+    // 4. Walk topological SCC waves strictly bottom-up; compile all dirty SCCs in each wave in parallel!
     let mut native: Vec<Option<NativeFn>> = vec![None; n_funcs];
     let mut summaries: Vec<Option<FnOptSummary>> = vec![None; n_funcs];
-    let mut inline_scratch: Vec<Option<SsaFn>> = vec![None; n_funcs];
+    let mut new_entries: Vec<(FnOptKey, Vec<u8>)> = Vec::new();
     let mut report = IncOptReport { total_fns: n_funcs, lifted_fns, ..Default::default() };
 
-    for scc in &sccs {
-        let live_members: Vec<usize> = scc.iter().copied().filter(|&fid| lifted[fid].is_some()).collect();
-        if live_members.is_empty() {
-            continue;
-        }
-        report.scc_total += 1;
-
-        let keys_opt = compute_scc_keys(
-            &live_members,
-            &syms,
-            &opt_cfg_hash,
-            &abi_pin_hash,
-            &body_hashes,
-            &cg,
-            &summaries,
-        );
-
-        // Probe `.concorde-inc-opt/` for all members of this SCC and verify symbolic relocation rebinding.
-        if let Some(ref member_keys) = keys_opt {
-            let mut rebound: Vec<(usize, NativeFn, FnOptSummary)> = Vec::with_capacity(member_keys.len());
-            let mut all_hit = true;
-            for &(fid, key) in member_keys {
-                if let Some(cached) = store.get(key)
-                    && let Some(nf) = cached.rebind(m, &syms)
-                {
-                    rebound.push((fid, nf, cached.summary));
-                } else {
-                    all_hit = false;
-                    break;
-                }
-            }
-            if all_hit {
-                report.scc_hits += 1;
-                report.fn_hits += rebound.len();
-                for (fid, nf, sum) in rebound {
-                    summaries[fid] = Some(sum);
-                    native[fid] = Some(nf);
-                }
+    for wave in &waves {
+        let mut dirty_jobs: Vec<(Vec<usize>, Option<Vec<(usize, FnOptKey)>>)> = Vec::new();
+        for &si in wave {
+            let live_members: Vec<usize> = sccs[si].iter().copied().filter(|&fid| lifted[fid].is_some()).collect();
+            if live_members.is_empty() {
                 continue;
             }
-        }
+            report.scc_total += 1;
 
-        // Cache miss: optimize ONLY this dirty SCC (skipping all cached SCCs completely!).
-        report.scc_misses += 1;
-        report.fn_misses += live_members.len();
+            let keys_opt = compute_scc_keys(
+                &live_members,
+                &syms,
+                &opt_cfg_hash,
+                &abi_pin_hash,
+                &body_hashes,
+                &cg,
+                &summaries,
+            );
 
-        let mut scc_fns: Vec<(usize, SsaFn)> = Vec::with_capacity(live_members.len());
-        for &fid in &live_members {
-            if let Some(mut f) = lifted[fid].clone() {
-                pre_clean_fn(&mut f, &cfg, mem_ids, rodata_opt);
-                scc_fns.push((fid, f));
-            }
-        }
-
-        // Selective local inlining of small direct callees into dirty SCC members (O(SCC) scratch reuse).
-        if cfg.fat_lto_inline {
-            let mut small_callees: Vec<usize> = Vec::new();
-            for &(fid, _) in &scc_fns {
-                for &cid in &cg.callees[fid] {
-                    if !live_members.contains(&cid)
-                        && !small_callees.contains(&cid)
-                        && let Some(cf) = lifted[cid].as_ref()
-                        && !cf.is_cold
-                        && cf.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= 96
+            // Fast O(log N) binary-search probe into `mmap`-ed `pack.ccoptpack`.
+            if let (Some(pack), Some(member_keys)) = (loaded_pack.as_ref(), keys_opt.as_ref()) {
+                let mut rebound: Vec<(usize, NativeFn, FnOptSummary)> = Vec::with_capacity(member_keys.len());
+                let mut all_hit = true;
+                for &(fid, key) in member_keys {
+                    if let Some(cached) = pack.get(key)
+                        && let Some(nf) = cached.rebind(m, &syms)
                     {
-                        small_callees.push(cid);
+                        rebound.push((fid, nf, cached.summary));
+                    } else {
+                        all_hit = false;
+                        break;
                     }
+                }
+                if all_hit {
+                    report.scc_hits += 1;
+                    report.fn_hits += rebound.len();
+                    for (fid, nf, sum) in rebound {
+                        summaries[fid] = Some(sum);
+                        native[fid] = Some(nf);
+                    }
+                    continue;
                 }
             }
-            if !small_callees.is_empty() || scc_fns.len() > 1 {
-                let mut placed = Vec::with_capacity(scc_fns.len() + small_callees.len());
-                for (fid, f) in scc_fns.drain(..) {
-                    inline_scratch[fid] = Some(f);
-                    placed.push(fid);
+
+            report.scc_misses += 1;
+            report.fn_misses += live_members.len();
+            dirty_jobs.push((live_members, keys_opt));
+        }
+
+        if dirty_jobs.is_empty() {
+            continue;
+        }
+
+        let wave_results: Vec<Vec<CompiledMember>> = if dirty_jobs.len() == 1 || workers <= 1 {
+            let mut scratch = Vec::new();
+            dirty_jobs
+                .iter()
+                .map(|(members, keys)| {
+                    compile_dirty_scc(
+                        members,
+                        keys.as_deref(),
+                        &lifted,
+                        &body_hashes,
+                        &cg,
+                        m,
+                        &syms,
+                        &sec_hashes,
+                        &cfg,
+                        mem_ids,
+                        rodata_opt,
+                        &mut scratch,
+                    )
+                })
+                .collect()
+        } else {
+            #[derive(Clone, Copy)]
+            struct SyncModRef(*const ModuleBuf);
+            impl SyncModRef {
+                unsafe fn get(self) -> &'static ModuleBuf {
+                    // SAFETY: caller ensures `self.0` outlives the returned reference and is read-only.
+                    unsafe { &*self.0 }
                 }
-                for &cid in &small_callees {
-                    if let Some(mut cf) = lifted[cid].clone() {
-                        pre_clean_fn(&mut cf, &cfg, mem_ids, rodata_opt);
-                        inline_scratch[cid] = Some(cf);
-                        placed.push(cid);
-                    }
+            }
+            // SAFETY: `compile_dirty_scc` -> `concorde_opt::inline::run` only performs immutable CPU reads of
+            // `ModuleBuf` slices (`names`, `exports`, `no_inline`, `n_funcs`) while `m` is borrowed immutably.
+            unsafe impl Sync for SyncModRef {}
+            unsafe impl Send for SyncModRef {}
+
+            let n_jobs = dirty_jobs.len();
+            let n_w = workers.min(n_jobs);
+            let slots: Vec<std::sync::OnceLock<Vec<CompiledMember>>> =
+                (0..n_jobs).map(|_| std::sync::OnceLock::new()).collect();
+            let jobs_ref = &dirty_jobs;
+            let lifted_ref = &lifted;
+            let bh_ref = &body_hashes;
+            let cg_ref = &cg;
+            let m_ptr = SyncModRef(&*m as *const ModuleBuf);
+            let syms_ref = &syms;
+            let sec_ref = &sec_hashes;
+            let cfg_ref = &cfg;
+            let slots_ref = &slots;
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let next_ref = &next_job;
+            // Use `std::thread::scope` (NOT `shared_pool().for_each_claimed`) because `compile_dirty_scc`
+            // may invoke `concorde_opt::inline::run`, which internally uses `shared_pool()`.
+            std::thread::scope(|s| {
+                for _ in 0..n_w {
+                    s.spawn(move || {
+                        // SAFETY: `m` outlives this synchronous `thread::scope` barrier and is read-only.
+                        let m_ref = unsafe { m_ptr.get() };
+                        let mut scratch = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= n_jobs {
+                                break;
+                            }
+                            let (members, keys) = &jobs_ref[idx];
+                            let res = compile_dirty_scc(
+                                members,
+                                keys.as_deref(),
+                                lifted_ref,
+                                bh_ref,
+                                cg_ref,
+                                m_ref,
+                                syms_ref,
+                                sec_ref,
+                                cfg_ref,
+                                mem_ids,
+                                rodata_opt,
+                                &mut scratch,
+                            );
+                            let _ = slots_ref[idx].set(res);
+                        }
+                    });
                 }
-                concorde_opt::inline::run(&mut inline_scratch, m, &cfg);
-                for &fid in &live_members {
-                    if let Some(f) = inline_scratch[fid].take() {
-                        scc_fns.push((fid, f));
-                    }
+            });
+            slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+        };
+
+        for group in wave_results {
+            for cm in group {
+                summaries[cm.fid] = Some(cm.summary);
+                if let Some(enc) = cm.encoded {
+                    new_entries.push(enc);
                 }
-                for fid in placed {
-                    inline_scratch[fid] = None;
+                if let Some(nf) = cm.native {
+                    native[cm.fid] = Some(nf);
                 }
             }
         }
+    }
 
-        let key_map: FxMap<usize, FnOptKey> = keys_opt
-            .into_iter()
-            .flatten()
-            .collect();
-
-        for (fid, mut f) in scc_fns {
-            post_mid_opt_fn(&mut f, &cfg, rodata_opt);
-            let post_hash = hash_ssa_fn_with_syms(&f, &syms, &sec_hashes);
-            let bh = body_hashes[fid].unwrap_or_default();
-            let compiled = compile_native_fn(&f, &cfg);
-            let unwind = compiled.as_ref().map(|nf| nf.unwind);
-            let summary = summarize_ssa_fn(&f, bh, post_hash, unwind);
-            summaries[fid] = Some(summary);
-            if let Some(nf) = compiled {
-                if let Some(&key) = key_map.get(&fid)
-                    && let Some(cached) = CachedNativeFn::from_native(&nf, summary, &syms)
-                {
-                    let _ = store.put(key, &cached);
-                }
-                native[fid] = Some(nf);
-            }
-        }
+    // 5. Single atomic batched flush (0 disk writes on 100% cache hit!).
+    if !new_entries.is_empty() {
+        let _ = store.save_pack_merged(loaded_pack.as_ref(), &new_entries);
     }
 
     report.native_fns = native.iter().filter(|n| n.is_some()).count();
@@ -2142,31 +2521,82 @@ mod tests {
         assert_eq!(r3.fn_hits, 0);
         assert_eq!(r3.fn_misses, 12);
 
-        // Corrupt one `.ccopt` file on disk: `store.get` must auto-evict it and rebuild cleanly!
-        let mut corrupted_one = false;
-        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-            if entry.path().is_dir() {
-                for f in std::fs::read_dir(entry.path()).unwrap().flatten() {
-                    if f.path().extension().is_some_and(|e| e == "ccopt") {
-                        let mut raw = std::fs::read(f.path()).unwrap();
-                        let last = raw.len() - 1;
-                        raw[last] ^= 0xAA;
-                        std::fs::write(f.path(), &raw).unwrap();
-                        corrupted_one = true;
-                        break;
-                    }
-                }
-            }
-            if corrupted_one {
-                break;
-            }
-        }
-        assert!(corrupted_one);
+        // Corrupt `pack.ccoptpack` on disk: `store.load_pack` must auto-evict it and rebuild cleanly!
+        let pack_file = store.pack_path();
+        assert!(pack_file.is_file(), "batched pack.ccoptpack must exist");
+        let mut raw = std::fs::read(&pack_file).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xAA;
+        std::fs::write(&pack_file, &raw).unwrap();
+        assert!(store.load_pack().is_none(), "corrupt pack.ccoptpack must be rejected and evicted");
+        assert!(!pack_file.exists(), "corrupt pack.ccoptpack must be auto-evicted");
+
         let mut m4 = build_12_fn_module(1, false);
         let r4 = optimize_incremental_sccs_with_compiler_id(&mut m4, o3, &store, 200);
         assert_eq!(r4.native_fns, 12);
         assert_eq!(m4.native_fns, m3.native_fns);
+        assert!(pack_file.is_file(), "pack.ccoptpack must be rebuilt atomically after eviction");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_64_fn_multi_wave_single_pack_and_leaf_edit_bit_exact() {
+        let dir = std::env::temp_dir().join(format!("concorde-inc-opt-par64-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = IncOptStore::at(dir.clone());
+        let ocfg = OptConfig::for_mode_target(3, OptTarget::Arm64Macos);
+
+        // Build a 64-function 2-wave module: 32 independent leaves + 32 callers (`>= 16` triggers parallel waves!).
+        let build_64 = |leaf0_k: i64| -> ModuleBuf {
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8192, funcs: 128, blocks: 256 }).expect("ModuleBuf::new");
+            let mut leaves = Vec::with_capacity(32);
+            for i in 0..32u32 {
+                let k = if i == 0 { leaf0_k } else { (i as i64) * 3 + 7 };
+                leaves.push(push_leaf_fn(&mut m, &format!("p_leaf_{i}"), (i as i64) + 2, k));
+            }
+            for i in 0..32usize {
+                push_caller_fn(&mut m, &format!("p_caller_{i}"), leaves[i], (i as i64) + 100);
+            }
+            m.entry_func = (m.n_funcs - 1) as u32;
+            m
+        };
+
+        let mut m_cold = build_64(11);
+        let r_cold = optimize_incremental_sccs(&mut m_cold, ocfg, &store);
+        assert_eq!(r_cold.fn_hits, 0);
+        assert_eq!(r_cold.fn_misses, 64);
+        assert_eq!(r_cold.native_fns, 64);
+
+        // Verify ONLY 1 batched `pack.ccoptpack` file exists in `dir` (0 individual `.ccopt` files!).
+        let files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec!["pack.ccoptpack".to_string()], "must store single batched pack, got {files:?}");
+
+        // Warm 100% no-op rebuild: 64/64 hits, 0 misses, bit-exact!
+        let mut m_noop = build_64(11);
+        let r_noop = optimize_incremental_sccs(&mut m_noop, ocfg, &store);
+        assert_eq!(r_noop.fn_hits, 64);
+        assert_eq!(r_noop.fn_misses, 0);
+        assert_eq!(m_noop.native_fns, m_cold.native_fns);
+
+        // Edit `p_leaf_0` only -> 62/64 cache hits, only `p_leaf_0` + `p_caller_0` recompiled, bit-exact vs fresh!
+        let mut m_edit = build_64(99);
+        let r_edit = optimize_incremental_sccs(&mut m_edit, ocfg, &store);
+        assert_eq!(r_edit.fn_hits, 62);
+        assert_eq!(r_edit.fn_misses, 2);
+
+        let fresh_dir = std::env::temp_dir().join(format!("concorde-inc-opt-par64-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh_dir);
+        let mut m_fresh = build_64(99);
+        optimize_incremental_sccs(&mut m_fresh, ocfg, &IncOptStore::at(fresh_dir.clone()));
+        assert_eq!(m_edit.native_fns, m_fresh.native_fns);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 }

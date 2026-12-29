@@ -42,8 +42,9 @@ pub use snapshot::{
 };
 pub use world::{World, WorldRest};
 pub use world_store::{
-    CratePrefixBuilder, CratePrefixImage, ENV_NO_STORE, ENV_STORE_DIR, MappedWorldImage, StoreKey, StoreKeyInputs,
-    WORLD_STORE_ABI_VERSION, WORLD_STORE_MAGIC, WORLD_STORE_VERSION, WorldStore, hash_def_path, hash_symbol_name,
+    CratePrefixBuilder, CratePrefixImage, ENV_NO_STORE, ENV_STORE_DIR, MappedWorldImage, RegistryCrateStamp,
+    RegistryPrefixKeyInputs, StoreKey, StoreKeyInputs, WORLD_STORE_ABI_VERSION, WORLD_STORE_MAGIC,
+    WORLD_STORE_VERSION, WorldStore, hash_def_path, hash_symbol_name,
 };
 
 /// Every library the front half runs, for `concorde_gpu::boot_at_start!(concorde_front::specs)`: with it the shaders are

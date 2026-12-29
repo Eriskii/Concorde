@@ -12871,11 +12871,21 @@ fn inline_slab_fast_paths_with_enabled(
 // =================================================================================================
 
 /// Combined statistics across all Pillar 3 passes (`I-07`, `I-08`, `I-09`).
+/// Copy-friendly summary metrics for `P2-2 (I-05c)` compressed arena pointer tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompressedArenaSummary {
+    pub tables_compressed: usize,
+    pub stores_encoded: usize,
+    pub loads_decoded: usize,
+    pub bytes_saved: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocOptStats {
     pub heap: HeapPromoteStats,
     pub atomics: AtomicElideStats,
     pub slab: SlabInlineStats,
+    pub compressed_arena: CompressedArenaSummary,
     pub threading_mode: Option<ThreadingMode>,
     /// Wave 119: When `I-07` synthesized a slab allocator, exposes its `GlobalKind::Tls` / `Data` pinning metadata
     /// directly for `I-02` (`prefetch::analyze_context_pinning_multi_with_pool`)!
@@ -13230,9 +13240,46 @@ pub fn run_pre_stage3(
         };
     }
 
+    // 5. P2-2 (I-05c): Provenance-verified closed-world 32-bit compressed arena pointer tables
+    //    (default-ON at `-O3`+, opt-out via `CONCORDE_NO_COMPRESSED_ARENA=1`, O(1) skip on non-arena fns!).
+    if compressed_arena_enabled_for_opt_mode(opt_mode) {
+        let ca_tables = AtomicUsize::new(0);
+        let ca_enc = AtomicUsize::new(0);
+        let ca_dec = AtomicUsize::new(0);
+        let ca_bytes = AtomicUsize::new(0);
+        let fns_raw = DisjointMut::new(fns);
+        shared_pool().for_each_claimed(n, 32, |fid| {
+            // SAFETY: disjoint `fid` per worker.
+            let Some(f) = (unsafe { fns_raw.get_mut(fid) }).as_mut() else { return };
+            if !fn_has_compressed_table_candidate(f) {
+                return;
+            }
+            let st = compress_arena_tables_in_fn_auto(f, &syms);
+            if st.tables_compressed > 0 {
+                ca_tables.fetch_add(st.tables_compressed, Ordering::Relaxed);
+                ca_enc.fetch_add(st.stores_encoded, Ordering::Relaxed);
+                ca_dec.fetch_add(st.loads_decoded, Ordering::Relaxed);
+                ca_bytes.fetch_add(st.bytes_saved as usize, Ordering::Relaxed);
+            }
+        });
+        out.compressed_arena = CompressedArenaSummary {
+            tables_compressed: ca_tables.load(Ordering::Relaxed),
+            stores_encoded: ca_enc.load(Ordering::Relaxed),
+            loads_decoded: ca_dec.load(Ordering::Relaxed),
+            bytes_saved: ca_bytes.load(Ordering::Relaxed) as u64,
+        };
+    }
+
     if std::env::var_os("CONCORDE_ALLOC_STATS").is_some() {
         eprintln!(
-            "[alloc-opt] mode={:?} I-08a(promoted={} reused={} bytes={} dead={} wo_stores={} deallocs={}) I-08b(sbo={} sbo_reused={}) I-09(ld={} st={} rmw={} cas={} fence={} g_rmw={} g_cas={} g_fence={} trig={}) I-07(fast_alloc={} fast_zeroed={} fast_dealloc={} fast_realloc={} fused_a={}/{} fused_d={}/{})",
+            concat!(
+                "[alloc-opt] mode={:?} ",
+                "I-08a(promoted={} reused={} bytes={} dead={} wo_stores={} deallocs={}) ",
+                "I-08b(sbo={} sbo_reused={}) ",
+                "I-09(ld={} st={} rmw={} cas={} fence={} g_rmw={} g_cas={} g_fence={} trig={}) ",
+                "I-07(fast_alloc={} fast_zeroed={} fast_dealloc={} fast_realloc={} fused_a={}/{} fused_d={}/{}) ",
+                "I-05c(tables={} enc={} dec={} bytes={})"
+            ),
             out.threading_mode,
             out.heap.promoted,
             out.heap.slots_reused,
@@ -13259,10 +13306,26 @@ pub fn run_pre_stage3(
             out.slab.fused_alloc_sites,
             out.slab.fused_dealloc_batches,
             out.slab.fused_dealloc_sites,
+            out.compressed_arena.tables_compressed,
+            out.compressed_arena.stores_encoded,
+            out.compressed_arena.loads_decoded,
+            out.compressed_arena.bytes_saved,
         );
     }
 
     out
+}
+
+/// Returns `true` iff `P2-2 (I-05c)` automatic compressed arena pointer rewriting is enabled.
+///
+/// - **Default-ON at `-O3`+** (opt-out via `CONCORDE_NO_COMPRESSED_ARENA=1` or
+///   `CONCORDE_COMPRESSED_ARENA=0|false|off|no`).
+/// - **Opt-in at `-O2`** via `CONCORDE_COMPRESSED_ARENA=1`.
+/// - **Always OFF** at `-O0`/`-O1`/`-Os`/`-Oz`.
+pub fn compressed_arena_enabled_for_opt_mode(opt_mode: u8) -> bool {
+    let val = std::env::var("CONCORDE_COMPRESSED_ARENA").ok();
+    let disable = std::env::var("CONCORDE_NO_COMPRESSED_ARENA").ok();
+    env_default_on_at_o3(opt_mode, val.as_deref(), disable.as_deref())
 }
 
 // =================================================================================================
@@ -13760,7 +13823,10 @@ pub fn verify_compressed_arena_provenance(
                     }
                     continue;
                 };
-                if table_load_vals.contains(&dst) || matches!(*inst, Inst::Param { .. }) {
+                if table_load_vals.contains(&dst)
+                    || arena_base_vals.contains_key(&dst)
+                    || matches!(*inst, Inst::Param { .. })
+                {
                     continue;
                 }
                 let next = match *inst {
@@ -14287,6 +14353,169 @@ pub fn compress_arena_pointer_table_in_fn(
     }
 
     stats
+}
+
+/// O(1) fast gate for real-module `P2-2 (I-05c)` discovery: requires a non-cold function with at
+/// least one live `StackSlot` of `>= 2` pointer slots (`16..=8192` bytes, multiple of 8).
+#[inline]
+fn fn_has_compressed_table_candidate(f: &SsaFn) -> bool {
+    if f.is_cold || f.blocks.is_empty() || f.slots.is_empty() {
+        return false;
+    }
+    f.slots
+        .iter()
+        .any(|s| !s.dead && s.size >= 16 && s.size <= 8192 && s.size.is_multiple_of(8))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AutoArenaBase {
+    arena_id: u32,
+    base_val: Val,
+    arena_slot: Option<SlotId>,
+    max_bytes: u64,
+    align_shift: u8,
+}
+
+/// Discovers locally provable single-arena base pointers in `BlockId::ENTRY` whose alignment
+/// (`>= 8 B`) and total byte capacity (`<= 32 GiB`) are 100% mathematically guaranteed from IR:
+/// 1. Local `StackSlot` arenas (`align >= 8`, `size >= 16`).
+/// 2. Local `_malloc(sz)` / `_calloc(n, s)` / `__rdl_alloc*(sz, align >= 8)` heap arenas with
+///    constant size `16 <= sz <= 32 GiB`.
+fn discover_proven_arena_bases(f: &SsaFn, syms: &AllocSymbols) -> Vec<AutoArenaBase> {
+    let entry = &f.blocks[BlockId::ENTRY.index()];
+    let mut consts: FxMap<Val, u64> = FxMap::default();
+    let mut bases: Vec<AutoArenaBase> = Vec::new();
+    let max_32g = 1u64 << 35;
+
+    for inst in &entry.insts {
+        match *inst {
+            Inst::Const { dst, val, .. } => {
+                consts.insert(dst, val);
+            }
+            Inst::StackAddr { dst, slot, off: 0 } => {
+                let sl = &f.slots[slot.index()];
+                if !sl.dead && sl.align >= 8 && sl.size >= 16 {
+                    bases.push(AutoArenaBase {
+                        arena_id: (bases.len() as u32) + 1,
+                        base_val: dst,
+                        arena_slot: Some(slot),
+                        max_bytes: sl.size as u64,
+                        align_shift: 3,
+                    });
+                }
+            }
+            Inst::Call(ref ci) if ci.lpad.is_none() => {
+                let Some(kind) = syms.classify_alloc(ci.target) else { continue };
+                let Some(ret_val) = single_ptr_ret(&ci.rets) else { continue };
+                let proven = match kind {
+                    AllocKind::Malloc => find_gpr_arg(&ci.args, 0)
+                        .and_then(|sv| consts.get(&sv).copied())
+                        .filter(|&sz| sz >= 16 && sz <= max_32g)
+                        .map(|sz| (sz, 3u8)),
+                    AllocKind::Calloc => {
+                        let n_v = find_gpr_arg(&ci.args, 0).and_then(|v| consts.get(&v).copied());
+                        let s_v = find_gpr_arg(&ci.args, 1).and_then(|v| consts.get(&v).copied());
+                        n_v.zip(s_v)
+                            .and_then(|(n, s)| n.checked_mul(s))
+                            .filter(|&sz| sz >= 16 && sz <= max_32g)
+                            .map(|sz| (sz, 3u8))
+                    }
+                    AllocKind::RdlAlloc | AllocKind::RdlAllocZeroed => {
+                        let sz = find_gpr_arg(&ci.args, 0).and_then(|v| consts.get(&v).copied());
+                        let al = find_gpr_arg(&ci.args, 1).and_then(|v| consts.get(&v).copied());
+                        sz.zip(al)
+                            .filter(|&(s, a)| {
+                                s >= 16 && s <= max_32g && a >= 8 && a.is_power_of_two()
+                            })
+                            .map(|(s, _)| (s, 3u8))
+                    }
+                };
+                if let Some((max_bytes, align_shift)) = proven {
+                    bases.push(AutoArenaBase {
+                        arena_id: (bases.len() as u32) + 1,
+                        base_val: ret_val,
+                        arena_slot: None,
+                        max_bytes,
+                        align_shift,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    bases
+}
+
+/// Automatic real-module **P2-2 (`I-05c`)** driver on a single `SsaFn`: discovers locally proven
+/// 8B-aligned `< 32 GiB` arenas (`StackSlot` or bounded heap arena), checks every candidate
+/// pointer-table `StackSlot` against [`verify_compressed_arena_provenance`], and rewrites ONLY
+/// 100%-sound non-escaping pointer tables to `4 B` (`Ty::I32`) compressed offsets!
+fn compress_arena_tables_in_fn_auto(
+    f: &mut SsaFn,
+    syms: &AllocSymbols,
+) -> CompressedArenaStats {
+    let mut total = CompressedArenaStats::default();
+    if !fn_has_compressed_table_candidate(f) {
+        return total;
+    }
+    let bases = discover_proven_arena_bases(f, syms);
+    if bases.is_empty() {
+        return total;
+    }
+
+    let closed = FxSet::default();
+    let n_slots = f.slots.len();
+    for si in 0..n_slots {
+        let sl = f.slots[si];
+        if sl.dead || sl.size < 16 || sl.size > 8192 || !sl.size.is_multiple_of(8) {
+            continue;
+        }
+        let table_slot = SlotId(si as u32);
+        let elem_count = sl.size / 8;
+
+        // Try each locally proven arena base (distinct from `table_slot`) with non-null mode first!
+        // Nullable `0u32` sentinel is NOT auto-enabled unless every stored arena offset is strictly
+        // non-zero (preventing `base + 0` from ever colliding with `NULL == 0u32`!).
+        for (bi, cand) in bases.iter().enumerate() {
+            if cand.arena_slot == Some(table_slot) {
+                continue;
+            }
+            let spec = ArenaRegionSpec {
+                arena_id: cand.arena_id,
+                base_val: Some(cand.base_val),
+                base_global: None,
+                alloc_fn_ids: Vec::new(),
+                max_bytes: cand.max_bytes,
+                align_shift: cand.align_shift,
+                nullable_zero_sentinel: false,
+            };
+            let others: Vec<ArenaRegionSpec> = bases
+                .iter()
+                .enumerate()
+                .filter(|&(oi, _)| oi != bi)
+                .map(|(_, ob)| ArenaRegionSpec {
+                    arena_id: ob.arena_id,
+                    base_val: Some(ob.base_val),
+                    base_global: None,
+                    alloc_fn_ids: Vec::new(),
+                    max_bytes: ob.max_bytes,
+                    align_shift: ob.align_shift,
+                    nullable_zero_sentinel: false,
+                })
+                .collect();
+            let target = CompressedTableTarget::StackSlotTable { slot: table_slot, elem_count };
+            let st = compress_arena_pointer_table_in_fn(f, &spec, &others, target, &closed);
+            if st.tables_compressed > 0 {
+                total.tables_compressed += st.tables_compressed;
+                total.stores_encoded += st.stores_encoded;
+                total.loads_decoded += st.loads_decoded;
+                total.bytes_saved += st.bytes_saved;
+                break;
+            }
+        }
+    }
+
+    total
 }
 
 // =================================================================================================
@@ -18016,5 +18245,220 @@ mod tests {
         }
         assert_eq!(run_null(arena.as_ptr(), 0), arena[3], "non-null compressed ptr must deref arena[3]");
         assert_eq!(run_null(arena.as_ptr(), 1), 777, "null sentinel 0u32 must round-trip as NULL");
+    }
+
+    /// Wave 132: End-to-end real-module `run_pre_stage3` auto-discovery for `P2-2 (I-05c)`:
+    /// - Automatically discovers & compresses BOTH a local `StackSlot(align=8)` arena pointer table
+    ///   AND a bounded `__rdl_alloc(1024, 8)` heap arena pointer table (`2×` table size cut!).
+    /// - Cleanly rejects 4 hostile functions (align=4 arena, FFI escape, `Bitcast` transmute,
+    ///   and nullable `0` colliding with `base + 0`) leaving them 100% untouched!
+    /// - Executes the auto-compressed kernel LIVE on Apple Silicon M5 via `MAP_JIT`!
+    #[test]
+    fn wave132_compressed_arena_auto_module_pipeline_and_hostile_guards_live_m5_jit() {
+        // Check opt-mode gating matches `-O3`+ default-ON rule.
+        if std::env::var_os("CONCORDE_COMPRESSED_ARENA").is_none()
+            && std::env::var_os("CONCORDE_NO_COMPRESSED_ARENA").is_none()
+        {
+            assert!(!compressed_arena_enabled_for_opt_mode(0));
+            assert!(!compressed_arena_enabled_for_opt_mode(2));
+            assert!(compressed_arena_enabled_for_opt_mode(3));
+            assert!(compressed_arena_enabled_for_opt_mode(4));
+            assert!(!compressed_arena_enabled_for_opt_mode(5));
+        }
+
+        let mut m = mk_empty_module();
+        let imp_ffi = m.import("_hostile_ffi_sink").0;
+        let imp_malloc = m.import("_malloc").0;
+
+        // fid 0: VALID local StackSlot(align=8, size=128) arena + 8-entry ptr table (64 B -> 32 B!)
+        let mut f_ok_stack = SsaFn::new(0, "_w132_auto_stack_arena".into());
+        {
+            let b0 = f_ok_stack.new_block();
+            let k = f_ok_stack.new_val(Ty::I64);
+            f_ok_stack.params.push((AbiReg::Gpr(0), Ty::I64, k));
+            let s_arena = f_ok_stack.new_slot(128, 8, u32::MAX);
+            f_ok_stack.slots[s_arena.index()].escaped = true;
+            let s_tbl = f_ok_stack.new_slot(64, 8, u32::MAX);
+            let abase = f_ok_stack.new_val(Ty::Ptr);
+            let p0 = f_ok_stack.new_val(Ty::Ptr);
+            let p1 = f_ok_stack.new_val(Ty::Ptr);
+            let v1 = f_ok_stack.new_val(Ty::I64);
+            let r0 = f_ok_stack.new_val(Ty::Ptr);
+            let r1 = f_ok_stack.new_val(Ty::Ptr);
+            let l0 = f_ok_stack.new_val(Ty::I64);
+            let l1 = f_ok_stack.new_val(Ty::I64);
+            let sum = f_ok_stack.new_val(Ty::I64);
+            f_ok_stack.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: k, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+                Inst::StackAddr { dst: abase, slot: s_arena, off: 0 },
+                Inst::IntBinImm { dst: p0, ty: Ty::Ptr, op: IntBinOp::Add, lhs: abase, imm: 16 },
+                Inst::IntBinImm { dst: p1, ty: Ty::Ptr, op: IntBinOp::Add, lhs: abase, imm: 40 },
+                Inst::IntBinImm { dst: v1, ty: Ty::I64, op: IntBinOp::Mul, lhs: k, imm: 7 },
+                Inst::Store { ty: Ty::I64, ptr: p0, off: 0, val: k },
+                Inst::Store { ty: Ty::I64, ptr: p1, off: 0, val: v1 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 0, val: p0 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 8, val: p1 },
+                Inst::SlotLoad { dst: r0, ty: Ty::Ptr, slot: s_tbl, off: 0 },
+                Inst::SlotLoad { dst: r1, ty: Ty::Ptr, slot: s_tbl, off: 8 },
+                Inst::Load { dst: l0, ty: Ty::I64, ptr: r0, off: 0 },
+                Inst::Load { dst: l1, ty: Ty::I64, ptr: r1, off: 0 },
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: l0, rhs: l1 },
+            ]);
+            f_ok_stack.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        }
+
+        // fid 1: VALID bounded `_malloc(1024)` heap arena + 4-entry ptr table (32 B -> 16 B!)
+        let mut f_ok_heap = SsaFn::new(1, "_w132_auto_heap_arena".into());
+        {
+            let b0 = f_ok_heap.new_block();
+            let sz = f_ok_heap.new_val(Ty::I64);
+            let abase = f_ok_heap.new_val(Ty::Ptr);
+            let s_tbl = f_ok_heap.new_slot(32, 8, u32::MAX);
+            let p0 = f_ok_heap.new_val(Ty::Ptr);
+            let r0 = f_ok_heap.new_val(Ty::Ptr);
+            let v0 = f_ok_heap.new_val(Ty::I64);
+            f_ok_heap.blocks[b0.index()].insts.extend([
+                Inst::Const { dst: sz, ty: Ty::I64, val: 1024 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_malloc),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, abase)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBinImm { dst: p0, ty: Ty::Ptr, op: IntBinOp::Add, lhs: abase, imm: 24 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 0, val: p0 },
+                Inst::SlotLoad { dst: r0, ty: Ty::Ptr, slot: s_tbl, off: 0 },
+                Inst::Load { dst: v0, ty: Ty::I64, ptr: r0, off: 0 },
+            ]);
+            f_ok_heap.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v0)]);
+        }
+
+        // fid 2: HOSTILE #1 — unaligned `align = 4` StackSlot arena -> MUST NOT compress!
+        let mut f_bad_align = SsaFn::new(2, "_w132_bad_align".into());
+        {
+            let b0 = f_bad_align.new_block();
+            let s_arena = f_bad_align.new_slot(64, 4, u32::MAX);
+            f_bad_align.slots[s_arena.index()].escaped = true;
+            let s_tbl = f_bad_align.new_slot(32, 8, u32::MAX);
+            let abase = f_bad_align.new_val(Ty::Ptr);
+            let p0 = f_bad_align.new_val(Ty::Ptr);
+            let r0 = f_bad_align.new_val(Ty::Ptr);
+            let v0 = f_bad_align.new_val(Ty::I64);
+            f_bad_align.blocks[b0.index()].insts.extend([
+                Inst::StackAddr { dst: abase, slot: s_arena, off: 0 },
+                Inst::IntBinImm { dst: p0, ty: Ty::Ptr, op: IntBinOp::Add, lhs: abase, imm: 8 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 0, val: p0 },
+                Inst::SlotLoad { dst: r0, ty: Ty::Ptr, slot: s_tbl, off: 0 },
+                Inst::Load { dst: v0, ty: Ty::I64, ptr: r0, off: 0 },
+            ]);
+            f_bad_align.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v0)]);
+        }
+
+        // fid 3: HOSTILE #2 — loaded arena pointer escapes to FFI -> MUST NOT compress!
+        let mut f_bad_ffi = SsaFn::new(3, "_w132_bad_ffi".into());
+        {
+            let b0 = f_bad_ffi.new_block();
+            let s_arena = f_bad_ffi.new_slot(64, 8, u32::MAX);
+            f_bad_ffi.slots[s_arena.index()].escaped = true;
+            let s_tbl = f_bad_ffi.new_slot(32, 8, u32::MAX);
+            let abase = f_bad_ffi.new_val(Ty::Ptr);
+            let p0 = f_bad_ffi.new_val(Ty::Ptr);
+            let r0 = f_bad_ffi.new_val(Ty::Ptr);
+            let z = f_bad_ffi.new_val(Ty::I64);
+            f_bad_ffi.blocks[b0.index()].insts.extend([
+                Inst::StackAddr { dst: abase, slot: s_arena, off: 0 },
+                Inst::IntBinImm { dst: p0, ty: Ty::Ptr, op: IntBinOp::Add, lhs: abase, imm: 8 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 0, val: p0 },
+                Inst::SlotLoad { dst: r0, ty: Ty::Ptr, slot: s_tbl, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_ffi),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, r0)],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+            ]);
+            f_bad_ffi.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+        }
+
+        // fid 4: HOSTILE #3 — `Bitcast` raw-ptr transmute -> MUST NOT compress!
+        let mut f_bad_cast = SsaFn::new(4, "_w132_bad_cast".into());
+        {
+            let b0 = f_bad_cast.new_block();
+            let s_arena = f_bad_cast.new_slot(64, 8, u32::MAX);
+            f_bad_cast.slots[s_arena.index()].escaped = true;
+            let s_tbl = f_bad_cast.new_slot(32, 8, u32::MAX);
+            let abase = f_bad_cast.new_val(Ty::Ptr);
+            let p0 = f_bad_cast.new_val(Ty::Ptr);
+            let r0 = f_bad_cast.new_val(Ty::Ptr);
+            let bits = f_bad_cast.new_val(Ty::I64);
+            f_bad_cast.blocks[b0.index()].insts.extend([
+                Inst::StackAddr { dst: abase, slot: s_arena, off: 0 },
+                Inst::IntBinImm { dst: p0, ty: Ty::Ptr, op: IntBinOp::Add, lhs: abase, imm: 8 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 0, val: p0 },
+                Inst::SlotLoad { dst: r0, ty: Ty::Ptr, slot: s_tbl, off: 0 },
+                Inst::Bitcast { dst: bits, dst_ty: Ty::I64, src: r0 },
+            ]);
+            f_bad_cast.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, bits)]);
+        }
+
+        // fid 5: HOSTILE #4 — `NULL (0)` stored alongside `base + 0` (offset 0 sentinel hazard!)
+        let mut f_bad_null = SsaFn::new(5, "_w132_bad_null".into());
+        {
+            let b0 = f_bad_null.new_block();
+            let s_arena = f_bad_null.new_slot(64, 8, u32::MAX);
+            f_bad_null.slots[s_arena.index()].escaped = true;
+            let s_tbl = f_bad_null.new_slot(32, 8, u32::MAX);
+            let abase = f_bad_null.new_val(Ty::Ptr);
+            let null_p = f_bad_null.new_val(Ty::Ptr);
+            let r0 = f_bad_null.new_val(Ty::Ptr);
+            let v0 = f_bad_null.new_val(Ty::I64);
+            f_bad_null.blocks[b0.index()].insts.extend([
+                Inst::StackAddr { dst: abase, slot: s_arena, off: 0 },
+                Inst::Const { dst: null_p, ty: Ty::Ptr, val: 0 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 0, val: abase },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tbl, off: 8, val: null_p },
+                Inst::SlotLoad { dst: r0, ty: Ty::Ptr, slot: s_tbl, off: 0 },
+                Inst::Load { dst: v0, ty: Ty::I64, ptr: r0, off: 0 },
+            ]);
+            f_bad_null.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v0)]);
+        }
+
+        let mut fns = vec![
+            Some(f_ok_stack),
+            Some(f_ok_heap),
+            Some(f_bad_align),
+            Some(f_bad_ffi),
+            Some(f_bad_cast),
+            Some(f_bad_null),
+        ];
+        let st = run_pre_stage3(&mut fns, &m, None, 3, false, PreAllocCtx::default());
+        assert_eq!(st.compressed_arena.tables_compressed, 2, "exactly 2 valid tables compressed");
+        assert_eq!(st.compressed_arena.bytes_saved, 32 + 16, "64->32 + 32->16 = 48 B saved");
+        assert_eq!(fns[0].as_ref().unwrap().slots[1].size, 32);
+        assert_eq!(fns[1].as_ref().unwrap().slots[0].size, 16);
+        // All 4 hostile tables MUST stay untouched at 32 B!
+        for fid in 2..=5 {
+            assert_eq!(
+                fns[fid].as_ref().unwrap().slots[1].size,
+                32,
+                "hostile fid={fid} must NOT compress!"
+            );
+            verify_all(fns[fid].as_ref().unwrap());
+        }
+        verify_all(fns[0].as_ref().unwrap());
+        verify_all(fns[1].as_ref().unwrap());
+
+        // Execute auto-compressed `f_ok_stack` LIVE on Apple Silicon M5 via `MAP_JIT`!
+        let mut m_jit = mk_empty_module();
+        let jit = jit_compile_module(&mut m_jit, &[fns[0].take().unwrap()]);
+        let run: extern "C" fn(u64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_w132_auto_stack_arena")).unwrap() as usize)
+        };
+        for k in [0u64, 1, 13, 42, 9999] {
+            assert_eq!(run(k), k.wrapping_add(k.wrapping_mul(7)));
+        }
     }
 }

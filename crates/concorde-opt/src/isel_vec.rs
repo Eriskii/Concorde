@@ -51,6 +51,7 @@ fn bin_word(elem: VecElem, op: VecBinOp) -> Option<u32> {
         B::AddSatU => 0x6E20_0C00 | size(elem),
         B::SubSatS => 0x4E20_2C00 | size(elem),
         B::SubSatU => 0x6E20_2C00 | size(elem),
+        B::AvgU => 0x6E20_1400 | size(elem),
         _ => return None,
     })
 }
@@ -211,6 +212,14 @@ impl SelCx<'_> {
                 if (1..=4).contains(&uses) && block.insts[di + 1..].iter().filter(is_factor).take(uses).count() == uses
                 {
                     self.mark_fused(bi, di);
+                    // Also fuse single-use `VecExtract` into `fmul.4s/2d v_d, v_m, v_vec[lane]`.
+                    if let Some(ei) = self.single_use_in_block(src, bi)
+                        && let Inst::VecExtract { elem: e2, lane, .. } = block.insts[ei]
+                        && e2 == elem
+                        && ((elem == VecElem::F32 && lane < 4) || (elem == VecElem::F64 && lane < 2))
+                    {
+                        self.mark_fused(bi, ei);
+                    }
                 }
                 return;
             }
@@ -462,8 +471,21 @@ impl SelCx<'_> {
         for (v, acc) in [(rhs, lhs), (lhs, rhs)] {
             let Some(inst) = self.fused_def(v, bi) else { continue };
             if let Inst::VecSplat { src, .. } = *inst {
-                let word = 0x4F80_9000 | fsize(elem); // fmul by element 0
-                out.push(MInst::Neon2 { dst: d, lhs: self.vreg(acc), rhs: self.vreg(src), word });
+                let (rhs_v, word) = if let Some(&Inst::VecExtract { elem: e2, vec: src_vec, lane, .. }) =
+                    self.fused_def(src, bi)
+                    && e2 == elem
+                    && ((elem == VecElem::F32 && lane < 4) || (elem == VecElem::F64 && lane < 2))
+                {
+                    let idx_bits = if elem == VecElem::F32 {
+                        (((lane as u32) & 1) << 21) | ((((lane as u32) >> 1) & 1) << 11)
+                    } else {
+                        ((lane as u32) & 1) << 11
+                    };
+                    (self.vreg(src_vec), 0x4F80_9000 | fsize(elem) | idx_bits)
+                } else {
+                    (self.vreg(src), 0x4F80_9000 | fsize(elem)) // fmul by element 0
+                };
+                out.push(MInst::Neon2 { dst: d, lhs: self.vreg(acc), rhs: rhs_v, word });
                 return Some(());
             }
             let acc = self.vreg(acc);
@@ -491,6 +513,8 @@ impl SelCx<'_> {
             {
                 return None;
             }
+            VecBinOp::AvgU if elem == VecElem::I64 || elem.is_float() => return None,
+            VecBinOp::MaddUbs | VecBinOp::MaddWd | VecBinOp::MulHiU => return None,
             VecBinOp::Shl | VecBinOp::LShr | VecBinOp::AShr => {
                 // `ushl`/`sshl` read a signed amount from the low byte of each lane; negative is a right shift.
                 let masked = self.mf.new_vreg(RegClass::Vec);

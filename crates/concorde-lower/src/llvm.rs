@@ -518,6 +518,91 @@ impl Fx<'_, '_, '_> {
         Ok(None)
     }
 
+    /// Emits `rtl.size / 16` lane-local 128-bit x86 SIMD binary ops (`OP_SIMD64(TY_I128, sub)`) outside const-eval.
+    pub(crate) fn emit_x86_simd128_bin(&mut self, sub: u16, ap: Pl, bp: Pl, out: Pl, rtl: &crate::ty::TL) -> Option<V> {
+        if self.cx.target.arch != concorde_load::Arch::X86_64
+            || self.cx.ceval.mode
+            || rtl.size == 0
+            || !rtl.size.is_multiple_of(16)
+        {
+            return None;
+        }
+        let to_slot = |fx: &mut Self, pl: Pl| -> Slot {
+            if let Base::Fr(s) = pl.b
+                && pl.meta.is_none()
+            {
+                s + pl.off
+            } else {
+                let tmp = fx.b.slot_bytes(16, 16);
+                fx.fr_top = fx.fr_top.max(tmp.saturating_add(16));
+                fx.copy(Pl { b: Base::Fr(tmp), off: 0, meta: None }, pl, 16);
+                tmp
+            }
+        };
+        for lane in 0..(rtl.size / 16) {
+            let base = lane * 16;
+            let a_slot = to_slot(self, ap.at(base));
+            let b_slot = to_slot(self, bp.at(base));
+            let d_pl = out.at(base);
+            if let Base::Fr(s) = d_pl.b
+                && d_pl.meta.is_none()
+            {
+                self.b.op(OP_SIMD64, TY_I128, sub, s + d_pl.off, a_slot, b_slot);
+            } else {
+                let d_slot = self.b.slot_bytes(16, 16);
+                self.fr_top = self.fr_top.max(d_slot.saturating_add(16));
+                self.b.op(OP_SIMD64, TY_I128, sub, d_slot, a_slot, b_slot);
+                self.copy(d_pl, Pl { b: Base::Fr(d_slot), off: 0, meta: None }, 16);
+            }
+        }
+        Some(self.load_v(out, rtl))
+    }
+
+    /// Scans backwards within the current basic block for a constant integer stored in `slot`.
+    fn const_u64_in_bb(&self, mut slot: Slot, mut sz: u32) -> Option<u64> {
+        let ops = self.b.m.ops.as_slice();
+        let bb_start = self
+            .b
+            .placed
+            .as_ref()
+            .and_then(|p| p.last())
+            .map_or(self.b.first_op(), |x| x.1)
+            .max(self.b.first_op());
+        let end = self.b.m.n_ops;
+        let lo = end.saturating_sub(32).max(bb_start);
+        let mut mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+        for i in (lo..end).rev() {
+            let op = ops[i];
+            if crate::peephole::classify::ends_bb(op.code)
+                || matches!(op.code, OP_STORE | OP_STORE_IDX | OP_MEMCPY | OP_FRAMEADDR)
+            {
+                return None;
+            }
+            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+            match op.code {
+                OP_CONST if op.d == slot && d_sz >= sz => {
+                    return Some(((op.a as u64) | ((op.b as u64) << 32)) & mask);
+                }
+                OP_COPY if op.d == slot && d_sz == sz => slot = op.a,
+                OP_ZEXT if op.d == slot && d_sz == sz => {
+                    slot = op.a;
+                    sz = 1u32 << TY_LOG2[(op.flags & 7) as usize];
+                    if sz < 8 {
+                        mask &= (1u64 << (sz * 8)) - 1;
+                    }
+                }
+                OP_TRUNC if op.d == slot && d_sz == sz => slot = op.a,
+                _ => {
+                    let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                    if writes_d && op.d < slot.saturating_add(sz) && op.d.saturating_add(d_sz) > slot {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Lowers baseline `core::arch::x86` / `x86_64` `extern "unadjusted"` `llvm.x86.*` intrinsics into pure
     /// target-agnostic IR ops (zero ARM64 `OP_INSN`/`OP_VLD`/`OP_VST` emitted on `Arch::X86_64`).
     fn x86_arch_call(&mut self, link: &str, argn: &[u32], ret: u32) -> R<Option<V>> {
@@ -626,6 +711,17 @@ impl Fx<'_, '_, '_> {
             | "llvm.x86.avx2.padds.w" => {
                 let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
                 let (is_word, is_sub, signed) = (link.ends_with(".w"), link.contains("psub"), !link.contains("us."));
+                if !is_word
+                    && let Some(sub) = match (is_sub, signed) {
+                        (true, false) => Some(1u16),  // psubusb -> VecBinOp::SubSatU
+                        (false, false) => Some(6u16), // paddusb -> VecBinOp::AddSatU
+                        (true, true) => Some(7u16),   // psubsb  -> VecBinOp::SubSatS
+                        (false, true) => None,
+                    }
+                    && let Some(v) = self.emit_x86_simd128_bin(sub, ap, bp, out, &rtl)
+                {
+                    return Ok(Some(v));
+                }
                 let (ety, esz) = if is_word { (TY_I16, 2u32) } else { (TY_I8, 1u32) };
                 let (lo, hi): (i64, i64) = match (is_word, signed) {
                     (false, false) => (0, 255),
@@ -642,6 +738,41 @@ impl Fx<'_, '_, '_> {
                     let cl = self.clamp_signed(TY_I32, sum, lo_k, hi_k);
                     let narrow = self.int_conv(cl, TY_I32, ety, false);
                     self.st(out.at(i * esz), ety, narrow);
+                }
+                Ok(Some(self.load_v(out, &rtl)))
+            }
+            // SSE2 / AVX2 `pavgb`: unsigned rounding byte average `((u16(a) + u16(b) + 1) >> 1) as u8`.
+            "llvm.x86.sse2.pavg.b" | "llvm.x86.avx2.pavg.b" => {
+                let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
+                if let Some(v) = self.emit_x86_simd128_bin(4, ap, bp, out, &rtl) {
+                    return Ok(Some(v));
+                }
+                let one = self.konst(TY_I16, 1);
+                for i in 0..rtl.size {
+                    let a = self.ld_conv(ap.at(i), TY_I8, TY_I16, false);
+                    let b = self.ld_conv(bp.at(i), TY_I8, TY_I16, false);
+                    let s = self.b.bin_new(OP_ADD, TY_I16, a, b);
+                    let s1 = self.b.bin_new(OP_ADD, TY_I16, s, one);
+                    let avg = self.b.bin_new(OP_LSHR, TY_I16, s1, one);
+                    let narrow = self.int_conv(avg, TY_I16, TY_I8, false);
+                    self.st(out.at(i), TY_I8, narrow);
+                }
+                Ok(Some(self.load_v(out, &rtl)))
+            }
+            // SSE2 / AVX2 `pmulhuw`: unsigned high-half 16-bit multiply `((u32(a) * u32(b)) >> 16) as u16`.
+            "llvm.x86.sse2.pmulhu.w" | "llvm.x86.avx2.pmulhu.w" => {
+                let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
+                if let Some(v) = self.emit_x86_simd128_bin(5, ap, bp, out, &rtl) {
+                    return Ok(Some(v));
+                }
+                let k16 = self.konst(TY_I32, 16);
+                for i in 0..(rtl.size / 2) {
+                    let a = self.ld_conv(ap.at(i * 2), TY_I16, TY_I32, false);
+                    let b = self.ld_conv(bp.at(i * 2), TY_I16, TY_I32, false);
+                    let prod = self.b.bin_new(OP_MUL, TY_I32, a, b);
+                    let hi = self.b.bin_new(OP_LSHR, TY_I32, prod, k16);
+                    let narrow = self.int_conv(hi, TY_I32, TY_I16, false);
+                    self.st(out.at(i * 2), TY_I16, narrow);
                 }
                 Ok(Some(self.load_v(out, &rtl)))
             }
@@ -703,7 +834,44 @@ impl Fx<'_, '_, '_> {
                     _ => (TY_I64, 8u32, 64u64),
                 };
                 let is_arith = link.contains("psra");
-                let op = if link.contains("psll") { OP_SHL } else if is_arith { OP_ASHR } else { OP_LSHR };
+                let (op, imm_op) = if link.contains("psll") {
+                    (OP_SHL, OP_SHLI)
+                } else if is_arith {
+                    (OP_ASHR, OP_ASHRI)
+                } else {
+                    (OP_LSHR, OP_LSHRI)
+                };
+                // Constant shift count fast-path (`pslli`/`psrli`/`psrai` with const generic/literal count):
+                // emits straight-line branchless per-lane `OP_{SHL,LSHR,ASHR}I` so SLP vectorizes cleanly!
+                let const_cnt = self.const_u64_in_bb(cnt, 8).or_else(|| {
+                    btl.sc?;
+                    let mask = if btl.size >= 8 { u64::MAX } else { (1u64 << (btl.size * 8)) - 1 };
+                    self.arch_imm(argn[1], bt).ok().map(|v| (v as u64) & mask)
+                });
+                if let Some(k) = const_cnt {
+                    if k == 0 {
+                        self.copy(out, ap, rtl.size);
+                    } else if k >= bits {
+                        if is_arith {
+                            for i in 0..(rtl.size / esz) {
+                                let x = self.ld(ap.at(i * esz), ety);
+                                let d = self.tmp(ety);
+                                self.b.imm(OP_ASHRI, ety, d, x, (bits - 1) as u32);
+                                self.st(out.at(i * esz), ety, d);
+                            }
+                        } else {
+                            self.zero(out, rtl.size);
+                        }
+                    } else {
+                        for i in 0..(rtl.size / esz) {
+                            let x = self.ld(ap.at(i * esz), ety);
+                            let d = self.tmp(ety);
+                            self.b.imm(imm_op, ety, d, x, k as u32);
+                            self.st(out.at(i * esz), ety, d);
+                        }
+                    }
+                    return Ok(Some(self.load_v(out, &rtl)));
+                }
                 let (lim, cnt_narrow) = (self.konst(TY_I64, bits), self.int_conv(cnt, TY_I64, ety, false));
                 let (max_sh, zero) = (self.konst(ety, bits - 1), self.konst(ety, 0));
                 for i in 0..(rtl.size / esz) {
@@ -728,44 +896,8 @@ impl Fx<'_, '_, '_> {
             // SSSE3 / AVX2 `pshufb`: lane-local 16-byte table shuffle (`b[i] & 0x80 != 0 ? 0 : a_lane[b[i] & 15]`).
             "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
                 let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
-                if self.cx.target.arch == concorde_load::Arch::X86_64 && !self.cx.ceval.mode {
-                    for lane in 0..(rtl.size / 16) {
-                        let base = lane * 16;
-                        let a_pl = ap.at(base);
-                        let a_slot = if let Base::Fr(s) = a_pl.b
-                            && a_pl.meta.is_none()
-                        {
-                            s + a_pl.off
-                        } else {
-                            let tmp = self.b.slot_bytes(16, 16);
-                            self.fr_top = self.fr_top.max(tmp.saturating_add(16));
-                            self.copy(Pl { b: Base::Fr(tmp), off: 0, meta: None }, a_pl, 16);
-                            tmp
-                        };
-                        let b_pl = bp.at(base);
-                        let b_slot = if let Base::Fr(s) = b_pl.b
-                            && b_pl.meta.is_none()
-                        {
-                            s + b_pl.off
-                        } else {
-                            let tmp = self.b.slot_bytes(16, 16);
-                            self.fr_top = self.fr_top.max(tmp.saturating_add(16));
-                            self.copy(Pl { b: Base::Fr(tmp), off: 0, meta: None }, b_pl, 16);
-                            tmp
-                        };
-                        let d_pl = out.at(base);
-                        if let Base::Fr(s) = d_pl.b
-                            && d_pl.meta.is_none()
-                        {
-                            self.b.op(OP_SIMD64, TY_I128, 0, s + d_pl.off, a_slot, b_slot);
-                        } else {
-                            let d_slot = self.b.slot_bytes(16, 16);
-                            self.fr_top = self.fr_top.max(d_slot.saturating_add(16));
-                            self.b.op(OP_SIMD64, TY_I128, 0, d_slot, a_slot, b_slot);
-                            self.copy(d_pl, Pl { b: Base::Fr(d_slot), off: 0, meta: None }, 16);
-                        }
-                    }
-                    return Ok(Some(self.load_v(out, &rtl)));
+                if let Some(v) = self.emit_x86_simd128_bin(0, ap, bp, out, &rtl) {
+                    return Ok(Some(v));
                 }
                 let (hi_bit, mask, zero) = (self.konst(TY_I8, 0x80), self.konst(TY_I8, 0x0F), self.konst(TY_I8, 0));
                 for lane in 0..(rtl.size / 16) {
@@ -810,6 +942,9 @@ impl Fx<'_, '_, '_> {
             // SSE2 / AVX2 `pmaddwd`: pairwise `i16` multiply-add into `i32` (`4` or `8` output lanes).
             "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" => {
                 let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
+                if let Some(v) = self.emit_x86_simd128_bin(3, ap, bp, out, &rtl) {
+                    return Ok(Some(v));
+                }
                 for i in 0..(rtl.size / 4) {
                     let (a0, b0) = (
                         self.ld_conv(ap.at(i * 4), TY_I16, TY_I32, true),

@@ -382,6 +382,33 @@ impl AllocSymbols {
             CallTarget::Indirect(_) => false,
         }
     }
+
+    #[inline]
+    fn is_slab_rdl_target(&self, target: CallTarget) -> bool {
+        let CallTarget::Direct(fid) = target else { return false };
+        let f = Some(fid);
+        self.fn_rdl_alloc == f
+            || self.fn_rdl_alloc_zeroed == f
+            || self.fn_rdl_dealloc == f
+            || self.fn_rdl_realloc == f
+            || self.fn_rust_alloc == f
+            || self.fn_rust_alloc_zeroed == f
+            || self.fn_rust_dealloc == f
+            || self.fn_rust_realloc == f
+    }
+}
+
+#[inline]
+fn fn_has_non_cold_rdl_call(f: &SsaFn, syms: &AllocSymbols) -> bool {
+    f.blocks.iter().any(|b| {
+        !b.is_cold
+            && b.insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    Inst::Call(ci) if ci.lpad.is_none() && syms.is_slab_rdl_target(ci.target)
+                )
+            })
+    })
 }
 
 #[inline]
@@ -2421,29 +2448,32 @@ fn analyze_alloc_escape(
             if slot_info.field_escaped(f, slot, lo, hi) {
                 return false;
             }
-            // Wave 125: Follow local-slot-to-local-slot `memcpy`/`memmove` & 16B `VecLoad->VecStore` aggregate copies!
-            for c in &slot_info.extra_copies {
-                let s_ov = c.src_slot == slot && c.src_off < hi && c.src_off.saturating_add(c.len) > lo;
-                let d_ov = c.dst_slot == slot && c.dst_off < hi && c.dst_off.saturating_add(c.len) > lo;
-                if s_ov {
-                    if c.src_off > lo || c.src_off.saturating_add(c.len) < hi {
+            let mut check_copy = |dst_slot: SlotId, dst_off: u32, src_slot: SlotId, src_off: u32, len: u32| -> bool {
+                if src_slot == slot && src_off < hi && src_off.saturating_add(len) > lo {
+                    if src_off > lo || src_off.saturating_add(len) < hi {
                         return false;
                     }
-                    let dst_field_off = c.dst_off + (lo - c.src_off);
-                    if slot_info.field_escaped(f, c.dst_slot, dst_field_off, dst_field_off + 8) {
+                    let dst_field_off = dst_off + (lo - src_off);
+                    if slot_info.field_escaped(f, dst_slot, dst_field_off, dst_field_off + 8) {
                         return false;
                     }
-                    slot_copies_in.push((c.dst_slot, dst_field_off, slot, lo));
-                    if tracked_slot_fields.insert((c.dst_slot, dst_field_off)) {
-                        sq.push_back((c.dst_slot, dst_field_off));
+                    slot_copies_in.push((dst_slot, dst_field_off, slot, lo));
+                    if tracked_slot_fields.insert((dst_slot, dst_field_off)) {
+                        sq.push_back((dst_slot, dst_field_off));
                     }
                 }
-                if d_ov {
-                    if c.dst_off > lo || c.dst_off.saturating_add(c.len) < hi {
+                if dst_slot == slot && dst_off < hi && dst_off.saturating_add(len) > lo {
+                    if dst_off > lo || dst_off.saturating_add(len) < hi {
                         return false;
                     }
-                    let src_field_off = c.src_off + (lo - c.dst_off);
-                    slot_copies_in.push((slot, lo, c.src_slot, src_field_off));
+                    slot_copies_in.push((slot, lo, src_slot, src_off + (lo - dst_off)));
+                }
+                true
+            };
+            // Wave 125: Follow local-slot-to-local-slot `memcpy`/`memmove` & 16B `VecLoad->VecStore` copies.
+            for c in &slot_info.extra_copies {
+                if !check_copy(c.dst_slot, c.dst_off, c.src_slot, c.src_off, c.len) {
+                    return false;
                 }
             }
             for &bb_scan in &dom.rpo {
@@ -2451,63 +2481,20 @@ fn analyze_alloc_escape(
                 for i2 in &b.insts {
                     match *i2 {
                         Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
-                            let s_ov = src_slot == slot && src_off < hi && src_off + len > lo;
-                            let d_ov = dst_slot == slot && dst_off < hi && dst_off + len > lo;
-                            if s_ov {
-                                // Must copy the entire 8B pointer field intact into another non-escaping field!
-                                if src_off > lo || src_off + len < hi {
-                                    return false;
-                                }
-                                let dst_field_off = dst_off + (lo - src_off);
-                                if slot_info.field_escaped(f, dst_slot, dst_field_off, dst_field_off + 8) {
-                                    return false;
-                                }
-                                slot_copies_in.push((dst_slot, dst_field_off, slot, lo));
-                                if tracked_slot_fields.insert((dst_slot, dst_field_off)) {
-                                    sq.push_back((dst_slot, dst_field_off));
-                                }
-                            }
-                            if d_ov {
-                                // Incoming `SlotCopy` overwriting `[lo..hi)`: must overwrite whole 8B field;
-                                // source field validated after fixed-point (tracked OR const-only `RawVec::EMPTY`)!
-                                if dst_off > lo || dst_off + len < hi {
-                                    return false;
-                                }
-                                let src_field_off = src_off + (lo - dst_off);
-                                slot_copies_in.push((slot, lo, src_slot, src_field_off));
+                            if !check_copy(dst_slot, dst_off, src_slot, src_off, len) {
+                                return false;
                             }
                         }
                         Inst::MemCpy { dst, src, len } if len > 0 => {
-                            if let (Some((dst_slot, dst_off)), Some((src_slot, src_off))) =
+                            if let (Some((ds, doff)), Some((ss, soff))) =
                                 (slot_info.resolve_addr(dst, 0), slot_info.resolve_addr(src, 0))
+                                && !check_copy(ds, doff, ss, soff, len)
                             {
-                                let s_ov = src_slot == slot && src_off < hi && src_off.saturating_add(len) > lo;
-                                let d_ov = dst_slot == slot && dst_off < hi && dst_off.saturating_add(len) > lo;
-                                if s_ov {
-                                    if src_off > lo || src_off.saturating_add(len) < hi {
-                                        return false;
-                                    }
-                                    let dst_field_off = dst_off + (lo - src_off);
-                                    if slot_info.field_escaped(f, dst_slot, dst_field_off, dst_field_off + 8) {
-                                        return false;
-                                    }
-                                    slot_copies_in.push((dst_slot, dst_field_off, slot, lo));
-                                    if tracked_slot_fields.insert((dst_slot, dst_field_off)) {
-                                        sq.push_back((dst_slot, dst_field_off));
-                                    }
-                                }
-                                if d_ov {
-                                    if dst_off > lo || dst_off.saturating_add(len) < hi {
-                                        return false;
-                                    }
-                                    let src_field_off = src_off + (lo - dst_off);
-                                    slot_copies_in.push((slot, lo, src_slot, src_field_off));
-                                }
+                                return false;
                             }
                         }
                         Inst::SlotStore { ty: st_ty, slot: s2, off: o2, val: sv } if s2 == slot => {
-                            let s_hi = o2 + st_ty.bytes();
-                            if o2 < hi && s_hi > lo {
+                            if o2 < hi && o2 + st_ty.bytes() > lo {
                                 if o2 != lo || st_ty.bytes() != 8 {
                                     return false;
                                 }
@@ -2517,19 +2504,17 @@ fn analyze_alloc_escape(
                         Inst::Store { ty: st_ty, ptr, off: soff, val: sv } => {
                             if let Some((s2, o2)) = slot_info.resolve_addr(ptr, soff)
                                 && s2 == slot
+                                && o2 < hi
+                                && o2.saturating_add(st_ty.bytes()) > lo
                             {
-                                let s_hi = o2.saturating_add(st_ty.bytes());
-                                if o2 < hi && s_hi > lo {
-                                    if o2 != lo || st_ty.bytes() != 8 {
-                                        return false;
-                                    }
-                                    slot_stores.push((slot, lo, sv));
+                                if o2 != lo || st_ty.bytes() != 8 {
+                                    return false;
                                 }
+                                slot_stores.push((slot, lo, sv));
                             }
                         }
                         Inst::SlotLoad { dst: ld, ty: ld_ty, slot: s2, off: o2 } if s2 == slot => {
-                            let l_hi = o2 + ld_ty.bytes();
-                            if o2 < hi && l_hi > lo {
+                            if o2 < hi && o2 + ld_ty.bytes() > lo {
                                 if o2 != lo || ld_ty.bytes() != 8 {
                                     return false;
                                 }
@@ -2540,15 +2525,14 @@ fn analyze_alloc_escape(
                         Inst::Load { dst: ld, ty: ld_ty, ptr, off: loff } => {
                             if let Some((s2, o2)) = slot_info.resolve_addr(ptr, loff)
                                 && s2 == slot
+                                && o2 < hi
+                                && o2.saturating_add(ld_ty.bytes()) > lo
                             {
-                                let l_hi = o2.saturating_add(ld_ty.bytes());
-                                if o2 < hi && l_hi > lo {
-                                    if o2 != lo || ld_ty.bytes() != 8 {
-                                        return false;
-                                    }
-                                    slot_loads.push((slot, lo, ld));
-                                    push_derived(ld, true, derived, non_exact, work);
+                                if o2 != lo || ld_ty.bytes() != 8 {
+                                    return false;
                                 }
+                                slot_loads.push((slot, lo, ld));
+                                push_derived(ld, true, derived, non_exact, work);
                             }
                         }
                         _ => {}
@@ -5071,6 +5055,7 @@ const ALLOC_MASK_HAS_ANY_MEM_CALL: u8 = 1 << 1;
 const ALLOC_MASK_HAS_ATOMIC: u8 = 1 << 2;
 const ALLOC_MASK_HAS_FENCE: u8 = 1 << 3;
 const ALLOC_MASK_PURE_FREE_CAND: u8 = 1 << 4;
+const ALLOC_MASK_HAS_RDL_CALL: u8 = 1 << 5;
 
 fn scan_fn_alloc_mask(f: &SsaFn, syms: &AllocSymbols) -> u8 {
     let feats = FnFeatures::scan(f);
@@ -5099,6 +5084,9 @@ fn scan_fn_alloc_mask(f: &SsaFn, syms: &AllocSymbols) -> u8 {
         for b in &f.blocks {
             for inst in &b.insts {
                 if let Inst::Call(ci) = inst {
+                    if !b.is_cold && ci.lpad.is_none() && syms.is_slab_rdl_target(ci.target) {
+                        mask |= ALLOC_MASK_HAS_RDL_CALL;
+                    }
                     if syms.classify_alloc(ci.target).is_some() {
                         mask |= ALLOC_MASK_HAS_ALLOC | ALLOC_MASK_HAS_ANY_MEM_CALL;
                     } else if syms.is_dealloc(ci.target) || syms.is_realloc(ci.target) {
@@ -7194,35 +7182,14 @@ fn build_slab_rdl_alloc_fn(
     // `bb_init_arena`: `mmap(0, SLAB_TOTAL_SPAN + 2 MiB, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON[|MAP_NORESERVE], -1, 0)`.
     // Wave 119+128: Upfront lazy-demand RW reservation (0 `mprotect` syscalls!) + `2 MiB` superpage alignment!
     f.blocks[bb_init_arena.index()].is_cold = true;
-    let c0_ptr = f.new_val(Ty::Ptr);
-    let c_span = f.new_val(Ty::I64);
-    let c_prot_rw = f.new_val(Ty::I32);
-    let c_flags = f.new_val(Ty::I32);
-    let c_fd = f.new_val(Ty::I32);
-    let c_off0 = f.new_val(Ty::I64);
-    let mmap_ret = f.new_val(Ty::I64);
-    f.blocks[bb_init_arena.index()].insts.extend([
-        Inst::Const { dst: c0_ptr, ty: Ty::Ptr, val: 0 },
-        Inst::Const { dst: c_span, ty: Ty::I64, val: SLAB_TOTAL_SPAN + SLAB_SUPERPAGE_BYTES },
-        Inst::Const { dst: c_prot_rw, ty: Ty::I32, val: 3 },
-        Inst::Const { dst: c_flags, ty: Ty::I32, val: map_arena_rw_flags(layout.macos) },
-        Inst::Const { dst: c_fd, ty: Ty::I32, val: 0xFFFF_FFFF },
-        Inst::Const { dst: c_off0, ty: Ty::I64, val: 0 },
-        Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Ext(imp_mmap),
-            args: vec![
-                (AbiReg::Gpr(0), Ty::Ptr, c0_ptr),
-                (AbiReg::Gpr(1), Ty::I64, c_span),
-                (AbiReg::Gpr(2), Ty::I32, c_prot_rw),
-                (AbiReg::Gpr(3), Ty::I32, c_flags),
-                (AbiReg::Gpr(4), Ty::I32, c_fd),
-                (AbiReg::Gpr(5), Ty::I64, c_off0),
-            ],
-            rets: vec![(AbiReg::Gpr(0), Ty::I64, mmap_ret)],
-            lpad: None,
-            lpad_catch: false,
-        })),
-    ]);
+    let mmap_ret = emit_mmap_call(
+        &mut f,
+        bb_init_arena,
+        imp_mmap,
+        SLAB_TOTAL_SPAN + SLAB_SUPERPAGE_BYTES,
+        3,
+        map_arena_rw_flags(layout.macos),
+    );
     // `MAP_FAILED` is `-1` (`u64::MAX`) — bail to libc `_malloc` if `mmap` failed!
     let bb_init_store = f.new_block();
     f.blocks[bb_init_store.index()].is_cold = true;
@@ -7332,6 +7299,54 @@ fn build_slab_rdl_alloc_fn(
 
     // `bb_libc_aligned`: `align > 16` fallback -> `posix_memalign(&out, align, size)` (or `_malloc` if absent).
     f.blocks[bb_libc_aligned.index()].is_cold = true;
+    emit_libc_aligned_fallback(&mut f, bb_libc_aligned, bb_libc, size, align, imp_posix_memalign);
+
+    f
+}
+
+/// Emits a 6-argument `mmap(0, len, prot, flags, -1, 0) -> I64` call into `bb`.
+fn emit_mmap_call(f: &mut SsaFn, bb: BlockId, imp_mmap: u32, len: u64, prot: u64, flags: u64) -> Val {
+    let c0 = f.new_val(Ty::Ptr);
+    let v_len = f.new_val(Ty::I64);
+    let v_prot = f.new_val(Ty::I32);
+    let v_flags = f.new_val(Ty::I32);
+    let v_fd = f.new_val(Ty::I32);
+    let v_off = f.new_val(Ty::I64);
+    let res = f.new_val(Ty::I64);
+    f.blocks[bb.index()].insts.extend([
+        Inst::Const { dst: c0, ty: Ty::Ptr, val: 0 },
+        Inst::Const { dst: v_len, ty: Ty::I64, val: len },
+        Inst::Const { dst: v_prot, ty: Ty::I32, val: prot },
+        Inst::Const { dst: v_flags, ty: Ty::I32, val: flags },
+        Inst::Const { dst: v_fd, ty: Ty::I32, val: 0xFFFF_FFFF },
+        Inst::Const { dst: v_off, ty: Ty::I64, val: 0 },
+        Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Ext(imp_mmap),
+            args: vec![
+                (AbiReg::Gpr(0), Ty::Ptr, c0),
+                (AbiReg::Gpr(1), Ty::I64, v_len),
+                (AbiReg::Gpr(2), Ty::I32, v_prot),
+                (AbiReg::Gpr(3), Ty::I32, v_flags),
+                (AbiReg::Gpr(4), Ty::I32, v_fd),
+                (AbiReg::Gpr(5), Ty::I64, v_off),
+            ],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, res)],
+            lpad: None,
+            lpad_catch: false,
+        })),
+    ]);
+    res
+}
+
+/// Emits `posix_memalign(&out, align, size)` fallback into `bb_aligned` (or jumps to `bb_libc`).
+fn emit_libc_aligned_fallback(
+    f: &mut SsaFn,
+    bb_aligned: BlockId,
+    bb_libc: BlockId,
+    size: Val,
+    align: Val,
+    imp_posix_memalign: Option<u32>,
+) {
     if let Some(imp_pm) = imp_posix_memalign {
         let out_slot = f.new_slot(8, 8, u32::MAX);
         f.slots[out_slot.index()].escaped = true;
@@ -7341,7 +7356,7 @@ fn build_slab_rdl_alloc_fn(
         let ok_ptr = f.new_val(Ty::Ptr);
         let res_ptr = f.new_val(Ty::Ptr);
         let is_ok = f.new_val(Ty::I8);
-        f.blocks[bb_libc_aligned.index()].insts.extend([
+        f.blocks[bb_aligned.index()].insts.extend([
             Inst::Const { dst: z0, ty: Ty::Ptr, val: 0 },
             Inst::SlotStore { ty: Ty::Ptr, slot: out_slot, off: 0, val: z0 },
             Inst::StackAddr { dst: out_addr, slot: out_slot, off: 0 },
@@ -7360,12 +7375,391 @@ fn build_slab_rdl_alloc_fn(
             Inst::ICmpImm { dst: is_ok, ty: Ty::I32, op: ICmpOp::Eq, lhs: rc, imm: 0 },
             Inst::Select { dst: res_ptr, ty: Ty::Ptr, cond: is_ok, tval: ok_ptr, fval: z0 },
         ]);
-        f.blocks[bb_libc_aligned.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, res_ptr)]);
+        f.blocks[bb_aligned.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, res_ptr)]);
     } else {
-        f.blocks[bb_libc_aligned.index()].term = Terminator::Jump(bb_libc);
+        f.blocks[bb_aligned.index()].term = Terminator::Jump(bb_libc);
     }
+}
 
-    f
+/// Shared MT-TLS virgin bump + remote batch drain (`AtomicRmw(Xchg, 0)`).
+/// Returns `(stride, bslot, drained_ptr)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_mt_bump_and_drain(
+    f: &mut SsaFn,
+    bb_try_bump: BlockId,
+    bb_bump_hit: BlockId,
+    bb_drain: BlockId,
+    bb_drain_hit: BlockId,
+    bb_miss: BlockId,
+    gs: Val,
+    my_bank: Val,
+    c_idx: Val,
+    slot: Val,
+) -> (Val, Val, Val) {
+    let stride = emit_mt_lut_slab_cap(f, bb_try_bump, gs, c_idx);
+    let bslot = f.new_val(Ty::Ptr);
+    let cur = f.new_val(Ty::I64);
+    let end = f.new_val(Ty::I64);
+    let next_cur = f.new_val(Ty::I64);
+    f.blocks[bb_try_bump.index()].insts.extend([
+        Inst::PtrIdx { dst: bslot, base: my_bank, idx: c_idx, scale: 4 },
+        Inst::Load { dst: cur, ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF },
+        Inst::Load { dst: end, ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_END_OFF },
+        Inst::IntBin { dst: next_cur, ty: Ty::I64, op: IntBinOp::Add, lhs: cur, rhs: stride },
+    ]);
+    f.blocks[bb_try_bump.index()].term = Terminator::BrICmp {
+        ty: Ty::I64,
+        op: ICmpOp::ULe,
+        lhs: next_cur,
+        rhs: end,
+        then_bb: bb_bump_hit,
+        else_bb: bb_drain,
+    };
+
+    let cur_p = f.new_val(Ty::Ptr);
+    f.blocks[bb_bump_hit.index()].insts.extend([
+        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF, val: next_cur },
+        Inst::Bitcast { dst: cur_p, dst_ty: Ty::Ptr, src: cur },
+    ]);
+    f.blocks[bb_bump_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cur_p)]);
+
+    let rem_ptr = f.new_val(Ty::Ptr);
+    let z_rem = f.new_val(Ty::I64);
+    let batch_i64 = f.new_val(Ty::I64);
+    f.blocks[bb_drain.index()].insts.extend([
+        Inst::IntBinImm {
+            dst: rem_ptr,
+            ty: Ty::Ptr,
+            op: IntBinOp::Add,
+            lhs: slot,
+            imm: MT_BANK_REMOTE_HEADS_OFF as u64,
+        },
+        Inst::Const { dst: z_rem, ty: Ty::I64, val: 0 },
+        Inst::AtomicRmw {
+            dst: batch_i64,
+            ty: Ty::I64,
+            op: AtomicRmwOp::Xchg,
+            ord: AtomicOrd::AcqRel,
+            ptr: rem_ptr,
+            val: z_rem,
+        },
+    ]);
+    f.blocks[bb_drain.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::Ne,
+        lhs: batch_i64,
+        imm: 0,
+        then_bb: bb_drain_hit,
+        else_bb: bb_miss,
+    };
+
+    let bp = f.new_val(Ty::Ptr);
+    let bnext = f.new_val(Ty::Ptr);
+    f.blocks[bb_drain_hit.index()].insts.extend([
+        Inst::Bitcast { dst: bp, dst_ty: Ty::Ptr, src: batch_i64 },
+        Inst::Load { dst: bnext, ty: Ty::Ptr, ptr: bp, off: 0 },
+        Inst::Store { ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF, val: bnext },
+    ]);
+    (stride, bslot, bp)
+}
+
+/// Shared MT-TLS `central_heads[c]` pre-faulted batch steal.
+/// Returns `(bb_hit, stolen_ptr, bb_miss)`.
+fn emit_mt_central_steal(
+    f: &mut SsaFn,
+    bb_chk: BlockId,
+    gs: Val,
+    c_idx: Val,
+    slot: Val,
+) -> (BlockId, Val, BlockId) {
+    let bb_steal = f.new_block();
+    let bb_hit = f.new_block();
+    let bb_miss = f.new_block();
+    for bb in [bb_chk, bb_steal, bb_hit, bb_miss] {
+        f.blocks[bb.index()].is_cold = true;
+    }
+    let cent_slot0 = f.new_val(Ty::Ptr);
+    let cent_ptr = f.new_val(Ty::Ptr);
+    let cent_peek = f.new_val(Ty::I64);
+    f.blocks[bb_chk.index()].insts.extend([
+        Inst::PtrIdx { dst: cent_slot0, base: gs, idx: c_idx, scale: 3 },
+        Inst::IntBinImm {
+            dst: cent_ptr,
+            ty: Ty::Ptr,
+            op: IntBinOp::Add,
+            lhs: cent_slot0,
+            imm: MT_GLOBAL_CENTRAL_HEADS_OFF as u64,
+        },
+        Inst::Load { dst: cent_peek, ty: Ty::I64, ptr: cent_ptr, off: 0 },
+    ]);
+    f.blocks[bb_chk.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::Ne,
+        lhs: cent_peek,
+        imm: 0,
+        then_bb: bb_steal,
+        else_bb: bb_miss,
+    };
+
+    let c_zero = f.new_val(Ty::I64);
+    let cbatch = f.new_val(Ty::I64);
+    f.blocks[bb_steal.index()].insts.extend([
+        Inst::Const { dst: c_zero, ty: Ty::I64, val: 0 },
+        Inst::AtomicRmw {
+            dst: cbatch,
+            ty: Ty::I64,
+            op: AtomicRmwOp::Xchg,
+            ord: AtomicOrd::AcqRel,
+            ptr: cent_ptr,
+            val: c_zero,
+        },
+    ]);
+    f.blocks[bb_steal.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::Ne,
+        lhs: cbatch,
+        imm: 0,
+        then_bb: bb_hit,
+        else_bb: bb_miss,
+    };
+
+    let cbp = f.new_val(Ty::Ptr);
+    let cbnext = f.new_val(Ty::Ptr);
+    f.blocks[bb_hit.index()].insts.extend([
+        Inst::Bitcast { dst: cbp, dst_ty: Ty::Ptr, src: cbatch },
+        Inst::Load { dst: cbnext, ty: Ty::Ptr, ptr: cbp, off: 0 },
+        Inst::Store { ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF, val: cbnext },
+    ]);
+    (bb_hit, cbp, bb_miss)
+}
+
+/// Shared MT-TLS 64 KiB chunk claim (`AtomicRmw(Add)`) + chunk owner header init + first object return.
+#[allow(clippy::too_many_arguments)]
+fn emit_mt_claim_and_commit_chunk(
+    f: &mut SsaFn,
+    bb_claim: BlockId,
+    bb_commit: BlockId,
+    bb_exhausted: BlockId,
+    gs: Val,
+    arena: Val,
+    c_idx: Val,
+    my_bank: Val,
+    bslot: Val,
+    stride: Val,
+) {
+    f.blocks[bb_claim.index()].is_cold = true;
+    f.blocks[bb_commit.index()].is_cold = true;
+    let cur_slot0 = f.new_val(Ty::Ptr);
+    let cur_slot = f.new_val(Ty::Ptr);
+    let c_chunk = f.new_val(Ty::I64);
+    let chunk_off = f.new_val(Ty::I64);
+    let chunk_end_off = f.new_val(Ty::I64);
+    f.blocks[bb_claim.index()].insts.extend([
+        Inst::PtrIdx { dst: cur_slot0, base: gs, idx: c_idx, scale: 3 },
+        Inst::IntBinImm {
+            dst: cur_slot,
+            ty: Ty::Ptr,
+            op: IntBinOp::Add,
+            lhs: cur_slot0,
+            imm: MT_GLOBAL_CLASS_CUR_OFF as u64,
+        },
+        Inst::Const { dst: c_chunk, ty: Ty::I64, val: MT_CHUNK_BYTES },
+        Inst::AtomicRmw {
+            dst: chunk_off,
+            ty: Ty::I64,
+            op: AtomicRmwOp::Add,
+            ord: AtomicOrd::AcqRel,
+            ptr: cur_slot,
+            val: c_chunk,
+        },
+        Inst::IntBinImm {
+            dst: chunk_end_off,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: chunk_off,
+            imm: MT_CHUNK_BYTES,
+        },
+    ]);
+    f.blocks[bb_claim.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::UGt,
+        lhs: chunk_end_off,
+        imm: SLAB_CLASS_SPAN,
+        then_bb: bb_exhausted,
+        else_bb: bb_commit,
+    };
+
+    let class_off = f.new_val(Ty::I64);
+    let class_base = f.new_val(Ty::I64);
+    let chunk = f.new_val(Ty::I64);
+    let chunk_ptr = f.new_val(Ty::Ptr);
+    let first_obj = f.new_val(Ty::I64);
+    let first_next = f.new_val(Ty::I64);
+    let chunk_end = f.new_val(Ty::I64);
+    let first_ptr = f.new_val(Ty::Ptr);
+    f.blocks[bb_commit.index()].insts.extend([
+        Inst::IntBinImm {
+            dst: class_off,
+            ty: Ty::I64,
+            op: IntBinOp::Shl,
+            lhs: c_idx,
+            imm: SLAB_CLASS_SHIFT as u64,
+        },
+        Inst::IntBin { dst: class_base, ty: Ty::I64, op: IntBinOp::Add, lhs: arena, rhs: class_off },
+        Inst::IntBin { dst: chunk, ty: Ty::I64, op: IntBinOp::Add, lhs: class_base, rhs: chunk_off },
+        Inst::Bitcast { dst: chunk_ptr, dst_ty: Ty::Ptr, src: chunk },
+        Inst::Store { ty: Ty::Ptr, ptr: chunk_ptr, off: 0, val: my_bank },
+        Inst::IntBinImm {
+            dst: first_obj,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: chunk,
+            imm: MT_CHUNK_HDR_BYTES,
+        },
+        Inst::IntBin { dst: first_next, ty: Ty::I64, op: IntBinOp::Add, lhs: first_obj, rhs: stride },
+        Inst::IntBinImm {
+            dst: chunk_end,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: chunk,
+            imm: MT_CHUNK_BYTES,
+        },
+        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF, val: first_next },
+        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_END_OFF, val: chunk_end },
+        Inst::Bitcast { dst: first_ptr, dst_ty: Ty::Ptr, src: first_obj },
+    ]);
+    f.blocks[bb_commit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, first_ptr)]);
+}
+
+/// Emits unrolled 16B `VecStore(0)` + trailing 8B `Store(0)` zeroing stores for `class_bytes`.
+fn push_const_zero_stores(f: &mut SsaFn, insts: &mut Vec<Inst>, ptr: Val, class_bytes: u32) {
+    let zvec = f.new_val(Ty::V128);
+    insts.push(Inst::VecConst { dst: zvec, lo: 0, hi: 0 });
+    let mut zoff = 0i32;
+    while (zoff as u32) + 16 <= class_bytes {
+        insts.push(Inst::VecStore { ptr, off: zoff, val: zvec });
+        zoff += 16;
+    }
+    if (zoff as u32) + 8 <= class_bytes {
+        let z64 = f.new_val(Ty::I64);
+        insts.push(Inst::Const { dst: z64, ty: Ty::I64, val: 0 });
+        insts.push(Inst::Store { ty: Ty::I64, ptr, off: zoff, val: z64 });
+    }
+}
+
+/// Appends `n` 16B NEON `VecLoad` + `VecStore` copy pairs (`off = 0, 16, ..., 16*(n-1)`) to `bb`.
+fn push_vec_copy_n(f: &mut SsaFn, bb: BlockId, src: Val, dst: Val, n: usize) {
+    let vals: Vec<Val> = (0..n).map(|_| f.new_val(Ty::V128)).collect();
+    let insts = &mut f.blocks[bb.index()].insts;
+    for (k, &v) in vals.iter().enumerate() {
+        insts.push(Inst::VecLoad { dst: v, ptr: src, off: (k as i32) * 16 });
+    }
+    for (k, &v) in vals.iter().enumerate() {
+        insts.push(Inst::VecStore { ptr: dst, off: (k as i32) * 16, val: v });
+    }
+}
+
+/// Builds the cold `slow_bb` for a fused alloc batch, materializing fresh `(Const(sz), Const(al))` args.
+fn build_fused_slow_block(
+    f: &mut SsaFn,
+    slow_bb: BlockId,
+    merge_bb: BlockId,
+    ld: u16,
+    orig_calls: Vec<Inst>,
+    specs: impl Iterator<Item = (SlabFastKind, u64, u64)>,
+    stats: &mut SlabInlineStats,
+) -> (Vec<Val>, Vec<Val>) {
+    let mut slow_insts = Vec::with_capacity(orig_calls.len() * 3);
+    let mut ret_vals = Vec::with_capacity(orig_calls.len());
+    let mut slow_ptrs = Vec::with_capacity(orig_calls.len());
+    for (mut orig_call, (fk, sz, al)) in orig_calls.into_iter().zip(specs) {
+        let ret_val = match &orig_call {
+            Inst::Call(ci) => ci.rets[0].2,
+            _ => unreachable!(),
+        };
+        let slow_p = f.new_val(Ty::Ptr);
+        let sz_c = f.new_val(Ty::I64);
+        let al_c = f.new_val(Ty::I64);
+        slow_insts.push(Inst::Const { dst: sz_c, ty: Ty::I64, val: sz });
+        slow_insts.push(Inst::Const { dst: al_c, ty: Ty::I64, val: al });
+        if let Inst::Call(ref mut ci) = orig_call {
+            ci.args = vec![(AbiReg::Gpr(0), Ty::I64, sz_c), (AbiReg::Gpr(1), Ty::I64, al_c)];
+            ci.rets[0].2 = slow_p;
+        }
+        slow_insts.push(orig_call);
+        ret_vals.push(ret_val);
+        slow_ptrs.push(slow_p);
+        if fk == SlabFastKind::AllocZeroed {
+            stats.alloc_zeroed_fast_paths += 1;
+        } else {
+            stats.alloc_fast_paths += 1;
+        }
+    }
+    f.blocks[slow_bb.index()] = Block {
+        phis: Vec::new(),
+        insts: slow_insts,
+        term: Terminator::Jump(merge_bb),
+        loop_depth: ld,
+        is_cold: true,
+    };
+    (ret_vals, slow_ptrs)
+}
+
+/// Emits Wave 134's 2-object warm LIFO freelist pop (`h0 -> h1 -> h2`) before virgin bump.
+fn emit_mt_pair_head_pop(
+    f: &mut SsaFn,
+    bank: Val,
+    class_idx: usize,
+    chk_bump_bb: BlockId,
+    merge_bb: BlockId,
+    ld: u16,
+) -> (BlockId, BlockId, Val, Val) {
+    let head_off = MT_BANK_HEADS_OFF + (class_idx as i32) * 8;
+    let chk_h0_bb = f.new_block();
+    let chk_h1_bb = f.new_block();
+    let pop2_bb = f.new_block();
+    let h0 = f.new_val(Ty::Ptr);
+    f.blocks[chk_h0_bb.index()] = Block {
+        phis: Vec::new(),
+        insts: vec![Inst::Load { dst: h0, ty: Ty::Ptr, ptr: bank, off: head_off }],
+        term: Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Eq,
+            lhs: h0,
+            imm: 0,
+            then_bb: chk_bump_bb,
+            else_bb: chk_h1_bb,
+        },
+        loop_depth: ld,
+        is_cold: false,
+    };
+    let h1 = f.new_val(Ty::Ptr);
+    f.blocks[chk_h1_bb.index()] = Block {
+        phis: Vec::new(),
+        insts: vec![Inst::Load { dst: h1, ty: Ty::Ptr, ptr: h0, off: 0 }],
+        term: Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Eq,
+            lhs: h1,
+            imm: 0,
+            then_bb: chk_bump_bb,
+            else_bb: pop2_bb,
+        },
+        loop_depth: ld,
+        is_cold: false,
+    };
+    let h2 = f.new_val(Ty::Ptr);
+    f.blocks[pop2_bb.index()] = Block {
+        phis: Vec::new(),
+        insts: vec![
+            Inst::Load { dst: h2, ty: Ty::Ptr, ptr: h1, off: 0 },
+            Inst::Store { ty: Ty::Ptr, ptr: bank, off: head_off, val: h2 },
+        ],
+        term: Terminator::Jump(merge_bb),
+        loop_depth: ld,
+        is_cold: false,
+    };
+    (chk_h0_bb, pop2_bb, h0, h1)
 }
 
 /// Synthesizes the complete SSA body of `__rdl_dealloc(ptr: Ptr [x0], size: I64 [x1], align: I64 [x2])`
@@ -7704,7 +8098,20 @@ fn emit_inline_exact_zero(
     ]);
     f.blocks[bb_zvec_tail.index()].term = Terminator::Jump(bb_ret);
 
-    // `8..=15 B`: two overlapping `I64` zero stores.
+    // `8..=15 B` & `4..=7 B`: two overlapping `I64` / `I32` zero stores.
+    let emit_overlap_zero = |f: &mut SsaFn, bb: BlockId, ty: Ty, bytes: u64| {
+        let zv = f.new_val(ty);
+        let toff = f.new_val(Ty::I64);
+        let dptr = f.new_val(Ty::Ptr);
+        f.blocks[bb.index()].insts.extend([
+            Inst::Const { dst: zv, ty, val: 0 },
+            Inst::Store { ty, ptr: p, off: 0, val: zv },
+            Inst::IntBinImm { dst: toff, ty: Ty::I64, op: IntBinOp::Sub, lhs: size, imm: bytes },
+            Inst::PtrIdx { dst: dptr, base: p, idx: toff, scale: 0 },
+            Inst::Store { ty, ptr: dptr, off: 0, val: zv },
+        ]);
+        f.blocks[bb.index()].term = Terminator::Jump(bb_ret);
+    };
     f.blocks[bb_zlt16.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::UGe,
@@ -7713,19 +8120,7 @@ fn emit_inline_exact_zero(
         then_bb: bb_z8,
         else_bb: bb_zlt8,
     };
-    let z64 = f.new_val(Ty::I64);
-    let t8 = f.new_val(Ty::I64);
-    let d8 = f.new_val(Ty::Ptr);
-    f.blocks[bb_z8.index()].insts.extend([
-        Inst::Const { dst: z64, ty: Ty::I64, val: 0 },
-        Inst::Store { ty: Ty::I64, ptr: p, off: 0, val: z64 },
-        Inst::IntBinImm { dst: t8, ty: Ty::I64, op: IntBinOp::Sub, lhs: size, imm: 8 },
-        Inst::PtrIdx { dst: d8, base: p, idx: t8, scale: 0 },
-        Inst::Store { ty: Ty::I64, ptr: d8, off: 0, val: z64 },
-    ]);
-    f.blocks[bb_z8.index()].term = Terminator::Jump(bb_ret);
-
-    // `4..=7 B`: two overlapping `I32` zero stores.
+    emit_overlap_zero(f, bb_z8, Ty::I64, 8);
     f.blocks[bb_zlt8.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::UGe,
@@ -7734,17 +8129,7 @@ fn emit_inline_exact_zero(
         then_bb: bb_z4,
         else_bb: bb_zlt4,
     };
-    let z32 = f.new_val(Ty::I32);
-    let t4 = f.new_val(Ty::I64);
-    let d4 = f.new_val(Ty::Ptr);
-    f.blocks[bb_z4.index()].insts.extend([
-        Inst::Const { dst: z32, ty: Ty::I32, val: 0 },
-        Inst::Store { ty: Ty::I32, ptr: p, off: 0, val: z32 },
-        Inst::IntBinImm { dst: t4, ty: Ty::I64, op: IntBinOp::Sub, lhs: size, imm: 4 },
-        Inst::PtrIdx { dst: d4, base: p, idx: t4, scale: 0 },
-        Inst::Store { ty: Ty::I32, ptr: d4, off: 0, val: z32 },
-    ]);
-    f.blocks[bb_z4.index()].term = Terminator::Jump(bb_ret);
+    emit_overlap_zero(f, bb_z4, Ty::I32, 4);
 
     // `1..=3 B`: branchless `Store(I8, 0)` at `0`, `size - 1`, `size >> 1`.
     f.blocks[bb_zlt4.index()].term = Terminator::BrICmpImm {
@@ -8487,35 +8872,14 @@ fn build_mt_tls_rdl_alloc_fn(
     };
 
     f.blocks[bb_mmap_pool.index()].is_cold = true;
-    let p_c0 = f.new_val(Ty::Ptr);
-    let p_len = f.new_val(Ty::I64);
-    let p_prot = f.new_val(Ty::I32);
-    let p_flags = f.new_val(Ty::I32);
-    let p_fd = f.new_val(Ty::I32);
-    let p_off0 = f.new_val(Ty::I64);
-    let mp_pool = f.new_val(Ty::I64);
-    f.blocks[bb_mmap_pool.index()].insts.extend([
-        Inst::Const { dst: p_c0, ty: Ty::Ptr, val: 0 },
-        Inst::Const { dst: p_len, ty: Ty::I64, val: MT_BANK_POOL_BYTES },
-        Inst::Const { dst: p_prot, ty: Ty::I32, val: 3 },
-        Inst::Const { dst: p_flags, ty: Ty::I32, val: map_private_anon_flags(layout.macos) },
-        Inst::Const { dst: p_fd, ty: Ty::I32, val: 0xFFFF_FFFF },
-        Inst::Const { dst: p_off0, ty: Ty::I64, val: 0 },
-        Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Ext(imp_mmap),
-            args: vec![
-                (AbiReg::Gpr(0), Ty::Ptr, p_c0),
-                (AbiReg::Gpr(1), Ty::I64, p_len),
-                (AbiReg::Gpr(2), Ty::I32, p_prot),
-                (AbiReg::Gpr(3), Ty::I32, p_flags),
-                (AbiReg::Gpr(4), Ty::I32, p_fd),
-                (AbiReg::Gpr(5), Ty::I64, p_off0),
-            ],
-            rets: vec![(AbiReg::Gpr(0), Ty::I64, mp_pool)],
-            lpad: None,
-            lpad_catch: false,
-        })),
-    ]);
+    let mp_pool = emit_mmap_call(
+        &mut f,
+        bb_mmap_pool,
+        imp_mmap,
+        MT_BANK_POOL_BYTES,
+        3,
+        map_private_anon_flags(layout.macos),
+    );
     f.blocks[bb_mmap_pool.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::Eq,
@@ -8555,155 +8919,94 @@ fn build_mt_tls_rdl_alloc_fn(
 
     // Wave 128 (`mimalloc` abandoned-bank yoink): FIRST try claiming a recycled, already-faulted `ThreadBank`
     // from our ABA-free 128-bit `free_bank_mask_lo`/`hi` bitmaps BEFORE bumping `next_bank_id`!
-    let bb_reuse_lo_loop = f.new_block();
-    let bb_reuse_lo_ok = f.new_block();
     let bb_reuse_hi = f.new_block();
-    let bb_reuse_hi_loop = f.new_block();
-    let bb_reuse_hi_ok = f.new_block();
     let bb_bump_bank = f.new_block();
-    for bb in [bb_reuse_lo_loop, bb_reuse_lo_ok, bb_reuse_hi, bb_reuse_hi_loop, bb_reuse_hi_ok, bb_bump_bank] {
-        f.blocks[bb.index()].is_cold = true;
-    }
-
-    let mask_lo_ptr = f.new_val(Ty::Ptr);
-    let mask_lo0 = f.new_val(Ty::I64);
-    f.blocks[bb_claim_bank.index()].insts.extend([
-        Inst::IntBinImm {
-            dst: mask_lo_ptr,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: gstate,
-            imm: MT_GLOBAL_FREE_BANK_LO_OFF as u64,
-        },
-        Inst::AtomicLoad { dst: mask_lo0, ty: Ty::I64, ord: AtomicOrd::Acquire, ptr: mask_lo_ptr },
-    ]);
-    f.blocks[bb_claim_bank.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: mask_lo0,
-        imm: 0,
-        then_bb: bb_reuse_lo_loop,
-        else_bb: bb_reuse_hi,
-    };
-
-    let cur_lo = f.new_val(Ty::I64);
-    let zero_lo = f.new_val(Ty::I64);
-    let neg_lo = f.new_val(Ty::I64);
-    let bit_lo = f.new_val(Ty::I64);
-    let next_lo = f.new_val(Ty::I64);
-    let cas_lo_old = f.new_val(Ty::I64);
-    let cas_lo_ok = f.new_val(Ty::I8);
-    let bb_reuse_lo_retry = f.new_block();
-    f.blocks[bb_reuse_lo_retry.index()].is_cold = true;
-    f.blocks[bb_reuse_lo_loop.index()].phis.push(Phi {
-        dst: cur_lo,
-        ty: Ty::I64,
-        args: vec![(bb_claim_bank, mask_lo0), (bb_reuse_lo_retry, cas_lo_old)],
-    });
-    f.blocks[bb_reuse_lo_loop.index()].insts.extend([
-        Inst::Const { dst: zero_lo, ty: Ty::I64, val: 0 },
-        Inst::IntBin { dst: neg_lo, ty: Ty::I64, op: IntBinOp::Sub, lhs: zero_lo, rhs: cur_lo },
-        Inst::IntBin { dst: bit_lo, ty: Ty::I64, op: IntBinOp::And, lhs: cur_lo, rhs: neg_lo },
-        Inst::IntBin { dst: next_lo, ty: Ty::I64, op: IntBinOp::Xor, lhs: cur_lo, rhs: bit_lo },
-        Inst::AtomicCas {
-            dst_old: cas_lo_old,
-            dst_ok: cas_lo_ok,
+    f.blocks[bb_reuse_hi.index()].is_cold = true;
+    f.blocks[bb_bump_bank.index()].is_cold = true;
+    let emit_try_reuse_mask = |f: &mut SsaFn,
+                               bb_check: BlockId,
+                               mask_off: i32,
+                               bit_top: u64,
+                               miss_bb: BlockId|
+     -> (BlockId, Val) {
+        let bb_loop = f.new_block();
+        let bb_ok = f.new_block();
+        let bb_retry = f.new_block();
+        for bb in [bb_loop, bb_ok, bb_retry] {
+            f.blocks[bb.index()].is_cold = true;
+        }
+        let mask_ptr = f.new_val(Ty::Ptr);
+        let mask0 = f.new_val(Ty::I64);
+        f.blocks[bb_check.index()].insts.extend([
+            Inst::IntBinImm {
+                dst: mask_ptr,
+                ty: Ty::Ptr,
+                op: IntBinOp::Add,
+                lhs: gstate,
+                imm: mask_off as u64,
+            },
+            Inst::AtomicLoad { dst: mask0, ty: Ty::I64, ord: AtomicOrd::Acquire, ptr: mask_ptr },
+        ]);
+        f.blocks[bb_check.index()].term = Terminator::BrICmpImm {
             ty: Ty::I64,
-            ord: AtomicOrd::AcqRel,
-            ptr: mask_lo_ptr,
-            expected: cur_lo,
-            desired: next_lo,
-        },
-    ]);
-    f.blocks[bb_reuse_lo_loop.index()].term =
-        Terminator::BrIf { cond: cas_lo_ok, then_bb: bb_reuse_lo_ok, else_bb: bb_reuse_lo_retry };
-    f.blocks[bb_reuse_lo_retry.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: cas_lo_old,
-        imm: 0,
-        then_bb: bb_reuse_lo_loop,
-        else_bb: bb_reuse_hi,
-    };
-    let clz_lo = f.new_val(Ty::I64);
-    let c63_lo = f.new_val(Ty::I64);
-    let bid_lo = f.new_val(Ty::I64);
-    f.blocks[bb_reuse_lo_ok.index()].insts.extend([
-        Inst::IntUn { dst: clz_lo, ty: Ty::I64, op: IntUnOp::Clz, src: bit_lo },
-        Inst::Const { dst: c63_lo, ty: Ty::I64, val: 63 },
-        Inst::IntBin { dst: bid_lo, ty: Ty::I64, op: IntBinOp::Sub, lhs: c63_lo, rhs: clz_lo },
-    ]);
-    f.blocks[bb_reuse_lo_ok.index()].term = Terminator::Jump(bb_store_bank);
-
-    let mask_hi_ptr = f.new_val(Ty::Ptr);
-    let mask_hi0 = f.new_val(Ty::I64);
-    f.blocks[bb_reuse_hi.index()].insts.extend([
-        Inst::IntBinImm {
-            dst: mask_hi_ptr,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: gstate,
-            imm: MT_GLOBAL_FREE_BANK_HI_OFF as u64,
-        },
-        Inst::AtomicLoad { dst: mask_hi0, ty: Ty::I64, ord: AtomicOrd::Acquire, ptr: mask_hi_ptr },
-    ]);
-    f.blocks[bb_reuse_hi.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: mask_hi0,
-        imm: 0,
-        then_bb: bb_reuse_hi_loop,
-        else_bb: bb_bump_bank,
-    };
-
-    let cur_hi = f.new_val(Ty::I64);
-    let zero_hi = f.new_val(Ty::I64);
-    let neg_hi = f.new_val(Ty::I64);
-    let bit_hi = f.new_val(Ty::I64);
-    let next_hi = f.new_val(Ty::I64);
-    let cas_hi_old = f.new_val(Ty::I64);
-    let cas_hi_ok = f.new_val(Ty::I8);
-    let bb_reuse_hi_retry = f.new_block();
-    f.blocks[bb_reuse_hi_retry.index()].is_cold = true;
-    f.blocks[bb_reuse_hi_loop.index()].phis.push(Phi {
-        dst: cur_hi,
-        ty: Ty::I64,
-        args: vec![(bb_reuse_hi, mask_hi0), (bb_reuse_hi_retry, cas_hi_old)],
-    });
-    f.blocks[bb_reuse_hi_loop.index()].insts.extend([
-        Inst::Const { dst: zero_hi, ty: Ty::I64, val: 0 },
-        Inst::IntBin { dst: neg_hi, ty: Ty::I64, op: IntBinOp::Sub, lhs: zero_hi, rhs: cur_hi },
-        Inst::IntBin { dst: bit_hi, ty: Ty::I64, op: IntBinOp::And, lhs: cur_hi, rhs: neg_hi },
-        Inst::IntBin { dst: next_hi, ty: Ty::I64, op: IntBinOp::Xor, lhs: cur_hi, rhs: bit_hi },
-        Inst::AtomicCas {
-            dst_old: cas_hi_old,
-            dst_ok: cas_hi_ok,
+            op: ICmpOp::Ne,
+            lhs: mask0,
+            imm: 0,
+            then_bb: bb_loop,
+            else_bb: miss_bb,
+        };
+        let cur = f.new_val(Ty::I64);
+        let zero = f.new_val(Ty::I64);
+        let neg = f.new_val(Ty::I64);
+        let bit = f.new_val(Ty::I64);
+        let next = f.new_val(Ty::I64);
+        let cas_old = f.new_val(Ty::I64);
+        let cas_ok = f.new_val(Ty::I8);
+        f.blocks[bb_loop.index()].phis.push(Phi {
+            dst: cur,
             ty: Ty::I64,
-            ord: AtomicOrd::AcqRel,
-            ptr: mask_hi_ptr,
-            expected: cur_hi,
-            desired: next_hi,
-        },
-    ]);
-    f.blocks[bb_reuse_hi_loop.index()].term =
-        Terminator::BrIf { cond: cas_hi_ok, then_bb: bb_reuse_hi_ok, else_bb: bb_reuse_hi_retry };
-    f.blocks[bb_reuse_hi_retry.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: cas_hi_old,
-        imm: 0,
-        then_bb: bb_reuse_hi_loop,
-        else_bb: bb_bump_bank,
+            args: vec![(bb_check, mask0), (bb_retry, cas_old)],
+        });
+        f.blocks[bb_loop.index()].insts.extend([
+            Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+            Inst::IntBin { dst: neg, ty: Ty::I64, op: IntBinOp::Sub, lhs: zero, rhs: cur },
+            Inst::IntBin { dst: bit, ty: Ty::I64, op: IntBinOp::And, lhs: cur, rhs: neg },
+            Inst::IntBin { dst: next, ty: Ty::I64, op: IntBinOp::Xor, lhs: cur, rhs: bit },
+            Inst::AtomicCas {
+                dst_old: cas_old,
+                dst_ok: cas_ok,
+                ty: Ty::I64,
+                ord: AtomicOrd::AcqRel,
+                ptr: mask_ptr,
+                expected: cur,
+                desired: next,
+            },
+        ]);
+        f.blocks[bb_loop.index()].term =
+            Terminator::BrIf { cond: cas_ok, then_bb: bb_ok, else_bb: bb_retry };
+        f.blocks[bb_retry.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: cas_old,
+            imm: 0,
+            then_bb: bb_loop,
+            else_bb: miss_bb,
+        };
+        let clz = f.new_val(Ty::I64);
+        let c_top = f.new_val(Ty::I64);
+        let bid_out = f.new_val(Ty::I64);
+        f.blocks[bb_ok.index()].insts.extend([
+            Inst::IntUn { dst: clz, ty: Ty::I64, op: IntUnOp::Clz, src: bit },
+            Inst::Const { dst: c_top, ty: Ty::I64, val: bit_top },
+            Inst::IntBin { dst: bid_out, ty: Ty::I64, op: IntBinOp::Sub, lhs: c_top, rhs: clz },
+        ]);
+        f.blocks[bb_ok.index()].term = Terminator::Jump(bb_store_bank);
+        (bb_ok, bid_out)
     };
-    let clz_hi = f.new_val(Ty::I64);
-    let c127_hi = f.new_val(Ty::I64);
-    let bid_hi = f.new_val(Ty::I64);
-    f.blocks[bb_reuse_hi_ok.index()].insts.extend([
-        Inst::IntUn { dst: clz_hi, ty: Ty::I64, op: IntUnOp::Clz, src: bit_hi },
-        Inst::Const { dst: c127_hi, ty: Ty::I64, val: 127 },
-        Inst::IntBin { dst: bid_hi, ty: Ty::I64, op: IntBinOp::Sub, lhs: c127_hi, rhs: clz_hi },
-    ]);
-    f.blocks[bb_reuse_hi_ok.index()].term = Terminator::Jump(bb_store_bank);
+    let (bb_reuse_lo_ok, bid_lo) =
+        emit_try_reuse_mask(&mut f, bb_claim_bank, MT_GLOBAL_FREE_BANK_LO_OFF, 63, bb_reuse_hi);
+    let (bb_reuse_hi_ok, bid_hi) =
+        emit_try_reuse_mask(&mut f, bb_reuse_hi, MT_GLOBAL_FREE_BANK_HI_OFF, 127, bb_bump_bank);
 
     let next_field = f.new_val(Ty::Ptr);
     let one_i64 = f.new_val(Ty::I64);
@@ -8898,135 +9201,23 @@ fn build_mt_tls_rdl_alloc_fn(
     ]);
     f.blocks[bb_pop.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, head)]);
 
-    // Hot path 2: 0-lock 0-atomic thread-local virgin bump (1-insn LUT stride + 1 ARM64 `ldp`!).
-    let stride = emit_mt_lut_slab_cap(&mut f, bb_try_bump, gs2, c_idx);
-    let bslot = f.new_val(Ty::Ptr);
-    let cur = f.new_val(Ty::I64);
-    let end = f.new_val(Ty::I64);
-    let next_cur = f.new_val(Ty::I64);
-    f.blocks[bb_try_bump.index()].insts.extend([
-        Inst::PtrIdx { dst: bslot, base: my_bank, idx: c_idx, scale: 4 },
-        Inst::Load { dst: cur, ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF },
-        Inst::Load { dst: end, ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_END_OFF },
-        Inst::IntBin { dst: next_cur, ty: Ty::I64, op: IntBinOp::Add, lhs: cur, rhs: stride },
-    ]);
-    f.blocks[bb_try_bump.index()].term = Terminator::BrICmp {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: next_cur,
-        rhs: end,
-        then_bb: bb_bump_hit,
-        else_bb: bb_drain,
-    };
-
-    let cur_p = f.new_val(Ty::Ptr);
-    f.blocks[bb_bump_hit.index()].insts.extend([
-        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF, val: next_cur },
-        Inst::Bitcast { dst: cur_p, dst_ty: Ty::Ptr, src: cur },
-    ]);
-    f.blocks[bb_bump_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cur_p)]);
-
-    // Medium path: ABA-free lock-free batch steal of `remote_free[c]` via ONE `AtomicRmw(Xchg, 0)`!
-    let rem_ptr = f.new_val(Ty::Ptr);
-    let z_rem = f.new_val(Ty::I64);
-    let batch_i64 = f.new_val(Ty::I64);
-    f.blocks[bb_drain.index()].insts.extend([
-        Inst::IntBinImm {
-            dst: rem_ptr,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: slot,
-            imm: MT_BANK_REMOTE_HEADS_OFF as u64,
-        },
-        Inst::Const { dst: z_rem, ty: Ty::I64, val: 0 },
-        Inst::AtomicRmw {
-            dst: batch_i64,
-            ty: Ty::I64,
-            op: AtomicRmwOp::Xchg,
-            ord: AtomicOrd::AcqRel,
-            ptr: rem_ptr,
-            val: z_rem,
-        },
-    ]);
-    f.blocks[bb_drain.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: batch_i64,
-        imm: 0,
-        then_bb: bb_drain_hit,
-        else_bb: bb_refill,
-    };
-
-    let bp = f.new_val(Ty::Ptr);
-    let bnext = f.new_val(Ty::Ptr);
-    f.blocks[bb_drain_hit.index()].insts.extend([
-        Inst::Bitcast { dst: bp, dst_ty: Ty::Ptr, src: batch_i64 },
-        Inst::Load { dst: bnext, ty: Ty::Ptr, ptr: bp, off: 0 },
-        Inst::Store { ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF, val: bnext },
-    ]);
+    // Hot path 2 + Medium path: virgin bump + remote batch steal (`AtomicRmw(Xchg, 0)`).
+    let (stride, bslot, bp) = emit_mt_bump_and_drain(
+        &mut f,
+        bb_try_bump,
+        bb_bump_hit,
+        bb_drain,
+        bb_drain_hit,
+        bb_refill,
+        gs2,
+        my_bank,
+        c_idx,
+        slot,
+    );
     f.blocks[bb_drain_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, bp)]);
 
-    // Cold path: Wave 128 FIRST steals any pre-faulted batch from global `central_heads[c]` (0 `vm_fault`s!),
-    // otherwise claims a 64 KiB chunk from our `2 MiB`-superpage-aligned lazy-demand RW 960 MiB VA (0 `mprotect`!).
-    f.blocks[bb_refill.index()].is_cold = true;
-    let bb_central_steal = f.new_block();
-    let bb_central_hit = f.new_block();
-    let bb_refill_arena = f.new_block();
-    for bb in [bb_central_steal, bb_central_hit, bb_refill_arena] {
-        f.blocks[bb.index()].is_cold = true;
-    }
-    let cent_slot0 = f.new_val(Ty::Ptr);
-    let cent_ptr = f.new_val(Ty::Ptr);
-    let cent_peek = f.new_val(Ty::I64);
-    f.blocks[bb_refill.index()].insts.extend([
-        Inst::PtrIdx { dst: cent_slot0, base: gs2, idx: c_idx, scale: 3 },
-        Inst::IntBinImm {
-            dst: cent_ptr,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: cent_slot0,
-            imm: MT_GLOBAL_CENTRAL_HEADS_OFF as u64,
-        },
-        Inst::Load { dst: cent_peek, ty: Ty::I64, ptr: cent_ptr, off: 0 },
-    ]);
-    f.blocks[bb_refill.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: cent_peek,
-        imm: 0,
-        then_bb: bb_central_steal,
-        else_bb: bb_refill_arena,
-    };
-
-    let c_zero = f.new_val(Ty::I64);
-    let cbatch = f.new_val(Ty::I64);
-    f.blocks[bb_central_steal.index()].insts.extend([
-        Inst::Const { dst: c_zero, ty: Ty::I64, val: 0 },
-        Inst::AtomicRmw {
-            dst: cbatch,
-            ty: Ty::I64,
-            op: AtomicRmwOp::Xchg,
-            ord: AtomicOrd::AcqRel,
-            ptr: cent_ptr,
-            val: c_zero,
-        },
-    ]);
-    f.blocks[bb_central_steal.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: cbatch,
-        imm: 0,
-        then_bb: bb_central_hit,
-        else_bb: bb_refill_arena,
-    };
-
-    let cbp = f.new_val(Ty::Ptr);
-    let cbnext = f.new_val(Ty::Ptr);
-    f.blocks[bb_central_hit.index()].insts.extend([
-        Inst::Bitcast { dst: cbp, dst_ty: Ty::Ptr, src: cbatch },
-        Inst::Load { dst: cbnext, ty: Ty::Ptr, ptr: cbp, off: 0 },
-        Inst::Store { ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF, val: cbnext },
-    ]);
+    // Cold path: steal pre-faulted `central_heads[c]`, else claim a 64 KiB chunk from our 2 MiB-aligned VA arena.
+    let (bb_central_hit, cbp, bb_refill_arena) = emit_mt_central_steal(&mut f, bb_refill, gs2, c_idx, slot);
     f.blocks[bb_central_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cbp)]);
 
     let arena0 = f.new_val(Ty::I64);
@@ -9045,35 +9236,14 @@ fn build_mt_tls_rdl_alloc_fn(
     };
 
     f.blocks[bb_mmap_arena.index()].is_cold = true;
-    let a_c0 = f.new_val(Ty::Ptr);
-    let a_span = f.new_val(Ty::I64);
-    let a_prot_rw = f.new_val(Ty::I32);
-    let a_flags = f.new_val(Ty::I32);
-    let a_fd = f.new_val(Ty::I32);
-    let a_off0 = f.new_val(Ty::I64);
-    let ma = f.new_val(Ty::I64);
-    f.blocks[bb_mmap_arena.index()].insts.extend([
-        Inst::Const { dst: a_c0, ty: Ty::Ptr, val: 0 },
-        Inst::Const { dst: a_span, ty: Ty::I64, val: MT_SLAB_TOTAL_SPAN + SLAB_SUPERPAGE_BYTES },
-        Inst::Const { dst: a_prot_rw, ty: Ty::I32, val: 3 },
-        Inst::Const { dst: a_flags, ty: Ty::I32, val: map_arena_rw_flags(layout.macos) },
-        Inst::Const { dst: a_fd, ty: Ty::I32, val: 0xFFFF_FFFF },
-        Inst::Const { dst: a_off0, ty: Ty::I64, val: 0 },
-        Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Ext(imp_mmap),
-            args: vec![
-                (AbiReg::Gpr(0), Ty::Ptr, a_c0),
-                (AbiReg::Gpr(1), Ty::I64, a_span),
-                (AbiReg::Gpr(2), Ty::I32, a_prot_rw),
-                (AbiReg::Gpr(3), Ty::I32, a_flags),
-                (AbiReg::Gpr(4), Ty::I32, a_fd),
-                (AbiReg::Gpr(5), Ty::I64, a_off0),
-            ],
-            rets: vec![(AbiReg::Gpr(0), Ty::I64, ma)],
-            lpad: None,
-            lpad_catch: false,
-        })),
-    ]);
+    let ma = emit_mmap_call(
+        &mut f,
+        bb_mmap_arena,
+        imp_mmap,
+        MT_SLAB_TOTAL_SPAN + SLAB_SUPERPAGE_BYTES,
+        3,
+        map_arena_rw_flags(layout.macos),
+    );
     f.blocks[bb_mmap_arena.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::Eq,
@@ -9140,69 +9310,22 @@ fn build_mt_tls_rdl_alloc_fn(
         f.blocks[bb_cas_arena.index()].term = Terminator::Jump(bb_claim_chunk);
     }
 
-    f.blocks[bb_claim_chunk.index()].is_cold = true;
     let arena = f.new_val(Ty::I64);
     f.blocks[bb_claim_chunk.index()].phis.push(Phi { dst: arena, ty: Ty::I64, args: arena_phi_args });
-    let cur_slot0 = f.new_val(Ty::Ptr);
-    let cur_slot = f.new_val(Ty::Ptr);
-    let c_chunk = f.new_val(Ty::I64);
-    let chunk_off = f.new_val(Ty::I64);
-    let chunk_end_off = f.new_val(Ty::I64);
-    f.blocks[bb_claim_chunk.index()].insts.extend([
-        Inst::PtrIdx { dst: cur_slot0, base: gs2, idx: c_idx, scale: 3 },
-        Inst::IntBinImm {
-            dst: cur_slot,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: cur_slot0,
-            imm: MT_GLOBAL_CLASS_CUR_OFF as u64,
-        },
-        Inst::Const { dst: c_chunk, ty: Ty::I64, val: MT_CHUNK_BYTES },
-        Inst::AtomicRmw {
-            dst: chunk_off,
-            ty: Ty::I64,
-            op: AtomicRmwOp::Add,
-            ord: AtomicOrd::AcqRel,
-            ptr: cur_slot,
-            val: c_chunk,
-        },
-        Inst::IntBinImm { dst: chunk_end_off, ty: Ty::I64, op: IntBinOp::Add, lhs: chunk_off, imm: MT_CHUNK_BYTES },
-    ]);
-    f.blocks[bb_claim_chunk.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::UGt,
-        lhs: chunk_end_off,
-        imm: SLAB_CLASS_SPAN,
-        then_bb: bb_fallback,
-        else_bb: bb_commit_ok,
-    };
+    emit_mt_claim_and_commit_chunk(
+        &mut f,
+        bb_claim_chunk,
+        bb_commit_ok,
+        bb_fallback,
+        gs2,
+        arena,
+        c_idx,
+        my_bank,
+        bslot,
+        stride,
+    );
 
-    // Wave 119–129: Single-page `16 KiB` chunk! ZERO `mprotect` syscall, ZERO unfaulted trailing pages!
-    f.blocks[bb_commit_ok.index()].is_cold = true;
-    let class_off = f.new_val(Ty::I64);
-    let class_base = f.new_val(Ty::I64);
-    let chunk = f.new_val(Ty::I64);
-    let chunk_ptr = f.new_val(Ty::Ptr);
-    let first_obj = f.new_val(Ty::I64);
-    let first_next = f.new_val(Ty::I64);
-    let chunk_end = f.new_val(Ty::I64);
-    let first_ptr = f.new_val(Ty::Ptr);
-    f.blocks[bb_commit_ok.index()].insts.extend([
-        Inst::IntBinImm { dst: class_off, ty: Ty::I64, op: IntBinOp::Shl, lhs: c_idx, imm: SLAB_CLASS_SHIFT as u64 },
-        Inst::IntBin { dst: class_base, ty: Ty::I64, op: IntBinOp::Add, lhs: arena, rhs: class_off },
-        Inst::IntBin { dst: chunk, ty: Ty::I64, op: IntBinOp::Add, lhs: class_base, rhs: chunk_off },
-        Inst::Bitcast { dst: chunk_ptr, dst_ty: Ty::Ptr, src: chunk },
-        Inst::Store { ty: Ty::Ptr, ptr: chunk_ptr, off: 0, val: my_bank },
-        Inst::IntBinImm { dst: first_obj, ty: Ty::I64, op: IntBinOp::Add, lhs: chunk, imm: MT_CHUNK_HDR_BYTES },
-        Inst::IntBin { dst: first_next, ty: Ty::I64, op: IntBinOp::Add, lhs: first_obj, rhs: stride },
-        Inst::IntBinImm { dst: chunk_end, ty: Ty::I64, op: IntBinOp::Add, lhs: chunk, imm: MT_CHUNK_BYTES },
-        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF, val: first_next },
-        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_END_OFF, val: chunk_end },
-        Inst::Bitcast { dst: first_ptr, dst_ty: Ty::Ptr, src: first_obj },
-    ]);
-    f.blocks[bb_commit_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, first_ptr)]);
-
-    // Libc fallback (`> 4096 B`, `align > 64`, or thread > 128).
+    // Libc fallback (`> 16 KiB`, `align > 64`, or thread > 128).
     f.blocks[bb_fallback.index()].is_cold = true;
     f.blocks[bb_fallback.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
@@ -9224,38 +9347,7 @@ fn build_mt_tls_rdl_alloc_fn(
     f.blocks[bb_libc.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, mp)]);
 
     f.blocks[bb_libc_aligned.index()].is_cold = true;
-    if let Some(imp_pm) = imp_posix_memalign {
-        let out_slot = f.new_slot(8, 8, u32::MAX);
-        f.slots[out_slot.index()].escaped = true;
-        let out_addr = f.new_val(Ty::Ptr);
-        let z0 = f.new_val(Ty::Ptr);
-        let rc = f.new_val(Ty::I32);
-        let ok_ptr = f.new_val(Ty::Ptr);
-        let res_ptr = f.new_val(Ty::Ptr);
-        let is_ok = f.new_val(Ty::I8);
-        f.blocks[bb_libc_aligned.index()].insts.extend([
-            Inst::Const { dst: z0, ty: Ty::Ptr, val: 0 },
-            Inst::SlotStore { ty: Ty::Ptr, slot: out_slot, off: 0, val: z0 },
-            Inst::StackAddr { dst: out_addr, slot: out_slot, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_pm),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, out_addr),
-                    (AbiReg::Gpr(1), Ty::I64, align),
-                    (AbiReg::Gpr(2), Ty::I64, size),
-                ],
-                rets: vec![(AbiReg::Gpr(0), Ty::I32, rc)],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::SlotLoad { dst: ok_ptr, ty: Ty::Ptr, slot: out_slot, off: 0 },
-            Inst::ICmpImm { dst: is_ok, ty: Ty::I32, op: ICmpOp::Eq, lhs: rc, imm: 0 },
-            Inst::Select { dst: res_ptr, ty: Ty::Ptr, cond: is_ok, tval: ok_ptr, fval: z0 },
-        ]);
-        f.blocks[bb_libc_aligned.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, res_ptr)]);
-    } else {
-        f.blocks[bb_libc_aligned.index()].term = Terminator::Jump(bb_libc);
-    }
+    emit_libc_aligned_fallback(&mut f, bb_libc_aligned, bb_libc, size, align, imp_posix_memalign);
     f
 }
 
@@ -9695,72 +9787,19 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
     ]);
     f.blocks[bb_pop.index()].term = Terminator::Jump(bb_zero_warm);
 
-    // Hot path 2: Virgin OS-zeroed thread-local bump (1-insn LUT stride, 0 zeroing stores, 1 ARM64 `ldp`!).
-    let stride = emit_mt_lut_slab_cap(&mut f, bb_try_bump, z_gs, c_idx);
-    let bslot = f.new_val(Ty::Ptr);
-    let cur = f.new_val(Ty::I64);
-    let end = f.new_val(Ty::I64);
-    let next_cur = f.new_val(Ty::I64);
-    f.blocks[bb_try_bump.index()].insts.extend([
-        Inst::PtrIdx { dst: bslot, base: my_bank, idx: c_idx, scale: 4 },
-        Inst::Load { dst: cur, ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF },
-        Inst::Load { dst: end, ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_END_OFF },
-        Inst::IntBin { dst: next_cur, ty: Ty::I64, op: IntBinOp::Add, lhs: cur, rhs: stride },
-    ]);
-    f.blocks[bb_try_bump.index()].term = Terminator::BrICmp {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: next_cur,
-        rhs: end,
-        then_bb: bb_bump_hit,
-        else_bb: bb_drain,
-    };
-
-    let cur_ptr = f.new_val(Ty::Ptr);
-    f.blocks[bb_bump_hit.index()].insts.extend([
-        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF, val: next_cur },
-        Inst::Bitcast { dst: cur_ptr, dst_ty: Ty::Ptr, src: cur },
-    ]);
-    f.blocks[bb_bump_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cur_ptr)]);
-
-    // Medium path: ABA-free lock-free batch drain of `remote_heads[c]` + 64B NEON zero (0 page faults!).
-    let rem_ptr = f.new_val(Ty::Ptr);
-    let z_rem = f.new_val(Ty::I64);
-    let batch_i64 = f.new_val(Ty::I64);
-    f.blocks[bb_drain.index()].insts.extend([
-        Inst::IntBinImm {
-            dst: rem_ptr,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: slot,
-            imm: MT_BANK_REMOTE_HEADS_OFF as u64,
-        },
-        Inst::Const { dst: z_rem, ty: Ty::I64, val: 0 },
-        Inst::AtomicRmw {
-            dst: batch_i64,
-            ty: Ty::I64,
-            op: AtomicRmwOp::Xchg,
-            ord: AtomicOrd::AcqRel,
-            ptr: rem_ptr,
-            val: z_rem,
-        },
-    ]);
-    f.blocks[bb_drain.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: batch_i64,
-        imm: 0,
-        then_bb: bb_drain_hit,
-        else_bb: bb_refill_zero,
-    };
-
-    let bp = f.new_val(Ty::Ptr);
-    let bnext = f.new_val(Ty::Ptr);
-    f.blocks[bb_drain_hit.index()].insts.extend([
-        Inst::Bitcast { dst: bp, dst_ty: Ty::Ptr, src: batch_i64 },
-        Inst::Load { dst: bnext, ty: Ty::Ptr, ptr: bp, off: 0 },
-        Inst::Store { ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF, val: bnext },
-    ]);
+    // Hot path 2 + Medium path: virgin OS-zeroed bump + remote batch drain + 64B NEON zero.
+    let (stride, bslot, bp) = emit_mt_bump_and_drain(
+        &mut f,
+        bb_try_bump,
+        bb_bump_hit,
+        bb_drain,
+        bb_drain_hit,
+        bb_refill_zero,
+        z_gs,
+        my_bank,
+        c_idx,
+        slot,
+    );
     f.blocks[bb_drain_hit.index()].term = Terminator::Jump(bb_zero_warm);
 
     let warm_p = f.new_val(Ty::Ptr);
@@ -9772,70 +9811,9 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
     emit_inline_exact_zero(&mut f, bb_zero_warm, bb_ret_warm, warm_p, size, imp_memset, false, true);
     f.blocks[bb_ret_warm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, warm_p)]);
 
-    // Wave 119–128: FIRST steal any pre-faulted batch from global `central_heads[c]` (+ 64B NEON zero, 0 `vm_fault`!),
-    // otherwise claim a fresh OS-zeroed 64 KiB `MAP_ANON` chunk via ONE `AtomicRmw(Add, 65536)` (0 `mprotect`!).
-    f.blocks[bb_refill_zero.index()].is_cold = true;
-    f.blocks[bb_refill_claim.index()].is_cold = true;
-    f.blocks[bb_refill_commit.index()].is_cold = true;
+    // Cold refill: steal pre-faulted `central_heads[c]`, else claim a fresh OS-zeroed 64 KiB chunk.
     f.blocks[bb_exhausted.index()].is_cold = true;
-    let bb_zcent_steal = f.new_block();
-    let bb_zcent_hit = f.new_block();
-    let bb_zrefill_arena = f.new_block();
-    for bb in [bb_zcent_steal, bb_zcent_hit, bb_zrefill_arena] {
-        f.blocks[bb.index()].is_cold = true;
-    }
-    let z_cent0 = f.new_val(Ty::Ptr);
-    let z_cent = f.new_val(Ty::Ptr);
-    let z_cpeek = f.new_val(Ty::I64);
-    f.blocks[bb_refill_zero.index()].insts.extend([
-        Inst::PtrIdx { dst: z_cent0, base: z_gs, idx: c_idx, scale: 3 },
-        Inst::IntBinImm {
-            dst: z_cent,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: z_cent0,
-            imm: MT_GLOBAL_CENTRAL_HEADS_OFF as u64,
-        },
-        Inst::Load { dst: z_cpeek, ty: Ty::I64, ptr: z_cent, off: 0 },
-    ]);
-    f.blocks[bb_refill_zero.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: z_cpeek,
-        imm: 0,
-        then_bb: bb_zcent_steal,
-        else_bb: bb_zrefill_arena,
-    };
-
-    let z_cz = f.new_val(Ty::I64);
-    let z_cbatch = f.new_val(Ty::I64);
-    f.blocks[bb_zcent_steal.index()].insts.extend([
-        Inst::Const { dst: z_cz, ty: Ty::I64, val: 0 },
-        Inst::AtomicRmw {
-            dst: z_cbatch,
-            ty: Ty::I64,
-            op: AtomicRmwOp::Xchg,
-            ord: AtomicOrd::AcqRel,
-            ptr: z_cent,
-            val: z_cz,
-        },
-    ]);
-    f.blocks[bb_zcent_steal.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::Ne,
-        lhs: z_cbatch,
-        imm: 0,
-        then_bb: bb_zcent_hit,
-        else_bb: bb_zrefill_arena,
-    };
-
-    let z_cbp = f.new_val(Ty::Ptr);
-    let z_cbnext = f.new_val(Ty::Ptr);
-    f.blocks[bb_zcent_hit.index()].insts.extend([
-        Inst::Bitcast { dst: z_cbp, dst_ty: Ty::Ptr, src: z_cbatch },
-        Inst::Load { dst: z_cbnext, ty: Ty::Ptr, ptr: z_cbp, off: 0 },
-        Inst::Store { ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF, val: z_cbnext },
-    ]);
+    let (bb_zcent_hit, z_cbp, bb_zrefill_arena) = emit_mt_central_steal(&mut f, bb_refill_zero, z_gs, c_idx, slot);
     f.blocks[bb_zcent_hit.index()].term = Terminator::Jump(bb_zero_warm);
     f.blocks[bb_zero_warm.index()].phis[0].args.push((bb_zcent_hit, z_cbp));
 
@@ -9853,61 +9831,18 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
         then_bb: bb_slab,
         else_bb: bb_refill_claim,
     };
-    let z_cur_slot0 = f.new_val(Ty::Ptr);
-    let z_cur_slot = f.new_val(Ty::Ptr);
-    let z_c_chunk = f.new_val(Ty::I64);
-    let z_chunk_off = f.new_val(Ty::I64);
-    let z_chunk_end_off = f.new_val(Ty::I64);
-    f.blocks[bb_refill_claim.index()].insts.extend([
-        Inst::PtrIdx { dst: z_cur_slot0, base: z_gs, idx: c_idx, scale: 3 },
-        Inst::IntBinImm {
-            dst: z_cur_slot,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: z_cur_slot0,
-            imm: MT_GLOBAL_CLASS_CUR_OFF as u64,
-        },
-        Inst::Const { dst: z_c_chunk, ty: Ty::I64, val: MT_CHUNK_BYTES },
-        Inst::AtomicRmw {
-            dst: z_chunk_off,
-            ty: Ty::I64,
-            op: AtomicRmwOp::Add,
-            ord: AtomicOrd::AcqRel,
-            ptr: z_cur_slot,
-            val: z_c_chunk,
-        },
-        Inst::IntBinImm { dst: z_chunk_end_off, ty: Ty::I64, op: IntBinOp::Add, lhs: z_chunk_off, imm: MT_CHUNK_BYTES },
-    ]);
-    f.blocks[bb_refill_claim.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::UGt,
-        lhs: z_chunk_end_off,
-        imm: SLAB_CLASS_SPAN,
-        then_bb: bb_exhausted,
-        else_bb: bb_refill_commit,
-    };
-    let z_coff = f.new_val(Ty::I64);
-    let z_cbase = f.new_val(Ty::I64);
-    let z_chunk = f.new_val(Ty::I64);
-    let z_cptr = f.new_val(Ty::Ptr);
-    let z_first_obj = f.new_val(Ty::I64);
-    let z_first_next = f.new_val(Ty::I64);
-    let z_cend = f.new_val(Ty::I64);
-    let z_first_ptr = f.new_val(Ty::Ptr);
-    f.blocks[bb_refill_commit.index()].insts.extend([
-        Inst::IntBinImm { dst: z_coff, ty: Ty::I64, op: IntBinOp::Shl, lhs: c_idx, imm: SLAB_CLASS_SHIFT as u64 },
-        Inst::IntBin { dst: z_cbase, ty: Ty::I64, op: IntBinOp::Add, lhs: z_arena, rhs: z_coff },
-        Inst::IntBin { dst: z_chunk, ty: Ty::I64, op: IntBinOp::Add, lhs: z_cbase, rhs: z_chunk_off },
-        Inst::Bitcast { dst: z_cptr, dst_ty: Ty::Ptr, src: z_chunk },
-        Inst::Store { ty: Ty::Ptr, ptr: z_cptr, off: 0, val: my_bank },
-        Inst::IntBinImm { dst: z_first_obj, ty: Ty::I64, op: IntBinOp::Add, lhs: z_chunk, imm: MT_CHUNK_HDR_BYTES },
-        Inst::IntBin { dst: z_first_next, ty: Ty::I64, op: IntBinOp::Add, lhs: z_first_obj, rhs: stride },
-        Inst::IntBinImm { dst: z_cend, ty: Ty::I64, op: IntBinOp::Add, lhs: z_chunk, imm: MT_CHUNK_BYTES },
-        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_CUR_OFF, val: z_first_next },
-        Inst::Store { ty: Ty::I64, ptr: bslot, off: MT_BANK_BUMP_END_OFF, val: z_cend },
-        Inst::Bitcast { dst: z_first_ptr, dst_ty: Ty::Ptr, src: z_first_obj },
-    ]);
-    f.blocks[bb_refill_commit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, z_first_ptr)]);
+    emit_mt_claim_and_commit_chunk(
+        &mut f,
+        bb_refill_claim,
+        bb_refill_commit,
+        bb_exhausted,
+        z_gs,
+        z_arena,
+        c_idx,
+        my_bank,
+        bslot,
+        stride,
+    );
 
     f.blocks[bb_slow_chk.index()].is_cold = true;
     if let Some(imp_c) = imp_calloc {
@@ -10229,11 +10164,7 @@ fn build_mt_tls_rdl_realloc_fn(
         else_bb: bb_chk24,
     };
 
-    let v16 = f.new_val(Ty::V128);
-    f.blocks[bb_copy16.index()].insts.extend([
-        Inst::VecLoad { dst: v16, ptr, off: 0 },
-        Inst::VecStore { ptr: fast_new_p, off: 0, val: v16 },
-    ]);
+    push_vec_copy_n(&mut f, bb_copy16, ptr, fast_new_p, 1);
     f.blocks[bb_copy16.index()].term = Terminator::Jump(bb_cross_free);
 
     f.blocks[bb_chk24.index()].term = Terminator::BrICmpImm {
@@ -10255,13 +10186,7 @@ fn build_mt_tls_rdl_realloc_fn(
     ]);
     f.blocks[bb_copy24.index()].term = Terminator::Jump(bb_cross_free);
 
-    let (v32a, v32b) = (f.new_val(Ty::V128), f.new_val(Ty::V128));
-    f.blocks[bb_copy32.index()].insts.extend([
-        Inst::VecLoad { dst: v32a, ptr, off: 0 },
-        Inst::VecLoad { dst: v32b, ptr, off: 16 },
-        Inst::VecStore { ptr: fast_new_p, off: 0, val: v32a },
-        Inst::VecStore { ptr: fast_new_p, off: 16, val: v32b },
-    ]);
+    push_vec_copy_n(&mut f, bb_copy32, ptr, fast_new_p, 2);
     f.blocks[bb_copy32.index()].term = Terminator::Jump(bb_cross_free);
 
     f.blocks[bb_chk48.index()].term = Terminator::BrICmpImm {
@@ -10272,28 +10197,10 @@ fn build_mt_tls_rdl_realloc_fn(
         then_bb: bb_copy48,
         else_bb: bb_copy64,
     };
-    let (v48a, v48b, v48c) = (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
-    f.blocks[bb_copy48.index()].insts.extend([
-        Inst::VecLoad { dst: v48a, ptr, off: 0 },
-        Inst::VecLoad { dst: v48b, ptr, off: 16 },
-        Inst::VecLoad { dst: v48c, ptr, off: 32 },
-        Inst::VecStore { ptr: fast_new_p, off: 0, val: v48a },
-        Inst::VecStore { ptr: fast_new_p, off: 16, val: v48b },
-        Inst::VecStore { ptr: fast_new_p, off: 32, val: v48c },
-    ]);
+    push_vec_copy_n(&mut f, bb_copy48, ptr, fast_new_p, 3);
     f.blocks[bb_copy48.index()].term = Terminator::Jump(bb_cross_free);
 
-    let (v64a, v64b, v64c, v64d) = (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
-    f.blocks[bb_copy64.index()].insts.extend([
-        Inst::VecLoad { dst: v64a, ptr, off: 0 },
-        Inst::VecLoad { dst: v64b, ptr, off: 16 },
-        Inst::VecLoad { dst: v64c, ptr, off: 32 },
-        Inst::VecLoad { dst: v64d, ptr, off: 48 },
-        Inst::VecStore { ptr: fast_new_p, off: 0, val: v64a },
-        Inst::VecStore { ptr: fast_new_p, off: 16, val: v64b },
-        Inst::VecStore { ptr: fast_new_p, off: 32, val: v64c },
-        Inst::VecStore { ptr: fast_new_p, off: 48, val: v64d },
-    ]);
+    push_vec_copy_n(&mut f, bb_copy64, ptr, fast_new_p, 4);
     f.blocks[bb_copy64.index()].term = Terminator::Jump(bb_cross_free);
 
     let c0_cp64 = f.new_val(Ty::I64);
@@ -10309,10 +10216,6 @@ fn build_mt_tls_rdl_realloc_fn(
     let cp64_next = f.new_val(Ty::I64);
     let cp64_src = f.new_val(Ty::Ptr);
     let cp64_dst = f.new_val(Ty::Ptr);
-    let v64_0 = f.new_val(Ty::V128);
-    let v64_1 = f.new_val(Ty::V128);
-    let v64_2 = f.new_val(Ty::V128);
-    let v64_3 = f.new_val(Ty::V128);
     f.blocks[bb_copy64_loop.index()].phis.push(Phi {
         dst: cp64_off,
         ty: Ty::I64,
@@ -10321,16 +10224,15 @@ fn build_mt_tls_rdl_realloc_fn(
     f.blocks[bb_copy64_loop.index()].insts.extend([
         Inst::PtrIdx { dst: cp64_src, base: ptr, idx: cp64_off, scale: 0 },
         Inst::PtrIdx { dst: cp64_dst, base: fast_new_p, idx: cp64_off, scale: 0 },
-        Inst::VecLoad { dst: v64_0, ptr: cp64_src, off: 0 },
-        Inst::VecLoad { dst: v64_1, ptr: cp64_src, off: 16 },
-        Inst::VecLoad { dst: v64_2, ptr: cp64_src, off: 32 },
-        Inst::VecLoad { dst: v64_3, ptr: cp64_src, off: 48 },
-        Inst::VecStore { ptr: cp64_dst, off: 0, val: v64_0 },
-        Inst::VecStore { ptr: cp64_dst, off: 16, val: v64_1 },
-        Inst::VecStore { ptr: cp64_dst, off: 32, val: v64_2 },
-        Inst::VecStore { ptr: cp64_dst, off: 48, val: v64_3 },
-        Inst::IntBinImm { dst: cp64_next, ty: Ty::I64, op: IntBinOp::Add, lhs: cp64_off, imm: 64 },
     ]);
+    push_vec_copy_n(&mut f, bb_copy64_loop, cp64_src, cp64_dst, 4);
+    f.blocks[bb_copy64_loop.index()].insts.push(Inst::IntBinImm {
+        dst: cp64_next,
+        ty: Ty::I64,
+        op: IntBinOp::Add,
+        lhs: cp64_off,
+        imm: 64,
+    });
     f.blocks[bb_copy64_loop.index()].term = Terminator::BrICmp {
         ty: Ty::I64,
         op: ICmpOp::ULt,
@@ -10343,19 +10245,11 @@ fn build_mt_tls_rdl_realloc_fn(
     // 1-shot overlapping 64B tail `[old_size - 64 .. old_size)`: exact for ALL `old_size >= 65`!
     let t_src = f.new_val(Ty::Ptr);
     let t_dst = f.new_val(Ty::Ptr);
-    let (tv0, tv1, tv2, tv3) = (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
     f.blocks[bb_copy64_tail.index()].insts.extend([
         Inst::PtrIdx { dst: t_src, base: ptr, idx: lim64, scale: 0 },
         Inst::PtrIdx { dst: t_dst, base: fast_new_p, idx: lim64, scale: 0 },
-        Inst::VecLoad { dst: tv0, ptr: t_src, off: 0 },
-        Inst::VecLoad { dst: tv1, ptr: t_src, off: 16 },
-        Inst::VecLoad { dst: tv2, ptr: t_src, off: 32 },
-        Inst::VecLoad { dst: tv3, ptr: t_src, off: 48 },
-        Inst::VecStore { ptr: t_dst, off: 0, val: tv0 },
-        Inst::VecStore { ptr: t_dst, off: 16, val: tv1 },
-        Inst::VecStore { ptr: t_dst, off: 32, val: tv2 },
-        Inst::VecStore { ptr: t_dst, off: 48, val: tv3 },
     ]);
+    push_vec_copy_n(&mut f, bb_copy64_tail, t_src, t_dst, 4);
     f.blocks[bb_copy64_tail.index()].term = Terminator::Jump(bb_cross_free);
 
     let old_slot = f.new_val(Ty::Ptr);
@@ -10800,18 +10694,7 @@ fn inline_one_slab_site(
                     Inst::Store { ty: Ty::Ptr, ptr: state, off: head_off, val: next },
                 ];
                 if is_zeroed {
-                    let zvec = f.new_val(Ty::V128);
-                    pop_insts.push(Inst::VecConst { dst: zvec, lo: 0, hi: 0 });
-                    let mut zoff = 0i32;
-                    while (zoff as u32) + 16 <= class_bytes {
-                        pop_insts.push(Inst::VecStore { ptr: head, off: zoff, val: zvec });
-                        zoff += 16;
-                    }
-                    if (zoff as u32) + 8 <= class_bytes {
-                        let z64 = f.new_val(Ty::I64);
-                        pop_insts.push(Inst::Const { dst: z64, ty: Ty::I64, val: 0 });
-                        pop_insts.push(Inst::Store { ty: Ty::I64, ptr: head, off: zoff, val: z64 });
-                    }
+                    push_const_zero_stores(f, &mut pop_insts, head, class_bytes);
                 }
                 f.blocks[p_bb.index()] = Block {
                     phis: Vec::new(),
@@ -11158,39 +11041,15 @@ fn fuse_slab_alloc_batch(
         is_cold: false,
     };
 
-    let mut slow_insts = Vec::with_capacity(batch.len() * 3);
-    let mut ret_vals: Vec<Val> = Vec::with_capacity(batch.len());
-    let mut slow_ptrs: Vec<Val> = Vec::with_capacity(batch.len());
-    for (mut orig_call, &(_, fk, sz, al)) in orig_calls.into_iter().zip(batch.iter()) {
-        let ret_val = match &orig_call {
-            Inst::Call(ci) => ci.rets[0].2,
-            _ => unreachable!(),
-        };
-        let slow_p = f.new_val(Ty::Ptr);
-        let sz_c = f.new_val(Ty::I64);
-        let al_c = f.new_val(Ty::I64);
-        slow_insts.push(Inst::Const { dst: sz_c, ty: Ty::I64, val: sz });
-        slow_insts.push(Inst::Const { dst: al_c, ty: Ty::I64, val: al });
-        if let Inst::Call(ref mut ci) = orig_call {
-            ci.args = vec![(AbiReg::Gpr(0), Ty::I64, sz_c), (AbiReg::Gpr(1), Ty::I64, al_c)];
-            ci.rets[0].2 = slow_p;
-        }
-        slow_insts.push(orig_call);
-        ret_vals.push(ret_val);
-        slow_ptrs.push(slow_p);
-        if matches!(fk, SlabFastKind::AllocZeroed) {
-            stats.alloc_zeroed_fast_paths += 1;
-        } else {
-            stats.alloc_fast_paths += 1;
-        }
-    }
-    f.blocks[slow_bb.index()] = Block {
-        phis: Vec::new(),
-        insts: slow_insts,
-        term: Terminator::Jump(merge_bb),
-        loop_depth: ld,
-        is_cold: true,
-    };
+    let (ret_vals, slow_ptrs) = build_fused_slow_block(
+        f,
+        slow_bb,
+        merge_bb,
+        ld,
+        orig_calls,
+        batch.iter().map(|&(_, fk, sz, al)| (fk, sz, al)),
+        stats,
+    );
 
     for j in 0..batch.len() {
         f.blocks[merge_bb.index()].phis.push(Phi {
@@ -11302,39 +11161,15 @@ fn fuse_mixed_slab_alloc_batch(
         is_cold: false,
     };
 
-    let mut slow_insts = Vec::with_capacity(batch.len() * 3);
-    let mut ret_vals: Vec<Val> = Vec::with_capacity(batch.len());
-    let mut slow_ptrs: Vec<Val> = Vec::with_capacity(batch.len());
-    for (mut orig_call, &(_, fk, _, sz, al)) in orig_calls.into_iter().zip(batch.iter()) {
-        let ret_val = match &orig_call {
-            Inst::Call(ci) => ci.rets[0].2,
-            _ => unreachable!(),
-        };
-        let slow_p = f.new_val(Ty::Ptr);
-        let sz_c = f.new_val(Ty::I64);
-        let al_c = f.new_val(Ty::I64);
-        slow_insts.push(Inst::Const { dst: sz_c, ty: Ty::I64, val: sz });
-        slow_insts.push(Inst::Const { dst: al_c, ty: Ty::I64, val: al });
-        if let Inst::Call(ref mut ci) = orig_call {
-            ci.args = vec![(AbiReg::Gpr(0), Ty::I64, sz_c), (AbiReg::Gpr(1), Ty::I64, al_c)];
-            ci.rets[0].2 = slow_p;
-        }
-        slow_insts.push(orig_call);
-        ret_vals.push(ret_val);
-        slow_ptrs.push(slow_p);
-        if matches!(fk, SlabFastKind::AllocZeroed) {
-            stats.alloc_zeroed_fast_paths += 1;
-        } else {
-            stats.alloc_fast_paths += 1;
-        }
-    }
-    f.blocks[slow_bb.index()] = Block {
-        phis: Vec::new(),
-        insts: slow_insts,
-        term: Terminator::Jump(merge_bb),
-        loop_depth: ld,
-        is_cold: true,
-    };
+    let (ret_vals, slow_ptrs) = build_fused_slow_block(
+        f,
+        slow_bb,
+        merge_bb,
+        ld,
+        orig_calls,
+        batch.iter().map(|&(_, fk, _, sz, al)| (fk, sz, al)),
+        stats,
+    );
 
     for j in 0..batch.len() {
         f.blocks[merge_bb.index()].phis.push(Phi {
@@ -12427,18 +12262,7 @@ fn inline_mt_tls_slab_fast_paths(
                         Inst::Store { ty: Ty::Ptr, ptr: bank, off: head_off, val: next },
                     ];
                     if is_zeroed {
-                        let zvec = f.new_val(Ty::V128);
-                        pop_insts.push(Inst::VecConst { dst: zvec, lo: 0, hi: 0 });
-                        let mut zoff = 0i32;
-                        while (zoff as u32) + 16 <= class_bytes {
-                            pop_insts.push(Inst::VecStore { ptr: head, off: zoff, val: zvec });
-                            zoff += 16;
-                        }
-                        if (zoff as u32) + 8 <= class_bytes {
-                            let z64 = f.new_val(Ty::I64);
-                            pop_insts.push(Inst::Const { dst: z64, ty: Ty::I64, val: 0 });
-                            pop_insts.push(Inst::Store { ty: Ty::I64, ptr: head, off: zoff, val: z64 });
-                        }
+                        push_const_zero_stores(f, &mut pop_insts, head, class_bytes);
                     }
                     f.blocks[p_bb.index()] = Block {
                         phis: Vec::new(),
@@ -12633,51 +12457,8 @@ fn inline_mt_tls_slab_fast_paths(
                     run.len() == 2 && run.iter().all(|r| r.1 == SlabFastKind::Alloc);
                 let mut pair_pop_phi: Option<(BlockId, Val, Val)> = None;
                 let after_bank_bb = if try_pair_pop {
-                    let head_off = MT_BANK_HEADS_OFF + (class_idx as i32) * 8;
-                    let chk_h0_bb = f.new_block();
-                    let chk_h1_bb = f.new_block();
-                    let pop2_bb = f.new_block();
-                    let h0 = f.new_val(Ty::Ptr);
-                    f.blocks[chk_h0_bb.index()] = Block {
-                        phis: Vec::new(),
-                        insts: vec![Inst::Load { dst: h0, ty: Ty::Ptr, ptr: bank, off: head_off }],
-                        term: Terminator::BrICmpImm {
-                            ty: Ty::Ptr,
-                            op: ICmpOp::Eq,
-                            lhs: h0,
-                            imm: 0,
-                            then_bb: chk_bump_bb,
-                            else_bb: chk_h1_bb,
-                        },
-                        loop_depth: ld,
-                        is_cold: false,
-                    };
-                    let h1 = f.new_val(Ty::Ptr);
-                    f.blocks[chk_h1_bb.index()] = Block {
-                        phis: Vec::new(),
-                        insts: vec![Inst::Load { dst: h1, ty: Ty::Ptr, ptr: h0, off: 0 }],
-                        term: Terminator::BrICmpImm {
-                            ty: Ty::Ptr,
-                            op: ICmpOp::Eq,
-                            lhs: h1,
-                            imm: 0,
-                            then_bb: chk_bump_bb,
-                            else_bb: pop2_bb,
-                        },
-                        loop_depth: ld,
-                        is_cold: false,
-                    };
-                    let h2 = f.new_val(Ty::Ptr);
-                    f.blocks[pop2_bb.index()] = Block {
-                        phis: Vec::new(),
-                        insts: vec![
-                            Inst::Load { dst: h2, ty: Ty::Ptr, ptr: h1, off: 0 },
-                            Inst::Store { ty: Ty::Ptr, ptr: bank, off: head_off, val: h2 },
-                        ],
-                        term: Terminator::Jump(merge_bb),
-                        loop_depth: ld,
-                        is_cold: false,
-                    };
+                    let (chk_h0_bb, pop2_bb, h0, h1) =
+                        emit_mt_pair_head_pop(f, bank, class_idx, chk_bump_bb, merge_bb, ld);
                     pair_pop_phi = Some((pop2_bb, h0, h1));
                     chk_h0_bb
                 } else {
@@ -12740,39 +12521,15 @@ fn inline_mt_tls_slab_fast_paths(
                     loop_depth: ld,
                     is_cold: false,
                 };
-                let mut slow_insts = Vec::with_capacity(run.len() * 3);
-                let mut ret_vals = Vec::with_capacity(run.len());
-                let mut slow_ptrs = Vec::with_capacity(run.len());
-                for (mut orig_call, &(_, fk, sz, al)) in orig_calls.into_iter().zip(run.iter()) {
-                    let ret_val = match &orig_call {
-                        Inst::Call(ci) => ci.rets[0].2,
-                        _ => unreachable!(),
-                    };
-                    let slow_p = f.new_val(Ty::Ptr);
-                    let sz_c = f.new_val(Ty::I64);
-                    let al_c = f.new_val(Ty::I64);
-                    slow_insts.push(Inst::Const { dst: sz_c, ty: Ty::I64, val: sz });
-                    slow_insts.push(Inst::Const { dst: al_c, ty: Ty::I64, val: al });
-                    if let Inst::Call(ref mut ci) = orig_call {
-                        ci.args = vec![(AbiReg::Gpr(0), Ty::I64, sz_c), (AbiReg::Gpr(1), Ty::I64, al_c)];
-                        ci.rets[0].2 = slow_p;
-                    }
-                    slow_insts.push(orig_call);
-                    ret_vals.push(ret_val);
-                    slow_ptrs.push(slow_p);
-                    if fk == SlabFastKind::AllocZeroed {
-                        stats.alloc_zeroed_fast_paths += 1;
-                    } else {
-                        stats.alloc_fast_paths += 1;
-                    }
-                }
-                f.blocks[slow_bb.index()] = Block {
-                    phis: Vec::new(),
-                    insts: slow_insts,
-                    term: Terminator::Jump(merge_bb),
-                    loop_depth: ld,
-                    is_cold: true,
-                };
+                let (ret_vals, slow_ptrs) = build_fused_slow_block(
+                    f,
+                    slow_bb,
+                    merge_bb,
+                    ld,
+                    orig_calls,
+                    run.iter().map(|&(_, fk, sz, al)| (fk, sz, al)),
+                    &mut stats,
+                );
                 for j in 0..run.len() {
                     let mut args = vec![(bump_bb, fast_ptrs[j]), (slow_bb, slow_ptrs[j])];
                     if let Some((pop2_bb, h0, h1)) = pair_pop_phi {
@@ -12864,39 +12621,15 @@ fn inline_mt_tls_slab_fast_paths(
                     loop_depth: ld,
                     is_cold: false,
                 };
-                let mut slow_insts = Vec::with_capacity(run.len() * 3);
-                let mut ret_vals = Vec::with_capacity(run.len());
-                let mut slow_ptrs = Vec::with_capacity(run.len());
-                for (mut orig_call, &(_, fk, _, sz, al)) in orig_calls.into_iter().zip(run.iter()) {
-                    let ret_val = match &orig_call {
-                        Inst::Call(ci) => ci.rets[0].2,
-                        _ => unreachable!(),
-                    };
-                    let slow_p = f.new_val(Ty::Ptr);
-                    let sz_c = f.new_val(Ty::I64);
-                    let al_c = f.new_val(Ty::I64);
-                    slow_insts.push(Inst::Const { dst: sz_c, ty: Ty::I64, val: sz });
-                    slow_insts.push(Inst::Const { dst: al_c, ty: Ty::I64, val: al });
-                    if let Inst::Call(ref mut ci) = orig_call {
-                        ci.args = vec![(AbiReg::Gpr(0), Ty::I64, sz_c), (AbiReg::Gpr(1), Ty::I64, al_c)];
-                        ci.rets[0].2 = slow_p;
-                    }
-                    slow_insts.push(orig_call);
-                    ret_vals.push(ret_val);
-                    slow_ptrs.push(slow_p);
-                    if fk == SlabFastKind::AllocZeroed {
-                        stats.alloc_zeroed_fast_paths += 1;
-                    } else {
-                        stats.alloc_fast_paths += 1;
-                    }
-                }
-                f.blocks[slow_bb.index()] = Block {
-                    phis: Vec::new(),
-                    insts: slow_insts,
-                    term: Terminator::Jump(merge_bb),
-                    loop_depth: ld,
-                    is_cold: true,
-                };
+                let (ret_vals, slow_ptrs) = build_fused_slow_block(
+                    f,
+                    slow_bb,
+                    merge_bb,
+                    ld,
+                    orig_calls,
+                    run.iter().map(|&(_, fk, _, sz, al)| (fk, sz, al)),
+                    &mut stats,
+                );
                 for j in 0..run.len() {
                     f.blocks[merge_bb.index()].phis.push(Phi {
                         dst: ret_vals[j],
@@ -12955,51 +12688,8 @@ fn inline_mt_tls_slab_fast_paths(
                 // before touching virgin bump memory (0 VA burn, 0 page faults, 0 out-of-line cliff!).
                 let mut pair_pop_phi: Option<(BlockId, Val, Val)> = None;
                 let after_bank_bb = if fk0 == SlabFastKind::Alloc && fk1 == SlabFastKind::Alloc {
-                    let head_off = MT_BANK_HEADS_OFF + (class_idx as i32) * 8;
-                    let chk_h0_bb = f.new_block();
-                    let chk_h1_bb = f.new_block();
-                    let pop2_bb = f.new_block();
-                    let h0 = f.new_val(Ty::Ptr);
-                    f.blocks[chk_h0_bb.index()] = Block {
-                        phis: Vec::new(),
-                        insts: vec![Inst::Load { dst: h0, ty: Ty::Ptr, ptr: bank, off: head_off }],
-                        term: Terminator::BrICmpImm {
-                            ty: Ty::Ptr,
-                            op: ICmpOp::Eq,
-                            lhs: h0,
-                            imm: 0,
-                            then_bb: chk_bump_bb,
-                            else_bb: chk_h1_bb,
-                        },
-                        loop_depth: ld,
-                        is_cold: false,
-                    };
-                    let h1 = f.new_val(Ty::Ptr);
-                    f.blocks[chk_h1_bb.index()] = Block {
-                        phis: Vec::new(),
-                        insts: vec![Inst::Load { dst: h1, ty: Ty::Ptr, ptr: h0, off: 0 }],
-                        term: Terminator::BrICmpImm {
-                            ty: Ty::Ptr,
-                            op: ICmpOp::Eq,
-                            lhs: h1,
-                            imm: 0,
-                            then_bb: chk_bump_bb,
-                            else_bb: pop2_bb,
-                        },
-                        loop_depth: ld,
-                        is_cold: false,
-                    };
-                    let h2 = f.new_val(Ty::Ptr);
-                    f.blocks[pop2_bb.index()] = Block {
-                        phis: Vec::new(),
-                        insts: vec![
-                            Inst::Load { dst: h2, ty: Ty::Ptr, ptr: h1, off: 0 },
-                            Inst::Store { ty: Ty::Ptr, ptr: bank, off: head_off, val: h2 },
-                        ],
-                        term: Terminator::Jump(bb1),
-                        loop_depth: ld,
-                        is_cold: false,
-                    };
+                    let (chk_h0_bb, pop2_bb, h0, h1) =
+                        emit_mt_pair_head_pop(f, bank, class_idx, chk_bump_bb, bb1, ld);
                     pair_pop_phi = Some((pop2_bb, h0, h1));
                     chk_h0_bb
                 } else {
@@ -13135,16 +12825,9 @@ fn inline_slab_fast_paths_with_enabled(
     if !enabled || f.is_cold || f.blocks.is_empty() {
         return stats;
     }
-    // Never inline into the slab implementation functions (or verified `__rust_*` forwarders) themselves!
-    if syms.fn_rdl_alloc == Some(f.func_id)
-        || syms.fn_rdl_alloc_zeroed == Some(f.func_id)
-        || syms.fn_rdl_dealloc == Some(f.func_id)
-        || syms.fn_rdl_realloc == Some(f.func_id)
-        || syms.fn_rust_alloc == Some(f.func_id)
-        || syms.fn_rust_alloc_zeroed == Some(f.func_id)
-        || syms.fn_rust_dealloc == Some(f.func_id)
-        || syms.fn_rust_realloc == Some(f.func_id)
-    {
+    // Never inline into the slab implementation functions (or verified `__rust_*` forwarders) themselves,
+    // and fast-skip functions with zero non-cold `__rdl_*`/`__rust_*` calls (e.g. just promoted by I-08a).
+    if syms.is_slab_rdl_target(CallTarget::Direct(f.func_id)) || !fn_has_non_cold_rdl_call(f, syms) {
         return stats;
     }
 
@@ -13496,7 +13179,7 @@ pub fn run_pre_stage3(
     // 4. I-07 inline fast-paths when slab was synthesized in `run_pre_rodata` (unified with `I-09c` MT latch!).
     out.slab_pin_meta = pre.slab_pin_meta();
     if let Some(layout) = pre.slab_layout
-        && masks_ref.iter().any(|&bm| (bm & ALLOC_MASK_HAS_ANY_MEM_CALL) != 0)
+        && masks_ref.iter().any(|&bm| (bm & ALLOC_MASK_HAS_RDL_CALL) != 0)
     {
         let a_fast = AtomicUsize::new(0);
         let az_fast = AtomicUsize::new(0);
@@ -13508,7 +13191,7 @@ pub fn run_pre_stage3(
         let fused_d_sites = AtomicUsize::new(0);
         let fns_raw = DisjointMut::new(fns);
         shared_pool().for_each_claimed(n, 16, |fid| {
-            if (masks_ref[fid] & ALLOC_MASK_HAS_ANY_MEM_CALL) == 0 {
+            if (masks_ref[fid] & ALLOC_MASK_HAS_RDL_CALL) == 0 {
                 return;
             }
             // SAFETY: disjoint `fid` per worker.
@@ -13602,6 +13285,58 @@ mod tests {
     fn mk_empty_module() -> ModuleBuf {
         let ctx = MetalContext::host_only();
         ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 16, blocks: 32 }).expect("ModuleBuf")
+    }
+
+    fn mk_stub(fid: u32, name: &str) -> SsaFn {
+        let mut f = SsaFn::new(fid, name.into());
+        let b = f.new_block();
+        f.blocks[b.index()].term = Terminator::Ret(Vec::new());
+        f
+    }
+
+    fn mk_rdl_stubs() -> Vec<Option<SsaFn>> {
+        ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| Some(mk_stub(i as u32, name)))
+            .collect()
+    }
+
+    fn mk_mt_module() -> (ModuleBuf, Vec<Option<SsaFn>>) {
+        let mut m = mk_empty_module();
+        m.dylibs.push("/usr/lib/libz.1.dylib".into());
+        (m, mk_rdl_stubs())
+    }
+
+    fn mk_st_imports(m: &mut ModuleBuf) -> u32 {
+        let imp_malloc = m.import("_malloc").0;
+        for s in [
+            "_free",
+            "_realloc",
+            "_calloc",
+            "_mmap",
+            "_mprotect",
+            "_memcpy",
+            "_memset",
+            "_posix_memalign",
+        ] {
+            m.import(s);
+        }
+        imp_malloc
+    }
+
+    fn mk_flip_mt_fn(fid: u32, name: &str, mt_flag_off: u32) -> SsaFn {
+        let mut f = SsaFn::new(fid, name.into());
+        let b = f.new_block();
+        let p = f.new_val(Ty::Ptr);
+        let one = f.new_val(Ty::I8);
+        f.blocks[b.index()].insts.extend([
+            Inst::GlobalAddr { dst: p, kind: GlobalKind::Data(mt_flag_off) },
+            Inst::Const { dst: one, ty: Ty::I8, val: 1 },
+            Inst::AtomicStore { ty: Ty::I8, ord: AtomicOrd::Release, ptr: p, val: one },
+        ]);
+        f.blocks[b.index()].term = Terminator::Ret(Vec::new());
+        f
     }
 
     fn fn_uses_slab_tls_bank(f: &SsaFn, tlv_idx: u32) -> bool {
@@ -14188,24 +13923,9 @@ mod tests {
         // Synthesizes ALL FOUR `__rdl_{alloc,alloc_zeroed,dealloc,realloc}` + an inline fast-path caller
         // and executes EVERY path LIVE on Apple Silicon `MAP_JIT` with real OS `mmap`/`mprotect`/`malloc`/`free`!
         let mut m = mk_empty_module();
-        let imp_malloc = m.import("_malloc").0;
-        let _imp_free = m.import("_free").0;
-        let _imp_realloc = m.import("_realloc").0;
-        let _imp_calloc = m.import("_calloc").0;
-        let _imp_mmap = m.import("_mmap").0;
-        let _imp_mprotect = m.import("_mprotect").0;
-        let _imp_memcpy = m.import("_memcpy").0;
-        let _imp_memset = m.import("_memset").0;
-        let _imp_pm = m.import("_posix_memalign").0;
+        let imp_malloc = mk_st_imports(&mut m);
 
         // Placeholder `__rdl_*` bodies (replaced in-place by `synthesize_slab_rdl_fns`).
-        let mk_stub = |fid: u32, name: &str| {
-            let mut f = SsaFn::new(fid, name.into());
-            let b = f.new_block();
-            f.blocks[b.index()].term = Terminator::Ret(Vec::new());
-            f
-        };
-
         // Caller `f4`: exercises inline fast-path `__rdl_alloc(32, 8)` + `__rdl_dealloc(p, 32, 8)`!
         let mut f_fast = SsaFn::new(4, "_test_inline_slab_fast".into());
         let b0 = f_fast.new_block();
@@ -14277,15 +13997,12 @@ mod tests {
         ]);
         f_raw_malloc.blocks[rb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, rp)]);
 
-        let mut fns = vec![
-            Some(mk_stub(0, "___rdl_alloc")),
-            Some(mk_stub(1, "___rdl_alloc_zeroed")),
-            Some(mk_stub(2, "___rdl_dealloc")),
-            Some(mk_stub(3, "___rdl_realloc")),
+        let mut fns = mk_rdl_stubs();
+        fns.extend([
             Some(f_fast),
             Some(f_ptc),
             Some(f_raw_malloc),
-        ];
+        ]);
 
         let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false)
             .expect("synthesize_slab_rdl_fns");
@@ -14297,17 +14014,7 @@ mod tests {
         assert_eq!(inl_st.dealloc_fast_paths, 1);
 
         // Helper `f7` to flip `layout.mt_flag_off = 1` live!
-        let mut f_flip = SsaFn::new(7, "_slab_flip_mt".into());
-        let fb = f_flip.new_block();
-        let fp = f_flip.new_val(Ty::Ptr);
-        let f1 = f_flip.new_val(Ty::I8);
-        f_flip.blocks[fb.index()].insts.extend([
-            Inst::GlobalAddr { dst: fp, kind: GlobalKind::Data(layout.mt_flag_off) },
-            Inst::Const { dst: f1, ty: Ty::I8, val: 1 },
-            Inst::AtomicStore { ty: Ty::I8, ord: AtomicOrd::Release, ptr: fp, val: f1 },
-        ]);
-        f_flip.blocks[fb.index()].term = Terminator::Ret(Vec::new());
-        fns.push(Some(f_flip));
+        fns.push(Some(mk_flip_mt_fn(7, "_slab_flip_mt", layout.mt_flag_off)));
 
         let compiled: Vec<SsaFn> = fns.into_iter().map(Option::unwrap).collect();
         let jit = jit_compile_module(&mut m, &compiled);
@@ -14641,22 +14348,7 @@ mod tests {
         // End-to-end integration of `synthesize_slab_rdl_fns` (StaticSingleThreaded: ZERO mt_flag branch!)
         // + `run_post_inline` (`I-08a` + `I-09a` + `I-09b` + `I-07` inline fast-paths) executed LIVE on `MAP_JIT`!
         let mut m = mk_empty_module();
-        let _imp_malloc = m.import("_malloc").0;
-        let _imp_free = m.import("_free").0;
-        let _imp_realloc = m.import("_realloc").0;
-        let _imp_calloc = m.import("_calloc").0;
-        let _imp_mmap = m.import("_mmap").0;
-        let _imp_mprotect = m.import("_mprotect").0;
-        let _imp_memcpy = m.import("_memcpy").0;
-        let _imp_memset = m.import("_memset").0;
-
-        let mk_stub = |fid: u32, name: &str| {
-            let mut f = SsaFn::new(fid, name.into());
-            let b = f.new_block();
-            f.blocks[b.index()].term = Terminator::Ret(Vec::new());
-            f
-        };
-
+        mk_st_imports(&mut m);
         // f4: combines a non-escaping `Box` (`__rdl_alloc(16, 8) + AtomicRmw + __rdl_dealloc` -> promoted by I-08a
         // AND atomic elided by I-09a/b!) PLUS an escaping `__rdl_alloc(64, 8)` returned to caller (hits I-07 6-insn
         // inline slab fast-path with ZERO mt_flag check because StaticSingleThreaded!).
@@ -14719,13 +14411,10 @@ mod tests {
         ]);
         f4.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, ret_p)]);
 
-        let mut fns = vec![
-            Some(mk_stub(0, "___rdl_alloc")),
-            Some(mk_stub(1, "___rdl_alloc_zeroed")),
-            Some(mk_stub(2, "___rdl_dealloc")),
-            Some(mk_stub(3, "___rdl_realloc")),
+        let mut fns = mk_rdl_stubs();
+        fns.extend([
             Some(f4),
-        ];
+        ]);
 
         let pre = run_pre_rodata(&mut fns, &mut m, 3, OptTarget::Arm64Macos, false);
         let layout = pre.slab_layout.expect("static ST slab layout");
@@ -14825,12 +14514,6 @@ mod tests {
 
         for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
             let mut m = mk_empty_module();
-            let mk_stub = |fid: u32, name: &str| {
-                let mut f = SsaFn::new(fid, name.into());
-                let b = f.new_block();
-                f.blocks[b.index()].term = Terminator::Ret(Vec::new());
-                f
-            };
             let mut fns = vec![
                 Some(mk_stub(0, "__rdl_alloc")),
                 Some(mk_stub(1, "__rdl_alloc_zeroed")),
@@ -14914,23 +14597,8 @@ mod tests {
         //    - 1,000 concurrent `I-09c` guarded `AtomicRmw(Add, 1)` + guarded `AtomicCas` loop + guarded `Fence`
         //      per thread -> asserts exact final sum `4 * 1000` (ZERO lost updates, ZERO races, ZERO ABA)!
         let mut m = mk_empty_module();
-        let _imp_malloc = m.import("_malloc").0;
-        let _imp_free = m.import("_free").0;
-        let _imp_realloc = m.import("_realloc").0;
-        let _imp_calloc = m.import("_calloc").0;
-        let _imp_mmap = m.import("_mmap").0;
-        let _imp_mprotect = m.import("_mprotect").0;
-        let _imp_memcpy = m.import("_memcpy").0;
-        let _imp_memset = m.import("_memset").0;
+        mk_st_imports(&mut m);
         let imp_ptc = m.import("_pthread_create").0;
-
-        let mk_stub = |fid: u32, name: &str| {
-            let mut f = SsaFn::new(fid, name.into());
-            let b = f.new_block();
-            f.blocks[b.index()].term = Terminator::Ret(Vec::new());
-            f
-        };
-
         // f4: dummy `_pthread_create` caller -> activates `GuardedDynamic` mode!
         let mut f_ptc = SsaFn::new(4, "_torture_ptc_stub".into());
         let pb = f_ptc.new_block();
@@ -15011,15 +14679,12 @@ mod tests {
             Terminator::BrIf { cond: cok, then_bb: ab_done, else_bb: ab_cas };
         f_atomic_inc2.blocks[ab_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, aold1)]);
 
-        let mut fns = vec![
-            Some(mk_stub(0, "___rdl_alloc")),
-            Some(mk_stub(1, "___rdl_alloc_zeroed")),
-            Some(mk_stub(2, "___rdl_dealloc")),
-            Some(mk_stub(3, "___rdl_realloc")),
+        let mut fns = mk_rdl_stubs();
+        fns.extend([
             Some(f_ptc),
             Some(f_zeroed_fast),
             Some(f_atomic_inc2),
-        ];
+        ]);
 
         let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false)
             .expect("GuardedDynamic slab layout");
@@ -15038,17 +14703,7 @@ mod tests {
         assert_eq!(st.atomics.guarded_fences, 1, "standalone Fence must be guarded!");
 
         // f7: flips `mt_flag = 1` with Release semantics right before spawning OS threads.
-        let mut f_flip = SsaFn::new(7, "_torture_flip_mt".into());
-        let fb = f_flip.new_block();
-        let fp = f_flip.new_val(Ty::Ptr);
-        let f1 = f_flip.new_val(Ty::I8);
-        f_flip.blocks[fb.index()].insts.extend([
-            Inst::GlobalAddr { dst: fp, kind: GlobalKind::Data(layout.mt_flag_off) },
-            Inst::Const { dst: f1, ty: Ty::I8, val: 1 },
-            Inst::AtomicStore { ty: Ty::I8, ord: AtomicOrd::Release, ptr: fp, val: f1 },
-        ]);
-        f_flip.blocks[fb.index()].term = Terminator::Ret(Vec::new());
-        fns.push(Some(f_flip));
+        fns.push(Some(mk_flip_mt_fn(7, "_torture_flip_mt", layout.mt_flag_off)));
 
         let compiled: Vec<SsaFn> = fns.into_iter().map(Option::unwrap).collect();
         let jit = jit_compile_module(&mut m, &compiled);
@@ -15433,13 +15088,6 @@ mod tests {
         // 3. Shared libraries (`elf_lib == true` or `init_array.is_some()`) stay strictly disabled (`None`).
         // 4. ALL FOUR 12-class `__rdl_*` fns + guarded atomic fn compile with ZERO fallback on ALL 3 PLATFORMS!
         // 5. `DarwinPthreadIsThreaded` executes LIVE on Apple Silicon `MAP_JIT` against real Apple `libSystem`!
-        let mk_stub = |fid: u32, name: &str| {
-            let mut f = SsaFn::new(fid, name.into());
-            let b = f.new_block();
-            f.blocks[b.index()].term = Terminator::Ret(Vec::new());
-            f
-        };
-
         for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
             let mut m = mk_empty_module();
             // Simulate `rustc` linking `libLLVM.a` + dylib + C callback export:
@@ -15461,13 +15109,10 @@ mod tests {
             ]);
             f_atomic.blocks[ba.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, old)]);
 
-            let mut fns = vec![
-                Some(mk_stub(0, "___rdl_alloc")),
-                Some(mk_stub(1, "___rdl_alloc_zeroed")),
-                Some(mk_stub(2, "___rdl_dealloc")),
-                Some(mk_stub(3, "___rdl_realloc")),
+            let mut fns = mk_rdl_stubs();
+        fns.extend([
                 Some(f_atomic),
-            ];
+        ]);
 
             // Shared library MUST still be rejected!
             assert!(synthesize_slab_rdl_fns(&mut fns.clone(), &mut mk_empty_module(), target, true).is_none());
@@ -15764,18 +15409,7 @@ mod tests {
         assert_eq!(MT_CHUNK_HDR_BYTES, 128, "chunk owner (+0) must be on its own 128B cache line disjoint from obj[0]!");
 
         // 2. Synthesize MT-TLS slab and verify 128B data alignment + live 8-thread CGU-style producer/consumer torture!
-        let mut m = mk_empty_module();
-        m.dylibs.push("/usr/lib/libz.1.dylib".into());
-        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let mut ff = SsaFn::new(i as u32, name.into());
-                let b = ff.new_block();
-                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
-                Some(ff)
-            })
-            .collect();
+        let (mut m, mut fns) = mk_mt_module();
         let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("MT-TLS slab");
         assert_eq!(layout.state_off % 128, 0, "MT_GLOBAL_STATE data offset must be 128B-aligned!");
 
@@ -15841,18 +15475,7 @@ mod tests {
 
     #[test]
     fn wave133_mt_tls_lca_hoist_preserves_frameless_fast_path_and_loop_invariance_live_jit() {
-        let mut m = mk_empty_module();
-        m.dylibs.push("/usr/lib/libz.1.dylib".into());
-        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let mut ff = SsaFn::new(i as u32, name.into());
-                let b = ff.new_block();
-                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
-                Some(ff)
-            })
-            .collect();
+        let (mut m, mut fns) = mk_mt_module();
         let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("MT-TLS slab");
         let syms = AllocSymbols::from_module(&m, &fns);
         let tlv_idx = layout.tls_bank_tlv.unwrap();
@@ -16216,18 +15839,7 @@ mod tests {
     #[test]
     fn wave134_mt_tls_15class_16k_and_warm_fused_pair_live_jit() {
         // 1. Synthesize full 15-class (`16..=16384 B`) MT-TLS slab with exact 512B L1 LUT (`MT_GLOBAL_STATE_SIZE == 1280`):
-        let mut m = mk_empty_module();
-        m.dylibs.push("/usr/lib/libz.1.dylib".into());
-        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let mut ff = SsaFn::new(i as u32, name.into());
-                let b = ff.new_block();
-                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
-                Some(ff)
-            })
-            .collect();
+        let (mut m, mut fns) = mk_mt_module();
         let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("MT-TLS slab");
         let syms = AllocSymbols::from_module(&m, &fns);
         assert_eq!(MT_SLAB_NUM_CLASSES, 15);
@@ -16503,18 +16115,7 @@ mod tests {
         // 3. Unconditional loop (`for i in 0..n { alloc+dealloc }`) -> backedge MUST pass through `site_set`,
         //    so `has_unconditional_loop_site == true` -> STILL hoists `_tlv_get_addr` and inlines!
         // 4. Live Apple Silicon MAP_JIT execution of all 3 functions!
-        let mut m = mk_empty_module();
-        m.dylibs.push("/usr/lib/libz.1.dylib".into());
-        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let mut ff = SsaFn::new(i as u32, name.into());
-                let b = ff.new_block();
-                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
-                Some(ff)
-            })
-            .collect();
+        let (mut m, mut fns) = mk_mt_module();
         let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("mt slab");
         let tlv_idx = layout.tls_bank_tlv.expect("mt tls");
         let syms = AllocSymbols::from_module(&m, &fns);
@@ -16720,18 +16321,7 @@ mod tests {
         // 3. Constant same-class inline `Realloc` (18B -> 24B no-op, 0 TLS),
         // 4. Cross-class 64B NEON `___rdl_realloc` (32B -> 128B -> 512B -> 4096B) + warm `___rdl_alloc_zeroed`,
         // 5. `pure_slot_free` drop-glue wrapper + `I-08a` promotion.
-        let mut m = mk_empty_module();
-        m.dylibs.push("/usr/lib/libz.1.dylib".into());
-        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let mut ff = SsaFn::new(i as u32, name.into());
-                let b = ff.new_block();
-                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
-                Some(ff)
-            })
-            .collect();
+        let (mut m, mut fns) = mk_mt_module();
 
         // f4: FusedMixedAlloc (24B + 64B) -> writes/reads tag + frees both.
         let mut f_mix = SsaFn::new(4, "_cons_fused_mixed".into());

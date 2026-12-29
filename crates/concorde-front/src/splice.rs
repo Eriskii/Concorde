@@ -357,83 +357,122 @@ fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
 /// faulted in), applying `cfg_attr` to each row on the way, and checks that every file's nodes nest (`nested`): the
 /// later stages, GPU kernels among them, index with these sizes and parents. An expander arena whose subtree sizes are
 /// not consistent (a parse error, which the front stops at before this) fails here instead of reaching them.
-/// With `limit`, only the crates before that expander id: the host's world of a build that shares its world with its
-/// macro host (`run_shared`), whose nodes are the first ones of the whole world's (the crates are emitted in order).
-pub fn splice(
+fn loc_str(ex: &Expander, o: usize) -> String {
+    ex.arena
+        .tok_lo
+        .get(o)
+        .and_then(|&t| ex.locate(t as usize))
+        .map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()))
+}
+
+fn collect_crate_files(
     ex: &Expander,
     ld: &Loaded,
     map: &CrateMap,
-    mut cols: Cols,
-    limit: Option<usize>,
-) -> Result<(Merged, Cols), String> {
-    let n_crates = limit.unwrap_or(map.to_load.len()).min(map.to_load.len());
-    let n_old = ex.arena.len();
-    if cols.cap() < n_old {
-        return Err(format!("splice: columns of {} for an arena of {n_old}", cols.cap()));
+    lo_crate: usize,
+    hi_crate: usize,
+    min_node: usize,
+) -> Option<Vec<(usize, u32)>> {
+    let mut by_crate: Vec<Vec<u32>> = vec![vec![]; hi_crate - lo_crate];
+    for (fi, f) in ld.files.iter().enumerate() {
+        let c = map.to_ex[f.crate_id as usize];
+        let root = ld.file_node[fi];
+        if c == NONE
+            || (c as usize) < lo_crate
+            || (c as usize) >= hi_crate
+            || root == NONE
+            || !matches!(f.kind, FileKind::Root | FileKind::Module)
+        {
+            continue;
+        }
+        if (root as usize) < min_node {
+            return None;
+        }
+        if (f.kind == FileKind::Module && ex.arena.parent[root as usize] == NONE) || ex.dead[root as usize] != 0 {
+            continue;
+        }
+        by_crate[c as usize - lo_crate].push(fi as u32);
     }
-    // Allocate `old` up front and prefault its pages on one normal-QoS thread across BOTH `(ranks + dirty_marks)` and
-    // Pass 1 (~3.5 ms of overlap), so Pass 2 never stalls waiting on page faults or contends on XNU's `vm_map` lock.
-    let mut old = Vec::<u32>::with_capacity(n_old);
-    let (order, opaque, local, by_size, mut walked) = std::thread::scope(|s| {
+    Some(by_crate.iter().enumerate().flat_map(|(rel_c, fs)| fs.iter().map(move |&f| (lo_crate + rel_c, f))).collect())
+}
+
+fn build_want_bits(
+    ex: &Expander,
+    ld: &Loaded,
+    order: &[(usize, u32)],
+    opaque: &[u32],
+    local: &[u32],
+    start_node: usize,
+    n_old: usize,
+) -> Option<Vec<u64>> {
+    let mut want = vec![0u64; (n_old - start_node).div_ceil(64)];
+    let mut mark = |d: usize| -> bool {
+        if d < start_node {
+            return false;
+        }
+        if d < n_old {
+            let wd = d - start_node;
+            want[wd >> 6] |= 1 << (wd & 63);
+        }
+        true
+    };
+    for &d in opaque.iter().chain(local) {
+        if !mark(d as usize) {
+            return None;
+        }
+    }
+    for &(_, fi) in order {
+        if !f_is_root(ld, fi) && !mark(ex.arena.parent[ld.file_node[fi as usize] as usize] as usize) {
+            return None;
+        }
+    }
+    Some(want)
+}
+
+fn walk_files_par(shared: &Shared<'_>, ld: &Loaded, order: &[(usize, u32)]) -> Vec<Walked> {
+    if order.len() <= 2 {
+        return order.iter().map(|&(_, fi)| emit(shared, ld, fi)).collect();
+    }
+    let mut by_size: Vec<usize> = (0..order.len()).collect();
+    by_size.sort_unstable_by_key(|&j| Reverse(shared.ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
+    let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
+    let walked_ptr = Dst(walked.as_mut_ptr());
+    shared.ex.pool.for_each_claimed(by_size.len(), 0, |k| {
+        let j = by_size[k];
+        let w = emit(shared, ld, order[j].1);
+        // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
+        unsafe { walked_ptr.write(j, Some(w)) };
+    });
+    walked.into_iter().map(|w| w.expect("every file walked")).collect()
+}
+
+fn walk_full_pass1(
+    ex: &Expander,
+    ld: &Loaded,
+    map: &CrateMap,
+    n_crates: usize,
+    prefault_old: Option<(usize, usize)>,
+) -> (Vec<(usize, u32)>, Vec<u32>, Vec<u32>, Vec<Walked>) {
+    let n_old = ex.arena.len();
+    std::thread::scope(|s| {
         let caps = concorde_cpu::Capabilities::global();
-        if n_old >= (1 << 18) && !concorde_cpu::is_beside() && !(caps.pinned && caps.cpu_threads <= 2) {
-            let old_addr = old.as_mut_ptr() as usize;
-            let touch_len = if limit.is_some() { n_old * 2 / 3 } else { n_old * 7 / 8 };
+        if let Some((old_addr, touch_len)) = prefault_old {
             s.spawn(move || {
                 let step = (concorde_cpu::page_size() / std::mem::size_of::<u32>()).max(1);
                 let ptr = old_addr as *mut u32;
                 for idx in (0..touch_len).step_by(step) {
-                    // SAFETY: `idx < touch_len <= old.capacity()` and nothing reads/writes `old` until Pass 2 (after scope).
+                    // SAFETY: `idx < touch_len <= old.capacity()` and nothing reads/writes `old` until Pass 2.
                     unsafe { std::ptr::write_volatile(ptr.add(idx), 0) };
                 }
             });
         }
-        // The expansion order (`ranks`, about 1 ms on its threads) beside the dirty/expanded marks (`dirty_marks`, on
-        // the expander's pool), the files, and the nodes the walk keeps: pass 1 needs them all. On 1-thread pinned
-        // builds, run `ranks` inline to avoid an extra OS thread spawn and context switch.
         let inline_ranks = caps.pinned && caps.cpu_threads <= 1;
         let h = (!inline_ranks).then(|| s.spawn(|| ranks(ex)));
-        // Files by crate, in load order.
-        let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
-        for (fi, f) in ld.files.iter().enumerate() {
-            let c = map.to_ex[f.crate_id as usize];
-            let root = ld.file_node[fi];
-            if c == NONE
-                || c as usize >= n_crates
-                || root == NONE
-                || !matches!(f.kind, FileKind::Root | FileKind::Module)
-            {
-                continue;
-            }
-            // A module file the expander never linked (its `mod` is dead or was never reached) is not part of the
-            // crate.
-            if f.kind == FileKind::Module && ex.arena.parent[root as usize] == NONE {
-                continue;
-            }
-            if ex.dead[root as usize] != 0 {
-                continue;
-            }
-            by_crate[c as usize].push(fi as u32);
-        }
-        let order: Vec<(usize, u32)> =
-            by_crate.iter().enumerate().flat_map(|(c, fs)| fs.iter().map(move |&f| (c, f))).collect();
-        // The `mod name;` nodes that module files hang under, and the definitions of opaque macros.
-        let mut want = vec![0u64; n_old.div_ceil(64)];
+        let order = collect_crate_files(ex, ld, map, 0, n_crates, 0).expect("min_node == 0");
         let opaque: Vec<u32> =
             ex.macros.iter().filter(|m| m.opaque && m.def_node != NONE).map(|m| m.def_node).collect();
         let local = local_rules(ex);
-        for &d in opaque.iter().chain(&local) {
-            let d = d as usize;
-            if d < n_old {
-                want[d >> 6] |= 1 << (d & 63);
-            }
-        }
-        for &(_, fi) in &order {
-            if !f_is_root(ld, fi) {
-                let d = ex.arena.parent[ld.file_node[fi as usize] as usize] as usize;
-                want[d >> 6] |= 1 << (d & 63);
-            }
-        }
+        let want = build_want_bits(ex, ld, &order, &opaque, &local, 0, n_old).expect("start_node == 0");
         let (dirty, any_glob) = {
             let _span = concorde_cpu::trace::span("splice: dirty");
             dirty_marks(ex)
@@ -453,142 +492,87 @@ pub fn splice(
             dirty_base: 0,
             globs: &globs,
         };
-        // Biggest files first (by the loaded size; expansions only add to it).
-        let mut by_size: Vec<usize> = (0..order.len()).collect();
-        by_size.sort_unstable_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
-        // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept in disjoint lock-free slots.
-        let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
-        let walked_ptr = Dst(walked.as_mut_ptr());
-        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
-            let j = by_size[k];
-            let w = emit(&shared, ld, order[j].1);
-            // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
-            unsafe { walked_ptr.write(j, Some(w)) };
-        });
-        // `dirty`, `rank`, `want`, and `globs` are never read after Pass 1: drop them before Pass 2 to cut peak RSS.
-        (order, opaque, local, by_size, walked)
-    });
-    let loc_str = |o: usize| {
-        ex.arena
-            .tok_lo
-            .get(o)
-            .and_then(|&t| ex.locate(t as usize))
-            .map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()))
+        let walked = walk_files_par(&shared, ld, &order);
+        // `dirty`, `rank`, `want`, and `globs` drop before Pass 2 to cut peak RSS.
+        (order, opaque, local, walked)
+    })
+}
+
+/// Places one walked file into `dst` at `[b, b + w.n)`, frees its `w.rows`, validates nesting & unsupported syntax,
+/// and records its header-path leaves.
+///
+/// # Safety
+/// `[b, b + w.n)` in all 8 `dst` columns and slot `j` of `head_leaves_ptr` must be exclusively owned by the caller.
+#[allow(clippy::too_many_arguments)]
+unsafe fn place_and_check_file(
+    ex: &Expander,
+    c: usize,
+    w: &mut Walked,
+    b: u32,
+    dst: &[Dst<u32>; 8],
+    cfg_attr: &Mutex<CfgAttrStats>,
+    head_cap: &AtomicUsize,
+    head_leaves_ptr: Dst<Vec<u32>>,
+    j: usize,
+    bad: &AtomicUsize,
+    unsup: &AtomicUsize,
+) {
+    let (st, any_pin) = unsafe { place(ex, c, w, b, dst) };
+    // `w.rows` is never read after `place`: free each file's `Vec<Row>` in parallel immediately to slash peak RSS.
+    drop(std::mem::take(&mut w.rows));
+    if st.seen > 0 {
+        cfg_attr.lock().unwrap().add(&st);
+    }
+    let (head, parent, size, flags) = unsafe {
+        let at = |col: usize| std::slice::from_raw_parts(dst[col].0.add(b as usize), w.n as usize);
+        (at(0), at(1), at(2), at(7))
     };
-    if let Some(g) = walked.iter().map(|w| w.as_ref().unwrap().glob_err).filter(|&g| g != NONE).min() {
-        return Err(format!("unsupported: glob fn delegation whose trait is not found by its name{}", loc_str(g as usize)));
+    if let Err(at) = nested(parent, size, b) {
+        bad.fetch_min(b as usize + at, Ordering::Relaxed);
+        return;
     }
-    let n_bodies: usize = walked.iter().map(|w| w.as_ref().unwrap().bodies).sum();
-    let mut base = Vec::with_capacity(order.len());
-    let mut total = 0u32;
-    for w in &walked {
-        base.push(total);
-        total += w.as_ref().unwrap().n;
+    if any_pin && let Some(at) = find_unsupported(head, parent, b as usize) {
+        unsup.fetch_min(b as usize + at, Ordering::Relaxed);
     }
-    // Pass 2 writes `total` rows through raw pointers: more than the columns hold (an arena whose subtree sizes
-    // overlap, so a run copies nodes twice) must stop here, not overwrite the heap.
-    if total as usize > cols.cap() {
-        return Err(format!("splice: {total} nodes for columns of {} (subtree sizes overlap)", cols.cap()));
+    let (hc, hl) = head_paths(head, size, flags, &w.leaves, b);
+    if hc > 0 {
+        head_cap.fetch_add(hc, Ordering::Relaxed);
+        unsafe { head_leaves_ptr.write(j, hl) };
     }
-    if old.capacity() < total as usize {
-        old.reserve(total as usize);
-    }
-    // Re-sort Pass 2 by actual post-expansion node count (`walked[j].n`) so macro-expanded files start first instead
-    // of becoming tail stragglers after being scheduled by their tiny pre-expansion file size.
-    let mut by_size = by_size;
-    by_size.sort_unstable_by_key(|&j| Reverse(walked[j].as_ref().expect("every file walked").n));
-    // Pass 2: every file's rows and runs written in place.
-    let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
-    let head_cap = AtomicUsize::new(0);
-    let mut head_leaves_per_file: Vec<Vec<u32>> = vec![Vec::new(); order.len()];
-    let head_leaves_ptr = Dst(head_leaves_per_file.as_mut_ptr());
-    // The first node (lowest) of a file whose nodes do not nest.
-    let bad = AtomicUsize::new(usize::MAX);
-    let unsup = AtomicUsize::new(usize::MAX);
-    {
-        let dst: [Dst<u32>; 8] = [
-            Dst(cols.head.as_mut_slice().as_mut_ptr()),
-            Dst(cols.parent.as_mut_slice().as_mut_ptr()),
-            Dst(cols.size.as_mut_slice().as_mut_ptr()),
-            Dst(cols.tok_lo.as_mut_slice().as_mut_ptr()),
-            Dst(cols.tok_hi.as_mut_slice().as_mut_ptr()),
-            Dst(cols.payload.as_mut_slice().as_mut_ptr()),
-            Dst(old.as_mut_ptr()),
-            Dst(cols.flags.as_mut_slice().as_mut_ptr()),
-        ];
-        let walked_ptr = Dst(walked.as_mut_ptr());
-        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
-            let j = by_size[k];
-            let (c, b) = (order[j].0, base[j]);
-            // SAFETY: `by_size` is a permutation of `0..order.len()` and each `k` is claimed once, so slot `j` is unique.
-            let w = unsafe { walked_ptr.as_mut(j) }.as_mut().expect("every file walked");
-            // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
-            let (st, any_pin) = unsafe { place(ex, c, w, b, &dst) };
-            // `w.rows` is never read after `place`: free each file's `Vec<Row>` in parallel immediately to slash peak RSS.
-            drop(std::mem::take(&mut w.rows));
-            if st.seen > 0 {
-                cfg_attr.lock().unwrap().add(&st);
-            }
-            // SAFETY: as above; the range was just written.
-            let (head, parent, size, flags) = unsafe {
-                let at = |c: usize| std::slice::from_raw_parts(dst[c].0.add(b as usize), w.n as usize);
-                (at(0), at(1), at(2), at(7))
-            };
-            if let Err(at) = nested(parent, size, b) {
-                bad.fetch_min(b as usize + at, Ordering::Relaxed);
-                return;
-            }
-            if any_pin && let Some(at) = find_unsupported(head, parent, b as usize) {
-                unsup.fetch_min(b as usize + at, Ordering::Relaxed);
-            }
-            let (hc, hl) = head_paths(head, size, flags, &w.leaves, b);
-            if hc > 0 {
-                head_cap.fetch_add(hc, Ordering::Relaxed);
-                // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
-                unsafe { head_leaves_ptr.write(j, hl) };
-            }
-        });
-        // SAFETY: every element below `total` was written (`for_each_claimed` returned).
-        unsafe { old.set_len(total as usize) };
-    }
-    let bad = bad.into_inner();
+}
+
+fn check_pass2_errors(ex: &Expander, old: &[u32], bad: usize, unsup: usize) -> Result<(), String> {
     if bad != usize::MAX {
         let o = old[bad] as usize;
-        return Err(format!("splice: node {bad} (kind {}) does not nest in its parent{}", ex.arena.kind(o), loc_str(o)));
+        return Err(format!(
+            "splice: node {bad} (kind {}) does not nest in its parent{}",
+            ex.arena.kind(o),
+            loc_str(ex, o)
+        ));
     }
-    let unsup = unsup.into_inner();
     if unsup != usize::MAX {
         let o = old[unsup] as usize;
         let what =
             unsupported(ex.arena.head[o]).unwrap_or("pin ergonomics (`&pin mut T` / `&pin const T` in a signature)");
-        return Err(format!("unsupported: {what}{}", loc_str(o)));
+        return Err(format!("unsupported: {what}{}", loc_str(ex, o)));
     }
-    let deads: Vec<usize> = walked.iter().map(|w| w.as_ref().unwrap().dead).collect();
-    let total_decls: usize = walked.iter().map(|w| w.as_ref().unwrap().decls.len()).sum();
-    let total_leaves: usize = walked.iter().map(|w| w.as_ref().unwrap().leaves.len()).sum();
-    let mut decl_new: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total_decls, Default::default());
-    // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
-    let mut body_leaves: Vec<u32> = Vec::with_capacity(total_leaves);
-    let total_head_leaves: usize = head_leaves_per_file.iter().map(Vec::len).sum();
-    let mut head_leaves: Vec<u32> = Vec::with_capacity(total_head_leaves);
-    for ((w, &b), hl) in walked.iter().zip(&base).zip(head_leaves_per_file) {
-        let w = w.as_ref().unwrap();
-        for &(o, l) in &w.decls {
-            decl_new.insert(o, l + b);
-        }
-        body_leaves.extend(w.leaves.iter().map(|&l| l + b));
-        head_leaves.extend(hl);
-    }
-    let bg_drop = if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
-        BgDrop::new(Some(std::thread::spawn(move || {
-            concorde_cpu::Qos::Utility.set_current();
-            drop(walked);
-        })))
-    } else {
-        drop(walked);
-        BgDrop::default()
-    };
-    let n = total as usize;
+    Ok(())
+}
+
+fn cols_dst_ptrs(cols: &mut Cols, old: &mut Vec<u32>) -> [Dst<u32>; 8] {
+    [
+        Dst(cols.head.as_mut_slice().as_mut_ptr()),
+        Dst(cols.parent.as_mut_slice().as_mut_ptr()),
+        Dst(cols.size.as_mut_slice().as_mut_ptr()),
+        Dst(cols.tok_lo.as_mut_slice().as_mut_ptr()),
+        Dst(cols.tok_hi.as_mut_slice().as_mut_ptr()),
+        Dst(cols.payload.as_mut_slice().as_mut_ptr()),
+        Dst(old.as_mut_ptr()),
+        Dst(cols.flags.as_mut_slice().as_mut_ptr()),
+    ]
+}
+
+fn truncate_cols(cols: &mut Cols, n: usize) {
     for c in [
         &mut cols.head,
         &mut cols.parent,
@@ -600,47 +584,173 @@ pub fn splice(
     ] {
         c.truncate(n);
     }
-    let opaque_defs: FxMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
-    let local_rules_defs: FxMap<u32, u32> = local.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
-    let cfg_attr = cfg_attr.into_inner().unwrap();
-    let bodies = n_bodies > 0;
-    let mut m = Merged {
-        n,
-        old,
-        range: Vec::with_capacity(n_crates),
-        root: Vec::with_capacity(n_crates),
-        files: Vec::with_capacity(order.len()),
-        mod_files: Vec::with_capacity(order.len()),
-        n_dead_dropped: 0,
-        cfg_attr,
-        bodies,
-        body_leaves,
-        head_leaves,
-        head_cap: head_cap.into_inner(),
-        opaque_defs,
-        local_rules: local,
-        local_rules_defs,
-        bg_drop,
-    };
-    // Crate ranges, roots, files, `mod name;` links.
-    let (mut pi, mut end) = (0, 0u32);
-    for c in 0..n_crates {
+}
+
+fn collect_decls_and_leaves(
+    walked: &[Walked],
+    base: &[u32],
+    head_leaves_per_file: Vec<Vec<u32>>,
+    body_leaves: &mut Vec<u32>,
+    head_leaves: &mut Vec<u32>,
+) -> FxMap<u32, u32> {
+    let total_decls: usize = walked.iter().map(|w| w.decls.len()).sum();
+    let total_leaves: usize = walked.iter().map(|w| w.leaves.len()).sum();
+    let total_head_leaves: usize = head_leaves_per_file.iter().map(Vec::len).sum();
+    let mut decl_new: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total_decls, Default::default());
+    body_leaves.reserve(total_leaves);
+    head_leaves.reserve(total_head_leaves);
+    for ((w, &b), hl) in walked.iter().zip(base).zip(head_leaves_per_file) {
+        for &(o, l) in &w.decls {
+            decl_new.insert(o, l + b);
+        }
+        body_leaves.extend(w.leaves.iter().map(|&l| l + b));
+        head_leaves.extend(hl);
+    }
+    decl_new
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_crate_ranges(
+    ex: &Expander,
+    ld: &Loaded,
+    lo_crate: usize,
+    hi_crate: usize,
+    order: &[(usize, u32)],
+    base: &[u32],
+    walked: &[Walked],
+    decl_new: &FxMap<u32, u32>,
+    start_end: u32,
+    total: u32,
+    range: &mut Vec<(u32, u32)>,
+    root: &mut Vec<u32>,
+    files: &mut Vec<(u32, u32)>,
+    mod_files: &mut Vec<ModFile>,
+    n_dead_dropped: &mut usize,
+) {
+    let (mut pi, mut end) = (0, start_end);
+    for c in lo_crate..hi_crate {
         let lo = end;
         while pi < order.len() && order[pi].0 == c {
             let (fi, b) = (order[pi].1, base[pi]);
             end = if pi + 1 < order.len() { base[pi + 1] } else { total };
-            m.n_dead_dropped += deads[pi];
-            m.files.push((b, fi));
+            *n_dead_dropped += walked[pi].dead;
+            files.push((b, fi));
             if f_is_root(ld, fi) {
-                m.root.push(b);
+                root.push(b);
             } else if let Some(&decl) = decl_new.get(&ex.arena.parent[ld.file_node[fi as usize] as usize]) {
-                m.mod_files.push(ModFile { decl_node: decl, file_node: b });
+                mod_files.push(ModFile { decl_node: decl, file_node: b });
             }
             pi += 1;
         }
-        m.range.push((lo, end));
+        range.push((lo, end));
     }
-    Ok((m, cols))
+}
+
+/// With `limit`, only the crates before that expander id: the host's world of a build that shares its world with its
+/// macro host (`run_shared`), whose nodes are the first ones of the whole world's (the crates are emitted in order).
+pub fn splice(
+    ex: &Expander,
+    ld: &Loaded,
+    map: &CrateMap,
+    mut cols: Cols,
+    limit: Option<usize>,
+) -> Result<(Merged, Cols), String> {
+    let n_crates = limit.unwrap_or(map.to_load.len()).min(map.to_load.len());
+    let n_old = ex.arena.len();
+    if cols.cap() < n_old {
+        return Err(format!("splice: columns of {} for an arena of {n_old}", cols.cap()));
+    }
+    let mut old = Vec::<u32>::with_capacity(n_old);
+    let caps = concorde_cpu::Capabilities::global();
+    let prefault_old = (n_old >= (1 << 18) && !concorde_cpu::is_beside() && !(caps.pinned && caps.cpu_threads <= 2))
+        .then(|| (old.as_mut_ptr() as usize, if limit.is_some() { n_old * 2 / 3 } else { n_old * 7 / 8 }));
+    let (order, opaque, local, mut walked) = walk_full_pass1(ex, ld, map, n_crates, prefault_old);
+    if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
+        return Err(format!(
+            "unsupported: glob fn delegation whose trait is not found by its name{}",
+            loc_str(ex, g as usize)
+        ));
+    }
+    let n_bodies: usize = walked.iter().map(|w| w.bodies).sum();
+    let mut base = Vec::with_capacity(order.len());
+    let mut total = 0u32;
+    for w in &walked {
+        base.push(total);
+        total += w.n;
+    }
+    if total as usize > cols.cap() {
+        return Err(format!("splice: {total} nodes for columns of {} (subtree sizes overlap)", cols.cap()));
+    }
+    if old.capacity() < total as usize {
+        old.reserve(total as usize);
+    }
+    let mut by_size: Vec<usize> = (0..order.len()).collect();
+    by_size.sort_unstable_by_key(|&j| Reverse(walked[j].n));
+    let cfg_attr = Mutex::new(CfgAttrStats::default());
+    let head_cap = AtomicUsize::new(0);
+    let mut head_leaves_per_file: Vec<Vec<u32>> = vec![Vec::new(); order.len()];
+    let head_leaves_ptr = Dst(head_leaves_per_file.as_mut_ptr());
+    let (bad, unsup) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX));
+    {
+        let dst = cols_dst_ptrs(&mut cols, &mut old);
+        let walked_ptr = Dst(walked.as_mut_ptr());
+        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
+            let j = by_size[k];
+            // SAFETY: `by_size` is a permutation of `0..order.len()` and ranges `[b, b + w.n)` are disjoint.
+            unsafe {
+                place_and_check_file(
+                    ex, order[j].0, walked_ptr.as_mut(j), base[j], &dst,
+                    &cfg_attr, &head_cap, head_leaves_ptr, j, &bad, &unsup,
+                );
+            }
+        });
+        // SAFETY: every element below `total` was written (`for_each_claimed` returned).
+        unsafe { old.set_len(total as usize) };
+    }
+    check_pass2_errors(ex, &old, bad.into_inner(), unsup.into_inner())?;
+    let (mut body_leaves, mut head_leaves) = (Vec::new(), Vec::new());
+    let decl_new = collect_decls_and_leaves(&walked, &base, head_leaves_per_file, &mut body_leaves, &mut head_leaves);
+    let n = total as usize;
+    truncate_cols(&mut cols, n);
+    let opaque_defs: FxMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
+    let local_rules_defs: FxMap<u32, u32> = local.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
+    let (mut range, mut root) = (Vec::with_capacity(n_crates), Vec::with_capacity(n_crates));
+    let (mut files, mut mod_files) = (Vec::with_capacity(order.len()), Vec::with_capacity(order.len()));
+    let mut n_dead_dropped = 0usize;
+    append_crate_ranges(
+        ex, ld, 0, n_crates, &order, &base, &walked, &decl_new, 0, total,
+        &mut range, &mut root, &mut files, &mut mod_files, &mut n_dead_dropped,
+    );
+    let bg_drop = if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
+        BgDrop::new(Some(std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            drop(walked);
+        })))
+    } else {
+        drop(walked);
+        BgDrop::default()
+    };
+    Ok((
+        Merged {
+            n,
+            old,
+            range,
+            root,
+            files,
+            mod_files,
+            n_dead_dropped,
+            cfg_attr: cfg_attr.into_inner().unwrap(),
+            bodies: n_bodies > 0,
+            body_leaves,
+            head_leaves,
+            head_cap: head_cap.into_inner(),
+            opaque_defs,
+            local_rules: local,
+            local_rules_defs,
+            bg_drop,
+        },
+        cols,
+    ))
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {
@@ -692,76 +802,7 @@ pub fn capture_prefix_splice(ex: &Expander, ld: &Loaded, map: &CrateMap) -> Resu
     let _span = concorde_cpu::trace::span("splice: capture_prefix");
     let n_crates = map.to_load.len();
     let n_old = ex.arena.len();
-    let (order, opaque, local, mut walked) = std::thread::scope(|s| {
-        let caps = concorde_cpu::Capabilities::global();
-        let inline_ranks = caps.pinned && caps.cpu_threads <= 1;
-        let h = (!inline_ranks).then(|| s.spawn(|| ranks(ex)));
-        let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
-        for (fi, f) in ld.files.iter().enumerate() {
-            let c = map.to_ex[f.crate_id as usize];
-            let root = ld.file_node[fi];
-            if c == NONE
-                || c as usize >= n_crates
-                || root == NONE
-                || !matches!(f.kind, FileKind::Root | FileKind::Module)
-            {
-                continue;
-            }
-            if f.kind == FileKind::Module && ex.arena.parent[root as usize] == NONE {
-                continue;
-            }
-            if ex.dead[root as usize] != 0 {
-                continue;
-            }
-            by_crate[c as usize].push(fi as u32);
-        }
-        let order: Vec<(usize, u32)> =
-            by_crate.iter().enumerate().flat_map(|(c, fs)| fs.iter().map(move |&f| (c, f))).collect();
-        let mut want = vec![0u64; n_old.div_ceil(64)];
-        let opaque: Vec<u32> =
-            ex.macros.iter().filter(|m| m.opaque && m.def_node != NONE).map(|m| m.def_node).collect();
-        let local = local_rules(ex);
-        for &d in opaque.iter().chain(&local) {
-            let d = d as usize;
-            if d < n_old {
-                want[d >> 6] |= 1 << (d & 63);
-            }
-        }
-        for &(_, fi) in &order {
-            if !f_is_root(ld, fi) {
-                let d = ex.arena.parent[ld.file_node[fi as usize] as usize] as usize;
-                want[d >> 6] |= 1 << (d & 63);
-            }
-        }
-        let (dirty, any_glob) = dirty_marks(ex);
-        let rank = match h {
-            Some(h) => h.join().expect("capture_prefix_splice: ranks thread panicked"),
-            None => ranks(ex),
-        };
-        let globs = deleg::Globs::new(ex, any_glob);
-        let shared = Shared {
-            ex,
-            rank: &rank[..],
-            rank_base: 0,
-            want: &want[..],
-            want_base: 0,
-            dirty: &dirty[..],
-            dirty_base: 0,
-            globs: &globs,
-        };
-        let mut by_size: Vec<usize> = (0..order.len()).collect();
-        by_size.sort_unstable_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
-        let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
-        let walked_ptr = Dst(walked.as_mut_ptr());
-        ex.pool.for_each_claimed(by_size.len(), 0, |k| {
-            let j = by_size[k];
-            let w = emit(&shared, ld, order[j].1);
-            // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
-            unsafe { walked_ptr.write(j, Some(w)) };
-        });
-        let walked: Vec<Walked> = walked.into_iter().map(|w| w.expect("every file walked")).collect();
-        (order, opaque, local, walked)
-    });
+    let (order, opaque, local, mut walked) = walk_full_pass1(ex, ld, map, n_crates, None);
     if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
         return Err(format!("capture_prefix_splice: unresolved glob fn delegation at node {g}"));
     }
@@ -776,43 +817,22 @@ pub fn capture_prefix_splice(ex: &Expander, ld: &Loaded, map: &CrateMap) -> Resu
     let mut cols: [Vec<u32>; 8] = std::array::from_fn(|_| Vec::with_capacity(n));
     let mut by_size: Vec<usize> = (0..order.len()).collect();
     by_size.sort_unstable_by_key(|&j| Reverse(walked[j].n));
-    let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
+    let cfg_attr = Mutex::new(CfgAttrStats::default());
     let head_cap = AtomicUsize::new(0);
     let mut head_leaves_per_file: Vec<Vec<u32>> = vec![Vec::new(); order.len()];
     let head_leaves_ptr = Dst(head_leaves_per_file.as_mut_ptr());
-    let bad = AtomicUsize::new(usize::MAX);
-    let unsup = AtomicUsize::new(usize::MAX);
+    let (bad, unsup) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX));
     {
         let dst: [Dst<u32>; 8] = std::array::from_fn(|i| Dst(cols[i].as_mut_ptr()));
         let walked_ptr = Dst(walked.as_mut_ptr());
         ex.pool.for_each_claimed(by_size.len(), 0, |k| {
             let j = by_size[k];
-            let (c, b) = (order[j].0, base[j]);
-            // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
-            let w = unsafe { walked_ptr.as_mut(j) };
-            // SAFETY: files cover disjoint ranges `[b, b + w.n)` below `n == capacity`.
-            let (st, any_pin) = unsafe { place(ex, c, w, b, &dst) };
-            drop(std::mem::take(&mut w.rows));
-            if st.seen > 0 {
-                cfg_attr.lock().unwrap().add(&st);
-            }
-            // SAFETY: `[b, b + w.n)` was just written by `place`.
-            let (head, parent, size, flags) = unsafe {
-                let at = |col: usize| std::slice::from_raw_parts(dst[col].0.add(b as usize), w.n as usize);
-                (at(0), at(1), at(2), at(7))
-            };
-            if let Err(at) = nested(parent, size, b) {
-                bad.fetch_min(b as usize + at, Ordering::Relaxed);
-                return;
-            }
-            if any_pin && let Some(at) = find_unsupported(head, parent, b as usize) {
-                unsup.fetch_min(b as usize + at, Ordering::Relaxed);
-            }
-            let (hc, hl) = head_paths(head, size, flags, &w.leaves, b);
-            if hc > 0 {
-                head_cap.fetch_add(hc, Ordering::Relaxed);
-                // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
-                unsafe { head_leaves_ptr.write(j, hl) };
+            // SAFETY: `by_size` is a permutation of `0..order.len()` and ranges `[b, b + w.n)` are disjoint.
+            unsafe {
+                place_and_check_file(
+                    ex, order[j].0, walked_ptr.as_mut(j), base[j], &dst,
+                    &cfg_attr, &head_cap, head_leaves_ptr, j, &bad, &unsup,
+                );
             }
         });
         for c in &mut cols {
@@ -826,46 +846,20 @@ pub fn capture_prefix_splice(ex: &Expander, ld: &Loaded, map: &CrateMap) -> Resu
     if unsup.into_inner() != usize::MAX {
         return Err("capture_prefix_splice: unsupported syntax in prefix".into());
     }
-    let total_decls: usize = walked.iter().map(|w| w.decls.len()).sum();
-    let total_leaves: usize = walked.iter().map(|w| w.leaves.len()).sum();
-    let total_head_leaves: usize = head_leaves_per_file.iter().map(Vec::len).sum();
-    let mut decl_new: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total_decls, Default::default());
-    let mut body_leaves: Vec<u32> = Vec::with_capacity(total_leaves);
-    let mut head_leaves: Vec<u32> = Vec::with_capacity(total_head_leaves);
-    for ((w, &b), hl) in walked.iter().zip(&base).zip(head_leaves_per_file) {
-        for &(o, l) in &w.decls {
-            decl_new.insert(o, l + b);
-        }
-        body_leaves.extend(w.leaves.iter().map(|&l| l + b));
-        head_leaves.extend(hl);
-    }
+    let (mut body_leaves, mut head_leaves) = (Vec::new(), Vec::new());
+    let decl_new = collect_decls_and_leaves(&walked, &base, head_leaves_per_file, &mut body_leaves, &mut head_leaves);
     let mut opaque_defs: Vec<(u32, u32)> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
     opaque_defs.sort_unstable_by_key(|x| x.0);
     let mut local_rules_defs: Vec<(u32, u32)> =
         local.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))).collect();
     local_rules_defs.sort_unstable_by_key(|x| x.0);
-    let mut range = Vec::with_capacity(n_crates);
-    let mut root = Vec::with_capacity(n_crates);
-    let mut files = Vec::with_capacity(order.len());
-    let mut mod_files = Vec::new();
+    let (mut range, mut root, mut files, mut mod_files) =
+        (Vec::with_capacity(n_crates), Vec::with_capacity(n_crates), Vec::with_capacity(order.len()), Vec::new());
     let mut n_dead_dropped = 0usize;
-    let (mut pi, mut end) = (0, 0u32);
-    for c in 0..n_crates {
-        let lo = end;
-        while pi < order.len() && order[pi].0 == c {
-            let (fi, b) = (order[pi].1, base[pi]);
-            end = if pi + 1 < order.len() { base[pi + 1] } else { total };
-            n_dead_dropped += walked[pi].dead;
-            files.push((b, fi));
-            if f_is_root(ld, fi) {
-                root.push(b);
-            } else if let Some(&decl) = decl_new.get(&ex.arena.parent[ld.file_node[fi as usize] as usize]) {
-                mod_files.push(ModFile { decl_node: decl, file_node: b });
-            }
-            pi += 1;
-        }
-        range.push((lo, end));
-    }
+    append_crate_ranges(
+        ex, ld, 0, n_crates, &order, &base, &walked, &decl_new, 0, total,
+        &mut range, &mut root, &mut files, &mut mod_files, &mut n_dead_dropped,
+    );
     Ok(SplicedPrefix {
         meta: SplicedPrefixMeta {
             prefix_ex_crates: n_crates as u32,
@@ -949,62 +943,15 @@ pub fn splice_with_prefix(
         return splice(ex, ld, map, cols, limit);
     }
 
-    // Collect only tail files (`prefix_crates..n_crates`).
-    let tail_crates = n_crates - prefix_crates;
-    let mut by_crate: Vec<Vec<u32>> = vec![vec![]; tail_crates];
-    for (fi, f) in ld.files.iter().enumerate() {
-        let c = map.to_ex[f.crate_id as usize];
-        let root = ld.file_node[fi];
-        if c == NONE
-            || (c as usize) < prefix_crates
-            || (c as usize) >= n_crates
-            || root == NONE
-            || !matches!(f.kind, FileKind::Root | FileKind::Module)
-        {
-            continue;
-        }
-        if (root as usize) < start_node {
-            return splice(ex, ld, map, cols, limit);
-        }
-        if f.kind == FileKind::Module && ex.arena.parent[root as usize] == NONE {
-            continue;
-        }
-        if ex.dead[root as usize] != 0 {
-            continue;
-        }
-        by_crate[c as usize - prefix_crates].push(fi as u32);
-    }
-    let order: Vec<(usize, u32)> = by_crate
-        .iter()
-        .enumerate()
-        .flat_map(|(rel_c, fs)| fs.iter().map(move |&f| (prefix_crates + rel_c, f)))
-        .collect();
-
+    let Some(order) = collect_crate_files(ex, ld, map, prefix_crates, n_crates, start_node) else {
+        return splice(ex, ld, map, cols, limit);
+    };
     let tail_opaque: Vec<u32> =
         ex.macros[start_macro..].iter().filter(|m| m.opaque && m.def_node != NONE).map(|m| m.def_node).collect();
     let tail_local = local_rules_from(ex, start_macro);
-    let tail_nodes = n_old - start_node;
-    let mut want = vec![0u64; tail_nodes.div_ceil(64)];
-    for &d in tail_opaque.iter().chain(&tail_local) {
-        let d = d as usize;
-        if d < start_node {
-            return splice(ex, ld, map, cols, limit);
-        }
-        if d < n_old {
-            let wd = d - start_node;
-            want[wd >> 6] |= 1 << (wd & 63);
-        }
-    }
-    for &(_, fi) in &order {
-        if !f_is_root(ld, fi) {
-            let d = ex.arena.parent[ld.file_node[fi as usize] as usize] as usize;
-            if d < start_node {
-                return splice(ex, ld, map, cols, limit);
-            }
-            let wd = d - start_node;
-            want[wd >> 6] |= 1 << (wd & 63);
-        }
-    }
+    let Some(want) = build_want_bits(ex, ld, &order, &tail_opaque, &tail_local, start_node, n_old) else {
+        return splice(ex, ld, map, cols, limit);
+    };
 
     let mut walked: Vec<Walked> = if order.is_empty() {
         Vec::new()
@@ -1022,32 +969,14 @@ pub fn splice_with_prefix(
             dirty_base: start_node,
             globs: &globs,
         };
-        if order.len() <= 2 {
-            order.iter().map(|&(_, fi)| emit(&shared, ld, fi)).collect()
-        } else {
-            let mut by_size: Vec<usize> = (0..order.len()).collect();
-            by_size.sort_unstable_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
-            let mut walked: Vec<Option<Walked>> = (0..order.len()).map(|_| None).collect();
-            let walked_ptr = Dst(walked.as_mut_ptr());
-            ex.pool.for_each_claimed(by_size.len(), 0, |k| {
-                let j = by_size[k];
-                let w = emit(&shared, ld, order[j].1);
-                // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
-                unsafe { walked_ptr.write(j, Some(w)) };
-            });
-            walked.into_iter().map(|w| w.expect("every tail file walked")).collect()
-        }
+        walk_files_par(&shared, ld, &order)
     };
 
-    let loc_str = |o: usize| {
-        ex.arena
-            .tok_lo
-            .get(o)
-            .and_then(|&t| ex.locate(t as usize))
-            .map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()))
-    };
     if let Some(g) = walked.iter().map(|w| w.glob_err).filter(|&g| g != NONE).min() {
-        return Err(format!("unsupported: glob fn delegation whose trait is not found by its name{}", loc_str(g as usize)));
+        return Err(format!(
+            "unsupported: glob fn delegation whose trait is not found by its name{}",
+            loc_str(ex, g as usize)
+        ));
     }
     let tail_n_bodies: usize = walked.iter().map(|w| w.bodies).sum();
     let mut base = Vec::with_capacity(order.len());
@@ -1063,155 +992,64 @@ pub fn splice_with_prefix(
     let mut by_size: Vec<usize> = (0..order.len()).collect();
     by_size.sort_unstable_by_key(|&j| Reverse(walked[j].n));
 
-    let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(meta.cfg_attr);
+    let cfg_attr = Mutex::new(meta.cfg_attr);
     let head_cap = AtomicUsize::new(meta.head_cap);
     let mut head_leaves_per_file: Vec<Vec<u32>> = vec![Vec::new(); order.len()];
     let head_leaves_ptr = Dst(head_leaves_per_file.as_mut_ptr());
-    let bad = AtomicUsize::new(usize::MAX);
-    let unsup = AtomicUsize::new(usize::MAX);
+    let (bad, unsup) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX));
     {
-        let dst: [Dst<u32>; 8] = [
-            Dst(cols.head.as_mut_slice().as_mut_ptr()),
-            Dst(cols.parent.as_mut_slice().as_mut_ptr()),
-            Dst(cols.size.as_mut_slice().as_mut_ptr()),
-            Dst(cols.tok_lo.as_mut_slice().as_mut_ptr()),
-            Dst(cols.tok_hi.as_mut_slice().as_mut_ptr()),
-            Dst(cols.payload.as_mut_slice().as_mut_ptr()),
-            Dst(old.as_mut_ptr()),
-            Dst(cols.flags.as_mut_slice().as_mut_ptr()),
-        ];
+        let dst = cols_dst_ptrs(&mut cols, &mut old);
         let walked_ptr = Dst(walked.as_mut_ptr());
-        // One exclusive worker per Metal column avoids XNU per-VM-object lock contention during first-touch page
-        // faults; tail file placement runs alongside the 8 prefix column copies in the same pool dispatch!
         let n_copy_tasks = if prefix_n > 0 { 8 } else { 0 };
-        let total_tasks = n_copy_tasks + by_size.len();
-        ex.pool.for_each_claimed(total_tasks, 0, |task_idx| {
+        ex.pool.for_each_claimed(n_copy_tasks + by_size.len(), 0, |task_idx| {
             if task_idx < n_copy_tasks {
-                // SAFETY: `0..prefix_n` of column `task_idx` is exclusively written by this task (`prefix_n <= total <= cap`).
+                // SAFETY: `0..prefix_n` of column `task_idx` is exclusively written by this task.
                 unsafe { copy_u32_col_from_bytes(dst[task_idx].0, prefix.cols[task_idx], prefix_n as usize) };
             } else {
-                let k = task_idx - n_copy_tasks;
-                let j = by_size[k];
-                let (c, b) = (order[j].0, base[j]);
-                // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
-                let w = unsafe { walked_ptr.as_mut(j) };
-                // SAFETY: tail files cover disjoint ranges `[b, b + w.n)` in `prefix_n..total`.
-                let (st, any_pin) = unsafe { place(ex, c, w, b, &dst) };
-                drop(std::mem::take(&mut w.rows));
-                if st.seen > 0 {
-                    cfg_attr.lock().unwrap().add(&st);
-                }
-                // SAFETY: `[b, b + w.n)` was just written by `place`.
-                let (head, parent, size, flags) = unsafe {
-                    let at = |col: usize| std::slice::from_raw_parts(dst[col].0.add(b as usize), w.n as usize);
-                    (at(0), at(1), at(2), at(7))
-                };
-                if let Err(at) = nested(parent, size, b) {
-                    bad.fetch_min(b as usize + at, Ordering::Relaxed);
-                    return;
-                }
-                if any_pin && let Some(at) = find_unsupported(head, parent, b as usize) {
-                    unsup.fetch_min(b as usize + at, Ordering::Relaxed);
-                }
-                let (hc, hl) = head_paths(head, size, flags, &w.leaves, b);
-                if hc > 0 {
-                    head_cap.fetch_add(hc, Ordering::Relaxed);
-                    // SAFETY: `by_size` is a permutation of `0..order.len()`, so slot `j` is uniquely owned.
-                    unsafe { head_leaves_ptr.write(j, hl) };
+                let j = by_size[task_idx - n_copy_tasks];
+                // SAFETY: `by_size` is a permutation of `0..order.len()` and ranges `[b, b + w.n)` are disjoint.
+                unsafe {
+                    place_and_check_file(
+                        ex, order[j].0, walked_ptr.as_mut(j), base[j], &dst,
+                        &cfg_attr, &head_cap, head_leaves_ptr, j, &bad, &unsup,
+                    );
                 }
             }
         });
         // SAFETY: `0..prefix_n` and `prefix_n..total` were all written before `for_each_claimed` returned.
         unsafe { old.set_len(total as usize) };
     }
-    let bad = bad.into_inner();
-    if bad != usize::MAX {
-        let o = old[bad] as usize;
-        return Err(format!("splice: node {bad} (kind {}) does not nest in its parent{}", ex.arena.kind(o), loc_str(o)));
-    }
-    let unsup = unsup.into_inner();
-    if unsup != usize::MAX {
-        let o = old[unsup] as usize;
-        let what =
-            unsupported(ex.arena.head[o]).unwrap_or("pin ergonomics (`&pin mut T` / `&pin const T` in a signature)");
-        return Err(format!("unsupported: {what}{}", loc_str(o)));
-    }
-    let tail_decls: usize = walked.iter().map(|w| w.decls.len()).sum();
-    let tail_leaves: usize = walked.iter().map(|w| w.leaves.len()).sum();
-    let tail_head_leaves: usize = head_leaves_per_file.iter().map(Vec::len).sum();
-    let mut decl_new: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(tail_decls, Default::default());
-    let mut body_leaves: Vec<u32> = Vec::with_capacity(meta.body_leaves.len() + tail_leaves);
-    body_leaves.extend_from_slice(&meta.body_leaves);
-    let mut head_leaves: Vec<u32> = Vec::with_capacity(meta.head_leaves.len() + tail_head_leaves);
-    head_leaves.extend_from_slice(&meta.head_leaves);
-    for ((w, &b), hl) in walked.iter().zip(&base).zip(head_leaves_per_file) {
-        for &(o, l) in &w.decls {
-            decl_new.insert(o, l + b);
-        }
-        body_leaves.extend(w.leaves.iter().map(|&l| l + b));
-        head_leaves.extend(hl);
-    }
-
+    check_pass2_errors(ex, &old, bad.into_inner(), unsup.into_inner())?;
+    let mut body_leaves = meta.body_leaves.clone();
+    let mut head_leaves = meta.head_leaves.clone();
+    let decl_new = collect_decls_and_leaves(&walked, &base, head_leaves_per_file, &mut body_leaves, &mut head_leaves);
     let n = total as usize;
-    for c in [
-        &mut cols.head,
-        &mut cols.parent,
-        &mut cols.size,
-        &mut cols.tok_lo,
-        &mut cols.tok_hi,
-        &mut cols.payload,
-        &mut cols.flags,
-    ] {
-        c.truncate(n);
-    }
+    truncate_cols(&mut cols, n);
 
     let mut opaque_defs: FxMap<u32, u32> =
         FxMap::with_capacity_and_hasher(meta.opaque_defs.len() + tail_opaque.len(), Default::default());
     opaque_defs.extend(meta.opaque_defs.iter().copied());
-    for o in &tail_opaque {
-        if let Some(&nv) = decl_new.get(o) {
-            opaque_defs.insert(*o, nv);
-        }
-    }
+    opaque_defs.extend(tail_opaque.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))));
     let mut local_rules = Vec::with_capacity(meta.local_rules.len() + tail_local.len());
     local_rules.extend_from_slice(&meta.local_rules);
     local_rules.extend_from_slice(&tail_local);
     let mut local_rules_defs: FxMap<u32, u32> =
         FxMap::with_capacity_and_hasher(meta.local_rules_defs.len() + tail_local.len(), Default::default());
     local_rules_defs.extend(meta.local_rules_defs.iter().copied());
-    for o in &tail_local {
-        if let Some(&nv) = decl_new.get(o) {
-            local_rules_defs.insert(*o, nv);
-        }
-    }
+    local_rules_defs.extend(tail_local.iter().filter_map(|o| decl_new.get(o).map(|&nv| (*o, nv))));
 
-    let mut range = Vec::with_capacity(n_crates);
+    let (mut range, mut root) = (Vec::with_capacity(n_crates), Vec::with_capacity(n_crates));
     range.extend_from_slice(&meta.range);
-    let mut root = Vec::with_capacity(n_crates);
     root.extend_from_slice(&meta.root);
-    let mut files = Vec::with_capacity(meta.files.len() + order.len());
+    let (mut files, mut mod_files) =
+        (Vec::with_capacity(meta.files.len() + order.len()), Vec::with_capacity(meta.mod_files.len() + order.len()));
     files.extend_from_slice(&meta.files);
-    let mut mod_files = Vec::with_capacity(meta.mod_files.len() + order.len());
     mod_files.extend_from_slice(&meta.mod_files);
     let mut n_dead_dropped = meta.n_dead_dropped;
-
-    let (mut pi, mut end) = (0, prefix_n);
-    for c in prefix_crates..n_crates {
-        let lo = end;
-        while pi < order.len() && order[pi].0 == c {
-            let (fi, b) = (order[pi].1, base[pi]);
-            end = if pi + 1 < order.len() { base[pi + 1] } else { total };
-            n_dead_dropped += walked[pi].dead;
-            files.push((b, fi));
-            if f_is_root(ld, fi) {
-                root.push(b);
-            } else if let Some(&decl) = decl_new.get(&ex.arena.parent[ld.file_node[fi as usize] as usize]) {
-                mod_files.push(ModFile { decl_node: decl, file_node: b });
-            }
-            pi += 1;
-        }
-        range.push((lo, end));
-    }
+    append_crate_ranges(
+        ex, ld, prefix_crates, n_crates, &order, &base, &walked, &decl_new, prefix_n, total,
+        &mut range, &mut root, &mut files, &mut mod_files, &mut n_dead_dropped,
+    );
 
     Ok((
         Merged {

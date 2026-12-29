@@ -232,7 +232,9 @@ pub fn select_fn_with_context_pin(
 
     let entry_prefix_len = mf.blocks[0].insts.len();
     let mut rem_uses = use_cnt.clone();
-    let mut vec_lo64_only = vec![false; n_vals];
+    let mut vec_lo64_only = compute_vec_lo64_only(f);
+    let mut paired_vec = vec![None; n_vals];
+    let mut paired_hi_to_lo = vec![None; n_vals];
     let mut ctx = SelCx {
         f,
         mf: &mut mf,
@@ -241,6 +243,8 @@ pub fn select_fn_with_context_pin(
         use_cnt: &use_cnt,
         rem_uses: &mut rem_uses,
         vec_lo64_only: &mut vec_lo64_only,
+        paired_vec: &mut paired_vec,
+        paired_hi_to_lo: &mut paired_hi_to_lo,
         def_loc: &def_loc,
         fused: &mut fused,
         blk_consts: FxMap::default(),
@@ -252,6 +256,7 @@ pub fn select_fn_with_context_pin(
         pin_info: &pin_info,
     };
 
+    ctx.compute_paired_lo64_vecs();
     for bi in (0..n_blocks).rev() {
         ctx.premark_fusions(bi);
     }
@@ -278,6 +283,133 @@ fn fit_i32(val: u64, is64: bool) -> Option<i32> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PairedVec {
+    /// `(v_lo, v_hi)` from adjacent 8-byte loads `[ptr + off]` / `[ptr + off + 8]` -> single 16B `Load(V128)`.
+    Load16 { hi_val: Val, hi_bi: usize, hi_ii: usize, ld_lo_ii: usize, ld_hi_ii: usize, ptr: Val, off: i32 },
+    /// `(v_lo, v_hi)` from matching lane-wise `VecBin`s on paired/broadcast operands -> single 16B `VecBin`.
+    Bin16 { hi_val: Val, hi_bi: usize, hi_ii: usize, lhs: Val, rhs: Val },
+}
+
+#[inline]
+fn vec_bin_is_lanewise(op: VecBinOp) -> bool {
+    matches!(
+        op,
+        VecBinOp::Add
+            | VecBinOp::Sub
+            | VecBinOp::Mul
+            | VecBinOp::AddSatS
+            | VecBinOp::AddSatU
+            | VecBinOp::SubSatS
+            | VecBinOp::SubSatU
+            | VecBinOp::AvgU
+            | VecBinOp::MulHiU
+            | VecBinOp::MaddUbs
+            | VecBinOp::MaddWd
+            | VecBinOp::And
+            | VecBinOp::Or
+            | VecBinOp::Xor
+            | VecBinOp::MinS
+            | VecBinOp::MaxS
+            | VecBinOp::MinU
+            | VecBinOp::MaxU
+            | VecBinOp::CmEq
+            | VecBinOp::CmGtS
+            | VecBinOp::CmLtS
+            | VecBinOp::CmGtU
+            | VecBinOp::CmGeS
+            | VecBinOp::CmGeU
+            | VecBinOp::FAdd
+            | VecBinOp::FSub
+            | VecBinOp::FMul
+            | VecBinOp::FDiv
+            | VecBinOp::FMin
+            | VecBinOp::FMax
+    )
+}
+
+#[inline]
+fn vec_un_is_lanewise(op: VecUnOp) -> bool {
+    matches!(
+        op,
+        VecUnOp::Abs
+            | VecUnOp::Neg
+            | VecUnOp::Not
+            | VecUnOp::ShlImm(_)
+            | VecUnOp::SShrImm(_)
+            | VecUnOp::UShrImm(_)
+            | VecUnOp::Popcnt
+    )
+}
+
+/// Whole-function fixpoint: `lo64[v]` is `true` iff `v` is a `V128` whose upper 64 bits (`[64..128]`) are never read.
+fn compute_vec_lo64_only(f: &SsaFn) -> Vec<bool> {
+    let n = f.val_ty.len();
+    let mut lo64 = vec![false; n];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Some(d) = inst.dst()
+                && d.is_valid()
+                && f.val_ty[d.index()] == Ty::V128
+                && matches!(
+                    inst,
+                    Inst::VecSplat { .. }
+                        | Inst::VecBin { .. }
+                        | Inst::VecUn { .. }
+                        | Inst::VecConst { .. }
+                        | Inst::VecLoad { .. }
+                        | Inst::Copy { .. }
+                )
+            {
+                lo64[d.index()] = true;
+            }
+        }
+    }
+    fn clear(lo64: &mut [bool], changed: &mut bool, v: Val) {
+        if v.is_valid() && v.index() < lo64.len() && lo64[v.index()] {
+            lo64[v.index()] = false;
+            *changed = true;
+        }
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for b in &f.blocks {
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    clear(&mut lo64, &mut changed, v);
+                }
+            }
+            for inst in &b.insts {
+                match *inst {
+                    Inst::VecExtract { elem: crate::ir::VecElem::I64, lane: 0, .. } => {}
+                    Inst::VecBin { dst, op, lhs, rhs, .. } if vec_bin_is_lanewise(op) => {
+                        if !lo64[dst.index()] {
+                            clear(&mut lo64, &mut changed, lhs);
+                            clear(&mut lo64, &mut changed, rhs);
+                        }
+                    }
+                    Inst::VecUn { dst, op, src, .. } if vec_un_is_lanewise(op) => {
+                        if !lo64[dst.index()] {
+                            clear(&mut lo64, &mut changed, src);
+                        }
+                    }
+                    Inst::Copy { dst, src, .. } => {
+                        if !lo64[dst.index()] {
+                            clear(&mut lo64, &mut changed, src);
+                        }
+                    }
+                    _ => inst.for_each_use(|v| clear(&mut lo64, &mut changed, v)),
+                }
+            }
+            b.term.for_each_use(|v| clear(&mut lo64, &mut changed, v));
+        }
+        if !changed {
+            break;
+        }
+    }
+    lo64
+}
+
 struct SelCx<'a> {
     f: &'a SsaFn,
     mf: &'a mut X64Func,
@@ -286,6 +418,8 @@ struct SelCx<'a> {
     use_cnt: &'a [u32],
     rem_uses: &'a mut [u32],
     vec_lo64_only: &'a mut [bool],
+    paired_vec: &'a mut [Option<PairedVec>],
+    paired_hi_to_lo: &'a mut [Option<Val>],
     def_loc: &'a [Option<(usize, usize)>],
     fused: &'a mut [Vec<bool>],
     blk_consts: FxMap<(bool, u64), X64Reg>,
@@ -599,9 +733,451 @@ impl<'a> SelCx<'a> {
         None
     }
 
+    /// Discovers 16-byte paired `(v_lo, v_hi)` `vec_lo64_only` chains (`Load16` + `Bin16`) whose `v_hi` is ONLY ever
+    /// consumed alongside `v_lo` (in paired `VecBin`s or paired `SWAR movemask` / parallel bitwise trees), widening
+    /// pairs of 8-byte `movsd + pcmpeqb` ops into single 16-byte `movdqu + pcmpeqb` (`memchr` / `bstr` 55 -> 19 insns!).
+    fn compute_paired_lo64_vecs(&mut self) {
+        let n_vals = self.f.val_ty.len();
+        // 1. Seed `Load16` pairs: two `vec_lo64_only` `VecSplat(I64, Load(I64, ptr, off / off+8))` in the same block.
+        for (bi, blk) in self.f.blocks.iter().enumerate() {
+            let mut splats: Vec<(usize, Val, usize, Val, i32)> = Vec::new();
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                if let Inst::VecSplat { dst, elem: crate::ir::VecElem::I64, src } = *inst
+                    && self.vec_lo64_only[dst.index()]
+                    && let Some(li) = self.single_use_in_block(src, bi)
+                    && self.can_fold_load_at(bi, li, ii)
+                    && let Inst::Load { ty: Ty::I64, ptr, off, .. } = blk.insts[li]
+                {
+                    splats.push((ii, dst, li, ptr, off));
+                }
+            }
+            for i in 0..splats.len() {
+                let (ii_lo, v_lo, ld_lo, ptr_lo, off_lo) = splats[i];
+                if self.paired_vec[v_lo.index()].is_some() || self.paired_hi_to_lo[v_lo.index()].is_some() {
+                    continue;
+                }
+                let Some(want_off) = off_lo.checked_add(8) else {
+                    continue;
+                };
+                for &(ii_hi, v_hi, ld_hi, ptr_hi, off_hi) in &splats {
+                    if v_hi == v_lo
+                        || ptr_hi != ptr_lo
+                        || off_hi != want_off
+                        || self.paired_vec[v_hi.index()].is_some()
+                        || self.paired_hi_to_lo[v_hi.index()].is_some()
+                    {
+                        continue;
+                    }
+                    let lo_end = ii_lo.max(ii_hi);
+                    if !self.can_fold_load_at(bi, ld_lo, lo_end) || !self.can_fold_load_at(bi, ld_hi, lo_end) {
+                        continue;
+                    }
+                    self.paired_vec[v_lo.index()] = Some(PairedVec::Load16 {
+                        hi_val: v_hi,
+                        hi_bi: bi,
+                        hi_ii: ii_hi,
+                        ld_lo_ii: ld_lo,
+                        ld_hi_ii: ld_hi,
+                        ptr: ptr_lo,
+                        off: off_lo,
+                    });
+                    self.paired_hi_to_lo[v_hi.index()] = Some(v_lo);
+                    break;
+                }
+            }
+        }
+
+        // Helper: true if `v` is a 128-bit vector whose hi64 == lo64 (splat/const, NOT a `Load16`/`Bin16` pair).
+        let is_broadcast64 = |this: &Self, v: Val| -> bool {
+            if this.paired_vec[v.index()].is_some() || this.paired_hi_to_lo[v.index()].is_some() {
+                return false;
+            }
+            let Some((db, di)) = this.def_loc.get(v.index()).copied().flatten() else {
+                return false;
+            };
+            match this.f.blocks[db].insts[di] {
+                Inst::VecSplat { .. } => true,
+                Inst::VecConst { lo, hi, .. } => lo == hi,
+                _ => false,
+            }
+        };
+
+        // 2. Propagate `Bin16` pairs across blocks (SSA defs precede uses in RPO block order).
+        for (bi, blk) in self.f.blocks.iter().enumerate() {
+            let mut bins: Vec<(usize, Val, crate::ir::VecElem, VecBinOp, Val, Val)> = Vec::new();
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                if let Inst::VecBin { dst, elem, op, lhs, rhs } = *inst
+                    && self.vec_lo64_only[dst.index()]
+                    && matches!(
+                        op,
+                        VecBinOp::CmEq
+                            | VecBinOp::CmLtS
+                            | VecBinOp::CmGtS
+                            | VecBinOp::Add
+                            | VecBinOp::Sub
+                            | VecBinOp::And
+                            | VecBinOp::Or
+                            | VecBinOp::Xor
+                            | VecBinOp::MinS
+                            | VecBinOp::MaxS
+                            | VecBinOp::MinU
+                            | VecBinOp::MaxU
+                    )
+                {
+                    bins.push((ii, dst, elem, op, self.strip_copies(lhs), self.strip_copies(rhs)));
+                }
+            }
+            for i in 0..bins.len() {
+                let (_, v_lo, elem_l, op_l, a_lo, b_lo) = bins[i];
+                if self.paired_vec[v_lo.index()].is_some() || self.paired_hi_to_lo[v_lo.index()].is_some() {
+                    continue;
+                }
+                let match_op = |this: &Self, x_lo: Val, x_hi: Val| -> Option<Val> {
+                    if this.paired_hi_to_lo[x_hi.index()] == Some(x_lo) {
+                        Some(x_lo)
+                    } else if x_lo == x_hi && is_broadcast64(this, x_lo) {
+                        Some(x_lo)
+                    } else {
+                        None
+                    }
+                };
+                for &(ii_hi, v_hi, elem_h, op_h, a_hi, b_hi) in &bins[i + 1..] {
+                    if elem_h != elem_l
+                        || op_h != op_l
+                        || self.paired_vec[v_hi.index()].is_some()
+                        || self.paired_hi_to_lo[v_hi.index()].is_some()
+                    {
+                        continue;
+                    }
+                    let matched = match_op(self, a_lo, a_hi)
+                        .and_then(|l| match_op(self, b_lo, b_hi).map(|r| (l, r)))
+                        .or_else(|| {
+                            if X64Inst::vec_bin_is_comm(op_l) {
+                                match_op(self, a_lo, b_hi).and_then(|l| match_op(self, b_lo, a_hi).map(|r| (l, r)))
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some((lhs16, rhs16)) = matched {
+                        self.paired_vec[v_lo.index()] =
+                            Some(PairedVec::Bin16 { hi_val: v_hi, hi_bi: bi, hi_ii: ii_hi, lhs: lhs16, rhs: rhs16 });
+                        self.paired_hi_to_lo[v_hi.index()] = Some(v_lo);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Fixpoint prune: drop any candidate pair whose `v_hi` has ANY unpaired use!
+        let mut paired_uses = vec![0u32; n_vals];
+        loop {
+            paired_uses.fill(0);
+            // (a) Count uses inside candidate `Bin16` pairs.
+            for pv in self.paired_vec.iter().flatten() {
+                if let PairedVec::Bin16 { hi_bi, hi_ii, .. } = *pv
+                    && let Inst::VecBin { lhs, rhs, .. } = self.f.blocks[hi_bi].insts[hi_ii]
+                {
+                    if self.paired_hi_to_lo[lhs.index()].is_some() {
+                        paired_uses[lhs.index()] += 1;
+                    }
+                    if self.paired_hi_to_lo[rhs.index()].is_some() {
+                        paired_uses[rhs.index()] += 1;
+                    }
+                }
+            }
+            // (b) Count uses inside `SWAR movemask` (direct paired vectors or parallel paired bitwise trees).
+            for (bi, blk) in self.f.blocks.iter().enumerate() {
+                for inst in &blk.insts {
+                    if let Inst::IntBin { ty: Ty::I64, op: IntBinOp::Or | IntBinOp::Add, lhs, rhs, .. } = *inst
+                        && let Some((s_lo, s_hi)) = self.match_swar_movemask_u8x16_single_use(Ty::I64, lhs, rhs)
+                    {
+                        match (s_lo, s_hi) {
+                            (Ok((v_lo, 0)), Ok((v_hi, 0))) if self.paired_hi_to_lo[v_hi.index()] == Some(v_lo) => {
+                                paired_uses[v_hi.index()] += 1;
+                            }
+                            (Err(g_lo), Err(g_hi)) => {
+                                let mut leaves = Vec::new();
+                                if self.match_parallel_paired_tree(bi, g_lo, g_hi, 0, &mut leaves) {
+                                    for &(_, v_hi) in &leaves {
+                                        if self.paired_hi_to_lo[v_hi.index()].is_some() {
+                                            paired_uses[v_hi.index()] += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let mut removed = false;
+            for v_lo_idx in 0..n_vals {
+                let Some(pv) = self.paired_vec[v_lo_idx] else {
+                    continue;
+                };
+                let hi_val = match pv {
+                    PairedVec::Load16 { hi_val, .. } | PairedVec::Bin16 { hi_val, .. } => hi_val,
+                };
+                if paired_uses[hi_val.index()] < self.use_cnt[hi_val.index()] || self.use_cnt[hi_val.index()] == 0 {
+                    self.paired_vec[v_lo_idx] = None;
+                    self.paired_hi_to_lo[hi_val.index()] = None;
+                    removed = true;
+                }
+            }
+            if !removed {
+                break;
+            }
+        }
+
+        // 4. Commit surviving pairs: mark `v_hi` (and `Load16`'s 8-byte loads) fused, and unmark broadcast operands from `vec_lo64_only`.
+        for v_lo_idx in 0..n_vals {
+            let Some(pv) = self.paired_vec[v_lo_idx] else {
+                continue;
+            };
+            match pv {
+                PairedVec::Load16 { hi_bi, hi_ii, ld_lo_ii, ld_hi_ii, .. } => {
+                    self.fused[hi_bi][hi_ii] = true;
+                    self.fused[hi_bi][ld_lo_ii] = true;
+                    self.fused[hi_bi][ld_hi_ii] = true;
+                }
+                PairedVec::Bin16 { hi_bi, hi_ii, lhs, rhs, .. } => {
+                    self.fused[hi_bi][hi_ii] = true;
+                    if self.paired_vec[lhs.index()].is_none() {
+                        self.vec_lo64_only[lhs.index()] = false;
+                    }
+                    if self.paired_vec[rhs.index()].is_none() {
+                        self.vec_lo64_only[rhs.index()] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Variant of `match_swar_movemask_u8x16` requiring every intermediate instruction on the `hi` side to have
+    /// `use_cnt == 1` (used during `compute_paired_lo64_vecs` so eliminating `v_hi` cannot leave a dangling user).
+    fn match_swar_movemask_u8x16_single_use(
+        &self,
+        ty: Ty,
+        lhs: Val,
+        rhs: Val,
+    ) -> Option<(Result<(Val, u8), Val>, Result<(Val, u8), Val>)> {
+        let (s_lo, s_hi) = self.match_swar_movemask_u8x16(ty, lhs, rhs)?;
+        // Verify that every intermediate node from `rhs`/`lhs` down to `s_hi` is single-use.
+        let check_single_use = |cand: Val| -> bool {
+            let mut cur = cand;
+            for _ in 0..10 {
+                if !cur.is_valid() || self.use_cnt[cur.index()] != 1 {
+                    return false;
+                }
+                let Some((db, di)) = self.def_loc.get(cur.index()).copied().flatten() else {
+                    return false;
+                };
+                match self.f.blocks[db].insts[di] {
+                    Inst::IntBinImm {
+                        op: IntBinOp::Shl | IntBinOp::LShr | IntBinOp::And | IntBinOp::Mul,
+                        lhs: x,
+                        ..
+                    } => cur = x,
+                    Inst::IntBin { op: IntBinOp::Mul | IntBinOp::LShr | IntBinOp::And, lhs: x, .. } => cur = x,
+                    Inst::VecExtract { elem: crate::ir::VecElem::I64, vec, lane: 0, .. } => {
+                        let mut v = vec;
+                        for _ in 0..4 {
+                            if !v.is_valid() {
+                                return false;
+                            }
+                            if let Ok((target, 0)) = s_hi
+                                && v == target
+                            {
+                                return true;
+                            }
+                            if self.use_cnt[v.index()] != 1 {
+                                return false;
+                            }
+                            let Some((vb, vi)) = self.def_loc.get(v.index()).copied().flatten() else {
+                                return false;
+                            };
+                            match self.f.blocks[vb].insts[vi] {
+                                Inst::Copy { src, .. } => v = src,
+                                Inst::VecBin { elem: crate::ir::VecElem::I8, op: VecBinOp::CmLtS, lhs: a, .. } => v = a,
+                                Inst::VecBin { elem: crate::ir::VecElem::I8, op: VecBinOp::CmGtS, rhs: b, .. } => v = b,
+                                Inst::VecSplat { elem: crate::ir::VecElem::I64, src, .. } => {
+                                    return matches!(s_hi, Err(g) if self.strip_copies(src) == g);
+                                }
+                                _ => return false,
+                            }
+                        }
+                        return false;
+                    }
+                    Inst::Copy { src, .. } => cur = src,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        if check_single_use(rhs) || check_single_use(lhs) {
+            Some((s_lo, s_hi))
+        } else {
+            None
+        }
+    }
+
+    /// Matches structurally identical same-block `IntBin(Or|And|Xor)` trees `(g_lo, g_hi)` whose leaves are
+    /// single-use `VecExtract(I64, 0, v_lo)` / `VecExtract(I64, 0, v_hi)` with paired 16-byte `(v_lo, v_hi)` leaves.
+    fn match_parallel_paired_tree(
+        &self,
+        bi: usize,
+        g_lo: Val,
+        g_hi: Val,
+        depth: u8,
+        leaves: &mut Vec<(Val, Val)>,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let (g_lo, g_hi) = (self.strip_copies(g_lo), self.strip_copies(g_hi));
+        if self.use_cnt[g_lo.index()] != 1 || self.use_cnt[g_hi.index()] != 1 {
+            return false;
+        }
+        let (Some((bl, il)), Some((bh, ih))) = (
+            self.def_loc.get(g_lo.index()).copied().flatten(),
+            self.def_loc.get(g_hi.index()).copied().flatten(),
+        ) else {
+            return false;
+        };
+        if bl != bi || bh != bi {
+            return false;
+        }
+        match (&self.f.blocks[bi].insts[il], &self.f.blocks[bi].insts[ih]) {
+            (
+                &Inst::VecExtract { elem: crate::ir::VecElem::I64, vec: v_lo, lane: 0, .. },
+                &Inst::VecExtract { elem: crate::ir::VecElem::I64, vec: v_hi, lane: 0, .. },
+            ) if depth > 0 => {
+                let (v_lo, v_hi) = (self.strip_copies(v_lo), self.strip_copies(v_hi));
+                if self.paired_hi_to_lo[v_hi.index()] == Some(v_lo) {
+                    leaves.push((v_lo, v_hi));
+                    true
+                } else {
+                    false
+                }
+            }
+            (
+                &Inst::IntBin { ty: Ty::I64, op: op_l, lhs: a_lo, rhs: b_lo, .. },
+                &Inst::IntBin { ty: Ty::I64, op: op_h, lhs: a_hi, rhs: b_hi, .. },
+            ) if op_l == op_h && matches!(op_l, IntBinOp::Or | IntBinOp::And | IntBinOp::Xor) => {
+                let saved = leaves.len();
+                if self.match_parallel_paired_tree(bi, a_lo, a_hi, depth + 1, leaves)
+                    && self.match_parallel_paired_tree(bi, b_lo, b_hi, depth + 1, leaves)
+                {
+                    return true;
+                }
+                leaves.truncate(saved);
+                if self.match_parallel_paired_tree(bi, a_lo, b_hi, depth + 1, leaves)
+                    && self.match_parallel_paired_tree(bi, b_lo, a_hi, depth + 1, leaves)
+                {
+                    return true;
+                }
+                leaves.truncate(saved);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Emits a matched parallel paired bitwise tree directly on 16-byte XMMs (`por`/`pand`/`pxor`), returning root XMM.
+    fn emit_parallel_paired_tree(&mut self, bi: usize, g_lo: Val, g_hi: Val, out: &mut Vec<X64Inst>) -> X64Reg {
+        let (g_lo, g_hi) = (self.strip_copies(g_lo), self.strip_copies(g_hi));
+        let (_, il) = self.def_loc[g_lo.index()].unwrap();
+        let (_, ih) = self.def_loc[g_hi.index()].unwrap();
+        match (&self.f.blocks[bi].insts[il], &self.f.blocks[bi].insts[ih]) {
+            (
+                &Inst::VecExtract { elem: crate::ir::VecElem::I64, vec: v_lo, lane: 0, .. },
+                &Inst::VecExtract { elem: crate::ir::VecElem::I64, lane: 0, .. },
+            ) => self.vreg(self.strip_copies(v_lo)),
+            (
+                &Inst::IntBin { op, lhs: a_lo, rhs: b_lo, .. },
+                &Inst::IntBin { lhs: a_hi, rhs: b_hi, .. },
+            ) => {
+                let mut tmp = Vec::new();
+                let direct = self.match_parallel_paired_tree(bi, a_lo, a_hi, 1, &mut tmp)
+                    && self.match_parallel_paired_tree(bi, b_lo, b_hi, 1, &mut tmp);
+                let (lx, rx) = if direct {
+                    (
+                        self.emit_parallel_paired_tree(bi, a_lo, a_hi, out),
+                        self.emit_parallel_paired_tree(bi, b_lo, b_hi, out),
+                    )
+                } else {
+                    (
+                        self.emit_parallel_paired_tree(bi, a_lo, b_hi, out),
+                        self.emit_parallel_paired_tree(bi, b_lo, a_hi, out),
+                    )
+                };
+                let dst = self.mf.new_vreg(X64RegClass::Xmm);
+                let vop = match op {
+                    IntBinOp::Or => VecBinOp::Or,
+                    IntBinOp::And => VecBinOp::And,
+                    _ => VecBinOp::Xor,
+                };
+                out.push(X64Inst::VecBin { dst, elem: crate::ir::VecElem::I64, op: vop, lhs: lx, rhs: rx });
+                dst
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Matches a single-sided same-block `IntBin(Or|And|Xor)` tree whose leaves are single-use `VecExtract(I64, 0, vx)`.
+    fn match_lo64_vec_tree(&self, bi: usize, g: Val, depth: u8, leaves: &mut Vec<Val>) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let g = self.strip_copies(g);
+        if self.use_cnt[g.index()] != 1 {
+            return false;
+        }
+        let Some((b, i)) = self.def_loc.get(g.index()).copied().flatten() else {
+            return false;
+        };
+        if b != bi {
+            return false;
+        }
+        match self.f.blocks[bi].insts[i] {
+            Inst::VecExtract { elem: crate::ir::VecElem::I64, vec, lane: 0, .. } if depth > 0 => {
+                leaves.push(self.strip_copies(vec));
+                true
+            }
+            Inst::IntBin { ty: Ty::I64, op: IntBinOp::Or | IntBinOp::And | IntBinOp::Xor, lhs, rhs, .. } => {
+                self.match_lo64_vec_tree(bi, lhs, depth + 1, leaves)
+                    && self.match_lo64_vec_tree(bi, rhs, depth + 1, leaves)
+            }
+            _ => false,
+        }
+    }
+
+    /// Emits a matched single-sided lo64 bitwise tree in XMM (`por`/`pand`/`pxor`), avoiding GPR round-trips.
+    fn emit_lo64_vec_tree(&mut self, bi: usize, g: Val, out: &mut Vec<X64Inst>) -> X64Reg {
+        let g = self.strip_copies(g);
+        let (_, i) = self.def_loc[g.index()].unwrap();
+        match self.f.blocks[bi].insts[i] {
+            Inst::VecExtract { elem: crate::ir::VecElem::I64, vec, lane: 0, .. } => self.vreg(self.strip_copies(vec)),
+            Inst::IntBin { op, lhs, rhs, .. } => {
+                let lx = self.emit_lo64_vec_tree(bi, lhs, out);
+                let rx = self.emit_lo64_vec_tree(bi, rhs, out);
+                let dst = self.mf.new_vreg(X64RegClass::Xmm);
+                let vop = match op {
+                    IntBinOp::Or => VecBinOp::Or,
+                    IntBinOp::And => VecBinOp::And,
+                    _ => VecBinOp::Xor,
+                };
+                out.push(X64Inst::VecBin { dst, elem: crate::ir::VecElem::I64, op: vop, lhs: lx, rhs: rx });
+                dst
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// Emits baseline SSE2/SSE4.1 `pmovmskb` for 16-byte SWAR `simd_bitmask` from `(src_lo, src_hi)`.
     fn emit_swar_movemask_u8x16(
         &mut self,
+        bi: usize,
         out: &mut Vec<X64Inst>,
         d: X64Reg,
         src_lo: Result<(Val, u8), Val>,
@@ -612,6 +1188,20 @@ impl<'a> SelCx<'a> {
         {
             out.push(X64Inst::VecAnyTrue { dst: d, vec: self.vreg(v1), is_mask: true });
             return;
+        }
+        if let (Ok((v_lo, 0)), Ok((v_hi, 0))) = (src_lo, src_hi)
+            && self.paired_hi_to_lo[v_hi.index()] == Some(v_lo)
+        {
+            out.push(X64Inst::VecAnyTrue { dst: d, vec: self.vreg(v_lo), is_mask: true });
+            return;
+        }
+        if let (Err(g_lo), Err(g_hi)) = (src_lo, src_hi) {
+            let mut leaves = Vec::new();
+            if self.match_parallel_paired_tree(bi, g_lo, g_hi, 0, &mut leaves) {
+                let root = self.emit_parallel_paired_tree(bi, g_lo, g_hi, out);
+                out.push(X64Inst::VecAnyTrue { dst: d, vec: root, is_mask: true });
+                return;
+            }
         }
         let to_lo_xmm = |this: &mut Self, out: &mut Vec<X64Inst>, s: Result<(Val, u8), Val>| -> X64Reg {
             match s {
@@ -624,9 +1214,14 @@ impl<'a> SelCx<'a> {
                     x
                 }
                 Err(g) => {
-                    let x = this.mf.new_vreg(X64RegClass::Xmm);
-                    out.push(X64Inst::MovGprXmm { dst: x, src: this.vreg(g), is64: true, to_xmm: true });
-                    x
+                    let mut leaves = Vec::new();
+                    if this.match_lo64_vec_tree(bi, g, 0, &mut leaves) {
+                        this.emit_lo64_vec_tree(bi, g, out)
+                    } else {
+                        let x = this.mf.new_vreg(X64RegClass::Xmm);
+                        out.push(X64Inst::MovGprXmm { dst: x, src: this.vreg(g), is64: true, to_xmm: true });
+                        x
+                    }
                 }
             }
         };
@@ -634,6 +1229,7 @@ impl<'a> SelCx<'a> {
         let packed = self.mf.new_vreg(X64RegClass::Xmm);
         if let Err(g_hi) = src_hi
             && self.target.has(super::X64Features::SSE41)
+            && !self.match_lo64_vec_tree(bi, g_hi, 0, &mut Vec::new())
         {
             out.push(X64Inst::VecInsert {
                 dst: packed,
@@ -727,30 +1323,38 @@ impl<'a> SelCx<'a> {
         None
     }
 
-    /// Matches 32-bit lane rotate-by-16 (`(x << 16) | (x >>u 16)` in native `I32` or SWAR `I64` form)
-    /// -> 2-instruction baseline SSE2 `pshuflw $0xB1; pshufhw $0xB1` (`VecRot32Imm16`, 0 extra XMM regs!).
-    fn match_swar_vec_rot16_i32(&self, lhs: Val, rhs: Val) -> Option<Val> {
-        let match_sh16 = |v: Val| -> Option<(bool, Val)> {
+    /// Matches 32-bit lane rotate-right by `k in 1..=31` (`(x << (32 - k)) | (x >>u k)` in native `I32` or SWAR `I64`)
+    /// -> `VecRot32Imm { dst, src, ror_amt: k }` (`k == 16`: `pshuflw+pshufhw`; else `xmm15` scratch, 0 spills!).
+    fn match_swar_vec_rot_i32(&self, lhs: Val, rhs: Val) -> Option<(Val, u8)> {
+        let match_sh = |v: Val| -> Option<(bool, u8, Val)> {
             let v = self.strip_copies(v);
             let (db, di) = self.def_loc.get(v.index()).copied().flatten()?;
             match self.f.blocks[db].insts[di] {
-                Inst::VecUn { elem: crate::ir::VecElem::I32, op: VecUnOp::ShlImm(16), src, .. } => {
-                    Some((true, self.strip_copies(src)))
+                Inst::VecUn { elem: crate::ir::VecElem::I32, op: VecUnOp::ShlImm(k), src, .. }
+                    if (1..32).contains(&k) =>
+                {
+                    Some((true, k, self.strip_copies(src)))
                 }
-                Inst::VecUn { elem: crate::ir::VecElem::I32, op: VecUnOp::UShrImm(16), src, .. } => {
-                    Some((false, self.strip_copies(src)))
+                Inst::VecUn { elem: crate::ir::VecElem::I32, op: VecUnOp::UShrImm(k), src, .. }
+                    if (1..32).contains(&k) =>
+                {
+                    Some((false, k, self.strip_copies(src)))
                 }
                 Inst::VecBin { op: VecBinOp::And, lhs: a, rhs: b, .. } => match self.match_swar_vec_shift_i32(a, b) {
-                    Some((VecUnOp::ShlImm(16), src)) => Some((true, src)),
-                    Some((VecUnOp::UShrImm(16), src)) => Some((false, src)),
+                    Some((VecUnOp::ShlImm(k), src)) if (1..32).contains(&k) => Some((true, k, src)),
+                    Some((VecUnOp::UShrImm(k), src)) if (1..32).contains(&k) => Some((false, k, src)),
                     _ => None,
                 },
                 _ => None,
             }
         };
-        let (l_shl, l_src) = match_sh16(lhs)?;
-        let (r_shl, r_src) = match_sh16(rhs)?;
-        (l_shl != r_shl && l_src == r_src).then_some(l_src)
+        let (l_shl, l_k, l_src) = match_sh(lhs)?;
+        let (r_shl, r_k, r_src) = match_sh(rhs)?;
+        if l_shl != r_shl && l_src == r_src && l_k + r_k == 32 {
+            Some((l_src, if l_shl { r_k } else { l_k }))
+        } else {
+            None
+        }
     }
 
     /// If `idx` is `VecBin(And, inner, 0x8F8F...)` (emitted by `lift.rs` for `_mm_shuffle_epi8`), returns `Some(inner)`:
@@ -1910,14 +2514,49 @@ impl<'a> SelCx<'a> {
                         IntBinOp::Add | IntBinOp::Sub | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor | IntBinOp::Mul
                     ) =>
                 {
-                    // Wave 128: 16-byte SWAR `simd_bitmask` -> hardware SSE2 `pmovmskb` (MUST run BEFORE rotate/shld!).
+                    // Wave 128/130: 16-byte SWAR `simd_bitmask` -> hardware SSE2 `pmovmskb` (with 16B paired & XMM bitwise trees!).
                     if matches!(op, IntBinOp::Or | IntBinOp::Add)
                         && let Some((s_lo, s_hi)) = self.match_swar_movemask_u8x16(ty, lhs, rhs)
                     {
-                        let v_lo = match s_lo { Ok((v, _)) => v, Err(g) => g };
-                        let v_hi = match s_hi { Ok((v, _)) => v, Err(g) => g };
-                        self.replace_pure_operands(bi, &[v_lo, v_hi], &[lhs, rhs]);
-                        let same_full_vec = matches!((s_lo, s_hi), (Ok((a, 0)), Ok((b, 1))) if a == b);
+                        let mut keep = Vec::new();
+                        let paired_direct = matches!(
+                            (s_lo, s_hi),
+                            (Ok((v_lo, 0)), Ok((v_hi, 0)))
+                                if self.paired_hi_to_lo[v_hi.index()] == Some(v_lo)
+                        );
+                        if paired_direct {
+                            if let Ok((v_lo, 0)) = s_lo {
+                                keep.push(v_lo);
+                            }
+                        } else if let (Err(g_lo), Err(g_hi)) = (s_lo, s_hi)
+                            && {
+                                let mut pairs = Vec::new();
+                                if self.match_parallel_paired_tree(bi, g_lo, g_hi, 0, &mut pairs) {
+                                    keep.extend(pairs.into_iter().map(|(l, _)| l));
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        {
+                        } else {
+                            for s in [s_lo, s_hi] {
+                                match s {
+                                    Ok((v, _)) => keep.push(v),
+                                    Err(g) => {
+                                        let mut leaves = Vec::new();
+                                        if self.match_lo64_vec_tree(bi, g, 0, &mut leaves) {
+                                            keep.extend(leaves);
+                                        } else {
+                                            keep.push(g);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.replace_pure_operands(bi, &keep, &[lhs, rhs]);
+                        let same_full_vec =
+                            paired_direct || matches!((s_lo, s_hi), (Ok((a, 0)), Ok((b, 1))) if a == b);
                         if !same_full_vec {
                             if let Ok((v, 0)) = s_lo && self.rem_uses[v.index()] == 1 {
                                 self.vec_lo64_only[v.index()] = true;
@@ -2241,10 +2880,10 @@ impl<'a> SelCx<'a> {
                         }
                     }
                 }
-                // `VecBin`: SWAR 32-bit `rotr16`/`paddd`/`pslld`/`psrld` recovery, else 16B-aligned `StackSlot` `VecLoad` -> `VecBinMem`!
+                // `VecBin`: SWAR 32-bit `rotr{1..31}`/`paddd`/`pslld`/`psrld` recovery, else 16B-aligned `StackSlot` `VecLoad` -> `VecBinMem`!
                 Inst::VecBin { dst, elem, op, lhs, rhs } => {
                     if op == VecBinOp::Or
-                        && let Some(src) = self.match_swar_vec_rot16_i32(lhs, rhs)
+                        && let Some((src, _)) = self.match_swar_vec_rot_i32(lhs, rhs)
                     {
                         self.replace_pure_operands(bi, &[src], &[lhs, rhs]);
                         continue;
@@ -2368,7 +3007,9 @@ impl<'a> SelCx<'a> {
                     }
                 }
                 Inst::VecSplat { dst, elem: crate::ir::VecElem::I64, src } => {
-                    if self.vec_lo64_only[dst.index()]
+                    if let Some(PairedVec::Load16 { ptr, off, .. }) = self.paired_vec[dst.index()] {
+                        self.premark_mem_addr(bi, ptr, off);
+                    } else if self.vec_lo64_only[dst.index()]
                         && let Some(li) = self.fusible_any_mem_load(bi, src, Ty::I64, ii)
                     {
                         self.mark_fused(bi, li);
@@ -2794,7 +3435,7 @@ impl<'a> SelCx<'a> {
                 if matches!(op, IntBinOp::Or | IntBinOp::Add)
                     && let Some((s_lo, s_hi)) = self.match_swar_movemask_u8x16(ty, lhs, rhs)
                 {
-                    self.emit_swar_movemask_u8x16(out, d, s_lo, s_hi);
+                    self.emit_swar_movemask_u8x16(bi, out, d, s_lo, s_hi);
                     return Some(());
                 }
                 if op == IntBinOp::Or
@@ -4603,16 +5244,16 @@ impl<'a> SelCx<'a> {
 
             // ---- 128-bit SSE2 / SSE4.1 SIMD (`V128`) ----
             Inst::VecSplat { dst, elem, src } => {
-                // Direct 0-cycle `pxor xmm, xmm` for zero splat and `pcmpeqd xmm, xmm` for all-ones splat!
+                // Direct 0-cycle `pxor`/`pcmpeqd` for zero/all-ones splat, else 1-insn PC-relative `VecConst128`!
                 if let Some((db, di)) = self.def_loc[src.index()]
                     && let Inst::Const { ty, val, .. } = self.f.blocks[db].insts[di]
                     && !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64)
                 {
-                    let mask = match elem {
-                        crate::ir::VecElem::I8 => 0xFF,
-                        crate::ir::VecElem::I16 => 0xFFFF,
-                        crate::ir::VecElem::I32 => 0xFFFF_FFFF,
-                        crate::ir::VecElem::I64 => u64::MAX,
+                    let (mask, mul) = match elem {
+                        crate::ir::VecElem::I8 => (0xFFu64, 0x0101_0101_0101_0101u64),
+                        crate::ir::VecElem::I16 => (0xFFFF, 0x0001_0001_0001_0001),
+                        crate::ir::VecElem::I32 => (0xFFFF_FFFF, 0x0000_0001_0000_0001),
+                        crate::ir::VecElem::I64 => (u64::MAX, 1),
                         _ => unreachable!(),
                     };
                     let masked = (val & ty.mask_u64()) & mask;
@@ -4624,19 +5265,29 @@ impl<'a> SelCx<'a> {
                         out.push(X64Inst::VecConst { dst: self.vreg(dst), all_ones: true });
                         return Some(());
                     }
-                }
-                if elem == crate::ir::VecElem::I64 && self.vec_lo64_only[dst.index()] {
-                    if let Some(mem) = self.resolve_fused_load_mem(bi, src) {
-                        out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::F64, mem });
-                    } else {
-                        out.push(X64Inst::MovGprXmm {
-                            dst: self.vreg(dst),
-                            src: self.vreg(src),
-                            is64: true,
-                            to_xmm: true,
-                        });
-                    }
+                    let w64 = masked.wrapping_mul(mul);
+                    out.push(X64Inst::VecConst128 { dst: self.vreg(dst), lo: w64, hi: w64 });
                     return Some(());
+                }
+                if elem == crate::ir::VecElem::I64 {
+                    if let Some(PairedVec::Load16 { ptr, off, .. }) = self.paired_vec[dst.index()] {
+                        let mem = self.resolve_mem_addr(bi, ptr, off);
+                        out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::V128, mem });
+                        return Some(());
+                    }
+                    if self.vec_lo64_only[dst.index()] {
+                        if let Some(mem) = self.resolve_fused_load_mem(bi, src) {
+                            out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::F64, mem });
+                        } else {
+                            out.push(X64Inst::MovGprXmm {
+                                dst: self.vreg(dst),
+                                src: self.vreg(src),
+                                is64: true,
+                                to_xmm: true,
+                            });
+                        }
+                        return Some(());
+                    }
                 }
                 out.push(X64Inst::VecSplat { dst: self.vreg(dst), elem, src: self.vreg(src) });
             }
@@ -4651,9 +5302,9 @@ impl<'a> SelCx<'a> {
             Inst::VecBin { dst, elem, op, lhs, rhs } => {
                 let d = self.vreg(dst);
                 if op == VecBinOp::Or
-                    && let Some(src) = self.match_swar_vec_rot16_i32(lhs, rhs)
+                    && let Some((src, ror_amt)) = self.match_swar_vec_rot_i32(lhs, rhs)
                 {
-                    out.push(X64Inst::VecRot32Imm16 { dst: d, src: self.vreg(src) });
+                    out.push(X64Inst::VecRot32Imm { dst: d, src: self.vreg(src), ror_amt });
                     return Some(());
                 }
                 if op == VecBinOp::Xor
@@ -4802,25 +5453,8 @@ impl<'a> SelCx<'a> {
                     out.push(X64Inst::VecConst { dst: d, all_ones: false });
                 } else if lo == u64::MAX && hi == u64::MAX {
                     out.push(X64Inst::VecConst { dst: d, all_ones: true });
-                } else if lo == hi {
-                    let t = self.mat_imm(out, true, lo);
-                    out.push(X64Inst::VecSplat { dst: d, elem: crate::ir::VecElem::I64, src: t });
                 } else {
-                    let t_lo = self.mat_imm(out, true, lo);
-                    if hi == 0 {
-                        out.push(X64Inst::MovGprXmm { dst: d, src: t_lo, is64: true, to_xmm: true });
-                    } else {
-                        let tmp = self.mf.new_vreg(X64RegClass::Xmm);
-                        let t_hi = self.mat_imm(out, true, hi);
-                        out.push(X64Inst::MovGprXmm { dst: tmp, src: t_lo, is64: true, to_xmm: true });
-                        out.push(X64Inst::VecInsert {
-                            dst: d,
-                            elem: crate::ir::VecElem::I64,
-                            vec: tmp,
-                            lane: 1,
-                            val: t_hi,
-                        });
-                    }
+                    out.push(X64Inst::VecConst128 { dst: d, lo, hi });
                 }
             }
 

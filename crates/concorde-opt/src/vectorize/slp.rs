@@ -343,6 +343,9 @@ fn is_comm_vec_bin(op: VecBinOp) -> bool {
             | VecBinOp::FMax
             | VecBinOp::AddSatS
             | VecBinOp::AddSatU
+            | VecBinOp::AvgU
+            | VecBinOp::MaddWd
+            | VecBinOp::MulHiU
     )
 }
 
@@ -373,9 +376,103 @@ fn pure_vec_key(f: &SsaFn, defs: &Defs, inst: &Inst) -> Option<(Val, Ty, PureVec
     }
 }
 
-/// Fast O(N) `V128` pack/constant/splat/shift/load/store/CSE cleanup pass (zero cost when `f.val_ty` has no `Ty::V128`):
+fn propagate_copies(f: &mut SsaFn) {
+    let n = f.val_ty.len();
+    let mut repl: Vec<Val> = (0..n).map(|i| Val(i as u32)).collect();
+    let mut any = false;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::Copy { dst, src, .. } = *inst
+                && dst != src
+            {
+                repl[dst.index()] = src;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    for i in 0..n {
+        let mut cur = repl[i];
+        for _ in 0..16 {
+            let next = repl[cur.index()];
+            if next == cur || next.index() == i {
+                break;
+            }
+            cur = next;
+        }
+        repl[i] = cur;
+    }
+    for b in &mut f.blocks {
+        for p in &mut b.phis {
+            for (_, v) in &mut p.args {
+                *v = repl[v.index()];
+            }
+        }
+        for inst in &mut b.insts {
+            inst.remap_uses(|v| *v = repl[v.index()]);
+        }
+        b.term.remap_uses(|v| *v = repl[v.index()]);
+    }
+}
+
+/// Hoists non-trivial (`lo != hi`, 10-insn ARM64 materialization) `VecConst` tables out of call-free loops into
+/// `before_loops` (capped at 8 per preheader so SIMD register pressure stays well below 32 V-regs).
+fn hoist_loop_vconsts(f: &mut SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], loop_has_call: &[bool]) -> usize {
+    if forest.loops.is_empty()
+        || !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecConst { lo, hi, .. } if lo != hi)))
+    {
+        return 0;
+    }
+    let mut pre_hoisted: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut moved = 0usize;
+    for bi in 0..f.blocks.len() {
+        let l = forest.of_block[bi];
+        if l == NONE || loop_has_call[l as usize] {
+            continue;
+        }
+        let mut outer_l = l as usize;
+        let mut any_call = loop_has_call[outer_l];
+        while let Some(up) = forest.loops[outer_l].parent {
+            outer_l = up as usize;
+            any_call |= loop_has_call[outer_l];
+        }
+        if any_call {
+            continue;
+        }
+        let Some(pre) = before_loops(f, forest, preds, bi) else {
+            continue;
+        };
+        let pi = pre.index();
+        let mut to_move: Vec<(usize, Inst)> = Vec::new();
+        for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
+            if let Inst::VecConst { lo, hi, .. } = *inst
+                && lo != hi
+            {
+                let cnt = pre_hoisted.entry(pi).or_insert(0);
+                if *cnt < 8 {
+                    *cnt += 1;
+                    to_move.push((ii, inst.clone()));
+                }
+            }
+        }
+        if !to_move.is_empty() {
+            for &(ii, _) in to_move.iter().rev() {
+                f.blocks[bi].insts.remove(ii);
+            }
+            for (_, inst) in to_move {
+                f.blocks[pi].insts.push(inst);
+                moved += 1;
+            }
+        }
+    }
+    moved
+}
+
+/// Fast O(N) `V128` pack/constant/splat/shift/load/store/CSE/hoist cleanup (zero cost when `f.val_ty` has no `V128`):
 /// - Promotes paired `(Phi<I64>, Phi<I64>)` -> `Phi<V128>` (`glam` `acc`/`a3`, `uuid-simd`, `base64-simd`, `encoding_rs`)
-/// - Per-block pure `V128` CSE (`VecConst`, `VecBin`, `VecUn`, `VecTbl`, `VecSplat`, `VecBsl`, `VecExt`, `VecExtract`, `VecInsert`)
+/// - Dominator-scoped pure `V128` CSE (`VecConst`/`VecBin`/`VecUn`/`VecTbl`/`VecSplat`/`VecBsl`/`VecExt`/`Extract`/`Insert`)
 /// - `VecInsert(VecSplat(I64, Const(lo)), 1, Const(hi))` -> `VecConst { lo, hi }`
 /// - `VecSplat(I64, Const(c))` -> `VecConst { lo: c, hi: c }`
 /// - `VecSplat(I64, dup32(VecExtract(half, v) | Load(I64, p, off)))` -> `VecExtract/Load(F32)` + `VecSplat(F32)` (`glam`!)
@@ -384,21 +481,45 @@ fn pure_vec_key(f: &SsaFn, defs: &Defs, inst: &Inst) -> Option<(Val, Ty, PureVec
 /// - `VecInsert(VecSplat(I64, VecExtract(I64, 0, v)), 1, VecExtract(I64, 1, v))` -> `Copy(v)`
 /// - `VecBin(Shl|LShr|AShr, lhs, uniform_const_k)` -> `VecUn(ShlImm|UShrImm|SShrImm, lhs)` (`vshrq_n_u16/u32`!)
 /// - `VecInsert(VecSplat(I64, Load(I64, p, off)), 1, Load(I64, p, off + 8))` -> `VecLoad { ptr: p, off }`
-/// - Adjacent `Store(I64, p, off, VecExtract(0, v))` + `Store(I64, p, off + 8, VecExtract(1, v))` -> `VecStore`.
+/// - Adjacent `Store(I64, p, off, VecExtract(0, v))` + `Store(I64, p, off + 8, VecExtract(1, v))` -> `VecStore`
+/// - Hoists non-trivial `VecConst` tables out of call-free loops and copy-propagates for `isel_vec` by-element `fmul`!
 fn fold_vec_packs(f: &mut SsaFn) -> usize {
     if !f.val_ty.contains(&Ty::V128) {
         return 0;
     }
     let mut total = 0usize;
     let mut replaced_loads: std::collections::HashSet<Val> = std::collections::HashSet::new();
+    let (dom, preds) = DomTree::compute_with_preds(f);
+    let forest = LoopForest::build(f, &dom, &preds);
+    let block_calls: Vec<u32> =
+        f.blocks.iter().map(|b| b.insts.iter().filter(|i| matches!(i, Inst::Call(_))).count() as u32).collect();
+    let fn_has_call = block_calls.iter().any(|&c| c > 0);
+    let loop_has_call: Vec<bool> =
+        forest.loops.iter().map(|lp| lp.blocks.iter().any(|&b| block_calls[b.index()] > 0)).collect();
     for round in 0..6 {
         let allow_dup32 = round >= 1;
         let mut round_done = promote_vec_phis(f);
         let defs = Defs::new(f);
         let mut dead_stores: Vec<(usize, usize)> = Vec::new();
         let mut insert_before: Vec<(usize, usize, Inst)> = Vec::new();
-        for bi in 0..f.blocks.len() {
-            let mut seen_vec: std::collections::HashMap<PureVecKey, Val> = std::collections::HashMap::new();
+        let mut seen_vec: std::collections::HashMap<PureVecKey, (Val, usize, u32)> = std::collections::HashMap::new();
+        let mut undo_stack: Vec<Vec<PureVecKey>> = Vec::new();
+        let mut dfs: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((bi, exiting)) = dfs.pop() {
+            if exiting {
+                if let Some(keys) = undo_stack.pop() {
+                    for k in keys {
+                        seen_vec.remove(&k);
+                    }
+                }
+                continue;
+            }
+            dfs.push((bi, true));
+            for &kid in dom.children[bi].iter().rev() {
+                dfs.push((kid.index(), false));
+            }
+            let mut local_keys: Vec<PureVecKey> = Vec::new();
+            let mut cur_epoch = 0u32;
             let n_insts = f.blocks[bi].insts.len();
             let mut skip_next = false;
             for ii in 0..n_insts {
@@ -407,6 +528,10 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                     continue;
                 }
                 let inst = f.blocks[bi].insts[ii].clone();
+                if matches!(inst, Inst::Call(_)) {
+                    cur_epoch += 1;
+                    continue;
+                }
                 let mut rewrote = false;
                 match inst {
                     Inst::Bitcast { dst, dst_ty: Ty::F32, src } => {
@@ -651,19 +776,47 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                     }
                     _ => {}
                 }
-                // Per-block pure `V128` CSE (catches newly-identical `VecConst`/`VecBin`/`VecTbl`/`VecExtract`
-                // cascades exposed after `VecInsert` packs collapse to `Copy` — e.g. `uuid-simd` & `glam`!).
+                // Dominator-scoped pure `V128` CSE (catches newly-identical `VecConst`/`VecBin`/`VecTbl`/`VecExtract`
+                // cascades both within a block and across call-free dominated child blocks — `uuid-simd` & `glam`!).
                 if let Some((dst, ty, key)) = pure_vec_key(f, &defs, &f.blocks[bi].insts[ii]) {
-                    if let Some(&prev) = seen_vec.get(&key) {
+                    let hit = seen_vec.get(&key).copied().filter(|&(prev, def_bb, def_ep)| {
+                        if def_bb == bi {
+                            def_ep == cur_epoch
+                        } else if def_ep != block_calls[def_bb] || cur_epoch != 0 {
+                            false
+                        } else if matches!(key, PureVecKey::Extract(Ty::F32 | Ty::F64, ..))
+                            && defs.pos(prev).is_some_and(|(pb, pi)| {
+                                matches!(
+                                    f.blocks[pb].insts.get(pi + 1),
+                                    Some(Inst::VecSplat { src, .. }) if *src == prev
+                                )
+                            })
+                        {
+                            // Preserve single-use `VecExtract -> VecSplat -> FMul` for ARM64 by-element `fmul`.
+                            false
+                        } else {
+                            let same_cf_loop = {
+                                let l0 = forest.of_block[def_bb];
+                                let l1 = forest.of_block[bi];
+                                l0 != NONE && l0 == l1 && !loop_has_call[l0 as usize]
+                            };
+                            !fn_has_call
+                                || same_cf_loop
+                                || (preds[bi].len() == 1 && preds[bi][0].index() == def_bb)
+                        }
+                    });
+                    if let Some((prev, _, _)) = hit {
                         f.blocks[bi].insts[ii] = Inst::Copy { dst, ty, src: prev };
                         if !rewrote {
                             round_done += 1;
                         }
-                    } else {
-                        seen_vec.insert(key, dst);
+                    } else if !seen_vec.contains_key(&key) {
+                        seen_vec.insert(key, (dst, bi, cur_epoch));
+                        local_keys.push(key);
                     }
                 }
             }
+            undo_stack.push(local_keys);
         }
         if !dead_stores.is_empty() || !insert_before.is_empty() {
             enum Edit {
@@ -699,14 +852,20 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
             break;
         }
     }
-    if total > 0 && !replaced_loads.is_empty() {
-        crate::gvn::dce(f);
-        let mut uses = Vec::new();
-        fill_uses(f, &mut uses);
-        for b in &mut f.blocks {
-            b.insts.retain(|inst| {
-                !matches!(inst, Inst::Load { dst, .. } if replaced_loads.contains(dst) && uses[dst.index()] == 0)
-            });
+    total += hoist_loop_vconsts(f, &forest, &preds, &loop_has_call);
+    if total > 0 {
+        // Propagate every `Copy` created by `fold_vec_packs` so `isel_vec` sees direct `VecSplat(F32) -> FMul`
+        // (unlocking ARM64 NEON by-element `fmul.4s v, v_m, v_s[0]` in `glam`!) and DCE drops dead copies/loads.
+        propagate_copies(f);
+        if !replaced_loads.is_empty() {
+            crate::gvn::dce(f);
+            let mut uses = Vec::new();
+            fill_uses(f, &mut uses);
+            for b in &mut f.blocks {
+                b.insts.retain(|inst| {
+                    !matches!(inst, Inst::Load { dst, .. } if replaced_loads.contains(dst) && uses[dst.index()] == 0)
+                });
+            }
         }
     }
     total

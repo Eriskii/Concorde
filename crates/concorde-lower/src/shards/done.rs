@@ -42,7 +42,6 @@ struct Finished {
 
 /// The shards' const-eval scratch, modules, reference logs, counts and `Cx` maps once merged, sent to the thread that
 /// frees them.
-#[allow(dead_code)]
 struct Dead(
     Vec<crate::ceval::Scratch>,
     Vec<Appendix>,
@@ -719,7 +718,6 @@ impl Namer {
         let total_keys: usize = shards.iter().map(|s| s.0.2.len()).sum();
 
         // Free shard interners, mangle caches, and key tables off the critical path when `!sync_drop`.
-        #[allow(dead_code)]
         struct DeadShards(Vec<(NamerShard, Shift)>);
         // SAFETY: `dead_vec` is exclusively owned and no references remain after parallel naming completes.
         unsafe impl Send for DeadShards {}
@@ -871,7 +869,8 @@ impl Namer {
         let dead = DeadShards(dead_vec);
         let _ = std::thread::Builder::new().name("concorde-lower-drop-namer".into()).spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
-            drop(dead);
+            let DeadShards(v) = dead;
+            drop(v);
         });
     }
 }

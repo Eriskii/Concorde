@@ -156,6 +156,7 @@ struct Interval {
 struct RegSlot {
     start: u32,
     end: u32,
+    prefix_max_end: u32,
     range_off: u32,
     range_len: u32,
 }
@@ -240,6 +241,8 @@ struct RaScratch {
     coal_merged_blks: Vec<u32>,
     coal_vb_pool: Vec<Vec<u32>>,
     coal_vb_touched: Vec<u32>,
+    copy_pairs: Vec<(VReg, VReg)>,
+    loop_depths: Vec<u16>,
 }
 
 impl RaScratch {
@@ -262,6 +265,7 @@ impl RaScratch {
             cur_end, active_in_blk, blk_segs, remat_def, buddy, alloc, gpr_ivs, fpr_ivs,
             spill_bytes, cold_call_vregs,
             coal_cands, coal_uf, coal_use_cnt, coal_is_zero_def, coal_live_tmp, coal_merged_blks, coal_vb_touched,
+            copy_pairs, loop_depths,
         );
         if self.coal_vb_pool.capacity() > 4096 {
             self.coal_vb_pool.clear();
@@ -1543,18 +1547,25 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, sc: &mut R
             vreg_blocks[a as usize].clear();
             vreg_blocks[a as usize].extend_from_slice(&merged_blks);
         }
-        // Soundly merge `b`'s live bits into `a`'s live bits in-place (`O(n_blocks)`).
+        // Soundly merge `b`'s live bits into `a`'s live bits in-place.
+        // O(1) fast-path for block-local `b` (not in `live_in`/`live_out` of its sole block).
         let (aw, ab) = ((a as usize) >> 6, 1u64 << ((a as usize) & 63));
         let (bw, bb) = ((b as usize) >> 6, 1u64 << ((b as usize) & 63));
-        for bi in 0..n_blocks {
-            let base = bi * n_words;
-            if (live_in[base + bw] & bb) != 0 {
-                live_in[base + aw] |= ab;
-                live_in[base + bw] &= !bb;
-            }
-            if (live_out[base + bw] & bb) != 0 {
-                live_out[base + aw] |= ab;
-                live_out[base + bw] &= !bb;
+        let b_is_local = b_blks.len() == 1 && {
+            let base = (b_blks[0] as usize) * n_words;
+            (live_in[base + bw] & bb) == 0 && (live_out[base + bw] & bb) == 0
+        };
+        if !b_is_local {
+            for bi in 0..n_blocks {
+                let base = bi * n_words;
+                if (live_in[base + bw] & bb) != 0 {
+                    live_in[base + aw] |= ab;
+                    live_in[base + bw] &= !bb;
+                }
+                if (live_out[base + bw] & bb) != 0 {
+                    live_out[base + aw] |= ab;
+                    live_out[base + bw] &= !bb;
+                }
             }
         }
         any = true;
@@ -1568,9 +1579,10 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, sc: &mut R
 
 /// Computes exact natural loop depths on `mf.blocks` via iterative RPO back-edge reachability,
 /// combined with any pre-stamped `blk.loop_depth` so `regalloc` NEVER spills hot loop variables due to stale depths.
-fn compute_mfunc_loop_depths(mf: &MFunc) -> Vec<u16> {
+fn compute_mfunc_loop_depths_into(mf: &MFunc, depths: &mut Vec<u16>) {
     let n = mf.blocks.len();
-    let mut depths: Vec<u16> = mf.blocks.iter().map(|b| b.loop_depth).collect();
+    depths.clear();
+    depths.extend(mf.blocks.iter().map(|b| b.loop_depth));
     if n <= 1
         || n > 4096
         || !mf
@@ -1579,7 +1591,7 @@ fn compute_mfunc_loop_depths(mf: &MFunc) -> Vec<u16> {
             .enumerate()
             .any(|(bi, blk)| blk.succs.iter().any(|&s| (s as usize) <= bi))
     {
-        return depths;
+        return;
     }
     // Build predecessor lists + iterative DFS post-order to get RPO indices.
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1661,7 +1673,6 @@ fn compute_mfunc_loop_depths(mf: &MFunc) -> Vec<u16> {
     for bi in 0..n {
         depths[bi] = depths[bi].max(computed[bi]);
     }
-    depths
 }
 
 /// Allocates physical ARM64 registers for every `VReg` in `mf`, resolves all `ParCopy` groups (with cycle breaking),
@@ -1754,7 +1765,8 @@ fn allocate_with_reserved_inner(
 
     // 4. Build EXACT hole-aware live-range segments (`seg_nodes`), EXACT per-block CFG-aware `crosses_call`,
     //    `100^loop_depth` weights, and rematerialization detection!
-    let loop_depths = compute_mfunc_loop_depths(mf);
+    compute_mfunc_loop_depths_into(mf, &mut sc.loop_depths);
+    let loop_depths = &sc.loop_depths;
     reset_fill(&mut sc.iv_start, n_vregs, u32::MAX);
     reset_fill(&mut sc.iv_end, n_vregs, 0u32);
     reset_fill(&mut sc.iv_weight, n_vregs, 0.0f64);
@@ -2206,9 +2218,11 @@ fn allocate_with_reserved_inner(
         }
     }
 
-    // Collect up to 2 coalescing buddies per vreg (`vreg -> other vreg` copied to/from) so linear scan can prefer a buddy's reg!
+    // Collect up to 2 coalescing buddies per vreg AND copy pairs for hint propagation.
     reset_fill(&mut sc.buddy, n_vregs, [u32::MAX; 2]);
     let buddy = &mut sc.buddy;
+    sc.copy_pairs.clear();
+    let copy_pairs = &mut sc.copy_pairs;
     let mut add_buddy = |a: usize, b: u32| {
         if buddy[a][0] == u32::MAX {
             buddy[a][0] = b;
@@ -2222,12 +2236,14 @@ fn allocate_with_reserved_inner(
                 MInst::Mov { dst, src, .. } if !dst.is_phys() && !src.is_phys() => {
                     add_buddy(dst.index(), src.0);
                     add_buddy(src.index(), dst.0);
+                    copy_pairs.push((*dst, *src));
                 }
                 MInst::ParCopy(moves) => {
                     for m in moves {
                         if !m.dst.is_phys() && !m.src.is_phys() {
                             add_buddy(m.dst.index(), m.src.0);
                             add_buddy(m.src.index(), m.dst.0);
+                            copy_pairs.push((m.dst, m.src));
                         }
                     }
                 }
@@ -2253,41 +2269,40 @@ fn allocate_with_reserved_inner(
         }
     }
 
-    // Clear unusable clobbered ABI hints on call-crossing intervals, then propagate ONLY surviving usable hints
-    // across `Mov`/`ParCopy` chains (so call-crossing params in un-clobbered caller regs or `x19..x28` coalesce cleanly!).
+    // Clear unusable clobbered ABI hints on call-crossing intervals, then propagate ONLY
+    // surviving usable hints across `copy_pairs` (avoiding 3 extra full-IR walks).
     for v in 0..n_vregs {
         let h = mf.vreg_hint[v];
         if h < 32 && (call_clob[v] & (1u32 << h)) != 0 {
             mf.vreg_hint[v] = u8::MAX;
         }
     }
-    let propagate_safe_hint = |hints: &mut [u8], a: VReg, b: VReg, call_clob: &[u32]| {
-        let (ai, bi) = (a.index(), b.index());
-        if ai < hints.len() && bi < hints.len() {
-            let (ha, hb) = (hints[ai], hints[bi]);
-            if ha != u8::MAX && hb == u8::MAX && ha < 32 && (call_clob[bi] & (1u32 << ha)) == 0 {
-                hints[bi] = ha;
-            } else if hb != u8::MAX && ha == u8::MAX && hb < 32 && (call_clob[ai] & (1u32 << hb)) == 0 {
-                hints[ai] = hb;
-            }
-        }
-    };
-    for _ in 0..3 {
-        for blk in &mf.blocks {
-            for inst in &blk.insts {
-                match inst {
-                    MInst::Mov { dst, src, .. } if !dst.is_phys() && !src.is_phys() => {
-                        propagate_safe_hint(&mut mf.vreg_hint, *dst, *src, &call_clob);
+    if !copy_pairs.is_empty() {
+        for _ in 0..3 {
+            let mut any_hint = false;
+            for &(a, b) in copy_pairs.iter() {
+                let (ai, bi) = (a.index(), b.index());
+                if ai < mf.vreg_hint.len() && bi < mf.vreg_hint.len() {
+                    let (ha, hb) = (mf.vreg_hint[ai], mf.vreg_hint[bi]);
+                    if ha != u8::MAX
+                        && hb == u8::MAX
+                        && ha < 32
+                        && (call_clob[bi] & (1u32 << ha)) == 0
+                    {
+                        mf.vreg_hint[bi] = ha;
+                        any_hint = true;
+                    } else if hb != u8::MAX
+                        && ha == u8::MAX
+                        && hb < 32
+                        && (call_clob[ai] & (1u32 << hb)) == 0
+                    {
+                        mf.vreg_hint[ai] = hb;
+                        any_hint = true;
                     }
-                    MInst::ParCopy(moves) => {
-                        for m in moves {
-                            if !m.dst.is_phys() && !m.src.is_phys() {
-                                propagate_safe_hint(&mut mf.vreg_hint, m.dst, m.src, &call_clob);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+            }
+            if !any_hint {
+                break;
             }
         }
     }
@@ -2676,11 +2691,16 @@ fn allocate_with_reserved_inner(
     mf.frameless = is_frameless;
 
     // 7. Rewrite all instructions in every block: replace VRegs with physical regs, resolve ParCopy, insert spills!
+    // Reuse a single `new_insts` buffer across blocks (eliminating millions of per-block heap allocs).
     let mut wrap_cursor = 0usize;
+    let mut new_insts: Vec<MInst> = Vec::new();
     for (bi, blk) in mf.blocks.iter_mut().enumerate() {
-        let old = std::mem::take(&mut blk.insts);
-        let mut new_insts = Vec::with_capacity(old.len() + 4);
-        for (ii, inst) in old.into_iter().enumerate() {
+        let mut old = std::mem::take(&mut blk.insts);
+        new_insts.clear();
+        if new_insts.capacity() < old.len() + 4 {
+            new_insts.reserve(old.len() + 4 - new_insts.capacity());
+        }
+        for (ii, inst) in old.drain(..).enumerate() {
             let wrap_idx = if wrap_cursor < cold_wrap_plans.len()
                 && cold_wrap_plans[wrap_cursor].0 == bi as u32
                 && cold_wrap_plans[wrap_cursor].1 == ii as u32
@@ -2703,7 +2723,8 @@ fn allocate_with_reserved_inner(
                 }
             }
         }
-        blk.insts = new_insts;
+        std::mem::swap(&mut blk.insts, &mut new_insts);
+        new_insts = old;
     }
 
     Some(())
@@ -2876,8 +2897,15 @@ fn linear_scan_bank_with_scratch(
         if iv.start >= reg_max_end[ru] || iv.end <= reg_min_start[ru] {
             return true;
         }
-        for s in &reg_slots[ru] {
-            if s.end > iv.start && iv.end > s.start {
+        let slots = &reg_slots[ru];
+        // Binary search to the first slot with `start >= iv.end`, then walk backward until
+        // `prefix_max_end <= iv.start` (O(log K + overlapping), 100% bit-exact!).
+        let pos = slots.partition_point(|s| s.start < iv.end);
+        for s in slots[..pos].iter().rev() {
+            if s.prefix_max_end <= iv.start {
+                break;
+            }
+            if s.end > iv.start {
                 if s.range_len == 1 && iv.range_len == 1 {
                     return false;
                 }
@@ -2993,12 +3021,28 @@ fn linear_scan_bank_with_scratch(
             mark_callee(r, used_callee_gpr, used_callee_fpr);
             reg_min_start[ru] = reg_min_start[ru].min(iv.start);
             reg_max_end[ru] = reg_max_end[ru].max(iv.end);
-            reg_slots[ru].push(RegSlot {
-                start: iv.start,
-                end: iv.end,
-                range_off: iv.range_off,
-                range_len: iv.range_len,
-            });
+            let slots = &mut reg_slots[ru];
+            let ins = slots.partition_point(|s| s.start <= iv.start);
+            let prev_max = if ins > 0 { slots[ins - 1].prefix_max_end } else { 0 };
+            let new_max = prev_max.max(iv.end);
+            slots.insert(
+                ins,
+                RegSlot {
+                    start: iv.start,
+                    end: iv.end,
+                    prefix_max_end: new_max,
+                    range_off: iv.range_off,
+                    range_len: iv.range_len,
+                },
+            );
+            let mut cur_max = new_max;
+            for s in &mut slots[ins + 1..] {
+                if s.prefix_max_end >= cur_max {
+                    break;
+                }
+                s.prefix_max_end = cur_max;
+                cur_max = cur_max.max(s.end);
+            }
         } else {
             let sz = if iv.class == RegClass::Vec { 16 } else { 8 };
             spill_bytes.push((iv.vreg, sz));

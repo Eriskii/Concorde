@@ -1225,9 +1225,11 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
         return BranchProbInfo { cond_probs: vec![None], block_freq: vec![1024] };
     }
 
-    // 1. Identify landing pads, cold/trap blocks, calls, and structural backedge targets in one O(B+I) pass.
+    // 1. Identify landing pads, cold/trap blocks, calls, atomic RMW/CAS,
+    // and structural backedge targets in one O(B+I) pass.
     let mut is_cold = vec![false; n];
     let mut has_call = vec![false; n];
+    let mut has_atomic_rmw = vec![false; n];
     let mut is_loop_hdr = vec![false; n];
     for (bi, b) in f.blocks.iter().enumerate() {
         if b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
@@ -1237,13 +1239,19 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
             has_call[bi] = true;
         }
         for inst in &b.insts {
-            if let Inst::Call(ci) = inst {
-                has_call[bi] = true;
-                if let Some(lp) = ci.lpad
-                    && lp.index() < n
-                {
-                    is_cold[lp.index()] = true;
+            match inst {
+                Inst::Call(ci) => {
+                    has_call[bi] = true;
+                    if let Some(lp) = ci.lpad
+                        && lp.index() < n
+                    {
+                        is_cold[lp.index()] = true;
+                    }
                 }
+                Inst::AtomicCas { .. } | Inst::AtomicRmw { .. } => {
+                    has_atomic_rmw[bi] = true;
+                }
+                _ => {}
             }
         }
         b.term.for_each_succ(|s| {
@@ -1532,6 +1540,11 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
                             ICmpOp::SGt | ICmpOp::SGe => 850,
                             _ => 500,
                         }
+                    } else if has_atomic_rmw[ti] != has_atomic_rmw[ei] {
+                        // Rule 5b (Wave 130): Plain non-atomic fast path vs atomic CAS/RMW
+                        // slow path (e.g. `rustc_data_structures::sync::Lock` single-threaded
+                        // `strb` vs parallel `casab`/`caslb`) -> 85% vs 15%!
+                        if has_atomic_rmw[ti] { 150 } else { 850 }
                     } else if has_call[ti] != has_call[ei] {
                         // Rule 6: Call-free fast path vs Call/TailCall slow path -> 82% vs 18% (< 20%!).
                         if has_call[ti] { 180 } else { 820 }

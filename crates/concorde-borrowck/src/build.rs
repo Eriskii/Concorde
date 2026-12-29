@@ -322,6 +322,7 @@ pub(crate) enum BorrowRead {
     ClosureRef,
     NoWriteBack,
     WriteOnly,
+    WriteOnlyKeepFields,
 }
 
 /// Maps a multi-region struct field bucket mask (from `sig::struct_field_buckets`) and remaining projections
@@ -627,7 +628,7 @@ impl B<'_, '_> {
         let rty = match p.root { Root::Local(l) => self.ir.locals[l as usize].ty, _ => root_ty };
         if let Some(&Proj::Field(k)) = p.projs.first()
             && k < 8
-            && (rty == 0 || self.cx.tys.kind(rty) == tk::TUPLE)
+            && (rty == 0 || matches!(self.cx.tys.kind(rty), tk::TUPLE | tk::ADT))
             && let Some(ev) = self.tuple_elem_val(v, k as usize)
         {
             if ev == NONE {
@@ -1083,7 +1084,7 @@ impl B<'_, '_> {
                     BorrowRead::All | BorrowRead::ClosureRef | BorrowRead::NoWriteBack => self.flow(v, ALL, t, INNER),
                     BorrowRead::InnerOnly => self.flow(v, INNER, t, INNER),
                     BorrowRead::TopOnly => self.flow(v, TOP, t, INNER),
-                    BorrowRead::WriteOnly => {}
+                    BorrowRead::WriteOnly | BorrowRead::WriteOnlyKeepFields => {}
                 }
                 if v != NONE && self.is_multi_region_adt(o.ty) {
                     self.k.temp_ref_vals.push((t, v));
@@ -1093,7 +1094,7 @@ impl B<'_, '_> {
                 }
             }
             OpK::P(p) => {
-                if mutable {
+                if mutable && !matches!(read, BorrowRead::WriteOnlyKeepFields) {
                     self.poison_tuple_elems(self.root_val(&p));
                 }
                 // A borrow of data behind a shared reference or a raw pointer takes no loan (rustc's
@@ -1304,7 +1305,9 @@ impl B<'_, '_> {
                 _ => None,
             };
             match read {
-                BorrowRead::WriteOnly if mutable => self.flow(t, INNER, v, field_sb.unwrap_or(ALL)),
+                BorrowRead::WriteOnly | BorrowRead::WriteOnlyKeepFields if mutable => {
+                    self.flow(t, INNER, v, field_sb.unwrap_or(ALL))
+                }
                 BorrowRead::ClosureRef if mutable => {
                     self.flow(v, ALL, t, INNER);
                     self.flow(t, INNER, v, INNER);

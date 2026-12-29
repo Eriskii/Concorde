@@ -300,56 +300,18 @@ impl RootIndex {
 
 /// Owned `'static` heavy fields extracted from a finished `Cx` so their deallocation runs off the critical path on a
 /// `Qos::Utility` thread (`worklist.rs`, `shards/done.rs`).
-#[allow(dead_code)]
-pub(crate) struct CxGarbage {
-    sh: std::sync::Arc<crate::shared::Shared>,
-    tcx: concorde_ty::solve_cpu::Tcx,
-    layout_cache: FxMap<u32, Result<concorde_layout::L, concorde_layout::LayoutError>>,
-    layout_table: Option<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
-    nd: FxMap<u32, u8>,
-    nad: FxMap<u32, bool>,
-    fids: BaseMap<Key, FuncId>,
-    queue: Vec<Key>,
-    strs: BaseMap<Vec<u8>, u32>,
-    vtables: BaseMap<(u32, u32), u32>,
-    statics: BaseMap<u32, u32>,
-    static_list: Vec<(u32, u32, u32)>,
-    static_vals: Option<BaseMap<u32, ()>>,
-    exported: Option<FxMap<String, u32>>,
-    impl_trait: FxMap<u32, u32>,
-    fixed_defs: FxMap<(&'static str, &'static str), Option<u32>>,
-    locs: BaseMap<(u32, u32, u32), u32>,
-    evald: FxMap<(u32, u32), u32>,
-    shapes_seen: concorde_cpu::FxSet<u32>,
-    shapes_fixed: concorde_cpu::FxSet<u32>,
-    canon_buf: Vec<u32>,
-    canon_again: FxMap<u32, u32>,
-    nounwind: FxMap<u32, bool>,
-    ext_funcs: Vec<FuncId>,
-    deferred: Option<Vec<(FuncId, Key)>>,
-    refs: Option<Box<crate::refs::Refs>>,
-    ceval: crate::ceval::Scratch,
-    items: Vec<crate::merge::Item>,
-    static_refs: Vec<(u32, u32)>,
-    coro: crate::coro::CoroCx,
-    mangle: crate::mangle::Cache,
-    inst_cache_1: FxMap<u64, concorde_ty::solve_cpu::Instance>,
-    inst_cache_2: FxMap<(u32, u32, u32), concorde_ty::solve_cpu::Instance>,
-    inst_cache_n: FxMap<Box<[u32]>, concorde_ty::solve_cpu::Instance>,
-    fx_scratch: Option<crate::fx::FxScratch>,
-    sess_lazy: Option<std::sync::Arc<concorde_check::remap::LazyBodies>>,
-    sess_on_demand: Option<std::sync::Arc<concorde_check::on_demand::OnDemand>>,
-    sess_typed: std::sync::Arc<FxMap<u32, std::sync::Arc<concorde_check::typed::TypedBody>>>,
-    sess_closures: std::sync::Arc<FxMap<u32, (u32, u32)>>,
-    tls: FxMap<u32, Rc<TL>>,
-    prim_tls: [Option<Rc<TL>>; concorde_ty::consts::ty::UNIT as usize + 1],
-    const_vals: FxMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
-}
+pub(crate) struct CxGarbage(Box<dyn std::any::Any>);
 
 // SAFETY: `CxGarbage` is only constructed at the end of a `Cx`'s lifetime (`Shard::finish`, end of `lower_all`) when
 // every `Fx` is already dropped and no other reference to any `Rc<TL>` or `Rc<CVal>` exists anywhere; all other fields
 // are exclusively owned `'static` allocations and `Arc`s (Metal buffers release thread-safely).
 unsafe impl Send for CxGarbage {}
+
+impl Drop for CxGarbage {
+    fn drop(&mut self) {
+        let _ = &self.0;
+    }
+}
 
 impl<'a> Cx<'a> {
     /// Extracts all heavy owned `'static` fields right before `self` is dropped so their deallocation can run on a
@@ -365,50 +327,56 @@ impl<'a> Cx<'a> {
             concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 },
             1,
         );
-        CxGarbage {
-            sh: std::mem::replace(&mut self.sh, crate::shared::Shared::empty_arc()),
-            tcx: std::mem::replace(&mut self.lc.tcx.solver.tcx, spare),
-            layout_cache: self.lc.take_cache(),
-            layout_table: self.lc.table.take(),
-            nd: std::mem::take(&mut self.nd),
-            nad: std::mem::take(&mut self.nad),
-            fids: std::mem::take(&mut self.fids),
-            queue: std::mem::take(&mut self.queue),
-            strs: std::mem::take(&mut self.strs),
-            vtables: std::mem::take(&mut self.vtables),
-            statics: std::mem::take(&mut self.statics),
-            static_list: std::mem::take(&mut self.static_list),
-            static_vals: self.static_vals.take(),
-            exported: self.exported.take(),
-            impl_trait: std::mem::take(&mut self.impl_trait),
-            fixed_defs: std::mem::take(&mut self.fixed_defs),
-            locs: std::mem::take(&mut self.locs),
-            evald: std::mem::take(&mut self.evald),
-            shapes_seen: std::mem::take(&mut self.shapes_seen),
-            shapes_fixed: std::mem::take(&mut self.shapes_fixed),
-            canon_buf: std::mem::take(&mut self.canon_buf),
-            canon_again: std::mem::take(&mut self.canon_again),
-            nounwind: std::mem::take(&mut self.nounwind),
-            ext_funcs: std::mem::take(&mut self.ext_funcs),
-            deferred: self.deferred.take(),
-            refs: self.refs.take(),
-            ceval: std::mem::take(&mut self.ceval),
-            items: std::mem::take(&mut self.items),
-            static_refs: std::mem::take(&mut self.static_refs),
-            coro: std::mem::take(&mut self.coro),
-            mangle: std::mem::take(&mut self.mangle),
-            inst_cache_1: std::mem::take(&mut self.inst_cache_1),
-            inst_cache_2: std::mem::take(&mut self.inst_cache_2),
-            inst_cache_n: std::mem::take(&mut self.inst_cache_n),
-            fx_scratch: self.fx_scratch.take(),
-            sess_lazy: self.sess.lazy.take(),
-            sess_on_demand: self.sess.on_demand.take(),
-            sess_typed: std::mem::take(&mut self.sess.typed),
-            sess_closures: std::mem::take(&mut self.sess.closures),
-            tls: std::mem::take(&mut self.tls),
-            prim_tls: std::mem::replace(&mut self.prim_tls, [const { None }; concorde_ty::consts::ty::UNIT as usize + 1]),
-            const_vals: std::mem::take(&mut self.const_vals),
-        }
+        CxGarbage(Box::new((
+            (
+                std::mem::replace(&mut self.sh, crate::shared::Shared::empty_arc()),
+                std::mem::replace(&mut self.lc.tcx.solver.tcx, spare),
+                self.lc.take_cache(),
+                self.lc.table.take(),
+                std::mem::take(&mut self.nd),
+                std::mem::take(&mut self.nad),
+                std::mem::take(&mut self.fids),
+                std::mem::take(&mut self.queue),
+                std::mem::take(&mut self.strs),
+                std::mem::take(&mut self.vtables),
+                std::mem::take(&mut self.statics),
+                std::mem::take(&mut self.static_list),
+                self.static_vals.take(),
+                self.exported.take(),
+            ),
+            (
+                std::mem::take(&mut self.impl_trait),
+                std::mem::take(&mut self.fixed_defs),
+                std::mem::take(&mut self.locs),
+                std::mem::take(&mut self.evald),
+                std::mem::take(&mut self.shapes_seen),
+                std::mem::take(&mut self.shapes_fixed),
+                std::mem::take(&mut self.canon_buf),
+                std::mem::take(&mut self.canon_again),
+                std::mem::take(&mut self.nounwind),
+                std::mem::take(&mut self.ext_funcs),
+                self.deferred.take(),
+                self.refs.take(),
+                std::mem::take(&mut self.ceval),
+                std::mem::take(&mut self.items),
+            ),
+            (
+                std::mem::take(&mut self.static_refs),
+                std::mem::take(&mut self.coro),
+                std::mem::take(&mut self.mangle),
+                std::mem::take(&mut self.inst_cache_1),
+                std::mem::take(&mut self.inst_cache_2),
+                std::mem::take(&mut self.inst_cache_n),
+                self.fx_scratch.take(),
+                self.sess.lazy.take(),
+                self.sess.on_demand.take(),
+                std::mem::take(&mut self.sess.typed),
+                std::mem::take(&mut self.sess.closures),
+                std::mem::take(&mut self.tls),
+                std::mem::replace(&mut self.prim_tls, [const { None }; concorde_ty::consts::ty::UNIT as usize + 1]),
+                std::mem::take(&mut self.const_vals),
+            ),
+        )))
     }
 
     /// A context with nothing lowered and empty caches; the user crate's settings, the copied state of a shard and the

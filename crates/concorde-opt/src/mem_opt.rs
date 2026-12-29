@@ -428,6 +428,9 @@ pub(crate) struct PtrTable {
     /// Wave 124 (`#3036` §1): Entry `param_noalias` root `Val` for pointers derived purely via pointer arithmetic
     /// (`Copy`/`Bitcast`/`Add`/`Sub`/`PtrIdx`/same-root `Select`/`Phi`, NEVER through `Load`!).
     noalias_root: Vec<Val>,
+    /// Wave 130: Values proven in `[0, u32::MAX]`, so `base + (idx << scale)` (`scale <= 4`,
+    /// `0 < base_off <= 2^40`) can never wrap `i64` or reach offsets `< base_off`.
+    nonneg_u32: Vec<bool>,
 }
 
 impl PtrTable {
@@ -450,6 +453,7 @@ impl PtrTable {
         let mut slot_min_origin: Vec<i64> = vec![0; nv];
         let mut ro_ptr: Vec<bool> = vec![false; nv];
         let mut noalias_root: Vec<Val> = vec![Val::INVALID; nv];
+        let mut nonneg_u32: Vec<bool> = vec![false; nv];
         let mut const_val: Vec<Option<i64>> = vec![None; nv];
         let mut ro_globals: FxSet<u32> = FxSet::default();
         let mut rpo_pos: Vec<u32> = vec![u32::MAX; f.blocks.len()];
@@ -481,6 +485,22 @@ impl PtrTable {
                 match *inst {
                     Inst::Const { dst, val, .. } => {
                         const_val[dst.index()] = Some(val as i64);
+                        if val <= 0xFFFF_FFFF {
+                            nonneg_u32[dst.index()] = true;
+                        }
+                    }
+                    Inst::ZExt { dst, src_ty: Ty::I8 | Ty::I16 | Ty::I32, .. } => {
+                        nonneg_u32[dst.index()] = true;
+                    }
+                    Inst::IntBinImm { dst, ty, op: IntBinOp::And, imm, .. }
+                        if matches!(ty, Ty::I8 | Ty::I16 | Ty::I32) || imm <= 0xFFFF_FFFF =>
+                    {
+                        nonneg_u32[dst.index()] = true;
+                    }
+                    Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, imm, .. }
+                        if matches!(ty, Ty::I8 | Ty::I16 | Ty::I32) || (imm & 63) >= 32 =>
+                    {
+                        nonneg_u32[dst.index()] = true;
                     }
                     Inst::Param { dst, .. } => {
                         info[dst.index()] = (MemBase::Param(dst), 0);
@@ -514,6 +534,7 @@ impl PtrTable {
                         slot_min_origin[dst.index()] = slot_min_origin[src.index()];
                         ro_ptr[dst.index()] = ro_ptr[src.index()];
                         noalias_root[dst.index()] = noalias_root[src.index()];
+                        nonneg_u32[dst.index()] = nonneg_u32[src.index()];
                         const_val[dst.index()] = const_val[src.index()];
                     }
                     Inst::Bitcast { dst, dst_ty, src }
@@ -595,12 +616,34 @@ impl PtrTable {
                         if tr.is_valid() && tr == noalias_root[fval.index()] {
                             noalias_root[dst.index()] = tr;
                         }
+                        if nonneg_u32[tval.index()] && nonneg_u32[fval.index()] {
+                            nonneg_u32[dst.index()] = true;
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        Self { info, slot_min_origin, ro_ptr, ro_globals, noalias_root }
+        Self { info, slot_min_origin, ro_ptr, ro_globals, noalias_root, nonneg_u32 }
+    }
+
+    /// True iff `loc` is strictly below `base + (idx << scale)` on the same base object
+    /// (`0 < base_off <= 2^40`, `scale <= 4`, `0 <= idx <= u32::MAX`, `0 <= loc.off`,
+    /// `loc.off + loc.size <= base_off`).
+    #[inline]
+    pub fn idx_strictly_above_loc(&self, base: Val, idx: Val, scale: u8, loc: MemLoc) -> bool {
+        if scale > 4
+            || !idx.is_valid()
+            || !self.nonneg_u32.get(idx.index()).copied().unwrap_or(false)
+        {
+            return false;
+        }
+        let (wbase, woff) = self.base_and_off(base);
+        loc.base == wbase
+            && woff > 0
+            && woff <= (1i64 << 40)
+            && loc.off >= 0
+            && loc.off.checked_add(loc.size as i64).is_some_and(|hi| hi <= woff)
     }
 
     /// Returns the entry `param_noalias` root `Val` if `ptr` was derived purely via pointer arithmetic
@@ -8229,6 +8272,8 @@ fn forward_and_rle_pass(
             &mut self,
             f: &SsaFn,
             base: Val,
+            idx: Val,
+            scale: u8,
             ptrs: &PtrTable,
             na_info: &NoaliasParamInfo,
             slot_min_cap: &[u32],
@@ -8243,41 +8288,26 @@ fn forward_and_rle_pass(
                 _ => None,
             };
             let base_disjoint_from_write = |loc_base: MemBase, loc_opt: Option<MemLoc>| -> bool {
-                if let Some(loc) = loc_opt
-                    && ((loc.is_unescaped_slot(f) && loc_base != wbase)
+                if let Some(loc) = loc_opt {
+                    if ptrs.idx_strictly_above_loc(base, idx, scale, loc) {
+                        return true;
+                    }
+                    if (loc.is_unescaped_slot(f) && loc_base != wbase)
                         || (matches!(loc_base, MemBase::Slot(_))
                             && loc_base != wbase
-                            && is_loc_uncaptured(f, loc, slot_min_cap)))
-                {
-                    return true;
+                            && is_loc_uncaptured(f, loc, slot_min_cap))
+                    {
+                        return true;
+                    }
                 }
                 if w_whole_uncap_slot.is_some_and(|ws| loc_base != MemBase::Slot(ws)) {
                     return true;
                 }
+                if idx_bases_disjoint(f, na_info, loc_base, wbase, false) {
+                    return true;
+                }
                 match (loc_base, wbase) {
-                    (MemBase::Slot(s), wb) if !f.slots[s.index()].escaped && wb != MemBase::Slot(s) => true,
                     (MemBase::Slot(s1), MemBase::Slot(s2)) => s1 != s2,
-                    (MemBase::Slot(_), MemBase::Param(_)) | (MemBase::Param(_), MemBase::Slot(_)) => true,
-                    (MemBase::Param(p1), MemBase::Param(p2)) => {
-                        p1 != p2 && (f.param_noalias.contains(p1) || f.param_noalias.contains(p2))
-                    }
-                    (MemBase::Param(p), MemBase::Global(_)) | (MemBase::Global(_), MemBase::Param(p)) => {
-                        f.param_noalias.contains(p)
-                    }
-                    (MemBase::Param(p), MemBase::Ptr(v)) | (MemBase::Ptr(v), MemBase::Param(p)) => {
-                        na_info.is_disjoint_from_ptr(p, v) || na_info.is_unescaped_fresh_alloc(v)
-                    }
-                    (MemBase::Slot(_) | MemBase::Global(_), MemBase::Ptr(r))
-                    | (MemBase::Ptr(r), MemBase::Slot(_) | MemBase::Global(_))
-                        if na_info.is_unescaped_fresh_alloc(r) =>
-                    {
-                        true
-                    }
-                    (MemBase::Ptr(r), MemBase::Ptr(v)) | (MemBase::Ptr(v), MemBase::Ptr(r))
-                        if na_info.is_fresh_alloc(r) && na_info.is_disjoint_from_ptr(r, v) =>
-                    {
-                        true
-                    }
                     (MemBase::Global(g1), MemBase::Global(g2)) => !matches!(
                         (g1, g2),
                         (GlobalKind::Data(_), GlobalKind::Data(_))
@@ -8285,7 +8315,6 @@ fn forward_and_rle_pass(
                             | (GlobalKind::Tls(_), GlobalKind::Tls(_))
                             | (GlobalKind::ExtDataGot(_), GlobalKind::ExtDataGot(_))
                     ),
-                    (MemBase::Slot(_), MemBase::Global(_)) | (MemBase::Global(_), MemBase::Slot(_)) => true,
                     _ => false,
                 }
             };
@@ -8363,8 +8392,8 @@ fn forward_and_rle_pass(
                 Inst::VecStore { ptr, off, .. } => {
                     self.kill_aliasing(f, ptrs.loc_of_ptr(ptr, off, 16), ptrs, na_info, slot_min_cap);
                 }
-                Inst::StoreIdx { base, .. } => {
-                    self.kill_store_idx(f, base, ptrs, na_info, slot_min_cap);
+                Inst::StoreIdx { base, idx, scale, .. } => {
+                    self.kill_store_idx(f, base, idx, scale, ptrs, na_info, slot_min_cap);
                 }
                 Inst::Call(ref ci) => {
                     if call_may_write_mem(ci, attrs) {
@@ -9283,34 +9312,23 @@ fn forward_and_rle_pass(
                     state.idx_known.insert(key, dst);
                 }
                 Inst::StoreIdx { ty, base, idx, scale, val } => {
-                    state.kill_store_idx(f, base, ptrs, na_info, slot_min_cap);
+                    state.kill_store_idx(f, base, idx, scale, ptrs, na_info, slot_min_cap);
                     state.idx_known.insert(IdxKey { base, idx, scale, ty }, val);
                 }
-                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
-                    let sloc = ptrs.loc_of_slot(src_slot, src_off, len);
-                    let wloc = ptrs.loc_of_slot(dst_slot, dst_off, len);
-                    if len == 0 || state.are_copy_peers(sloc, wloc) {
-                        *changed = true;
-                        continue;
-                    }
-                    let forwarded = state.snapshot_copy(sloc, wloc);
-                    let (trans_peers, n_trans) = state.collect_copy_peers(sloc);
-                    state.kill_aliasing(f, wloc, ptrs, na_info, slot_min_cap);
-                    for (floc, fty, fval) in forwarded {
-                        state.record(floc, fty, fval, false);
-                    }
-                    if !na_info.may_alias_loc_ptrs(f, ptrs, sloc, wloc, slot_min_cap) {
-                        state.record_copy(sloc, wloc);
-                        for &orig in &trans_peers[..n_trans] {
-                            if !na_info.may_alias_loc_ptrs(f, ptrs, orig, wloc, slot_min_cap) {
-                                state.record_copy(orig, wloc);
-                            }
-                        }
-                    }
-                }
-                Inst::MemCpy { dst, src, len } => {
-                    let sloc = ptrs.loc_of_ptr(src, 0, len);
-                    let wloc = ptrs.loc_of_ptr(dst, 0, len);
+                Inst::SlotCopy { .. } | Inst::MemCpy { .. } => {
+                    let (sloc, wloc, len) = match inst {
+                        Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => (
+                            ptrs.loc_of_slot(src_slot, src_off, len),
+                            ptrs.loc_of_slot(dst_slot, dst_off, len),
+                            len,
+                        ),
+                        Inst::MemCpy { dst, src, len } => (
+                            ptrs.loc_of_ptr(src, 0, len),
+                            ptrs.loc_of_ptr(dst, 0, len),
+                            len,
+                        ),
+                        _ => unreachable!(),
+                    };
                     if len == 0 || state.are_copy_peers(sloc, wloc) {
                         *changed = true;
                         continue;
@@ -9867,7 +9885,12 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
         b.insts.iter().any(|i| {
             matches!(
                 i,
-                Inst::Store { .. } | Inst::SlotStore { .. } | Inst::VecStore { .. } | Inst::SlotCopy { .. } | Inst::MemCpy { .. }
+                Inst::Store { .. }
+                    | Inst::StoreIdx { .. }
+                    | Inst::SlotStore { .. }
+                    | Inst::VecStore { .. }
+                    | Inst::SlotCopy { .. }
+                    | Inst::MemCpy { .. }
             )
         })
     });
@@ -10093,9 +10116,21 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
             }
             let mut dead = vec![false; n];
             let mut overwritten: Vec<MemLoc> = Vec::new();
+            let mut overwritten_idx: Vec<(Val, Val, u8, u32)> = Vec::new();
             let mut live_unescaped_slots: FxSet<u32> = FxSet::default();
             for ii in (0..n).rev() {
                 match f.blocks[bi].insts[ii] {
+                    Inst::StoreIdx { ty, base, idx, scale, .. } => {
+                        let covered = overwritten_idx.iter().any(|&(b, i, sc, sz)| {
+                            b == base && i == idx && sc == scale && sz >= ty.bytes()
+                        });
+                        if covered {
+                            dead[ii] = true;
+                            changed = true;
+                        } else if overwritten_idx.len() < 16 {
+                            overwritten_idx.push((base, idx, scale, ty.bytes()));
+                        }
+                    }
                     Inst::Store { ty, ptr, off, .. } => {
                         let loc = ptrs.loc_of_ptr(ptr, off, ty.bytes());
                         let dead_cross_block = matches!(
@@ -10172,6 +10207,9 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                         }
                         let rloc = ptrs.loc_of_slot(src_slot, src_off, len);
                         kill_read_overlap(f, &mut overwritten, rloc, &slot_min_cap_strict, &na_info);
+                        overwritten_idx.retain(|&(b, i, sc, _)| {
+                            ptrs.idx_strictly_above_loc(b, i, sc, rloc)
+                        });
                         let sti = slot_to_track[src_slot.index()];
                         if sti != u16::MAX {
                             let t = sti as usize;
@@ -10209,6 +10247,9 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                         }
                         let rloc = ptrs.loc_of_ptr(src, 0, len);
                         kill_read_overlap(f, &mut overwritten, rloc, &slot_min_cap_strict, &na_info);
+                        overwritten_idx.retain(|&(b, i, sc, _)| {
+                            ptrs.idx_strictly_above_loc(b, i, sc, rloc)
+                        });
                         if let MemBase::Slot(s) = rloc.base {
                             mark_slot_live(s, &slot_to_track, &mut cur_slot_live);
                             if exit_kills_unescaped && !f.slots[s.index()].escaped {
@@ -10220,6 +10261,9 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                 Inst::Load { ty, ptr, off, .. } => {
                     let rloc = ptrs.loc_of_ptr(ptr, off, ty.bytes());
                     kill_read_overlap(f, &mut overwritten, rloc, &slot_min_cap_strict, &na_info);
+                    overwritten_idx.retain(|&(b, i, sc, _)| {
+                        ptrs.idx_strictly_above_loc(b, i, sc, rloc)
+                    });
                     if let MemBase::Slot(s) = rloc.base {
                         mark_slot_live(s, &slot_to_track, &mut cur_slot_live);
                         if exit_kills_unescaped && !f.slots[s.index()].escaped {
@@ -10230,6 +10274,9 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                 Inst::SlotLoad { ty, slot, off, .. } => {
                     let rloc = ptrs.loc_of_slot(slot, off, ty.bytes());
                     kill_read_overlap(f, &mut overwritten, rloc, &slot_min_cap_strict, &na_info);
+                    overwritten_idx.retain(|&(b, i, sc, _)| {
+                        ptrs.idx_strictly_above_loc(b, i, sc, rloc)
+                    });
                     let ti = slot_to_track[slot.index()];
                     if ti != u16::MAX {
                         let t = ti as usize;
@@ -10246,9 +10293,8 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                 }
                 Inst::Call(ref ci) => {
                     if let Some(lp) = ci.lpad {
-                        // An unwinding `Call` is a control-flow exit to `ci.lpad`, which may read ANY live
-                        // stack slot (including unescaped drop flags) before post-call stores or block exit!
                         overwritten.clear();
+                        overwritten_idx.clear();
                         exit_kills_unescaped = false;
                         if n_track > 0 && lp.index() < nb {
                             let lbase = lp.index() * n_words;
@@ -10257,20 +10303,20 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                             }
                         }
                     } else if call_may_read_mem(ci, attrs) {
-                        // `NO_MEM` direct calls neither read nor write caller-visible memory; all other calls
-                        // may read escaped memory, but NOT non-escaped stack slots, strictly-uncaptured slot
-                        // ranges not passed to `ci`, or uncaptured `PARAM_NOALIAS` params not passed to `ci`.
+                        overwritten_idx.clear();
                         overwritten.retain(|w| {
                             w.is_unescaped_slot(f)
                                 || matches!(
                                     w.base,
                                     MemBase::Param(p)
-                                        if f.param_noalias.contains(p) && !na_info.call_may_read_param(ci, p, attrs)
+                                        if f.param_noalias.contains(p)
+                                            && !na_info.call_may_read_param(ci, p, attrs)
                                 )
                                 || matches!(
                                     w.base,
                                     MemBase::Ptr(r)
-                                        if na_info.is_fresh_alloc(r) && !na_info.call_may_read_param(ci, r, attrs)
+                                        if na_info.is_fresh_alloc(r)
+                                            && !na_info.call_may_read_param(ci, r, attrs)
                                 )
                                 || matches!(
                                     w.base,
@@ -10290,10 +10336,12 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                         }
                     }
                 }
-                Inst::LoadIdx { base, .. } => {
+                Inst::LoadIdx { base, idx, scale, .. } => {
+                    overwritten_idx.clear();
                     let rbase = ptrs.loc_of_ptr(base, 0, 1).base;
                     overwritten.retain(|w| {
-                        (w.is_unescaped_slot(f) && w.base != rbase)
+                        ptrs.idx_strictly_above_loc(base, idx, scale, *w)
+                            || (w.is_unescaped_slot(f) && w.base != rbase)
                             || (is_loc_uncaptured(f, *w, &slot_min_cap_strict) && w.base != rbase)
                             || match (w.base, rbase) {
                                 (MemBase::Slot(s1), MemBase::Slot(s2)) => s1 != s2,
@@ -10302,12 +10350,18 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                                 | (MemBase::Slot(_), MemBase::Global(_))
                                 | (MemBase::Global(_), MemBase::Slot(_)) => true,
                                 (MemBase::Param(p1), MemBase::Param(p2)) => {
-                                    p1 != p2 && (f.param_noalias.contains(p1) || f.param_noalias.contains(p2))
+                                    p1 != p2
+                                        && (f.param_noalias.contains(p1)
+                                            || f.param_noalias.contains(p2))
                                 }
                                 (MemBase::Param(p), MemBase::Global(_))
-                                | (MemBase::Global(_), MemBase::Param(p)) => f.param_noalias.contains(p),
+                                | (MemBase::Global(_), MemBase::Param(p)) => {
+                                    f.param_noalias.contains(p)
+                                }
                                 (MemBase::Param(p), MemBase::Ptr(v))
-                                | (MemBase::Ptr(v), MemBase::Param(p)) => na_info.is_disjoint_from_ptr(p, v),
+                                | (MemBase::Ptr(v), MemBase::Param(p)) => {
+                                    na_info.is_disjoint_from_ptr(p, v)
+                                }
                                 _ => false,
                             }
                     });
@@ -10321,6 +10375,9 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                 Inst::VecLoad { ptr, off, .. } => {
                     let rloc = ptrs.loc_of_ptr(ptr, off, 16);
                     kill_read_overlap(f, &mut overwritten, rloc, &slot_min_cap_strict, &na_info);
+                    overwritten_idx.retain(|&(b, i, sc, _)| {
+                        ptrs.idx_strictly_above_loc(b, i, sc, rloc)
+                    });
                     if let MemBase::Slot(s) = rloc.base {
                         mark_slot_live(s, &slot_to_track, &mut cur_slot_live);
                         if exit_kills_unescaped && !f.slots[s.index()].escaped {
@@ -10331,6 +10388,7 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                 Inst::AtomicLoad { ptr, .. }
                 | Inst::AtomicRmw { ptr, .. }
                 | Inst::AtomicCas { ptr, .. } => {
+                    overwritten_idx.clear();
                     let rbase = ptrs.loc_of_ptr(ptr, 0, 1).base;
                     overwritten.retain(|w| w.is_unescaped_slot(f) && w.base != rbase);
                     if let MemBase::Slot(s) = rbase {
@@ -10341,6 +10399,7 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
                     }
                 }
                 Inst::Fence { .. } => {
+                    overwritten_idx.clear();
                     overwritten.retain(|w| w.is_unescaped_slot(f));
                 }
                 _ => {}
@@ -13613,6 +13672,115 @@ mod tests {
             assert!(!elide_call_sret_bounce(&mut f, None));
             f.verify().unwrap();
             assert!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotCopy {.. })), "SlotCopy MUST be preserved when src_s is read after Call");
+        }
+    }
+
+    /// Wave 130: `StoreIdx`/`LoadIdx` at `(base, off > 0)` with a proven non-negative u32 index
+    /// is disjoint from header fields at `[0, off)` (`miniz_oxide::compress_normal`), forwarding
+    /// header reloads and eliminating dead overwritten `StoreIdx`s while staying conservative for
+    /// unconstrained signed indices.
+    #[test]
+    fn wave130_store_idx_nonneg_offset_disjoint_forwards_header_and_dse_idx() {
+        let mut f = SsaFn::new(0, "_w130_idx_hdr_fwd".into());
+        let b0 = f.new_block();
+        let p = f.new_val(Ty::Ptr);
+        let buf = f.new_val(Ty::Ptr);
+        let [pos0, pos1, pos1_ld, pos2, idx0, idx1, flag_pos, flag_idx, ret] =
+            new_vals(&mut f, Ty::I64);
+        let [b_a, b_b, f0, f1, f2, f0_ld] = new_vals(&mut f, Ty::I8);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
+        f.param_noalias.insert(p);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::IntBinImm { dst: buf, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p, imm: 0xb0 },
+            Inst::Const { dst: b_a, ty: Ty::I8, val: 0x41 },
+            Inst::Const { dst: b_b, ty: Ty::I8, val: 0x42 },
+            Inst::Load { dst: pos0, ty: Ty::I64, ptr: p, off: 0xa0 },
+            Inst::IntBinImm { dst: idx0, ty: Ty::I64, op: IntBinOp::And, lhs: pos0, imm: 0xffff },
+            Inst::StoreIdx { ty: Ty::I8, base: buf, idx: idx0, scale: 0, val: b_a },
+            Inst::IntBinImm { dst: pos1, ty: Ty::I64, op: IntBinOp::Add, lhs: pos0, imm: 1 },
+            Inst::Store { ty: Ty::I64, ptr: p, off: 0xa0, val: pos1 },
+            Inst::Load { dst: pos1_ld, ty: Ty::I64, ptr: p, off: 0xa0 },
+            Inst::IntBinImm {
+                dst: idx1,
+                ty: Ty::I64,
+                op: IntBinOp::And,
+                lhs: pos1_ld,
+                imm: 0xffff,
+            },
+            Inst::StoreIdx { ty: Ty::I8, base: buf, idx: idx1, scale: 0, val: b_b },
+            Inst::IntBinImm { dst: pos2, ty: Ty::I64, op: IntBinOp::Add, lhs: pos1_ld, imm: 1 },
+            Inst::Store { ty: Ty::I64, ptr: p, off: 0xa0, val: pos2 },
+            Inst::Load { dst: flag_pos, ty: Ty::I64, ptr: p, off: 0xa8 },
+            Inst::IntBinImm {
+                dst: flag_idx,
+                ty: Ty::I64,
+                op: IntBinOp::And,
+                lhs: flag_pos,
+                imm: 0xffff,
+            },
+            Inst::LoadIdx { dst: f0, ty: Ty::I8, base: buf, idx: flag_idx, scale: 0 },
+            Inst::IntBinImm { dst: f1, ty: Ty::I8, op: IntBinOp::LShr, lhs: f0, imm: 1 },
+            Inst::StoreIdx { ty: Ty::I8, base: buf, idx: flag_idx, scale: 0, val: f1 },
+            Inst::LoadIdx { dst: f0_ld, ty: Ty::I8, base: buf, idx: flag_idx, scale: 0 },
+            Inst::IntBinImm { dst: f2, ty: Ty::I8, op: IntBinOp::Or, lhs: f0_ld, imm: 0x80 },
+            Inst::StoreIdx { ty: Ty::I8, base: buf, idx: flag_idx, scale: 0, val: f2 },
+            Inst::Load { dst: ret, ty: Ty::I64, ptr: p, off: 0xa0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        assert!(run(&mut f));
+        f.verify().unwrap();
+        let n_loads =
+            f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Load { .. })).count();
+        let n_stores =
+            f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Store { .. })).count();
+        let n_load_idx =
+            f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::LoadIdx { .. })).count();
+        let n_store_idx =
+            f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::StoreIdx { .. })).count();
+        assert_eq!(n_loads, 2, "pos1_ld and ret must forward");
+        assert_eq!(n_stores, 1, "intermediate pos1 store must be DSE'd");
+        assert_eq!(n_load_idx, 1, "flag reload after StoreIdx must forward");
+        assert_eq!(n_store_idx, 3, "dead overwritten flag StoreIdx must be DSE'd");
+
+        // Negative soundness guard: unconstrained signed `idx` may be negative and alias `[0, 0xb0)`.
+        let mut f_neg = SsaFn::new(1, "_w130_idx_signed_neg".into());
+        let nb0 = f_neg.new_block();
+        let np = f_neg.new_val(Ty::Ptr);
+        let nbuf = f_neg.new_val(Ty::Ptr);
+        let [nidx, v1, v2, out] = new_vals(&mut f_neg, Ty::I64);
+        let nb = f_neg.new_val(Ty::I8);
+        f_neg.params = vec![(AbiReg::Gpr(0), Ty::Ptr, np), (AbiReg::Gpr(1), Ty::I64, nidx)];
+        f_neg.blocks[nb0.index()].insts = vec![
+            Inst::Param { dst: np, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: nidx, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: nbuf, ty: Ty::Ptr, op: IntBinOp::Add, lhs: np, imm: 0xb0 },
+            Inst::Const { dst: nb, ty: Ty::I8, val: 9 },
+            Inst::Load { dst: v1, ty: Ty::I64, ptr: np, off: 0xa0 },
+            Inst::StoreIdx { ty: Ty::I8, base: nbuf, idx: nidx, scale: 0, val: nb },
+            Inst::Load { dst: v2, ty: Ty::I64, ptr: np, off: 0xa0 },
+            Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: v1, rhs: v2 },
+        ];
+        f_neg.blocks[nb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        run(&mut f_neg);
+        let neg_loads =
+            f_neg.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Load { .. })).count();
+        assert_eq!(neg_loads, 2, "unconstrained idx may be negative and must NOT forward");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile _w130_idx_hdr_fwd");
+            let jit = jit_load_natives(vec![("_w130_idx_hdr_fwd", nf)]);
+            let addr = jit.fn_addr(sym_hash("_w130_idx_hdr_fwd")).unwrap() as usize;
+            let fun: extern "C" fn(*mut u8) -> u64 = unsafe { std::mem::transmute(addr) };
+            let mut mem = [0u8; 256];
+            mem[0xa0..0xa8].copy_from_slice(&2u64.to_le_bytes());
+            mem[0xa8..0xb0].copy_from_slice(&0u64.to_le_bytes());
+            mem[0xb0] = 0x16;
+            assert_eq!(fun(mem.as_mut_ptr()), 4);
+            assert_eq!(u64::from_le_bytes(mem[0xa0..0xa8].try_into().unwrap()), 4);
+            assert_eq!((mem[0xb0], mem[0xb2], mem[0xb3]), (0x8b, 0x41, 0x42));
         }
     }
 }

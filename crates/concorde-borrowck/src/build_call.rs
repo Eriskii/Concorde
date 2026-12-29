@@ -845,6 +845,11 @@ impl B<'_, '_> {
             && sig.known
             && (is_split_ref_map_insert || !sig.flows.iter().any(|&[src, _, dst, _]| src == 0 && (dst != OUT || ret_carries)))
         {
+            if sig.self_mut_disjoint_lts
+                && self.adt_def(recv_ty).is_some_and(|adt| self.shared.struct_disjoint_lt_fields(self.cx, adt))
+            {
+                return BorrowRead::WriteOnlyKeepFields;
+            }
             return BorrowRead::WriteOnly;
         }
         let (self_adt_inner, self_adt_top, ret_self_assoc_sym, self_assoc_only_in_out, self_assoc_only_everywhere) = (
@@ -962,6 +967,12 @@ impl B<'_, '_> {
         }
         if mutable {
             if !sig.flows.iter().any(|&[src, _, dst, _]| src as usize == arg_idx && (dst != OUT || ret_carries)) {
+                if arg_idx == 0
+                    && sig.self_mut_disjoint_lts
+                    && self.adt_def(pointee_ty).is_some_and(|adt| self.shared.struct_disjoint_lt_fields(self.cx, adt))
+                {
+                    return BorrowRead::WriteOnlyKeepFields;
+                }
                 return BorrowRead::WriteOnly;
             }
             if (sig.cb_out_inputs & (1u32 << arg_idx)) != 0 && self.cx.tys.kind(pointee_ty) == tk::CLOSURE {

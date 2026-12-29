@@ -41,6 +41,7 @@ enum RematDef {
     GlobalAddr { kind: GlobalKind },
     TlsAddr { tlv: u32 },
     VecConst { all_ones: bool },
+    VecConst128 { lo: u64, hi: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,6 +107,7 @@ fn inst_preserves_flags_x64(inst: &X64Inst) -> bool {
         | X64Inst::StoreImm { .. }
         | X64Inst::Prefetch { .. }
         | X64Inst::VecConst { .. }
+        | X64Inst::VecConst128 { .. }
         | X64Inst::VecSplat { .. }
         | X64Inst::VecBin { .. }
         | X64Inst::VecBinMem { .. }
@@ -116,7 +118,7 @@ fn inst_preserves_flags_x64(inst: &X64Inst) -> bool {
         | X64Inst::VecInsert { .. }
         | X64Inst::VecTbl { .. }
         | X64Inst::VecUnpackLo64 { .. }
-        | X64Inst::VecRot32Imm16 { .. } => true,
+        | X64Inst::VecRot32Imm { .. } => true,
         _ => false,
     }
 }
@@ -156,6 +158,9 @@ fn emit_remat(dst: u8, rd: RematDef, out: &mut Vec<X64Inst>) {
         }
         RematDef::VecConst { all_ones } => {
             out.push(X64Inst::VecConst { dst: X64Reg::phys(dst), all_ones });
+        }
+        RematDef::VecConst128 { lo, hi } => {
+            out.push(X64Inst::VecConst128 { dst: X64Reg::phys(dst), lo, hi });
         }
     }
 }
@@ -252,227 +257,35 @@ fn for_each_vreg_mut(inst: &mut X64Inst, mut f: impl FnMut(&mut X64Reg)) {
 
 /// Visits every physical register READ by `inst` with its bank (`is_gpr`: true for GPR, false for XMM).
 fn for_each_phys_use(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
-    match inst {
-        X64Inst::Call { target, arg_gpr_mask, arg_xmm_mask, .. }
-        | X64Inst::TailCall { target, arg_gpr_mask, arg_xmm_mask } => {
-            if let X64CallTarget::Indirect(r) = *target
-                && r.is_phys()
-            {
-                f(true, r.phys_num());
-            }
-            for r in 0..16u8 {
-                if (arg_gpr_mask & (1 << r)) != 0 {
-                    f(true, r);
-                }
-                if (arg_xmm_mask & (1 << r)) != 0 {
-                    f(false, r);
-                }
-            }
-        }
-        X64Inst::Ret { ret_gpr_mask, ret_xmm_mask } => {
-            for r in 0..16u8 {
-                if (ret_gpr_mask & (1 << r)) != 0 {
-                    f(true, r);
-                }
-                if (ret_xmm_mask & (1 << r)) != 0 {
-                    f(false, r);
-                }
-            }
-        }
-        X64Inst::ParCopy(moves) => {
-            for m in moves {
-                if m.src.is_phys() {
-                    f(m.class == X64RegClass::Gpr, m.src.phys_num());
-                }
-            }
-        }
-        X64Inst::Mov { src, class, .. } => {
-            if src.is_phys() {
-                f(*class == X64RegClass::Gpr, src.phys_num());
-            }
-        }
-        X64Inst::FltBin { lhs, rhs, .. }
-        | X64Inst::FltMinMax { lhs, rhs, .. }
-        | X64Inst::UComi { lhs, rhs, .. }
-        | X64Inst::VecBin { lhs, rhs, .. }
-        | X64Inst::VecTbl { table: lhs, idx: rhs, .. }
-        | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. } => {
-            if lhs.is_phys() {
-                f(false, lhs.phys_num());
-            }
-            if rhs.is_phys() {
-                f(false, rhs.phys_num());
-            }
-        }
-        X64Inst::FltBinMem { lhs, mem, .. }
-        | X64Inst::FltMinMaxMem { lhs, mem, .. }
-        | X64Inst::UComiMem { lhs, mem, .. }
-        | X64Inst::VecBinMem { lhs, mem, .. } => {
-            if lhs.is_phys() {
-                f(false, lhs.phys_num());
-            }
-            mem.for_each_use(|r| {
-                if r.is_phys() {
-                    f(true, r.phys_num());
-                }
-            });
-        }
-        X64Inst::FltUn { src, .. }
-        | X64Inst::FltToInt { src, .. }
-        | X64Inst::FpCvt { src, .. }
-        | X64Inst::VecUn { src, .. }
-        | X64Inst::VecRot32Imm16 { src, .. }
-        | X64Inst::VecExtract { vec: src, .. }
-        | X64Inst::VecReduceAdd { vec: src, .. }
-        | X64Inst::VecAnyTrue { vec: src, .. }
-        | X64Inst::VecFirstTrue { mask: src, .. }
-        | X64Inst::PTest { vec: src } => {
-            if src.is_phys() {
-                f(false, src.phys_num());
-            }
-        }
-        X64Inst::MovGprXmm { src, to_xmm, .. } => {
-            if src.is_phys() {
-                f(*to_xmm, src.phys_num());
-            }
-        }
-        X64Inst::VecSplat { elem, src, .. } => {
-            if src.is_phys() {
-                let is_gpr = !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64);
-                f(is_gpr, src.phys_num());
-            }
-        }
-        X64Inst::VecInsert { elem, vec, val, .. } => {
-            if vec.is_phys() {
-                f(false, vec.phys_num());
-            }
-            if val.is_phys() {
-                let is_gpr = !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64);
-                f(is_gpr, val.phys_num());
-            }
-        }
-        X64Inst::VecBsl { mask, tval, fval, .. } => {
-            if mask.is_phys() {
-                f(false, mask.phys_num());
-            }
-            if tval.is_phys() {
-                f(false, tval.phys_num());
-            }
-            if fval.is_phys() {
-                f(false, fval.phys_num());
-            }
-        }
-        X64Inst::Fma { acc, a, b, .. } => {
-            if acc.is_phys() {
-                f(false, acc.phys_num());
-            }
-            if a.is_phys() {
-                f(false, a.phys_num());
-            }
-            if b.is_phys() {
-                f(false, b.phys_num());
-            }
-        }
-        X64Inst::VecBlendv { fval, tval, .. } => {
-            f(false, 0); // implicit XMM0 byte-mask
-            if fval.is_phys() {
-                f(false, fval.phys_num());
-            }
-            if tval.is_phys() {
-                f(false, tval.phys_num());
-            }
-        }
-        X64Inst::Store { src, size, mem } => {
-            if src.is_phys() {
-                f(size.class() == X64RegClass::Gpr, src.phys_num());
-            }
-            mem.for_each_use(|r| {
-                if r.is_phys() {
-                    f(true, r.phys_num());
-                }
-            });
-        }
-        _ => {
-            inst.for_each_use(|r| {
-                if r.is_phys() {
-                    f(true, r.phys_num());
-                }
-            });
-        }
+    let rmask = super::check::phys_rw_masks(inst, true).0;
+    let mut gpr = rmask & 0xFFFF;
+    while gpr != 0 {
+        let r = gpr.trailing_zeros() as u8;
+        f(true, r);
+        gpr &= gpr - 1;
+    }
+    let mut xmm = rmask >> 16;
+    while xmm != 0 {
+        let r = xmm.trailing_zeros() as u8;
+        f(false, r);
+        xmm &= xmm - 1;
     }
 }
 
 /// Visits every physical register DEFINED by `inst` with its bank (`is_gpr`: true for GPR, false for XMM).
 fn for_each_phys_def(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
-    match inst {
-        X64Inst::Call { ret_gpr_mask, ret_xmm_mask, .. } => {
-            for r in 0..16u8 {
-                if (ret_gpr_mask & (1 << r)) != 0 {
-                    f(true, r);
-                }
-                if (ret_xmm_mask & (1 << r)) != 0 {
-                    f(false, r);
-                }
-            }
-        }
-        X64Inst::ParCopy(moves) => {
-            for m in moves {
-                if m.dst.is_phys() {
-                    f(m.class == X64RegClass::Gpr, m.dst.phys_num());
-                }
-            }
-        }
-        X64Inst::Mov { dst, class, .. } => {
-            if dst.is_phys() {
-                f(*class == X64RegClass::Gpr, dst.phys_num());
-            }
-        }
-        X64Inst::FltBin { dst, .. }
-        | X64Inst::FltBinMem { dst, .. }
-        | X64Inst::Fma { dst, .. }
-        | X64Inst::FltMinMax { dst, .. }
-        | X64Inst::FltMinMaxMem { dst, .. }
-        | X64Inst::FltUn { dst, .. }
-        | X64Inst::IntToFlt { dst, .. }
-        | X64Inst::FpCvt { dst, .. }
-        | X64Inst::VecConst { dst, .. }
-        | X64Inst::VecSplat { dst, .. }
-        | X64Inst::VecBin { dst, .. }
-        | X64Inst::VecBinMem { dst, .. }
-        | X64Inst::VecUn { dst, .. }
-        | X64Inst::VecBsl { dst, .. }
-        | X64Inst::VecBlendv { dst, .. }
-        | X64Inst::VecInsert { dst, .. }
-        | X64Inst::VecTbl { dst, .. }
-        | X64Inst::VecUnpackLo64 { dst, .. }
-        | X64Inst::VecRot32Imm16 { dst, .. } => {
-            if dst.is_phys() {
-                f(false, dst.phys_num());
-            }
-        }
-        X64Inst::MovGprXmm { dst, to_xmm, .. } => {
-            if dst.is_phys() {
-                f(!*to_xmm, dst.phys_num());
-            }
-        }
-        X64Inst::VecExtract { dst, elem, .. } | X64Inst::VecReduceAdd { dst, elem, .. } => {
-            if dst.is_phys() {
-                let is_gpr = !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64);
-                f(is_gpr, dst.phys_num());
-            }
-        }
-        X64Inst::Load { dst, size, .. } => {
-            if dst.is_phys() {
-                f(size.class() == X64RegClass::Gpr, dst.phys_num());
-            }
-        }
-        _ => {
-            inst.for_each_def(|r| {
-                if r.is_phys() {
-                    f(true, r.phys_num());
-                }
-            });
-        }
+    let wmask = super::check::phys_rw_masks(inst, true).1;
+    let mut gpr = wmask & 0xFFFF;
+    while gpr != 0 {
+        let r = gpr.trailing_zeros() as u8;
+        f(true, r);
+        gpr &= gpr - 1;
+    }
+    let mut xmm = wmask >> 16;
+    while xmm != 0 {
+        let r = xmm.trailing_zeros() as u8;
+        f(false, r);
+        xmm &= xmm - 1;
     }
 }
 
@@ -1723,6 +1536,9 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
                 X64Inst::VecConst { dst, all_ones } if !dst.is_phys() => {
                     remat_cand[dst.index()] = Some(RematDef::VecConst { all_ones });
                 }
+                X64Inst::VecConst128 { dst, lo, hi } if !dst.is_phys() => {
+                    remat_cand[dst.index()] = Some(RematDef::VecConst128 { lo, hi });
+                }
                 X64Inst::DivMod { rhs, .. } | X64Inst::MulHi { rhs, .. } => {
                     if !rhs.is_phys() && rhs.is_valid() {
                         forbidden_gpr[rhs.index()] |= (1 << RAX) | (1 << RDX);
@@ -1988,7 +1804,8 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
             && !live_in_entry
             && let Some(rd) = remat_cand[v]
             && (mf.vreg_class[v] == X64RegClass::Gpr
-                || (mf.vreg_class[v] == X64RegClass::Xmm && matches!(rd, RematDef::VecConst { .. })))
+                || (mf.vreg_class[v] == X64RegClass::Xmm
+                    && matches!(rd, RematDef::VecConst { .. } | RematDef::VecConst128 { .. })))
         {
             if remat_clobbers_flags(rd) && used_by_flag_consumer[v] {
                 continue;
@@ -2002,6 +1819,7 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
                 let scale = 16.0f64.powi((use_d.min(4) - 1) as i32);
                 match rd {
                     RematDef::MovImm { is64, val } if !is_small_imm32(val, is64) => 10.0 * scale,
+                    RematDef::VecConst128 { .. } => 6.0 * scale,
                     RematDef::LeaSlot { .. }
                     | RematDef::LeaStackParam { .. }
                     | RematDef::LeaBaseDisp { .. }
@@ -2016,6 +1834,7 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
                 match rd {
                     _ if remat_clobbers_flags(rd) => 0.5,
                     RematDef::VecConst { .. } => 0.5,
+                    RematDef::VecConst128 { .. } => 2.0,
                     RematDef::MovImm { is64, val } if is_small_imm32(val, is64) => 1.0,
                     RematDef::LeaSlot { .. }
                     | RematDef::LeaStackParam { .. }
@@ -3385,21 +3204,7 @@ fn is_commutative_flt(op: FltBinOp) -> bool {
 
 #[inline]
 fn is_commutative_vec(op: VecBinOp) -> bool {
-    matches!(
-        op,
-        VecBinOp::Add
-            | VecBinOp::Mul
-            | VecBinOp::And
-            | VecBinOp::Or
-            | VecBinOp::Xor
-            | VecBinOp::MinS
-            | VecBinOp::MinU
-            | VecBinOp::MaxS
-            | VecBinOp::MaxU
-            | VecBinOp::CmEq
-            | VecBinOp::FAdd
-            | VecBinOp::FMul
-    )
+    X64Inst::vec_bin_is_comm(op)
 }
 
 #[inline]
@@ -3419,8 +3224,13 @@ pub(super) fn can_fold_vec_bin_mem(features: super::X64Features, elem: crate::ir
     let sse42 = features.has(super::X64Features::SSE42);
     match (op, elem) {
         (VecBinOp::Add | VecBinOp::Sub, VecElem::I8 | VecElem::I16 | VecElem::I32 | VecElem::I64)
+        | (
+            VecBinOp::AddSatS | VecBinOp::AddSatU | VecBinOp::SubSatS | VecBinOp::SubSatU | VecBinOp::AvgU,
+            VecElem::I8 | VecElem::I16,
+        )
+        | (VecBinOp::Mul | VecBinOp::MulHiU | VecBinOp::MaddWd, VecElem::I16)
+        | (VecBinOp::MaddUbs, VecElem::I8)
         | (VecBinOp::And | VecBinOp::Or | VecBinOp::Xor, _)
-        | (VecBinOp::Mul, VecElem::I16)
         | (VecBinOp::CmEq | VecBinOp::CmGtS, VecElem::I8 | VecElem::I16 | VecElem::I32)
         | (VecBinOp::MinS | VecBinOp::MaxS, VecElem::I16 | VecElem::F32 | VecElem::F64)
         | (VecBinOp::FMin | VecBinOp::FMax, VecElem::F32 | VecElem::F64)
@@ -3455,6 +3265,7 @@ fn rewrite_inst(
         | X64Inst::GlobalAddr { dst, .. }
         | X64Inst::TlsAddr { dst, .. }
         | X64Inst::VecConst { dst, .. }
+        | X64Inst::VecConst128 { dst, .. }
             if matches!(loc_of(*dst, alloc), Loc::Remat(_)) =>
         {
             return;
@@ -3910,6 +3721,7 @@ fn rewrite_inst(
 
         // ---- 128-bit SSE2 / SSE4.1 SIMD (`V128`) ----
         X64Inst::VecConst { dst, all_ones } => X64Inst::VecConst { dst: cx.w(dst), all_ones },
+        X64Inst::VecConst128 { dst, lo, hi } => X64Inst::VecConst128 { dst: cx.w(dst), lo, hi },
         X64Inst::VecSplat { dst, elem, src } => {
             let s = cx.r(src);
             X64Inst::VecSplat { dst: cx.w(dst), elem, src: s }
@@ -4089,9 +3901,9 @@ fn rewrite_inst(
                 X64Inst::VecUnpackLo64 { dst: d, lo: d, hi: h_phys }
             }
         }
-        X64Inst::VecRot32Imm16 { dst, src } => {
+        X64Inst::VecRot32Imm { dst, src, ror_amt } => {
             let s = cx.r(src);
-            X64Inst::VecRot32Imm16 { dst: cx.w(dst), src: s }
+            X64Inst::VecRot32Imm { dst: cx.w(dst), src: s, ror_amt }
         }
 
         // ---- Calls & Control Flow ----

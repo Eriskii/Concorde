@@ -483,6 +483,14 @@ pub enum VecBinOp {
     AddSatU,
     SubSatS,
     SubSatU,
+    /// Unsigned rounding average `((a + b + 1) >> 1)` (`urhadd` on ARM64, `pavgb`/`pavgw` on x86_64).
+    AvgU,
+    /// Pairwise unsigned×signed byte multiply-add with signed `i16` saturation (`pmaddubsw`, `elem = I8`).
+    MaddUbs,
+    /// Pairwise signed `i16` multiply-add into wrapping `i32` lanes (`pmaddwd`, `elem = I16`).
+    MaddWd,
+    /// High half of unsigned widening lane product `((a * b) >> bits)` (`pmulhuw`, `elem = I16`).
+    MulHiU,
     /// `F64` lanes of `a` then `b` rounded to `F32` (to nearest even): `[a0, a1, b0, b1]`. `elem` is `F64`.
     FNarrow,
 }

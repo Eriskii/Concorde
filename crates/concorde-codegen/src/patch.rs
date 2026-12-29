@@ -330,6 +330,12 @@ pub fn compile_with_patch_map(
     cfg: IncrementalConfig,
 ) -> Result<(PatchMap, CpuTimes), String> {
     check_ids(m)?;
+    #[derive(Clone, Copy)]
+    struct ModRef<'a>(&'a ModuleBuf);
+    // SAFETY: read-only access to CPU-side `ModuleBuf` fields while no GPU command touches them.
+    unsafe impl Send for ModRef<'_> {}
+    unsafe impl Sync for ModRef<'_> {}
+
     let t_all = Instant::now();
     let pool = shared_pool();
     let be = CpuBackend::new().dead_strip(cfg.dead_strip);
@@ -344,102 +350,192 @@ pub fn compile_with_patch_map(
         tm.kept_funcs = f.live.iter().filter(|&&l| l).count();
     }
 
-    let t = Instant::now();
-    let plan = be.plan_code(m, fr);
-    tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
-
     let cave_words = cfg.code_cave_bytes.next_multiple_of(16) / 4;
-    let total_with_cave = plan.total_words as u64 + cave_words as u64;
-    let may_be_far = m.bound_words >= crate::ir::FAR_CALL_WORDS as u64 || total_with_cave >= crate::ir::FAR_CALL_WORDS as u64;
+    let may_be_far = m.bound_words + cave_words as u64 >= crate::ir::FAR_CALL_WORDS as u64;
     let ident = path.file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
     let ident: String = ident.chars().take(40).collect();
+    let mr = ModRef(m);
 
-    let t = Instant::now();
-    let mut img = build_image_with_far(m, &ident, fr, may_be_far, &mut |_, _| {});
-    tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
-    if let Some(e) = img.error.take() {
-        return Err(e);
-    }
+    // Overlap `build_image_with_far` (host Mach-O symtab/unwind/data template) beside `plan_code` + `emit_code_words`
+    // via `early_layout`, then overlap `PatchMap` table construction beside `write_file`.
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let ident_ref = ident.as_str();
+        let img_handle = scope.spawn(move || {
+            let mr = mr;
+            let t = Instant::now();
+            let _span = concorde_cpu::trace::span("codegen: image template");
+            let img = build_image_with_far(mr.0, ident_ref, fr, may_be_far, &mut |shape, le| {
+                let _ = tx.send((shape, le));
+            });
+            (img, t.elapsed().as_secs_f64() * 1e3)
+        });
 
-    let l = link::layout(total_with_cave, plan.entry_off, &img);
-    let file_size = l[LF_FILE_SIZE as usize] as usize;
-    let mut out = vec![0u32; file_size.div_ceil(4)];
-    let mut kept_off: Vec<MaybeUninit<u32>> = Vec::new();
-    if fr.is_some() {
-        kept_off.reserve_exact(m.n_ops);
-        // SAFETY: `MaybeUninit` needs no initialization.
-        unsafe { kept_off.set_len(m.n_ops) };
-    }
+        let t = Instant::now();
+        let plan = be.plan_code(m, fr);
+        tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
 
-    let t = Instant::now();
-    let dead_rejects = be.emit_code_words(m, fr, &plan, &l, &mut out, &mut kept_off).map_err(|e| e.message(m))?;
-    if !dead_rejects.is_empty() {
-        return Err(crate::cpu::CompileError::Ops(dead_rejects).message(m));
-    }
-    // Fill the reserved code cave with ARM64 `nop`s so disassembly is clean.
-    let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
-    let cave_start_w = text_w0 + plan.total_words as usize;
-    out[cave_start_w..cave_start_w + cave_words as usize].fill(ARM64_NOP);
-    tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
-
-    // Patch & copy static Mach-O image regions, relocs, unwind tables.
-    link::image_patch(&mut img.blob, &img.patches, &l);
-    let out_bytes_ptr = out.as_mut_ptr() as *mut u8;
-    for r in &img.regions {
-        let dest = link::region_dest(r, &l);
-        let src = r[0] as usize;
-        let len = (r[1] as usize) & !3;
-        unsafe {
-            std::ptr::copy_nonoverlapping(img.blob.as_ptr().add(src), out_bytes_ptr.add(dest), len);
+        let total_with_cave = plan.total_words as u64 + cave_words as u64;
+        let mut kept_off: Vec<MaybeUninit<u32>> = Vec::new();
+        if fr.is_some() {
+            kept_off.reserve_exact(m.n_ops);
+            // SAFETY: `MaybeUninit` needs no initialization.
+            unsafe { kept_off.set_len(m.n_ops) };
         }
-    }
-    let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
-    let reloc_fo = plan.placed.as_ref().map(|p| &p.reloc_func_off[..]);
-    reloc::apply(&img.relocs, &plan.op_off, func_first, reloc_fo, &l, out_bytes_ptr);
-    let n = m.n_ops;
-    let total_code_words = plan.total_words;
-    let off_fn = |i: u32| match (fr, i as usize) {
-        (_, i) if i >= n => total_code_words,
-        // SAFETY: every kept op offset was written by `emit_code_words`.
-        (Some(_), i) => unsafe { kept_off[i].assume_init() },
-        (None, i) => plan.op_off[i],
-    };
-    crate::unwind::apply(&img.unwind_recs, off_fn, &l, out_bytes_ptr);
+        let mut img_handle = Some(img_handle);
+        let (early_img, l0, bound) = match rx.recv() {
+            Ok((sh, le_bound)) => {
+                let l0 = link::early_layout(total_with_cave, plan.entry_off, &sh);
+                (None, l0, link::file_bound(&l0, le_bound))
+            }
+            Err(_) => {
+                let (img, ms) = img_handle
+                    .take()
+                    .unwrap_or_else(|| unreachable!())
+                    .join()
+                    .map_err(|_| "image template panicked".to_string())?;
+                let l = link::layout(total_with_cave, plan.entry_off, &img);
+                let sz = l[LF_FILE_SIZE as usize] as usize;
+                (Some((img, ms)), l, sz)
+            }
+        };
+        let mut out = vec![0u32; bound.div_ceil(4)];
 
-    // Code signature SHA-256 over all 4 KiB pages of [0, sig_off).
-    let t = Instant::now();
-    let nslots = l[LF_NSLOTS as usize] as usize;
-    let sig_off = l[LF_SIG_OFF as usize] as usize;
-    let hash_base = sig_off + 20 + l[LF_HASH_OFF as usize] as usize;
-    let out_addr = out_bytes_ptr as usize;
-    par_chunks(pool, nslots, 64, &|lo, hi| {
-        let ptr = out_addr as *mut u8;
-        for g in lo..hi {
-            let start = g * 4096;
-            let end = (start + 4096).min(sig_off);
-            let bytes = unsafe { std::slice::from_raw_parts(ptr.add(start), end - start) };
-            let h = sha256(bytes);
-            unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), ptr.add(hash_base + 32 * g), 32) };
+        let t = Instant::now();
+        let dead_rejects = be.emit_code_words(m, fr, &plan, &l0, &mut out, &mut kept_off).map_err(|e| e.message(m))?;
+        if !dead_rejects.is_empty() {
+            return Err(crate::cpu::CompileError::Ops(dead_rejects).message(m));
         }
-    });
-    tm.sha_ms = t.elapsed().as_secs_f64() * 1e3;
+        // Fill the reserved code cave with ARM64 `nop`s so disassembly is clean.
+        let text_w0 = (l0[LF_TEXT_OFF as usize] >> 2) as usize;
+        let cave_start_w = text_w0 + plan.total_words as usize;
+        out[cave_start_w..cave_start_w + cave_words as usize].fill(ARM64_NOP);
+        tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
 
-    // Write final executable to disk.
-    let t = Instant::now();
-    let file_slice = unsafe { std::slice::from_raw_parts(out_bytes_ptr, file_size) };
-    write_file(pool, path, file_slice)?;
-    tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
-    tm.file_bytes = file_size;
-    tm.text_bytes = (total_with_cave * 4) as usize;
+        let (mut img, image_ms) = match early_img {
+            Some(x) => x,
+            None => img_handle
+                .take()
+                .unwrap_or_else(|| unreachable!())
+                .join()
+                .map_err(|_| "image template panicked".to_string())?,
+        };
+        tm.image_ms = image_ms;
+        if let Some(e) = img.error.take() {
+            return Err(e);
+        }
+        let l = link::layout(total_with_cave, plan.entry_off, &img);
+        if link::EMIT_FIELDS.iter().any(|&f| l[f as usize] != l0[f as usize]) {
+            return Err("code generation: the image's layout is not its code's".into());
+        }
+        let file_size = l[LF_FILE_SIZE as usize] as usize;
+        if out.len() * 4 < file_size {
+            out.resize(file_size.div_ceil(4), 0);
+        }
 
-    // Build `PatchMap` from placed functions.
+        // Patch & copy static Mach-O image regions in parallel 64 KiB chunks, then apply relocs & unwind tables.
+        link::image_patch(&mut img.blob, &img.patches, &l);
+        let out_bytes_ptr = out.as_mut_ptr() as *mut u8;
+        let out_addr = out_bytes_ptr as usize;
+        {
+            let blob = &img.blob;
+            let mut pieces = Vec::new();
+            for r in &img.regions {
+                let dest = link::region_dest(r, &l);
+                for off in (0..r[1] as usize).step_by(1 << 16) {
+                    pieces.push((r[0] as usize + off, dest + off, (r[1] as usize - off).min(1 << 16)));
+                }
+            }
+            par_chunks(pool, pieces.len(), 8, &|lo, hi| {
+                let dst_base = out_addr as *mut u8;
+                for &(src, dst, len) in &pieces[lo..hi] {
+                    unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr().add(src), dst_base.add(dst), len & !3) };
+                }
+            });
+        }
+        let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
+        let reloc_fo = plan.placed.as_ref().map(|p| &p.reloc_func_off[..]);
+        reloc::apply(&img.relocs, &plan.op_off, func_first, reloc_fo, &l, out_bytes_ptr);
+        let n = m.n_ops;
+        let total_code_words = plan.total_words;
+        let off_fn = |i: u32| match (fr, i as usize) {
+            (_, i) if i >= n => total_code_words,
+            // SAFETY: every kept op offset was written by `emit_code_words`.
+            (Some(_), i) => unsafe { kept_off[i].assume_init() },
+            (None, i) => plan.op_off[i],
+        };
+        crate::unwind::apply(&img.unwind_recs, off_fn, &l, out_bytes_ptr);
+
+        // Code signature SHA-256 over all 4 KiB pages of [0, sig_off).
+        let t = Instant::now();
+        let nslots = l[LF_NSLOTS as usize] as usize;
+        let sig_off = l[LF_SIG_OFF as usize] as usize;
+        let hash_base = sig_off + 20 + l[LF_HASH_OFF as usize] as usize;
+        let sha_chunk = nslots.div_ceil(pool.threads() * 8).clamp(16, 128);
+        par_chunks(pool, nslots, sha_chunk, &|lo, hi| {
+            let ptr = out_addr as *mut u8;
+            for g in lo..hi {
+                let start = g * 4096;
+                let end = (start + 4096).min(sig_off);
+                let bytes = unsafe { std::slice::from_raw_parts(ptr.add(start), end - start) };
+                let h = sha256(bytes);
+                unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), ptr.add(hash_base + 32 * g), 32) };
+            }
+        });
+        tm.sha_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        // Overlap `PatchMap` table building beside disk `write_file` so APFS I/O hides symbol hashing completely.
+        let text_file_off = l[LF_TEXT_OFF as usize];
+        let text_vaddr = l[LF_TEXT_VM as usize];
+        let (fns, func_word_offs) = std::thread::scope(|s2| -> Result<_, String> {
+            let plan_ref = &plan;
+            let pm_handle = s2.spawn(move || {
+                let mr = mr;
+                build_patch_map_entries(mr.0, fr, plan_ref, text_file_off, text_vaddr)
+            });
+            let t = Instant::now();
+            let file_slice = unsafe { std::slice::from_raw_parts(out_bytes_ptr, file_size) };
+            write_file(pool, path, file_slice)?;
+            tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
+            tm.file_bytes = file_size;
+            tm.text_bytes = (total_with_cave * 4) as usize;
+            pm_handle.join().map_err(|_| "patch map builder panicked".to_string())
+        })?;
+        let cave_off = text_file_off + 4 * plan.total_words as u64;
+        let cave_vaddr = text_vaddr + 4 * plan.total_words as u64;
+        let pm = PatchMap {
+            text_file_off,
+            text_vaddr,
+            rodata_vaddr: l[LF_RODATA_VM as usize],
+            got_vaddr: l[LF_GOT_VM as usize],
+            data_vaddr: l[LF_DATA_VM as usize],
+            tvars_rel: l[LF_TVARS_REL as usize],
+            code_cave_off: cave_off,
+            code_cave_vaddr: cave_vaddr,
+            code_cave_cap: 4 * cave_words as u64,
+            codesig_off: l[LF_SIG_OFF as usize],
+            cd_hash_off: hash_base as u64,
+            page_size: PAGE4K as u32,
+            nslots: nslots as u32,
+            fns,
+            func_word_offs,
+        };
+        tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+        Ok((pm, tm))
+    })
+}
+
+fn build_patch_map_entries(
+    m: &ModuleBuf,
+    fr: Option<&Funcs>,
+    plan: &crate::cpu::CodePlan,
+    text_file_off: u64,
+    text_vaddr: u64,
+) -> (Vec<PatchFnEntry>, Vec<u32>) {
     let mut func_word_offs = vec![u32::MAX; m.n_funcs];
     let mut fns = Vec::new();
-    let text_file_off = l[LF_TEXT_OFF as usize];
-    let text_vaddr = l[LF_TEXT_VM as usize];
     match (fr, &plan.placed) {
         (Some(fs), Some(p)) => {
-            // Map each live function rank -> end word offset in packed `.text`.
             let nf = fs.starts.len();
             let mut live_ranks: Vec<usize> = (0..nf).filter(|&r| fs.live[r]).collect();
             live_ranks.sort_unstable_by_key(|&r| p.base[r]);
@@ -448,6 +544,7 @@ pub fn compile_with_patch_map(
                 let end_w = live_ranks.get(k + 1).map_or(plan.total_words, |&nr| p.base[nr]);
                 rank_len_words[r] = end_w.saturating_sub(p.base[r]);
             }
+            fns.reserve(live_ranks.len());
             for fid in 0..m.n_funcs {
                 let r = fs.of_id.get(fid).copied().unwrap_or(u32::MAX);
                 if r == u32::MAX || !fs.live[r as usize] {
@@ -473,6 +570,7 @@ pub fn compile_with_patch_map(
             }
         }
         _ => {
+            let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
             let (starts, _) = crate::unwind::functions(m.ops());
             let mut by_off: Vec<(u32, u32)> = Vec::with_capacity(m.n_funcs);
             for (fid, &op0) in func_first.iter().enumerate() {
@@ -483,8 +581,8 @@ pub fn compile_with_patch_map(
                 }
             }
             by_off.sort_unstable();
+            fns.reserve(by_off.len());
             for (k, &(w_off, fid)) in by_off.iter().enumerate() {
-                // Find next strictly greater word offset (handles aliased/ICF functions cleanly).
                 let end_w = by_off[k + 1..].iter().find(|&&(nw, _)| nw > w_off).map_or(plan.total_words, |&(nw, _)| nw);
                 let code_len = end_w.saturating_sub(w_off) * 4;
                 let op0 = func_first[fid as usize];
@@ -506,28 +604,7 @@ pub fn compile_with_patch_map(
             }
         }
     }
-
-    let cave_off = text_file_off + 4 * plan.total_words as u64;
-    let cave_vaddr = text_vaddr + 4 * plan.total_words as u64;
-    let pm = PatchMap {
-        text_file_off,
-        text_vaddr,
-        rodata_vaddr: l[LF_RODATA_VM as usize],
-        got_vaddr: l[LF_GOT_VM as usize],
-        data_vaddr: l[LF_DATA_VM as usize],
-        tvars_rel: l[LF_TVARS_REL as usize],
-        code_cave_off: cave_off,
-        code_cave_vaddr: cave_vaddr,
-        code_cave_cap: 4 * cave_words as u64,
-        codesig_off: l[LF_SIG_OFF as usize],
-        cd_hash_off: hash_base as u64,
-        page_size: PAGE4K as u32,
-        nslots: nslots as u32,
-        fns,
-        func_word_offs,
-    };
-    tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-    Ok((pm, tm))
+    (fns, func_word_offs)
 }
 
 /// Measure the exact ARM64 machine code byte length of a single standalone function's IR ops.

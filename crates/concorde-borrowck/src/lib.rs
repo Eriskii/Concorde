@@ -1548,6 +1548,68 @@ mod m_n0_error_macros {
         opt.as_ref().map(|field| (*field).clone())
     }
 }
+mod m_jiff_strtime {
+    pub struct Tm(pub u32);
+    pub struct Parser<'f, 'i, 't> { pub fmt: &'f [u8], pub inp: &'i [u8], pub tm: &'t mut Tm }
+    impl<'f, 'i, 't> Parser<'f, 'i, 't> {
+        pub fn parse(&mut self) -> Result<(), ()> { self.tm.0 += 1; Ok(()) }
+        pub fn bump_fmt(&mut self) { self.fmt = &self.fmt[1..]; }
+        pub fn store_inp(&mut self, x: &'i [u8]) { self.inp = x; }
+        pub fn parse_american_date(&mut self) -> Result<(), ()> {
+            let mut p = Parser { fmt: b"%m/%d/%y", inp: self.inp, tm: self.tm };
+            p.parse()?;
+            self.inp = p.inp;
+            self.bump_fmt();
+            Ok(())
+        }
+        pub fn parse_keep_tm_alive_must_reject(&mut self) -> Result<(), ()> {
+            let mut p = Parser { fmt: b"%m/%d/%y", inp: self.inp, tm: self.tm };
+            p.parse()?;
+            self.inp = p.inp;
+            self.bump_fmt();
+            p.tm.0 += 1;
+            Ok(())
+        }
+        pub fn parse_leak_tm_into_self_must_reject(&mut self) -> Result<(), ()> {
+            let mut p = Parser { fmt: b"%m/%d/%y", inp: self.inp, tm: self.tm };
+            p.parse()?;
+            let stolen = p.tm;
+            self.bump_fmt();
+            stolen.0 += 1;
+            Ok(())
+        }
+        pub fn parse_store_local_must_reject(&mut self) -> Result<(), ()> {
+            let mut local = [1u8, 2u8];
+            let mut p = Parser { fmt: b"%m/%d/%y", inp: self.inp, tm: self.tm };
+            p.store_inp(&local);
+            let r = p.inp;
+            local[0] = 9;
+            let x = r[0];
+            drop(x);
+            Ok(())
+        }
+    }
+    impl<'a> Parser<'a, 'a, 'a> {
+        pub fn parse_unified(&mut self) -> Result<(), ()> { self.tm.0 += 1; Ok(()) }
+        pub fn parse_unified_must_reject(&mut self) -> Result<(), ()> {
+            let mut p = Parser { fmt: b"%m/%d/%y", inp: self.inp, tm: self.tm };
+            p.parse_unified()?;
+            self.inp = p.inp;
+            self.bump_fmt();
+            Ok(())
+        }
+    }
+    impl<'f, 'i, 't: 'i> Parser<'f, 'i, 't> {
+        pub fn parse_outlives(&mut self) -> Result<(), ()> { self.tm.0 += 1; Ok(()) }
+        pub fn parse_outlives_must_reject(&mut self) -> Result<(), ()> {
+            let mut p = Parser { fmt: b"%m/%d/%y", inp: self.inp, tm: self.tm };
+            p.parse_outlives()?;
+            self.inp = p.inp;
+            self.bump_fmt();
+            Ok(())
+        }
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -1626,6 +1688,12 @@ mod m_n0_error_macros {
             "w122_bck::m_n0_error_macros::as_ref_map_deref_leak_must_reject",
             "w122_bck::m_n0_error_macros::as_ref_map_reborrow_leak_must_reject",
             "w122_bck::m_n0_error_macros::as_ref_map_clone_inner_local_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#0}::parse_american_date",
+            "w122_bck::m_jiff_strtime::{impl#0}::parse_keep_tm_alive_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#0}::parse_leak_tm_into_self_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#0}::parse_store_local_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#1}::parse_unified_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#2}::parse_outlives_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -1693,6 +1761,11 @@ mod m_n0_error_macros {
             "w122_bck::m_n0_error_macros::as_ref_map_deref_leak_must_reject",
             "w122_bck::m_n0_error_macros::as_ref_map_reborrow_leak_must_reject",
             "w122_bck::m_n0_error_macros::as_ref_map_clone_inner_local_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#0}::parse_keep_tm_alive_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#0}::parse_leak_tm_into_self_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#0}::parse_store_local_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#1}::parse_unified_must_reject",
+            "w122_bck::m_jiff_strtime::{impl#2}::parse_outlives_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

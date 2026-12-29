@@ -301,6 +301,28 @@ pub fn vec_bin(e: VecElem, op: VecBinOp, a: u128, b: u128) -> u128 {
         B::AddSatU => each(&|x, y| clamp_u((x + y) as i128)),
         B::SubSatS => each(&|x, y| clamp_s(sext(x, bits) - sext(y, bits))),
         B::SubSatU => each(&|x, y| clamp_u(x as i128 - y as i128)),
+        B::AvgU => each(&|x, y| (x + y + 1) >> 1),
+        B::MaddUbs => {
+            let out: Vec<u128> = (0..8)
+                .map(|k| {
+                    let p0 = (la[2 * k] as i32) * (lb[2 * k] as u8 as i8 as i32);
+                    let p1 = (la[2 * k + 1] as i32) * (lb[2 * k + 1] as u8 as i8 as i32);
+                    ((p0 + p1).clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as u128
+                })
+                .collect();
+            pack(VecElem::I16, &out)
+        }
+        B::MaddWd => {
+            let out: Vec<u128> = (0..4)
+                .map(|k| {
+                    let p0 = (la[2 * k] as u16 as i16 as i32) * (lb[2 * k] as u16 as i16 as i32);
+                    let p1 = (la[2 * k + 1] as u16 as i16 as i32) * (lb[2 * k + 1] as u16 as i16 as i32);
+                    (p0.wrapping_add(p1) as u32) as u128
+                })
+                .collect();
+            pack(VecElem::I32, &out)
+        }
+        B::MulHiU => each(&|x, y| (x * y) >> bits),
         B::FNarrow => {
             let l: Vec<u128> = la.iter().chain(&lb).map(|&x| narrow(x)).collect();
             pack(VecElem::F32, &l)

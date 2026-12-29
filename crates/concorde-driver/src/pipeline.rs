@@ -905,7 +905,10 @@ mod tests {
         );
 
         let main_only_bevy = lower_caps_for(0, 348_951);
-        assert_eq!((main_only_bevy.ops, main_only_bevy.funcs, main_only_bevy.blocks), (1 << 27, 1 << 21, 1 << 24));
+        assert_eq!(
+            (main_only_bevy.ops, main_only_bevy.funcs, main_only_bevy.blocks),
+            (LOWER_CAPS.ops, LOWER_CAPS.funcs, LOWER_CAPS.blocks)
+        );
 
         let small = lower_caps_for(32_000, 54_516);
         assert_eq!((small.ops, small.funcs, small.blocks), (1 << 23, 1 << 18, 1 << 21));
@@ -921,7 +924,7 @@ mod tests {
         assert_eq!((large.ops, large.funcs, large.blocks), (LOWER_CAPS.ops, LOWER_CAPS.funcs, LOWER_CAPS.blocks));
 
         let bevy = lower_caps_for(260_000, 348_951);
-        assert_eq!((bevy.ops, bevy.funcs, bevy.blocks), (1 << 27, 1 << 21, 1 << 24));
+        assert_eq!((bevy.ops, bevy.funcs, bevy.blocks), (1 << 26, 1 << 20, 1 << 23));
 
         // Build scripts (`n_roots == 0`, `n_defs <= 75k`) use the lean 17.25 MiB tier, scaling cleanly above 75k.
         let bs_lean = super::lower_caps_for_build(0, 65_000, true);

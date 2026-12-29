@@ -68,11 +68,18 @@ struct PendingCallSite {
     is_catch: bool,
 }
 
+struct PendingVecConst {
+    disp_off: usize,
+    lo: u64,
+    hi: u64,
+}
+
 struct Emitter {
     bytes: Vec<u8>,
     relocs: Vec<X64Reloc>,
     fixups: Vec<Fixup>,
     jump_tables: Vec<PendingJumpTable>,
+    vec_consts: Vec<PendingVecConst>,
     pending_cs: Vec<PendingCallSite>,
     saturate: Vec<Saturate>,
     /// The scratch registers (general, vector) the current instruction's expansion has written.
@@ -92,6 +99,7 @@ impl Default for Emitter {
             relocs: Vec::new(),
             fixups: Vec::new(),
             jump_tables: Vec::new(),
+            vec_consts: Vec::new(),
             pending_cs: Vec::new(),
             saturate: Vec::new(),
             scratch: Cell::new((false, false)),
@@ -150,6 +158,11 @@ impl Drop for EmitScratchGuard {
         } else {
             s.em.jump_tables.clear();
         }
+        if s.em.vec_consts.capacity() > 512 {
+            s.em.vec_consts = Vec::new();
+        } else {
+            s.em.vec_consts.clear();
+        }
         if s.em.pending_cs.capacity() > MAX_ITEMS {
             s.em.pending_cs = Vec::new();
         } else {
@@ -196,6 +209,7 @@ impl Emitter {
         self.relocs.clear();
         self.fixups.clear();
         self.jump_tables.clear();
+        self.vec_consts.clear();
         self.pending_cs.clear();
         self.saturate.clear();
         self.scratch.set((false, false));
@@ -2111,6 +2125,25 @@ impl Emitter {
                 let opc = if all_ones { 0x76 } else { 0xEF }; // pcmpeqd (all-1s) / pxor (zero)
                 self.emit_sse_rr(Some(0x66), None, opc, d, d);
             }
+            X64Inst::VecConst128 { dst, lo, hi } => {
+                let d = r(dst)?;
+                // 1-instruction PC-relative `[v]movdqu xmm, [rip + disp32]` into trailing 16B literal pool!
+                if mf.features.has(super::X64Features::AVX) {
+                    self.b(0xC5);
+                    self.b((if d >= 8 { 0 } else { 0x80 }) | 0x7A);
+                    self.b(0x6F);
+                    self.b(((d & 7) << 3) | 5);
+                } else {
+                    self.b(0xF3);
+                    if d >= 8 {
+                        self.b(0x44);
+                    }
+                    self.slice(&[0x0F, 0x6F, ((d & 7) << 3) | 5]);
+                }
+                let disp_off = self.pc();
+                self.i32(0);
+                self.vec_consts.push(PendingVecConst { disp_off, lo, hi });
+            }
             X64Inst::VecSplat { dst, elem, src } => {
                 let (d, s) = (r(dst)?, r(src)?);
                 let has_avx2 = mf.features.has(super::X64Features::AVX2);
@@ -2187,54 +2220,7 @@ impl Emitter {
                 }
                 let (d, l) = (r(dst)?, r(lhs)?);
                 let (base, idx, disp) = Self::resolve_mem(mem, mf)?;
-                let (pfx, opc2, opc): (Option<u8>, Option<u8>, u8) = match (op, elem) {
-                    (VecBinOp::Add, VecElem::I8) => (Some(0x66), None, 0xFC),
-                    (VecBinOp::Add, VecElem::I16) => (Some(0x66), None, 0xFD),
-                    (VecBinOp::Add, VecElem::I32) => (Some(0x66), None, 0xFE),
-                    (VecBinOp::Add, VecElem::I64) => (Some(0x66), None, 0xD4),
-                    (VecBinOp::Sub, VecElem::I8) => (Some(0x66), None, 0xF8),
-                    (VecBinOp::Sub, VecElem::I16) => (Some(0x66), None, 0xF9),
-                    (VecBinOp::Sub, VecElem::I32) => (Some(0x66), None, 0xFA),
-                    (VecBinOp::Sub, VecElem::I64) => (Some(0x66), None, 0xFB),
-                    (VecBinOp::And, _) => (Some(0x66), None, 0xDB),
-                    (VecBinOp::Or, _) => (Some(0x66), None, 0xEB),
-                    (VecBinOp::Xor, _) => (Some(0x66), None, 0xEF),
-                    (VecBinOp::Mul, VecElem::I16) => (Some(0x66), None, 0xD5),
-                    (VecBinOp::Mul, VecElem::I32) => (Some(0x66), Some(0x38), 0x40),
-                    (VecBinOp::CmEq, VecElem::I8) => (Some(0x66), None, 0x74),
-                    (VecBinOp::CmEq, VecElem::I16) => (Some(0x66), None, 0x75),
-                    (VecBinOp::CmEq, VecElem::I32) => (Some(0x66), None, 0x76),
-                    (VecBinOp::CmEq, VecElem::I64) => (Some(0x66), Some(0x38), 0x29),
-                    (VecBinOp::CmGtS, VecElem::I8) => (Some(0x66), None, 0x64),
-                    (VecBinOp::CmGtS, VecElem::I16) => (Some(0x66), None, 0x65),
-                    (VecBinOp::CmGtS, VecElem::I32) => (Some(0x66), None, 0x66),
-                    (VecBinOp::CmGtS, VecElem::I64) => (Some(0x66), Some(0x38), 0x37),
-                    (VecBinOp::MinS, VecElem::I8) => (Some(0x66), Some(0x38), 0x38),
-                    (VecBinOp::MinS, VecElem::I16) => (Some(0x66), None, 0xEA),
-                    (VecBinOp::MinS, VecElem::I32) => (Some(0x66), Some(0x38), 0x39),
-                    (VecBinOp::MaxS, VecElem::I8) => (Some(0x66), Some(0x38), 0x3C),
-                    (VecBinOp::MaxS, VecElem::I16) => (Some(0x66), None, 0xEE),
-                    (VecBinOp::MaxS, VecElem::I32) => (Some(0x66), Some(0x38), 0x3D),
-                    (VecBinOp::MinU, VecElem::I8) => (Some(0x66), None, 0xDA),
-                    (VecBinOp::MinU, VecElem::I16) => (Some(0x66), Some(0x38), 0x3A),
-                    (VecBinOp::MinU, VecElem::I32) => (Some(0x66), Some(0x38), 0x3B),
-                    (VecBinOp::MaxU, VecElem::I8) => (Some(0x66), None, 0xDE),
-                    (VecBinOp::MaxU, VecElem::I16) => (Some(0x66), Some(0x38), 0x3E),
-                    (VecBinOp::MaxU, VecElem::I32) => (Some(0x66), Some(0x38), 0x3F),
-                    (VecBinOp::FAdd, VecElem::F32) => (None, None, 0x58),
-                    (VecBinOp::FAdd, VecElem::F64) => (Some(0x66), None, 0x58),
-                    (VecBinOp::FSub, VecElem::F32) => (None, None, 0x5C),
-                    (VecBinOp::FSub, VecElem::F64) => (Some(0x66), None, 0x5C),
-                    (VecBinOp::FMul, VecElem::F32) => (None, None, 0x59),
-                    (VecBinOp::FMul, VecElem::F64) => (Some(0x66), None, 0x59),
-                    (VecBinOp::FDiv, VecElem::F32) => (None, None, 0x5E),
-                    (VecBinOp::FDiv, VecElem::F64) => (Some(0x66), None, 0x5E),
-                    (VecBinOp::MinS | VecBinOp::FMin, VecElem::F32) => (None, None, 0x5D),
-                    (VecBinOp::MinS | VecBinOp::FMin, VecElem::F64) => (Some(0x66), None, 0x5D),
-                    (VecBinOp::MaxS | VecBinOp::FMax, VecElem::F32) => (None, None, 0x5F),
-                    (VecBinOp::MaxS | VecBinOp::FMax, VecElem::F64) => (Some(0x66), None, 0x5F),
-                    _ => return None,
-                };
+                let (pfx, opc2, opc) = Self::vec_bin_opcode(op, elem)?;
                 if mf.features.has(super::X64Features::AVX) {
                     self.emit_vex_mem(pfx, opc2, opc, d, l, base, idx, disp, None);
                 } else {
@@ -2480,13 +2466,51 @@ impl Emitter {
                     self.emit_sse_rr(Some(0x66), None, 0x6C, d, eff_h);
                 }
             }
-            X64Inst::VecRot32Imm16 { dst, src } => {
+            X64Inst::VecRot32Imm { dst, src, ror_amt } => {
                 let (d, s) = (r(dst)?, r(src)?);
-                // Baseline SSE2 32-bit lane rotate-by-16 (`pshuflw d, s, 0xB1; pshufhw d, d, 0xB1`).
-                self.emit_sse_rr(Some(0xF2), None, 0x70, d, s);
-                self.b(0xB1);
-                self.emit_sse_rr(Some(0xF3), None, 0x70, d, d);
-                self.b(0xB1);
+                let k = ror_amt & 31;
+                if k == 0 {
+                    if d != s {
+                        self.emit_movaps_rr(d, s);
+                    }
+                } else if k == 16 {
+                    // Baseline SSE2 / AVX 32-bit lane rotate-by-16 (`[v]pshuflw d, s, 0xB1; [v]pshufhw d, d, 0xB1`).
+                    if mf.features.has(super::X64Features::AVX) {
+                        self.emit_vex_rr(Some(0xF2), None, 0x70, d, 0, s);
+                        self.b(0xB1);
+                        self.emit_vex_rr(Some(0xF3), None, 0x70, d, 0, d);
+                        self.b(0xB1);
+                    } else {
+                        self.emit_sse_rr(Some(0xF2), None, 0x70, d, s);
+                        self.b(0xB1);
+                        self.emit_sse_rr(Some(0xF3), None, 0x70, d, d);
+                        self.b(0xB1);
+                    }
+                } else if mf.features.has(super::X64Features::AVX) {
+                    // Emit `vpslld xmm15, s, 32-k` BEFORE `vpsrld d, s, k` so `d == s` stays sound!
+                    self.emit_vex_rr(Some(0x66), None, 0x72, 6, self.sx(), s);
+                    self.b(32 - k);
+                    self.emit_vex_rr(Some(0x66), None, 0x72, 2, d, s);
+                    self.b(k);
+                    self.emit_vex_rr(Some(0x66), None, 0xEB, d, d, self.sx());
+                } else {
+                    // Baseline SSE2 32-bit lane rotate via `xmm15` scratch (0 extra XMM regs, 0 stack spills!).
+                    self.emit_movaps_rr(self.sx(), s);
+                    if d != s {
+                        self.emit_movaps_rr(d, s);
+                    }
+                    self.b(0x66);
+                    self.rex(false, 0, 0, self.sx(), false);
+                    self.slice(&[0x0F, 0x72]); // pslld xmm15, 32 - k
+                    self.modrm_rr(6, self.sx());
+                    self.b(32 - k);
+                    self.b(0x66);
+                    self.rex(false, 0, 0, d, false);
+                    self.slice(&[0x0F, 0x72]); // psrld d, k
+                    self.modrm_rr(2, d);
+                    self.b(k);
+                    self.emit_sse_rr(Some(0x66), None, 0xEB, d, self.sx()); // por d, xmm15
+                }
             }
 
             // ---- Calls & Control Flow ----
@@ -3081,6 +3105,71 @@ impl Emitter {
         self.b(0xF5);
     }
 
+    /// Single-instruction SSE2/SSSE3/SSE4.1/AVX `(pfx, opc2, opc)` table for direct `VecBin` / `VecBinMem`.
+    fn vec_bin_opcode(op: VecBinOp, elem: VecElem) -> Option<(Option<u8>, Option<u8>, u8)> {
+        Some(match (op, elem) {
+            (VecBinOp::Add, VecElem::I8) => (Some(0x66), None, 0xFC),
+            (VecBinOp::Add, VecElem::I16) => (Some(0x66), None, 0xFD),
+            (VecBinOp::Add, VecElem::I32) => (Some(0x66), None, 0xFE),
+            (VecBinOp::Add, VecElem::I64) => (Some(0x66), None, 0xD4),
+            (VecBinOp::Sub, VecElem::I8) => (Some(0x66), None, 0xF8),
+            (VecBinOp::Sub, VecElem::I16) => (Some(0x66), None, 0xF9),
+            (VecBinOp::Sub, VecElem::I32) => (Some(0x66), None, 0xFA),
+            (VecBinOp::Sub, VecElem::I64) => (Some(0x66), None, 0xFB),
+            (VecBinOp::AddSatS, VecElem::I8) => (Some(0x66), None, 0xEC),
+            (VecBinOp::AddSatS, VecElem::I16) => (Some(0x66), None, 0xED),
+            (VecBinOp::AddSatU, VecElem::I8) => (Some(0x66), None, 0xDC),
+            (VecBinOp::AddSatU, VecElem::I16) => (Some(0x66), None, 0xDD),
+            (VecBinOp::SubSatS, VecElem::I8) => (Some(0x66), None, 0xE8),
+            (VecBinOp::SubSatS, VecElem::I16) => (Some(0x66), None, 0xE9),
+            (VecBinOp::SubSatU, VecElem::I8) => (Some(0x66), None, 0xD8),
+            (VecBinOp::SubSatU, VecElem::I16) => (Some(0x66), None, 0xD9),
+            (VecBinOp::AvgU, VecElem::I8) => (Some(0x66), None, 0xE0),
+            (VecBinOp::AvgU, VecElem::I16) => (Some(0x66), None, 0xE3),
+            (VecBinOp::MulHiU, VecElem::I16) => (Some(0x66), None, 0xE4),
+            (VecBinOp::MaddUbs, VecElem::I8) => (Some(0x66), Some(0x38), 0x04),
+            (VecBinOp::MaddWd, VecElem::I16) => (Some(0x66), None, 0xF5),
+            (VecBinOp::And, _) => (Some(0x66), None, 0xDB),
+            (VecBinOp::Or, _) => (Some(0x66), None, 0xEB),
+            (VecBinOp::Xor, _) => (Some(0x66), None, 0xEF),
+            (VecBinOp::Mul, VecElem::I16) => (Some(0x66), None, 0xD5),
+            (VecBinOp::Mul, VecElem::I32) => (Some(0x66), Some(0x38), 0x40),
+            (VecBinOp::CmEq, VecElem::I8) => (Some(0x66), None, 0x74),
+            (VecBinOp::CmEq, VecElem::I16) => (Some(0x66), None, 0x75),
+            (VecBinOp::CmEq, VecElem::I32) => (Some(0x66), None, 0x76),
+            (VecBinOp::CmEq, VecElem::I64) => (Some(0x66), Some(0x38), 0x29),
+            (VecBinOp::CmGtS, VecElem::I8) => (Some(0x66), None, 0x64),
+            (VecBinOp::CmGtS, VecElem::I16) => (Some(0x66), None, 0x65),
+            (VecBinOp::CmGtS, VecElem::I32) => (Some(0x66), None, 0x66),
+            (VecBinOp::CmGtS, VecElem::I64) => (Some(0x66), Some(0x38), 0x37),
+            (VecBinOp::MinS, VecElem::I8) => (Some(0x66), Some(0x38), 0x38),
+            (VecBinOp::MinS, VecElem::I16) => (Some(0x66), None, 0xEA),
+            (VecBinOp::MinS, VecElem::I32) => (Some(0x66), Some(0x38), 0x39),
+            (VecBinOp::MaxS, VecElem::I8) => (Some(0x66), Some(0x38), 0x3C),
+            (VecBinOp::MaxS, VecElem::I16) => (Some(0x66), None, 0xEE),
+            (VecBinOp::MaxS, VecElem::I32) => (Some(0x66), Some(0x38), 0x3D),
+            (VecBinOp::MinU, VecElem::I8) => (Some(0x66), None, 0xDA),
+            (VecBinOp::MinU, VecElem::I16) => (Some(0x66), Some(0x38), 0x3A),
+            (VecBinOp::MinU, VecElem::I32) => (Some(0x66), Some(0x38), 0x3B),
+            (VecBinOp::MaxU, VecElem::I8) => (Some(0x66), None, 0xDE),
+            (VecBinOp::MaxU, VecElem::I16) => (Some(0x66), Some(0x38), 0x3E),
+            (VecBinOp::MaxU, VecElem::I32) => (Some(0x66), Some(0x38), 0x3F),
+            (VecBinOp::FAdd, VecElem::F32) => (None, None, 0x58),
+            (VecBinOp::FAdd, VecElem::F64) => (Some(0x66), None, 0x58),
+            (VecBinOp::FSub, VecElem::F32) => (None, None, 0x5C),
+            (VecBinOp::FSub, VecElem::F64) => (Some(0x66), None, 0x5C),
+            (VecBinOp::FMul, VecElem::F32) => (None, None, 0x59),
+            (VecBinOp::FMul, VecElem::F64) => (Some(0x66), None, 0x59),
+            (VecBinOp::FDiv, VecElem::F32) => (None, None, 0x5E),
+            (VecBinOp::FDiv, VecElem::F64) => (Some(0x66), None, 0x5E),
+            (VecBinOp::MinS | VecBinOp::FMin, VecElem::F32) => (None, None, 0x5D),
+            (VecBinOp::MinS | VecBinOp::FMin, VecElem::F64) => (Some(0x66), None, 0x5D),
+            (VecBinOp::MaxS | VecBinOp::FMax, VecElem::F32) => (None, None, 0x5F),
+            (VecBinOp::MaxS | VecBinOp::FMax, VecElem::F64) => (Some(0x66), None, 0x5F),
+            _ => return None,
+        })
+    }
+
     fn emit_vec_bin(&mut self, features: super::X64Features, d: u8, elem: VecElem, op: VecBinOp, l: u8, rh: u8) -> Option<()> {
         let has_sse42 = features.has(super::X64Features::SSE42);
         // Untied zero-copy widening multiplies (`MulWideLoU`/`MulWideHiU`/`MulWideLoS`/`MulWideHiS`) for `I32` & `I16`:
@@ -3130,41 +3219,8 @@ impl Emitter {
         // AVX 3-operand non-destructive 128-bit VEX fast path (`+avx`, zero `movaps`, zero operand tying!).
         if features.has(super::X64Features::AVX) {
             let avx_direct: Option<(Option<u8>, Option<u8>, u8, u8, u8, Option<u8>)> = match (op, elem) {
-                (VecBinOp::Add, VecElem::I8) => Some((Some(0x66), None, 0xFC, l, rh, None)),
-                (VecBinOp::Add, VecElem::I16) => Some((Some(0x66), None, 0xFD, l, rh, None)),
-                (VecBinOp::Add, VecElem::I32) => Some((Some(0x66), None, 0xFE, l, rh, None)),
-                (VecBinOp::Add, VecElem::I64) => Some((Some(0x66), None, 0xD4, l, rh, None)),
-                (VecBinOp::Sub, VecElem::I8) => Some((Some(0x66), None, 0xF8, l, rh, None)),
-                (VecBinOp::Sub, VecElem::I16) => Some((Some(0x66), None, 0xF9, l, rh, None)),
-                (VecBinOp::Sub, VecElem::I32) => Some((Some(0x66), None, 0xFA, l, rh, None)),
-                (VecBinOp::Sub, VecElem::I64) => Some((Some(0x66), None, 0xFB, l, rh, None)),
-                (VecBinOp::Mul, VecElem::I16) => Some((Some(0x66), None, 0xD5, l, rh, None)),
-                (VecBinOp::Mul, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x40, l, rh, None)),
-                (VecBinOp::And, _) => Some((Some(0x66), None, 0xDB, l, rh, None)),
-                (VecBinOp::Or, _) => Some((Some(0x66), None, 0xEB, l, rh, None)),
-                (VecBinOp::Xor, _) => Some((Some(0x66), None, 0xEF, l, rh, None)),
-                (VecBinOp::MinS, VecElem::I8) => Some((Some(0x66), Some(0x38), 0x38, l, rh, None)),
-                (VecBinOp::MinS, VecElem::I16) => Some((Some(0x66), None, 0xEA, l, rh, None)),
-                (VecBinOp::MinS, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x39, l, rh, None)),
-                (VecBinOp::MaxS, VecElem::I8) => Some((Some(0x66), Some(0x38), 0x3C, l, rh, None)),
-                (VecBinOp::MaxS, VecElem::I16) => Some((Some(0x66), None, 0xEE, l, rh, None)),
-                (VecBinOp::MaxS, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x3D, l, rh, None)),
-                (VecBinOp::MinU, VecElem::I8) => Some((Some(0x66), None, 0xDA, l, rh, None)),
-                (VecBinOp::MinU, VecElem::I16) => Some((Some(0x66), Some(0x38), 0x3A, l, rh, None)),
-                (VecBinOp::MinU, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x3B, l, rh, None)),
-                (VecBinOp::MaxU, VecElem::I8) => Some((Some(0x66), None, 0xDE, l, rh, None)),
-                (VecBinOp::MaxU, VecElem::I16) => Some((Some(0x66), Some(0x38), 0x3E, l, rh, None)),
-                (VecBinOp::MaxU, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x3F, l, rh, None)),
-                (VecBinOp::CmEq, VecElem::I8) => Some((Some(0x66), None, 0x74, l, rh, None)),
-                (VecBinOp::CmEq, VecElem::I16) => Some((Some(0x66), None, 0x75, l, rh, None)),
-                (VecBinOp::CmEq, VecElem::I32) => Some((Some(0x66), None, 0x76, l, rh, None)),
-                (VecBinOp::CmEq, VecElem::I64) => Some((Some(0x66), Some(0x38), 0x29, l, rh, None)),
                 (VecBinOp::CmEq, VecElem::F32) => Some((None, None, 0xC2, l, rh, Some(0))),
                 (VecBinOp::CmEq, VecElem::F64) => Some((Some(0x66), None, 0xC2, l, rh, Some(0))),
-                (VecBinOp::CmGtS, VecElem::I8) => Some((Some(0x66), None, 0x64, l, rh, None)),
-                (VecBinOp::CmGtS, VecElem::I16) => Some((Some(0x66), None, 0x65, l, rh, None)),
-                (VecBinOp::CmGtS, VecElem::I32) => Some((Some(0x66), None, 0x66, l, rh, None)),
-                (VecBinOp::CmGtS, VecElem::I64) => Some((Some(0x66), Some(0x38), 0x37, l, rh, None)),
                 (VecBinOp::CmGtS, VecElem::F32) => Some((None, None, 0xC2, rh, l, Some(1))),
                 (VecBinOp::CmGtS, VecElem::F64) => Some((Some(0x66), None, 0xC2, rh, l, Some(1))),
                 (VecBinOp::CmLtS, VecElem::I8) => Some((Some(0x66), None, 0x64, rh, l, None)),
@@ -3173,18 +3229,9 @@ impl Emitter {
                 (VecBinOp::CmLtS, VecElem::I64) => Some((Some(0x66), Some(0x38), 0x37, rh, l, None)),
                 (VecBinOp::CmLtS, VecElem::F32) => Some((None, None, 0xC2, l, rh, Some(1))),
                 (VecBinOp::CmLtS, VecElem::F64) => Some((Some(0x66), None, 0xC2, l, rh, Some(1))),
-                (VecBinOp::FAdd, VecElem::F32) => Some((None, None, 0x58, l, rh, None)),
-                (VecBinOp::FAdd, VecElem::F64) => Some((Some(0x66), None, 0x58, l, rh, None)),
-                (VecBinOp::FSub, VecElem::F32) => Some((None, None, 0x5C, l, rh, None)),
-                (VecBinOp::FSub, VecElem::F64) => Some((Some(0x66), None, 0x5C, l, rh, None)),
-                (VecBinOp::FMul, VecElem::F32) => Some((None, None, 0x59, l, rh, None)),
-                (VecBinOp::FMul, VecElem::F64) => Some((Some(0x66), None, 0x59, l, rh, None)),
-                (VecBinOp::FDiv, VecElem::F32) => Some((None, None, 0x5E, l, rh, None)),
-                (VecBinOp::FDiv, VecElem::F64) => Some((Some(0x66), None, 0x5E, l, rh, None)),
-                (VecBinOp::FMin, VecElem::F32) => Some((None, None, 0x5D, l, rh, None)),
-                (VecBinOp::FMin, VecElem::F64) => Some((Some(0x66), None, 0x5D, l, rh, None)),
-                (VecBinOp::FMax, VecElem::F32) => Some((None, None, 0x5F, l, rh, None)),
-                (VecBinOp::FMax, VecElem::F64) => Some((Some(0x66), None, 0x5F, l, rh, None)),
+                _ if !matches!(op, VecBinOp::MinS | VecBinOp::MaxS) || !matches!(elem, VecElem::F32 | VecElem::F64) => {
+                    Self::vec_bin_opcode(op, elem).map(|(p, o2, o)| (p, o2, o, l, rh, None))
+                }
                 _ => None,
             };
             if let Some((pfx, opc2, opc, vvvv, rm, imm)) = avx_direct {
@@ -3236,63 +3283,41 @@ impl Emitter {
         let comm = X64Inst::vec_bin_is_comm(op);
         let eff_r = self.prepare_2addr_xmm(d, l, rh, comm);
         match op {
-            VecBinOp::Add => {
-                let opc = match elem {
-                    VecElem::I8 => 0xFC,
-                    VecElem::I16 => 0xFD,
-                    VecElem::I32 => 0xFE,
-                    VecElem::I64 => 0xD4,
-                    _ => return None,
-                };
-                self.emit_sse_rr(Some(0x66), None, opc, d, eff_r);
+            VecBinOp::Add
+            | VecBinOp::Sub
+            | VecBinOp::AddSatS
+            | VecBinOp::AddSatU
+            | VecBinOp::SubSatS
+            | VecBinOp::SubSatU
+            | VecBinOp::AvgU
+            | VecBinOp::MulHiU
+            | VecBinOp::MaddUbs
+            | VecBinOp::MaddWd
+            | VecBinOp::And
+            | VecBinOp::Or
+            | VecBinOp::Xor
+            | VecBinOp::FAdd
+            | VecBinOp::FSub
+            | VecBinOp::FMul
+            | VecBinOp::FDiv
+            | VecBinOp::FMin
+            | VecBinOp::FMax => {
+                let (pfx, opc2, opc) = Self::vec_bin_opcode(op, elem)?;
+                self.emit_sse_rr(pfx, opc2, opc, d, eff_r);
             }
-            VecBinOp::Sub => {
-                let opc = match elem {
-                    VecElem::I8 => 0xF8,
-                    VecElem::I16 => 0xF9,
-                    VecElem::I32 => 0xFA,
-                    VecElem::I64 => 0xFB,
-                    _ => return None,
-                };
-                self.emit_sse_rr(Some(0x66), None, opc, d, eff_r);
-            }
-            VecBinOp::Mul => match elem {
-                VecElem::I16 => self.emit_sse_rr(Some(0x66), None, 0xD5, d, eff_r), // pmullw
-                VecElem::I32 => {
-                    if !features.has(super::X64Features::SSE41) {
-                        return None;
-                    }
-                    self.emit_sse_rr(Some(0x66), Some(0x38), 0x40, d, eff_r); // pmulld (SSE4.1)
+            VecBinOp::Mul => {
+                if elem == VecElem::I32 && !features.has(super::X64Features::SSE41) {
+                    return None;
                 }
-                _ => return None,
-            },
-            VecBinOp::And => self.emit_sse_rr(Some(0x66), None, 0xDB, d, eff_r),
-            VecBinOp::Or => self.emit_sse_rr(Some(0x66), None, 0xEB, d, eff_r),
-            VecBinOp::Xor => self.emit_sse_rr(Some(0x66), None, 0xEF, d, eff_r),
-            VecBinOp::MinS => match elem {
-                VecElem::I8 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x38, d, eff_r),
-                VecElem::I16 => self.emit_sse_rr(Some(0x66), None, 0xEA, d, eff_r),
-                VecElem::I32 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x39, d, eff_r),
-                _ => return None,
-            },
-            VecBinOp::MaxS => match elem {
-                VecElem::I8 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x3C, d, eff_r),
-                VecElem::I16 => self.emit_sse_rr(Some(0x66), None, 0xEE, d, eff_r),
-                VecElem::I32 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x3D, d, eff_r),
-                _ => return None,
-            },
-            VecBinOp::MinU => match elem {
-                VecElem::I8 => self.emit_sse_rr(Some(0x66), None, 0xDA, d, eff_r),
-                VecElem::I16 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x3A, d, eff_r),
-                VecElem::I32 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x3B, d, eff_r),
-                _ => return None,
-            },
-            VecBinOp::MaxU => match elem {
-                VecElem::I8 => self.emit_sse_rr(Some(0x66), None, 0xDE, d, eff_r),
-                VecElem::I16 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x3E, d, eff_r),
-                VecElem::I32 => self.emit_sse_rr(Some(0x66), Some(0x38), 0x3F, d, eff_r),
-                _ => return None,
-            },
+                let (pfx, opc2, opc) = Self::vec_bin_opcode(op, elem)?;
+                self.emit_sse_rr(pfx, opc2, opc, d, eff_r);
+            }
+            VecBinOp::MinS | VecBinOp::MaxS | VecBinOp::MinU | VecBinOp::MaxU
+                if matches!(elem, VecElem::I8 | VecElem::I16 | VecElem::I32) =>
+            {
+                let (pfx, opc2, opc) = Self::vec_bin_opcode(op, elem)?;
+                self.emit_sse_rr(pfx, opc2, opc, d, eff_r);
+            }
             VecBinOp::CmEq => match elem {
                 VecElem::I8 => self.emit_sse_rr(Some(0x66), None, 0x74, d, eff_r),
                 VecElem::I16 => self.emit_sse_rr(Some(0x66), None, 0x75, d, eff_r),
@@ -3380,23 +3405,6 @@ impl Emitter {
                 }
                 _ => return None,
             },
-            VecBinOp::FAdd | VecBinOp::FSub | VecBinOp::FMul | VecBinOp::FDiv | VecBinOp::FMin | VecBinOp::FMax => {
-                let pfx = match elem {
-                    VecElem::F32 => None,
-                    VecElem::F64 => Some(0x66),
-                    _ => return None,
-                };
-                let opc = match op {
-                    VecBinOp::FAdd => 0x58,
-                    VecBinOp::FSub => 0x5C,
-                    VecBinOp::FMul => 0x59,
-                    VecBinOp::FDiv => 0x5E,
-                    VecBinOp::FMin => 0x5D,
-                    VecBinOp::FMax => 0x5F,
-                    _ => unreachable!(),
-                };
-                self.emit_sse_rr(pfx, None, opc, d, eff_r);
-            }
             // Never created for x86-64: `vectorize::target::supports` does not offer them.
             _ => return None,
         }
@@ -3858,117 +3866,60 @@ impl Emitter {
 /// pinned `I-02` entry GPRs (`pinned_read_mask`), touches ZERO stack/RSP/RBP memory, and CANNOT call, trap, or unwind —
 /// safe to execute BEFORE the function prologue (x86_64 entry shrink-wrapping!).
 fn inst_is_prologue_free_x64(inst: &X64Inst, pinned_read_mask: u16) -> bool {
-    let dst_ok = |r: X64Reg| r.is_phys() && !matches!(r.phys_num(), 3 | 4 | 5 | 12..=15);
-    let src_ok = |r: X64Reg| {
-        r.is_phys()
-            && (!matches!(r.phys_num(), 3 | 4 | 5 | 12..=15)
-                || (pinned_read_mask & (1u16 << r.phys_num())) != 0)
-    };
-    let mem_ok = |m: &X64Mem| match *m {
-        X64Mem::BaseDisp { base, .. } => src_ok(base),
-        X64Mem::Sib { base, idx, .. } => src_ok(base) && src_ok(idx),
-        X64Mem::TlsLocalExec { .. } => true,
-        X64Mem::Slot { .. } | X64Mem::Spill { .. } | X64Mem::StackParam { .. } | X64Mem::StackArg { .. } => false,
-    };
-    match inst {
-        X64Inst::Nop | X64Inst::Jmp(_) | X64Inst::Jcc { .. } | X64Inst::JmpFcc { .. } | X64Inst::Ret { .. } => true,
-        X64Inst::Mov { dst, src, class } => match class {
-            X64RegClass::Gpr => dst_ok(*dst) && src_ok(*src),
-            X64RegClass::Xmm => dst.is_phys() && src.is_phys(),
-        },
-        X64Inst::MovImm { dst, .. }
-        | X64Inst::GlobalAddr { dst, .. }
-        | X64Inst::TlsAddr { dst, .. }
-        | X64Inst::SetCc { dst, .. }
-        | X64Inst::SetFcc { dst, .. } => dst_ok(*dst),
-        X64Inst::Lea { dst, mem } => dst_ok(*dst) && mem_ok(mem),
-        X64Inst::Alu { dst, lhs, rhs, .. }
-        | X64Inst::Andn { dst, not_lhs: lhs, rhs, .. }
-        | X64Inst::BmiShift { dst, lhs, rhs, .. }
-        | X64Inst::ShldShrdImm { dst, lhs, src: rhs, .. }
-        | X64Inst::AdcSbb { dst, lhs, rhs, .. } => {
-            dst_ok(*dst) && src_ok(*lhs) && src_ok(*rhs)
-        }
-        X64Inst::AluImm { dst, lhs, .. }
-        | X64Inst::AdcSbbImm { dst, lhs, .. }
-        | X64Inst::ShiftImm { dst, lhs, .. }
-        | X64Inst::ShiftCl { dst, lhs, .. }
-        | X64Inst::Rorx { dst, src: lhs, .. } => dst_ok(*dst) && src_ok(*lhs),
-        X64Inst::AluMem { dst, lhs, mem, .. } | X64Inst::ImulMem { dst, lhs, mem, .. } => {
-            dst_ok(*dst) && src_ok(*lhs) && mem_ok(mem)
-        }
-        X64Inst::ImulMemImm { dst, mem, .. } => dst_ok(*dst) && mem_ok(mem),
-        X64Inst::AluToMem { mem, src, .. } => src_ok(*src) && mem_ok(mem),
-        X64Inst::AluToMemImm { mem, .. } | X64Inst::Prefetch { mem, .. } => mem_ok(mem),
-        X64Inst::Imul { dst, lhs, rhs, .. } => dst_ok(*dst) && src_ok(*lhs) && src_ok(*rhs),
-        X64Inst::Bzhi { dst, src, idx, .. } => dst_ok(*dst) && src_ok(*src) && src_ok(*idx),
-        X64Inst::Mulx { dst_hi, dst_lo, rhs, .. } => {
-            dst_ok(*dst_hi) && dst_lo.is_none_or(dst_ok) && src_ok(*rhs)
-        }
-        X64Inst::ImulImm { dst, src, .. }
-        | X64Inst::Unary { dst, src, .. }
-        | X64Inst::Extend { dst, src, .. } => dst_ok(*dst) && src_ok(*src),
-        X64Inst::Cmp { lhs, rhs, .. }
-        | X64Inst::Test { lhs, rhs, .. }
-        | X64Inst::Bt { lhs, bit: rhs, .. } => src_ok(*lhs) && src_ok(*rhs),
-        X64Inst::CmpImm { lhs, .. }
-        | X64Inst::CmpImm8 { lhs, .. }
-        | X64Inst::TestImm { lhs, .. }
-        | X64Inst::BtImm { lhs, .. } => src_ok(*lhs),
-        X64Inst::CmpMem { lhs, mem, .. } => src_ok(*lhs) && mem_ok(mem),
-        X64Inst::CmpMemImm { mem, .. } | X64Inst::TestMemImm { mem, .. } | X64Inst::StoreImm { mem, .. } => {
-            mem_ok(mem)
-        }
-        X64Inst::CMov { dst, fval, tval, .. } => dst_ok(*dst) && src_ok(*fval) && src_ok(*tval),
-        X64Inst::CMovMem { dst, fval, mem, .. } => dst_ok(*dst) && src_ok(*fval) && mem_ok(mem),
-        // All 16 XMM registers are caller-saved on SysV AMD64 -> pure float/SIMD ops never require a prologue!
-        X64Inst::FltBin { .. }
-        | X64Inst::Fma { .. }
-        | X64Inst::FltMinMax { .. }
-        | X64Inst::FltUn { .. }
-        | X64Inst::UComi { .. }
-        | X64Inst::FpCvt { .. }
-        | X64Inst::VecConst { .. }
-        | X64Inst::VecBin { .. }
-        | X64Inst::VecUn { .. }
-        | X64Inst::VecBsl { .. }
-        | X64Inst::VecBlendv { .. }
-        | X64Inst::VecTbl { .. }
-        | X64Inst::VecUnpackLo64 { .. }
-        | X64Inst::VecRot32Imm16 { .. }
-        | X64Inst::PTest { .. } => true,
-        X64Inst::FltBinMem { mem, .. }
+    const FORBID_W: u16 =
+        (1 << 3) | (1 << 4) | (1 << 5) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
+    let forbid_r = FORBID_W & !pinned_read_mask;
+    if matches!(
+        inst,
+        X64Inst::Call { .. }
+            | X64Inst::ParCopy(_)
+            | X64Inst::MulHi { .. }
+            | X64Inst::DivMod { .. }
+            | X64Inst::IntOvf { .. }
+            | X64Inst::AtomicLoad { .. }
+            | X64Inst::AtomicStore { .. }
+            | X64Inst::AtomicRmw { .. }
+            | X64Inst::AtomicCas { .. }
+            | X64Inst::Fence { .. }
+            | X64Inst::MemCpy { .. }
+            | X64Inst::SlotCopy { .. }
+            | X64Inst::Trap
+            | X64Inst::TailCall { target: X64CallTarget::Tlv(_) | X64CallTarget::TlsDesc(_), .. }
+    ) {
+        return false;
+    }
+    let mem = match inst {
+        X64Inst::Load { mem, .. }
+        | X64Inst::Store { mem, .. }
+        | X64Inst::StoreImm { mem, .. }
+        | X64Inst::Lea { mem, .. }
+        | X64Inst::AluMem { mem, .. }
+        | X64Inst::ImulMem { mem, .. }
+        | X64Inst::ImulMemImm { mem, .. }
+        | X64Inst::AluToMem { mem, .. }
+        | X64Inst::AluToMemImm { mem, .. }
+        | X64Inst::CmpMem { mem, .. }
+        | X64Inst::CmpMemImm { mem, .. }
+        | X64Inst::TestMemImm { mem, .. }
+        | X64Inst::CMovMem { mem, .. }
+        | X64Inst::FltBinMem { mem, .. }
         | X64Inst::FltMinMaxMem { mem, .. }
         | X64Inst::UComiMem { mem, .. }
-        | X64Inst::VecBinMem { mem, .. } => mem_ok(mem),
-        X64Inst::IntToFlt { src, .. } | X64Inst::MovGprXmm { src, to_xmm: true, .. } => src_ok(*src),
-        X64Inst::FltToInt { dst, .. }
-        | X64Inst::MovGprXmm { dst, to_xmm: false, .. }
-        | X64Inst::VecAnyTrue { dst, .. }
-        | X64Inst::VecFirstTrue { dst, .. } => dst_ok(*dst),
-        X64Inst::VecSplat { elem, src, .. } => {
-            matches!(elem, VecElem::F32 | VecElem::F64) || src_ok(*src)
-        }
-        X64Inst::VecExtract { dst, elem, .. } | X64Inst::VecReduceAdd { dst, elem, .. } => {
-            matches!(elem, VecElem::F32 | VecElem::F64) || dst_ok(*dst)
-        }
-        X64Inst::VecInsert { elem, val, .. } => {
-            matches!(elem, VecElem::F32 | VecElem::F64) || src_ok(*val)
-        }
-        X64Inst::JmpTable { idx, tmp, .. } => src_ok(*idx) && (!tmp.is_phys() || dst_ok(*tmp)),
-        X64Inst::Load { dst, size, mem } => {
-            mem_ok(mem) && (size.class() == X64RegClass::Xmm || dst_ok(*dst))
-        }
-        X64Inst::Store { src, size, mem } => {
-            mem_ok(mem) && (size.class() == X64RegClass::Xmm || src_ok(*src))
-        }
-        X64Inst::TailCall { target, .. } => match *target {
-            X64CallTarget::Direct(_) | X64CallTarget::Ext(_) => true,
-            X64CallTarget::Indirect(reg) => src_ok(reg),
-            X64CallTarget::Tlv(_) | X64CallTarget::TlsDesc(_) => false,
-        },
-        _ => false,
+        | X64Inst::VecBinMem { mem, .. }
+        | X64Inst::Prefetch { mem, .. } => Some(mem),
+        _ => None,
+    };
+    if matches!(
+        mem,
+        Some(X64Mem::Slot { .. } | X64Mem::Spill { .. } | X64Mem::StackParam { .. } | X64Mem::StackArg { .. })
+    ) {
+        return false;
     }
+    if matches!(inst, X64Inst::Ret { .. }) {
+        return true;
+    }
+    let (r, w) = super::check::phys_rw_masks(inst, true);
+    ((r as u16) & forbid_r) == 0 && ((w as u16) & FORBID_W) == 0
 }
 
 /// Shrink-wrapping plan over the x86_64 CFG: `framed[bi]` is `true` for blocks that execute inside the
@@ -4174,7 +4125,7 @@ pub fn emit_fn_with_cold_split(mf: &X64Func, allow_cold_split: bool) -> Option<X
         for blk in &mf.blocks {
             for inst in &blk.insts {
                 match *inst {
-                    X64Inst::JmpTable { .. } | X64Inst::FltToInt { .. } => {
+                    X64Inst::JmpTable { .. } | X64Inst::FltToInt { .. } | X64Inst::VecConst128 { .. } => {
                         has_unsupported = true;
                         break;
                     }
@@ -4514,6 +4465,30 @@ pub fn emit_fn_with_cold_split(mf: &X64Func, allow_cold_split: bool) -> Option<X
             let target_pc = *bb_pc.get(t_bb as usize)?;
             let rel = i32::try_from((target_pc as isize) - (table_pc as isize)).ok()?;
             em.i32(rel);
+        }
+    }
+
+    // Emit deduplicated 16-byte aligned inline PC-relative SIMD constant pool (zero relocs!).
+    let vec_consts = std::mem::take(&mut em.vec_consts);
+    if !vec_consts.is_empty() {
+        let rem = em.pc() & 15;
+        if rem != 0 {
+            em.emit_nops(16 - rem);
+        }
+        let mut pool: Vec<((u64, u64), usize)> = Vec::new();
+        for vc in &vec_consts {
+            let key = (vc.lo, vc.hi);
+            let pool_pc = if let Some(&(_, pc)) = pool.iter().find(|&&(k, _)| k == key) {
+                pc
+            } else {
+                let pc = em.pc();
+                em.slice(&vc.lo.to_le_bytes());
+                em.slice(&vc.hi.to_le_bytes());
+                pool.push((key, pc));
+                pc
+            };
+            let rel = i32::try_from((pool_pc as isize) - (vc.disp_off as isize + 4)).ok()?;
+            em.bytes[vc.disp_off..vc.disp_off + 4].copy_from_slice(&rel.to_le_bytes());
         }
     }
 

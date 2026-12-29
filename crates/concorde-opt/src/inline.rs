@@ -45,6 +45,8 @@ const COLD_NAME_PATTERNS: &[&str] = &[
     "panic_nounwind",
     "panic_cold_explicit",
     "panic_in_cleanup",
+    "panic_in_drop",
+    "panic_cannot_unwind",
     "panic_misaligned_pointer_dereference",
     "panic_null_pointer_dereference",
     "panic_already_borrowed",
@@ -63,15 +65,26 @@ const COLD_NAME_PATTERNS: &[&str] = &[
     "rust_begin_unwind",
     "expect_failed",
     "unwrap_failed",
+    "unwrap_none_failed",
+    "slice_index_fail",
     "slice_index_order_fail",
     "slice_end_index_len_fail",
     "slice_start_index_len_fail",
     "assert_failed",
+    "assert_matches_failed",
     "capacity_overflow",
+    "try_reserve_error",
     "handle_alloc_error",
     "out_of_memory",
     "abort_internal",
     "cold_path",
+    "bug_fmt",
+    "span_bug_fmt",
+    "delay_bug",
+    "span_delayed_bug",
+    "fatal_error",
+    "struct_span_fatal",
+    "fmt_panic",
     // Slow-path allocation / hash-table rehash / contended-lock helpers (unlocking hot-path inlining of
     // `TypedArena::alloc`, `DroplessArena::alloc`, `SmallVec::push`, `Sharded::lock_shard_by_index`, `RawTable`, `Vec::push`).
     "grow_one",
@@ -119,8 +132,16 @@ const COLD_DIAG_CALLER_PATTERNS: &[&str] = &[
     "into_diag",
     "DecorateLint",
     "Subdiagnostic",
+    "LintDiagnostic",
+    "DiagArgValue",
+    "IntoDiagArg",
+    "EmissionGuarantee",
+    "MultiSpan",
     "struct_err",
     "struct_span_err",
+    "report_error",
+    "note_and_explain",
+    "explain_err",
     "DiagCtxt",
     "diagnostics",
     "error_reporting",
@@ -137,9 +158,17 @@ const COLD_DIAG_CALLER_PATTERNS: &[&str] = &[
     "jiff",
     "strtime",
     "rustc_errors",
+    "rustc_error_messages",
     "rustc_lint",
+    "13rustc_session6errors",
     "Debug3fmt",
     "Display3fmt",
+    "fmt..LowerHex",
+    "fmt..UpperHex",
+    "fmt..Pointer",
+    "3fmt8LowerHex",
+    "3fmt8UpperHex",
+    "3fmt7Pointer",
     "Write9write_fmt",
     "Write9write_str",
     "Formatter",
@@ -447,98 +476,105 @@ fn fold_pre_scc_const_slot_branches(fns: &mut [Option<SsaFn>], cgscc: Option<&Cg
     });
 }
 
+/// Evaluates pure scalar GPR instructions when their operands are known constants, returning `Some((dst, ty, val))`.
+#[inline]
+fn try_fold_scalar_inst(inst: &Inst, get: impl Fn(Val) -> Option<u64>) -> Option<(Val, Ty, u64)> {
+    match *inst {
+        Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => Some((dst, ty, val & ty.mask_u64())),
+        Inst::Copy { dst, ty, src } | Inst::Bitcast { dst, dst_ty: ty, src } if ty.is_scalar_gpr() => {
+            Some((dst, ty, get(src)? & ty.mask_u64()))
+        }
+        Inst::ZExt { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
+            Some((dst, dst_ty, (get(src)? & src_ty.mask_u64()) & dst_ty.mask_u64()))
+        }
+        Inst::SExt { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
+            Some((dst, dst_ty, (crate::sccp::sext_i64(src_ty, get(src)?) as u64) & dst_ty.mask_u64()))
+        }
+        Inst::Trunc { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
+            Some((dst, dst_ty, get(src)? & dst_ty.mask_u64()))
+        }
+        Inst::IntBin { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+            let res = crate::sccp::fold_int_bin(ty, op, get(lhs)?, get(rhs)?)?;
+            Some((dst, ty, res & ty.mask_u64()))
+        }
+        Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+            let res = crate::sccp::fold_int_bin(ty, op, get(lhs)?, imm)?;
+            Some((dst, ty, res & ty.mask_u64()))
+        }
+        Inst::IntUn { dst, ty, op, src } if ty.is_scalar_gpr() => {
+            let res = crate::sccp::fold_int_un(ty, op, get(src)?)?;
+            Some((dst, ty, res & ty.mask_u64()))
+        }
+        Inst::ICmp { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+            let res = crate::sccp::fold_icmp(ty, op, get(lhs)?, get(rhs)?)?;
+            Some((dst, Ty::I8, res & 1))
+        }
+        Inst::ICmpImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+            let res = crate::sccp::fold_icmp(ty, op, get(lhs)?, imm)?;
+            Some((dst, Ty::I8, res & 1))
+        }
+        Inst::Select { dst, ty, cond, tval, fval } if ty.is_scalar_gpr() => {
+            let pick = if get(cond)? != 0 { tval } else { fval };
+            Some((dst, ty, get(pick)? & ty.mask_u64()))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates a conditional branch/switch terminator when its discriminant/operands are known constants.
+#[inline]
+fn try_fold_cond_term(term: &Terminator, get: impl Fn(Val) -> Option<u64>) -> Option<BlockId> {
+    match term {
+        Terminator::BrIf { cond, then_bb, else_bb } => Some(if get(*cond)? != 0 { *then_bb } else { *else_bb }),
+        Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if ty.is_scalar_gpr() => {
+            let res = crate::sccp::fold_icmp(*ty, *op, get(*lhs)?, get(*rhs)?)?;
+            Some(if res != 0 { *then_bb } else { *else_bb })
+        }
+        Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if ty.is_scalar_gpr() => {
+            let res = crate::sccp::fold_icmp(*ty, *op, get(*lhs)?, *imm)?;
+            Some(if res != 0 { *then_bb } else { *else_bb })
+        }
+        Terminator::Switch { ty, val, default, cases } if ty.is_scalar_gpr() => {
+            let needle = get(*val)? & ty.mask_u64();
+            Some(cases.iter().find(|&&(k, _)| (k & ty.mask_u64()) == needle).map_or(*default, |&(_, t)| t))
+        }
+        _ => None,
+    }
+}
+
 /// Sound intra-block `SlotStore(const) -> SlotLoad` constant propagation strictly within a single basic block
 /// (valid even on `escaped` slots because NO intervening `Store`/`Call`/`SlotCopy`/`MemCpy`/`Atomic`/`Fence`
 /// can alias the slot between the `SlotStore` and `SlotLoad`), folding constant `BrIf`/`BrICmp`/`BrICmpImm`/`Switch`
-/// terminators to `Terminator::Jump` and cleaning dropped successor Phis. Strictly restricted to `ty.is_scalar_gpr()`
-/// so 128-bit (`Ty::I128`) or vector/float values are never truncated.
+/// terminators to `Terminator::Jump` and cleaning dropped successor Phis.
 fn fold_const_slot_branches_in_fn(f: &mut SsaFn) -> bool {
     let mut folded_edges: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
-    let mut const_map: FxMap<u32, (Ty, u64)> = FxMap::default();
+    let mut const_map: FxMap<u32, u64> = FxMap::default();
     let mut slot_consts: Vec<(SlotId, u32, u32, Ty, u64)> = Vec::new();
     for bi in 0..f.blocks.len() {
-        let has_cond_term = matches!(
+        let has_cond = matches!(
             f.blocks[bi].term,
             Terminator::BrIf { .. }
                 | Terminator::BrICmp { .. }
                 | Terminator::BrICmpImm { .. }
                 | Terminator::Switch { .. }
         );
-        if !has_cond_term
-            || !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::SlotLoad { .. }))
-        {
+        if !has_cond || !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::SlotLoad { .. })) {
             continue;
         }
         const_map.clear();
         slot_consts.clear();
         for inst in &f.blocks[bi].insts {
+            if let Some((dst, _, v)) = try_fold_scalar_inst(inst, |val| const_map.get(&val.0).copied()) {
+                const_map.insert(dst.0, v);
+                continue;
+            }
             match *inst {
-                Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
-                    const_map.insert(dst.0, (ty, val & ty.mask_u64()));
-                }
-                Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => {
-                    if let Some(&(_, v)) = const_map.get(&src.0) {
-                        const_map.insert(dst.0, (ty, v & ty.mask_u64()));
-                    }
-                }
-                Inst::ZExt { dst, dst_ty, src_ty, src }
-                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
-                {
-                    if let Some(&(_, v)) = const_map.get(&src.0) {
-                        const_map.insert(dst.0, (dst_ty, (v & src_ty.mask_u64()) & dst_ty.mask_u64()));
-                    }
-                }
-                Inst::SExt { dst, dst_ty, src_ty, src }
-                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
-                {
-                    if let Some(&(_, v)) = const_map.get(&src.0) {
-                        let bits = src_ty.bits();
-                        let sh = 64u32.saturating_sub(bits);
-                        let sext = (((v & src_ty.mask_u64()) << sh) as i64 >> sh) as u64;
-                        const_map.insert(dst.0, (dst_ty, sext & dst_ty.mask_u64()));
-                    }
-                }
-                Inst::Trunc { dst, dst_ty, src_ty, src }
-                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
-                {
-                    if let Some(&(_, v)) = const_map.get(&src.0) {
-                        const_map.insert(dst.0, (dst_ty, v & dst_ty.mask_u64()));
-                    }
-                }
-                Inst::IntBin { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
-                    if let (Some(&(_, lv)), Some(&(_, rv))) = (const_map.get(&lhs.0), const_map.get(&rhs.0))
-                        && let Some(res) = crate::sccp::fold_int_bin(ty, op, lv, rv)
-                    {
-                        const_map.insert(dst.0, (ty, res & ty.mask_u64()));
-                    }
-                }
-                Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
-                    if let Some(&(_, lv)) = const_map.get(&lhs.0)
-                        && let Some(res) = crate::sccp::fold_int_bin(ty, op, lv, imm)
-                    {
-                        const_map.insert(dst.0, (ty, res & ty.mask_u64()));
-                    }
-                }
-                Inst::ICmp { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
-                    if let (Some(&(_, lv)), Some(&(_, rv))) = (const_map.get(&lhs.0), const_map.get(&rhs.0))
-                        && let Some(res) = crate::sccp::fold_icmp(ty, op, lv, rv)
-                    {
-                        const_map.insert(dst.0, (Ty::I8, res & 1));
-                    }
-                }
-                Inst::ICmpImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
-                    if let Some(&(_, lv)) = const_map.get(&lhs.0)
-                        && let Some(res) = crate::sccp::fold_icmp(ty, op, lv, imm)
-                    {
-                        const_map.insert(dst.0, (Ty::I8, res & 1));
-                    }
-                }
                 Inst::SlotStore { ty, slot, off, val } => {
                     let sz = ty.bytes() as u32;
                     let end = off.saturating_add(sz);
                     slot_consts.retain(|&(s, o, l, _, _)| s != slot || end <= o || o.saturating_add(l) <= off);
                     if ty.is_scalar_gpr()
-                        && let Some(&(_, v)) = const_map.get(&val.0)
+                        && let Some(&v) = const_map.get(&val.0)
                         && slot_consts.len() < 32
                     {
                         slot_consts.push((slot, off, sz, ty, v & ty.mask_u64()));
@@ -549,97 +585,30 @@ fn fold_const_slot_branches_in_fn(f: &mut SsaFn) -> bool {
                     if let Some(&(_, _, _, _, v)) =
                         slot_consts.iter().find(|&&(s, o, l, t, _)| s == slot && o == off && l == sz && t == ty)
                     {
-                        const_map.insert(dst.0, (ty, v));
+                        const_map.insert(dst.0, v);
                     }
                 }
-                // Whitelist strictly non-memory-writing ops; every store/call/copy/atomic/fence clears `slot_consts`.
-                Inst::Const { .. }
-                | Inst::Const128 { .. }
-                | Inst::Copy { .. }
-                | Inst::Param { .. }
-                | Inst::StackAddr { .. }
-                | Inst::GlobalAddr { .. }
-                | Inst::ParamAddr { .. }
-                | Inst::IntBin { .. }
-                | Inst::IntBinImm { .. }
-                | Inst::IntUn { .. }
-                | Inst::FltBin { .. }
-                | Inst::FltUn { .. }
-                | Inst::MAdd { .. }
-                | Inst::ICmp { .. }
-                | Inst::ICmpImm { .. }
-                | Inst::FCmp { .. }
-                | Inst::Select { .. }
-                | Inst::ZExt { .. }
-                | Inst::SExt { .. }
-                | Inst::Trunc { .. }
-                | Inst::IntToFlt { .. }
-                | Inst::FltToInt { .. }
-                | Inst::FpExt { .. }
-                | Inst::FpTrunc { .. }
-                | Inst::Bitcast { .. }
-                | Inst::IntOvf { .. }
-                | Inst::PtrIdx { .. }
-                | Inst::Load { .. }
-                | Inst::LoadIdx { .. }
-                | Inst::SlotLoad { .. }
-                | Inst::Prefetch { .. }
-                | Inst::VecSplat { .. }
-                | Inst::VecConst { .. }
-                | Inst::VecLoad { .. }
-                | Inst::VecBin { .. }
-                | Inst::VecUn { .. }
-                | Inst::VecBsl { .. }
-                | Inst::VecExtract { .. } => {}
-                _ => {
-                    slot_consts.clear();
-                }
+                // Any memory-writing / call / atomic / fence op invalidates tracked escaped-slot constants.
+                Inst::Store { .. }
+                | Inst::StoreIdx { .. }
+                | Inst::SlotCopy { .. }
+                | Inst::MemCpy { .. }
+                | Inst::Call(_)
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCas { .. }
+                | Inst::Fence { .. }
+                | Inst::VecStore { .. } => slot_consts.clear(),
+                _ => {}
             }
         }
-        let target_opt: Option<(BlockId, Vec<BlockId>)> = match &f.blocks[bi].term {
-            Terminator::BrIf { cond, then_bb, else_bb } => const_map.get(&cond.0).map(|&(_, c)| {
-                let (keep, drop) = if c != 0 { (*then_bb, *else_bb) } else { (*else_bb, *then_bb) };
-                (keep, if drop != keep { vec![drop] } else { Vec::new() })
-            }),
-            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if ty.is_scalar_gpr() => {
-                if let (Some(&(_, lv)), Some(&(_, rv))) = (const_map.get(&lhs.0), const_map.get(&rhs.0))
-                    && let Some(res) = crate::sccp::fold_icmp(*ty, *op, lv, rv)
-                {
-                    let (keep, drop) = if res != 0 { (*then_bb, *else_bb) } else { (*else_bb, *then_bb) };
-                    Some((keep, if drop != keep { vec![drop] } else { Vec::new() }))
-                } else {
-                    None
+        if let Some(keep) = try_fold_cond_term(&f.blocks[bi].term, |v| const_map.get(&v.0).copied()) {
+            let mut drops = Vec::new();
+            f.blocks[bi].term.for_each_succ(|t| {
+                if t != keep && !drops.contains(&t) {
+                    drops.push(t);
                 }
-            }
-            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if ty.is_scalar_gpr() => {
-                if let Some(&(_, lv)) = const_map.get(&lhs.0)
-                    && let Some(res) = crate::sccp::fold_icmp(*ty, *op, lv, *imm)
-                {
-                    let (keep, drop) = if res != 0 { (*then_bb, *else_bb) } else { (*else_bb, *then_bb) };
-                    Some((keep, if drop != keep { vec![drop] } else { Vec::new() }))
-                } else {
-                    None
-                }
-            }
-            Terminator::Switch { val, ty, cases, default } if ty.is_scalar_gpr() => {
-                const_map.get(&val.0).map(|&(_, c)| {
-                    let c = c & ty.mask_u64();
-                    let keep = cases.iter().find(|&&(k, _)| (k & ty.mask_u64()) == c).map_or(*default, |&(_, t)| t);
-                    let mut drops = Vec::new();
-                    for &(_, t) in cases {
-                        if t != keep && !drops.contains(&t) {
-                            drops.push(t);
-                        }
-                    }
-                    if *default != keep && !drops.contains(default) {
-                        drops.push(*default);
-                    }
-                    (keep, drops)
-                })
-            }
-            _ => None,
-        };
-        if let Some((keep, drops)) = target_opt {
+            });
             f.blocks[bi].term = Terminator::Jump(keep);
             folded_edges.push((BlockId(bi as u32), drops));
         }
@@ -806,6 +775,49 @@ fn lower_unreachable_unchecked(fns: &mut [Option<SsaFn>], m: &ModuleBuf, canon_o
     lowered_tot.load(Ordering::Relaxed)
 }
 
+/// Scans reachable blocks of `f` and returns `(has_ret, has_non_cold_exit, reaches_cold)`
+/// using `cold_fns` (empty in Pass 1).
+fn scan_cold_exits(f: &SsaFn, cold_fns: &[bool], imports: &[String]) -> (bool, bool, bool) {
+    let owned_rpo;
+    let single_entry = [BlockId::ENTRY];
+    let rpo: &[BlockId] = if f.blocks.len() == 1 {
+        &single_entry
+    } else {
+        owned_rpo = f.rpo();
+        &owned_rpo
+    };
+    let n = cold_fns.len();
+    let (mut has_ret, mut has_normal, mut reaches_cold) = (false, false, false);
+    for &bb in rpo {
+        let b = &f.blocks[bb.index()];
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && is_cold_call_target(ci.target, n, cold_fns, imports)
+            {
+                reaches_cold = true;
+            }
+        }
+        match &b.term {
+            Terminator::Ret(_) => {
+                has_ret = true;
+                has_normal = true;
+                break;
+            }
+            Terminator::TailCall { target, .. } => {
+                if is_cold_call_target(*target, n, cold_fns, imports) {
+                    reaches_cold = true;
+                } else {
+                    has_normal = true;
+                    break;
+                }
+            }
+            Terminator::Trap => reaches_cold = true,
+            _ => {}
+        }
+    }
+    (has_ret, has_normal, reaches_cold)
+}
+
 /// Detects cold functions across the whole module using mangled symbol names + diverging CFG analysis (+ 1-hop
 /// cold-call propagation) and marks exported / entry / personality roots.
 pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
@@ -866,61 +878,27 @@ pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
             }
             _ => {}
         }
-        // Check if every reachable block diverges (zero `Ret` and zero non-cold `TailCall`).
-        let owned_rpo;
-        let single_entry = [BlockId::ENTRY];
-        let rpo: &[BlockId] = if f.blocks.len() == 1 {
-            &single_entry
-        } else {
-            owned_rpo = f.rpo();
-            &owned_rpo
-        };
-        let mut has_normal_exit = false;
-        let mut calls_cold_ext = false;
-        let mut has_trap = false;
-        for &bb in rpo {
-            let b = &f.blocks[bb.index()];
-            for inst in &b.insts {
-                if let Inst::Call(ci) = inst
-                    && let CallTarget::Ext(imp) = ci.target
-                    && is_cold_ext_import(imports, imp)
-                {
-                    calls_cold_ext = true;
-                }
-            }
-            match &b.term {
-                Terminator::Ret(_) => {
-                    // SAFETY: disjoint per-fid write.
-                    unsafe { *has_ret_raw.get_mut(fid) = true };
-                    has_normal_exit = true;
-                    break;
-                }
-                Terminator::TailCall { target, .. } => match *target {
-                    CallTarget::Ext(imp) if is_cold_ext_import(imports, imp) => {
-                        calls_cold_ext = true;
-                    }
-                    _ => {
-                        has_normal_exit = true;
-                        break;
-                    }
-                },
-                Terminator::Trap => has_trap = true,
-                _ => {}
-            }
+        let (has_ret, has_normal, reaches_cold) = scan_cold_exits(f, &[], imports);
+        if has_ret {
+            // SAFETY: disjoint per-fid write.
+            unsafe { *has_ret_raw.get_mut(fid) = true };
         }
-        if !has_normal_exit && (calls_cold_ext || has_trap) {
+        if !has_normal && reaches_cold {
             f.is_cold = true;
         }
     });
 
     // Pass 2: 1-hop propagation for tiny wrappers that only tail-call or call a cold function and never return.
-    let cold_snapshot: Vec<bool> = (0..n)
-        .map(|fid| {
-            fns[fid]
-                .as_ref()
-                .map_or_else(|| names.get(fid).is_some_and(|s| is_cold_symbol_name(s)), |f| f.is_cold)
-        })
-        .collect();
+    let snap_cold = |fns: &[Option<SsaFn>]| -> Vec<bool> {
+        (0..n)
+            .map(|fid| {
+                fns[fid]
+                    .as_ref()
+                    .map_or_else(|| names.get(fid).is_some_and(|s| is_cold_symbol_name(s)), |f| f.is_cold)
+            })
+            .collect()
+    };
+    let cold_snapshot = snap_cold(fns);
     let has_ret_ref: &[bool] = &has_reachable_ret;
     let fns_raw = DisjointMut::new(fns);
     shared_pool().for_each_claimed(n, 64, |fid| {
@@ -932,59 +910,14 @@ pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
         if f.is_cold || f.is_exported || protected_ref[fid] || f.blocks.is_empty() {
             return;
         }
-        let owned_rpo;
-        let single_entry = [BlockId::ENTRY];
-        let rpo: &[BlockId] = if f.blocks.len() == 1 {
-            &single_entry
-        } else {
-            owned_rpo = f.rpo();
-            &owned_rpo
-        };
-        let mut has_non_cold_exit = false;
-        let mut reaches_cold = false;
-        for &bb in rpo {
-            let b = &f.blocks[bb.index()];
-            for inst in &b.insts {
-                if let Inst::Call(ci) = inst {
-                    match ci.target {
-                        CallTarget::Direct(c) if (c as usize) < n && cold_snapshot[c as usize] => reaches_cold = true,
-                        CallTarget::Ext(imp) if is_cold_ext_import(imports, imp) => reaches_cold = true,
-                        _ => {}
-                    }
-                }
-            }
-            match &b.term {
-                Terminator::Ret(_) => {
-                    has_non_cold_exit = true;
-                    break;
-                }
-                Terminator::TailCall { target, .. } => match *target {
-                    CallTarget::Direct(c) if (c as usize) < n && cold_snapshot[c as usize] => reaches_cold = true,
-                    CallTarget::Ext(imp) if is_cold_ext_import(imports, imp) => reaches_cold = true,
-                    _ => {
-                        has_non_cold_exit = true;
-                        break;
-                    }
-                },
-                Terminator::Trap => reaches_cold = true,
-                _ => {}
-            }
-        }
-        if !has_non_cold_exit && reaches_cold {
+        let (_, has_normal, reaches_cold) = scan_cold_exits(f, &cold_snapshot, imports);
+        if !has_normal && reaches_cold {
             f.is_cold = true;
         }
     });
 
-    // Pass 3: Persist per-block `is_cold` flags for non-entry blocks that call cold slow-path/panic functions
-    // (`grow`, `alloc_raw_slow`, `lock_contended`, `reserve_rehash`, `panic_*`) so inlining, block layout,
-    // `regalloc`, and `peep_a64` all sink those slow paths out of the hot straight-line path!
-    let final_cold: Vec<bool> = (0..n)
-        .map(|fid| {
-            fns[fid]
-                .as_ref()
-                .map_or_else(|| names.get(fid).is_some_and(|s| is_cold_symbol_name(s)), |f| f.is_cold)
-        })
-        .collect();
+    // Pass 3: Persist per-block `is_cold` flags for non-entry blocks that call cold slow-path/panic functions.
+    let final_cold = snap_cold(fns);
     let final_cold_ref: &[bool] = &final_cold;
     let fns_raw = DisjointMut::new(fns);
     shared_pool().for_each_claimed(n, 64, |fid| {
@@ -1354,26 +1287,15 @@ fn compute_cold_blocks(f: &SsaFn, cold_fns: &[bool], imports: &[String]) -> Vec<
                 {
                     cold[lp.index()] = true;
                 }
-                let calls_cold = match ci.target {
-                    CallTarget::Direct(c) => (c as usize) < n_fns && cold_fns[c as usize],
-                    CallTarget::Ext(imp) => is_cold_ext_import(imports, imp),
-                    CallTarget::Indirect(_) => false,
-                };
-                if calls_cold {
-                    // Any block invoking a cold panic/abort/OOM/grow-error function is cold!
+                if is_cold_call_target(ci.target, n_fns, cold_fns, imports) {
                     cold[bi] = true;
                 }
             }
         }
-        if let Terminator::TailCall { target, .. } = &b.term {
-            let tail_cold = match *target {
-                CallTarget::Direct(c) => (c as usize) < n_fns && cold_fns[c as usize],
-                CallTarget::Ext(imp) => is_cold_ext_import(imports, imp),
-                CallTarget::Indirect(_) => false,
-            };
-            if tail_cold {
-                cold[bi] = true;
-            }
+        if let Terminator::TailCall { target, .. } = b.term
+            && is_cold_call_target(target, n_fns, cold_fns, imports)
+        {
+            cold[bi] = true;
         }
     }
     // Never mark entry block 0 cold inside a non-cold function.
@@ -1523,7 +1445,8 @@ fn summarize_callee(f: &SsaFn, hint: u8, cold_fns: &[bool], imports: &[String]) 
         && total_insts <= 48
         && eff_cost <= TINY_DROP_HELPER_MAX_COST
         && hot_other_calls == 0
-        && (is_lock_guard_drop_name(&f.name) || (f.name.contains("drop_in_place") && eff_cost <= 12 && is_leaf));
+        && (is_lock_guard_drop_name(&f.name)
+            || (f.name.contains("drop_in_place") && eff_cost <= 8 && total_insts <= 16 && is_leaf));
     let is_tiny_closure = !has_lpad
         && !has_loop
         && eff_cost <= 40
@@ -1952,25 +1875,31 @@ fn run_with_budget(
             let _t = crate::timing::function("inline", caller);
             let caller_is_alloc_grow = is_alloc_grow_caller_name(&caller.name);
             let caller_alloc_grow_only = caller.is_cold && caller_is_alloc_grow;
+            let caller_diag_tiny_only = is_cold_diag_caller_name(&caller.name);
             if (caller.is_cold && !caller_alloc_grow_only)
                 || caller.blocks.is_empty()
-                || (budget.is_round2 && is_cold_diag_caller_name(&caller.name))
+                || (budget.is_round2 && caller_diag_tiny_only)
             {
                 return;
             }
+            let track_vals = !caller_diag_tiny_only || caller_alloc_grow_only;
             let my_scc = scc_of_ref[fid as usize];
             let my_lv = lv as u32;
             // Fast early-exit BEFORE `estimate_loop_info` / `compute_cold_blocks` / `val_flags` when `caller` has
-            // zero eligible lower-level or same-SCC callees!
+            // zero eligible lower-level or same-SCC callees (or zero tiny-leaf callees for `caller_diag_tiny_only`)!
             let has_any_eligible_callee = callees_ref[fid as usize].iter().any(|&c| {
                 let ci = c as usize;
                 if ci >= n || c == fid {
                     return false;
                 }
                 if scc_of_ref[ci] != my_scc {
-                    scc_level_ref[scc_of_ref[ci] as usize] < my_lv && unsafe { *sum_ptr.get_mut(ci) }.eligible
+                    if scc_level_ref[scc_of_ref[ci] as usize] >= my_lv {
+                        return false;
+                    }
+                    let s = unsafe { *sum_ptr.get_mut(ci) };
+                    s.eligible && (track_vals || s.is_tiny_leaf())
                 } else {
-                    scc_clones_ref.contains_key(&c)
+                    scc_summaries_ref.get(&c).is_some_and(|s| s.eligible && (track_vals || s.is_tiny_leaf()))
                 }
             });
             if !has_any_eligible_callee || !crate::check::allows(fid, "inline") {
@@ -1984,9 +1913,9 @@ fn run_with_budget(
             let mut did_const_collapse = false;
             let mut fold_scratch = FoldScratch::default();
 
-            // Count non-cold calls in `caller` so we don't inline unhinted loop-bearing callees into non-loop
-            // multi-call orchestrators like `main()` (which would spill loop regs / NEON `Q` regs across sibling calls).
-            let caller_hot_calls: usize = {
+            let nb_init = caller.blocks.len();
+            let (caller_hot_calls, mut blk_depth, mut blk_loop_sibling_call, mut blk_cold,
+                mut val_flags, mut const_vals, mut val_slot, mut slot_spec) = if track_vals {
                 let mut cnt = 0usize;
                 for b in &caller.blocks {
                     if b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
@@ -2005,19 +1934,27 @@ fn run_with_budget(
                         cnt += 1;
                     }
                 }
-                cnt
+                let (d, sib) = estimate_loop_info(caller, cold_fns_ref, imports_ref, n);
+                let cold = compute_cold_blocks(caller, cold_fns_ref, imports_ref);
+                let (vf, cv, vs, ss) = collect_const_and_stack_vals(caller, vt_opt);
+                (cnt, d, sib, cold, vf, cv, vs, ss)
+            } else {
+                // `caller_diag_tiny_only`: every block is treated as cold and ONLY `use_tiny_bypass` can inline,
+                // so skip loop/cold/const/slot-spec scans for a big compile-time win on diagnostic/fmt callers!
+                (
+                    0,
+                    vec![0; nb_init],
+                    vec![false; nb_init],
+                    vec![true; nb_init],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
             };
-
-            // Compute approximate loop depth + whether each loop shares sibling calls (e.g. `main`'s outer loop
-            // calling `black_box` + `clamp_select_loop`, where inlining a loop callee would force NEON `Q` regs to
-            // spill across the sibling call!), plus cold-block flags inside `caller`.
-            let (mut blk_depth, mut blk_loop_sibling_call) =
-                estimate_loop_info(caller, cold_fns_ref, imports_ref, n);
-            let mut blk_cold = compute_cold_blocks(caller, cold_fns_ref, imports_ref);
-            let caller_diag_tiny_only = is_cold_diag_caller_name(&caller.name);
-            let mut blk_inline_depth: Vec<u8> = vec![0; caller.blocks.len()];
-            let mut blk_scc_depth: Vec<u8> = vec![0; caller.blocks.len()];
-            let mut blk_scc_origin: Vec<u32> = vec![fid; caller.blocks.len()];
+            let mut blk_inline_depth: Vec<u8> = vec![0; nb_init];
+            let mut blk_scc_depth: Vec<u8> = vec![0; nb_init];
+            let mut blk_scc_origin: Vec<u32> = vec![fid; nb_init];
             let mut caller_insts: usize = caller
                 .blocks
                 .iter()
@@ -2030,12 +1967,6 @@ fn run_with_budget(
             let mut raw_caller_insts: usize = caller.inst_count();
             let mut caller_slot_bytes: u32 =
                 caller.slots.iter().filter(|s| !s.dead).map(|s| s.size).fold(0u32, u32::saturating_add);
-
-            // Track constants (including exact u64 integer values for branch-collapse cost folding!),
-            // fn-ptr/vtable/rodata specialization args (propagated across local stack slots for closure captures!),
-            // and `StackAddr`s defined in `caller`.
-            let (mut val_flags, mut const_vals, mut val_slot, mut slot_spec) =
-                collect_const_and_stack_vals(caller, vt_opt);
 
             let mut bi = 0usize;
             while bi < caller.blocks.len() {
@@ -2075,7 +2006,11 @@ fn run_with_budget(
                     continue;
                 }
 
-                let resolve_callee = |raw_callee: u32, intra_cnt: usize| -> Option<(u32, CalleeSummary, &SsaFn, bool)> {
+                let mut eval_cand = |caller_ro: &SsaFn,
+                                     raw_callee: u32,
+                                     args: &[(AbiReg, Ty, Val)],
+                                     ci_opt: Option<&CallInfo>|
+                 -> Option<(u32, bool, bool, bool, bool, Option<Vec<BlockId>>, Option<usize>)> {
                     if (raw_callee as usize) >= n || (hint_of(raw_callee) & FN_HINT_INLINE_NEVER) != 0 {
                         return None;
                     }
@@ -2085,60 +2020,51 @@ fn run_with_budget(
                         return None;
                     }
                     let callee_scc = scc_of_ref[cid];
-                    if callee_scc == my_scc {
+                    let (sum, cal, is_same_scc) = if callee_scc == my_scc {
                         if cur_scc_depth >= INTRA_SCC_MAX_DEPTH
-                            || intra_cnt >= INTRA_SCC_MAX_PER_CALLER
+                            || intra_scc_inlines >= INTRA_SCC_MAX_PER_CALLER
                             || cur_scc_origin == callee_id
                         {
                             return None;
                         }
                         let (&s, c) = scc_summaries_ref.get(&callee_id).zip(scc_clones_ref.get(&callee_id))?;
-                        return s.eligible.then_some((callee_id, s, c, true));
-                    }
-                    if scc_level_ref[callee_scc as usize] >= my_lv {
-                        return None;
-                    }
-                    // SAFETY: `callee_id` has strictly lower `scc_level < my_lv`, immutable during level `lv`.
-                    let s = unsafe { *sum_ptr.get_mut(cid) };
-                    if !s.eligible {
-                        return None;
-                    }
-                    let c = unsafe { fns_ptr.get_mut(cid) }.as_ref()?;
-                    Some((callee_id, s, c, false))
-                };
-
-                // Scan instructions of `caller.blocks[bi]` for the first eligible direct `Call`.
-                let mut found_call: Option<(usize, u32, bool, bool, bool, bool, Vec<BlockId>, Option<usize>)> = None;
-                for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
-                    let Inst::Call(ci) = inst else { continue };
-                    let CallTarget::Direct(raw_callee) = ci.target else { continue };
-                    let Some((callee_id, sum, cal, is_same_scc)) = resolve_callee(raw_callee, intra_scc_inlines) else {
-                        continue;
+                        if !s.eligible {
+                            return None;
+                        }
+                        (s, c, true)
+                    } else {
+                        if scc_level_ref[callee_scc as usize] >= my_lv {
+                            return None;
+                        }
+                        // SAFETY: `callee_id` has strictly lower `scc_level < my_lv`, immutable during level `lv`.
+                        let s = unsafe { *sum_ptr.get_mut(cid) };
+                        if !s.eligible {
+                            return None;
+                        }
+                        (s, unsafe { fns_ptr.get_mut(cid) }.as_ref()?, false)
                     };
-                    let cid = callee_id as usize;
                     let grow_tiny_clos = sum.is_tiny_closure && caller_insts < 1000;
                     if caller_alloc_grow_only && sum.alloc_wrapper_kind == 0 && !grow_tiny_clos {
-                        continue;
+                        return None;
                     }
-                    // Allow inlining callees with internal cleanup landing pads (`TypedArena::alloc`, `Vec::push`,
-                    // `RawTable::insert`, `Box::new`) into callers with a cleanup `ci.lpad` ONLY up to
-                    // `CHAINED_LPAD_MAX_CALLER_INSTS` (900) and `CHAINED_LPAD_MAX_PER_CALLER` (6), staying conservative
-                    // on `catch_unwind` pads and giant visitors (`FnCtxt::resolve_type_vars_in_body`)!
-                    let is_chained_lpad = ci.lpad.is_some() && sum.has_lpad;
-                    let small_inline_lpad =
-                        sum.eff_cost <= 30 && (sum.hint & (FN_HINT_INLINE | FN_HINT_INLINE_ALWAYS)) != 0;
-                    let lpad_max_cnt = if small_inline_lpad {
-                        CHAINED_LPAD_SMALL_INLINE_MAX_PER_CALLER
-                    } else {
-                        CHAINED_LPAD_MAX_PER_CALLER
-                    };
-                    if is_chained_lpad
-                        && (ci.lpad_catch
+                    let is_chained_lpad = ci_opt.is_some_and(|ci| ci.lpad.is_some()) && sum.has_lpad;
+                    if let Some(ci) = ci_opt
+                        && is_chained_lpad
+                    {
+                        let small_inline_lpad =
+                            sum.eff_cost <= 30 && (sum.hint & (FN_HINT_INLINE | FN_HINT_INLINE_ALWAYS)) != 0;
+                        let lpad_max_cnt = if small_inline_lpad {
+                            CHAINED_LPAD_SMALL_INLINE_MAX_PER_CALLER
+                        } else {
+                            CHAINED_LPAD_MAX_PER_CALLER
+                        };
+                        if ci.lpad_catch
                             || sum.has_catch_lpad
                             || caller_insts >= CHAINED_LPAD_MAX_CALLER_INSTS
-                            || chained_lpad_inlines >= lpad_max_cnt)
-                    {
-                        continue;
+                            || chained_lpad_inlines >= lpad_max_cnt
+                        {
+                            return None;
+                        }
                     }
                     let is_always_hint = (sum.hint & FN_HINT_INLINE_ALWAYS) != 0;
                     let is_inline_small = (sum.hint & FN_HINT_INLINE) != 0 && sum.eff_cost <= INLINE_SMALL_MAX_COST;
@@ -2153,8 +2079,11 @@ fn run_with_budget(
                                 || sum.is_small_drop_helper
                                 || sum.is_tiny_closure
                                 || sum.alloc_wrapper_kind != 0));
+                    // Wave 130: Keep cold-block / diagnostic-caller tiny bypass strictly to
+                    // `eff_cost <= 5 && total_insts <= 8` (a 4B `bl` beats expanding 7-12 hot
+                    // insns in `.text.cold`), plus small drop/alloc helpers.
                     let cold_tiny_ok = !bi_is_cold
-                        || sum.total_insts <= 12
+                        || (sum.eff_cost <= 5 && sum.total_insts <= 8)
                         || (sum.is_small_drop_helper && caller_insts < 1200)
                         || (sum.alloc_wrapper_kind == 1 && sum.total_insts <= 6);
                     let use_tiny_bypass = sum.is_tiny_leaf()
@@ -2163,8 +2092,9 @@ fn run_with_budget(
                         && cold_tiny_ok
                         && (sum.eff_cost <= TINY_LEAF_MAX_COST || caller_insts < 2400);
                     let (n_const_args, has_int_const_arg, has_spec_arg, has_stack_arg) =
-                        classify_call_args(&ci.args, &val_flags);
-                    let is_sole_caller_fn_leaf = sole_leaf_budget_ok
+                        classify_call_args(args, &val_flags);
+                    let is_sole_caller_fn_leaf = ci_opt.is_some()
+                        && sole_leaf_budget_ok
                         && caller_fn_cnt_ref[cid] == 1
                         && !addr_ref[cid]
                         && sum.is_leaf
@@ -2176,6 +2106,12 @@ fn run_with_budget(
                                 && call_cnt_ref[cid] <= 12
                                 && sum.eff_cost <= 480
                                 && sum.total_insts <= 720));
+                    let sole_loop_closure_r2 = ci_opt.is_some()
+                        && budget.is_round2
+                        && call_cnt_ref[cid] == 1
+                        && loop_d >= 1
+                        && !sum.has_lpad
+                        && sum.total_insts <= 450;
                     let allow_here = allow_normal
                         || is_sole_caller_fn_leaf
                         || ((is_always_hint
@@ -2183,20 +2119,16 @@ fn run_with_budget(
                             || has_int_const_arg
                             || sum.is_tiny_closure
                             || sum.alloc_wrapper_kind != 0
-                            || (budget.is_round2
-                                && call_cnt_ref[cid] == 1
-                                && loop_d >= 1
-                                && !sum.has_lpad
-                                && sum.total_insts <= 450)
-                            || (is_inline_small && (normal_budget_ok || loop_d > 0)))
+                            || sole_loop_closure_r2
+                            || (is_inline_small && (ci_opt.is_none() || normal_budget_ok || loop_d > 0)))
                             && allow_always);
                     if !allow_here && !use_tiny_bypass {
-                        continue;
+                        return None;
                     }
                     let (eff_sum, cal_rpo_opt, folded_insts_opt) = fold_callee_with_args(
                         cal,
                         sum,
-                        &ci.args,
+                        args,
                         use_tiny_bypass,
                         has_int_const_arg,
                         is_always_hint,
@@ -2209,7 +2141,7 @@ fn run_with_budget(
                     let alloc_wrapper_ok = alloc_wrapper_should_inline(
                         sum,
                         eff_sum,
-                        &ci.args,
+                        args,
                         &val_flags,
                         &const_vals,
                         n_const_args,
@@ -2220,14 +2152,8 @@ fn run_with_budget(
                         &budget,
                     );
                     if caller_alloc_grow_only && !alloc_wrapper_ok && !grow_tiny_clos {
-                        continue;
+                        return None;
                     }
-                    let sole_loop_closure_r2 = budget.is_round2
-                        && call_cnt_ref[cid] == 1
-                        && loop_d >= 1
-                        && !sum.has_lpad
-                        && sum.total_insts <= 450
-                        && eff_sum.eff_cost <= 350;
                     if !callee_fits_budget(
                         sum,
                         eff_sum,
@@ -2236,7 +2162,7 @@ fn run_with_budget(
                         is_always_hint,
                         alloc_wrapper_ok,
                         folded_insts_opt.is_some(),
-                        sole_loop_closure_r2,
+                        sole_loop_closure_r2 && eff_sum.eff_cost <= 350,
                         is_inline_small,
                         is_single_caller,
                         call_cnt_ref[cid],
@@ -2247,7 +2173,7 @@ fn run_with_budget(
                         caller_slot_bytes,
                         &budget,
                     ) {
-                        continue;
+                        return None;
                     }
                     if !use_tiny_bypass
                         && !alloc_wrapper_ok
@@ -2267,69 +2193,64 @@ fn run_with_budget(
                             &budget,
                         )
                     {
-                        continue;
+                        return None;
                     }
-                    let cal_rpo = cal_rpo_opt.unwrap_or_else(|| cal.rpo());
-                    if !abi_can_inline_call(ci, cal, &cal_rpo) {
-                        continue;
-                    }
-                    if let Some(lp) = ci.lpad
-                        && sum.has_lpad
-                        && !can_chain_cleanup_lpad(caller, BlockId(bi as u32), lp, cal, &cal_rpo, imports_ref)
-                    {
-                        continue;
-                    }
+                    let final_rpo = if let Some(ci) = ci_opt {
+                        let rpo = cal_rpo_opt.unwrap_or_else(|| cal.rpo());
+                        if !abi_can_inline_call(ci, cal, &rpo) {
+                            return None;
+                        }
+                        if let Some(lp) = ci.lpad
+                            && sum.has_lpad
+                            && !can_chain_cleanup_lpad(caller_ro, BlockId(bi as u32), lp, cal, &rpo, imports_ref)
+                        {
+                            return None;
+                        }
+                        Some(rpo)
+                    } else {
+                        if !abi_can_inline_tail(args, cal) {
+                            return None;
+                        }
+                        cal_rpo_opt
+                    };
                     let keep_depth = is_tiny_or_hint(use_tiny_bypass, n_const_args > 0 || has_stack_arg, sum.hint);
-                    found_call = Some((
-                        ii,
+                    Some((
                         callee_id,
                         use_tiny_bypass,
                         keep_depth,
                         is_chained_lpad,
                         is_same_scc,
-                        cal_rpo,
+                        final_rpo,
                         folded_insts_opt,
-                    ));
-                    break;
+                    ))
+                };
+
+                // Scan instructions of `caller.blocks[bi]` for the first eligible direct `Call`, then `TailCall`.
+                let mut found_call = None;
+                for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
+                    if let Inst::Call(ci) = inst
+                        && let CallTarget::Direct(raw_callee) = ci.target
+                        && let Some(cand) = eval_cand(caller, raw_callee, &ci.args, Some(ci))
+                    {
+                        found_call = Some((ii, cand));
+                        break;
+                    }
                 }
 
-                // Also check `Terminator::TailCall { target: Direct(callee_id), args }` if no normal call matched!
-                let mut did_inline_meta: Option<(
-                    u32,
-                    bool,
-                    bool,
-                    bool,
-                    bool,
-                    Option<BlockId>,
-                    Option<Vec<BlockId>>,
-                    Option<usize>,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                )> = None;
-
+                let mut did_inline_meta = None;
                 if let Some((
                     call_idx,
-                    callee_id,
-                    is_tiny,
-                    had_const_arg,
-                    is_chained_lpad,
-                    is_same_scc,
-                    cal_rpo,
-                    folded_insts_opt,
+                    (callee_id, is_tiny, had_const_arg, is_chained_lpad, is_same_scc, cal_rpo_opt, folded_insts_opt),
                 )) = found_call
                 {
+                    let cal_rpo = cal_rpo_opt.unwrap();
                     let cal = if is_same_scc {
                         scc_clones_ref.get(&callee_id).unwrap()
                     } else {
-                        // SAFETY: `callee_id` is read-only (`scc_level < my_lv`).
                         unsafe { fns_ptr.get_mut(callee_id as usize) }.as_ref().unwrap()
                     };
-                    let before_blks = caller.blocks.len();
-                    let before_slots = caller.slots.len();
-                    let before_vals = caller.val_ty.len();
-                    let before_bi_insts = caller.blocks[bi].insts.len();
+                    let (before_blks, before_slots, before_vals, before_bi_insts) =
+                        (caller.blocks.len(), caller.slots.len(), caller.val_ty.len(), caller.blocks[bi].insts.len());
                     if let Some(cont_bb) =
                         inline_normal_call(caller, BlockId(bi as u32), call_idx, cal, &cal_rpo, imports_ref)
                     {
@@ -2348,153 +2269,26 @@ fn run_with_budget(
                             before_bi_insts,
                         ));
                     }
-                } else {
-                    let tail_cand = match &caller.blocks[bi].term {
-                        Terminator::TailCall { target: CallTarget::Direct(raw_callee), args } => {
-                            if let Some((callee_id, sum, cal, is_same_scc)) = resolve_callee(*raw_callee, intra_scc_inlines)
-                            {
-                                let cid = callee_id as usize;
-                                let is_always_hint = (sum.hint & FN_HINT_INLINE_ALWAYS) != 0;
-                                let is_inline_small =
-                                    (sum.hint & FN_HINT_INLINE) != 0 && sum.eff_cost <= INLINE_SMALL_MAX_COST;
-                                let is_single_caller = call_cnt_ref[cid] == 1 && !addr_ref[cid];
-                                let r2_tiny_ok = !budget.is_round2
-                                    || (caller_insts < budget.max_caller_insts
-                                        && (loop_d > 0
-                                            || is_single_caller
-                                            || is_always_hint
-                                            || (sum.hint & FN_HINT_INLINE) != 0
-                                            || sum.is_small_drop_helper
-                                            || sum.is_tiny_closure
-                                            || sum.alloc_wrapper_kind != 0));
-                                let use_tiny_bypass = sum.is_tiny_leaf() && allow_tiny && r2_tiny_ok;
-                                let (n_const_args, has_int_const_arg, has_spec_arg, has_stack_arg) =
-                                    classify_call_args(args, &val_flags);
-                                let allow_here = allow_normal
-                                    || ((is_always_hint
-                                        || has_spec_arg
-                                        || has_int_const_arg
-                                        || sum.is_tiny_closure
-                                        || sum.alloc_wrapper_kind != 0
-                                        || is_inline_small)
-                                        && allow_always);
-                                let grow_tiny_clos = sum.is_tiny_closure && caller_insts < 1000;
-                                if (!caller_alloc_grow_only || sum.alloc_wrapper_kind != 0 || grow_tiny_clos)
-                                    && (allow_here || use_tiny_bypass)
-                                {
-                                    let (eff_sum, cal_rpo_opt, folded_insts_opt) = fold_callee_with_args(
-                                        cal,
-                                        sum,
-                                        args,
-                                        use_tiny_bypass,
-                                        has_int_const_arg,
-                                        is_always_hint,
-                                        &val_flags,
-                                        &const_vals,
-                                        cold_fns_ref,
-                                        imports_ref,
-                                        &mut fold_scratch,
-                                    );
-                                    let alloc_wrapper_ok = alloc_wrapper_should_inline(
-                                        sum,
-                                        eff_sum,
-                                        args,
-                                        &val_flags,
-                                        &const_vals,
-                                        n_const_args,
-                                        call_cnt_ref[cid],
-                                        loop_d,
-                                        caller_insts,
-                                        caller_is_alloc_grow,
-                                        &budget,
-                                    );
-                                    if (!caller_alloc_grow_only || alloc_wrapper_ok || grow_tiny_clos)
-                                        && callee_fits_budget(
-                                            sum,
-                                            eff_sum,
-                                            use_tiny_bypass,
-                                            false,
-                                            is_always_hint,
-                                            alloc_wrapper_ok,
-                                            folded_insts_opt.is_some(),
-                                            false,
-                                            is_inline_small,
-                                            is_single_caller,
-                                            call_cnt_ref[cid],
-                                            loop_d,
-                                            always_cap,
-                                            caller_insts,
-                                            raw_caller_insts,
-                                            caller_slot_bytes,
-                                            &budget,
-                                        )
-                                        && (use_tiny_bypass
-                                            || alloc_wrapper_ok
-                                            || should_inline_with_raw(
-                                                eff_sum,
-                                                sum.total_insts,
-                                                is_single_caller,
-                                                call_cnt_ref[cid],
-                                                loop_d,
-                                                loop_sib_call,
-                                                caller_hot_calls,
-                                                caller_insts,
-                                                n_const_args,
-                                                has_spec_arg,
-                                                has_stack_arg,
-                                                &budget,
-                                            ))
-                                        && abi_can_inline_tail(args, cal)
-                                    {
-                                        Some((
-                                            callee_id,
-                                            use_tiny_bypass,
-                                            is_tiny_or_hint(use_tiny_bypass, n_const_args > 0 || has_stack_arg, sum.hint),
-                                            is_same_scc,
-                                            cal_rpo_opt,
-                                            folded_insts_opt,
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
+                } else if let Terminator::TailCall {
+                    target: CallTarget::Direct(raw_callee),
+                    args,
+                } = &caller.blocks[bi].term
+                    && let Some((callee_id, is_tiny, had_const_arg, _, is_same_scc, cal_rpo_opt, folded_insts_opt)) =
+                        eval_cand(caller, *raw_callee, args, None)
+                {
+                    let cal = if is_same_scc {
+                        scc_clones_ref.get(&callee_id).unwrap()
+                    } else {
+                        unsafe { fns_ptr.get_mut(callee_id as usize) }.as_ref().unwrap()
                     };
-                    if let Some((callee_id, is_tiny, had_const_arg, is_same_scc, cal_rpo_opt, folded_insts_opt)) =
-                        tail_cand
-                    {
-                        let cal = if is_same_scc {
-                            scc_clones_ref.get(&callee_id).unwrap()
-                        } else {
-                            // SAFETY: lower level is read-only.
-                            unsafe { fns_ptr.get_mut(callee_id as usize) }.as_ref().unwrap()
-                        };
-                        let before_blks = caller.blocks.len();
-                        let before_slots = caller.slots.len();
-                        let before_vals = caller.val_ty.len();
-                        let before_bi_insts = caller.blocks[bi].insts.len();
-                        if inline_tail_call_with_rpo(caller, BlockId(bi as u32), cal, cal_rpo_opt.as_deref()) {
-                            did_inline_meta = Some((
-                                callee_id,
-                                is_tiny,
-                                had_const_arg,
-                                false,
-                                is_same_scc,
-                                None,
-                                cal_rpo_opt,
-                                folded_insts_opt,
-                                before_blks,
-                                before_slots,
-                                before_vals,
-                                before_bi_insts,
-                            ));
-                        }
+                    let (before_blks, before_slots, before_vals, before_bi_insts) =
+                        (caller.blocks.len(), caller.slots.len(), caller.val_ty.len(), caller.blocks[bi].insts.len());
+                    if inline_tail_call_with_rpo(caller, BlockId(bi as u32), cal, cal_rpo_opt.as_deref()) {
+                        did_inline_meta = Some((
+                            callee_id, is_tiny, had_const_arg, false, is_same_scc,
+                            None, cal_rpo_opt, folded_insts_opt,
+                            before_blks, before_slots, before_vals, before_bi_insts,
+                        ));
                     }
                 }
 
@@ -2545,10 +2339,6 @@ fn run_with_budget(
                         blk_loop_sibling_call[cont_bb.index()] = loop_sib_call;
                         blk_cold[cont_bb.index()] = bi_is_cold;
                     }
-                    val_flags.resize(caller.val_ty.len(), 0);
-                    const_vals.resize(caller.val_ty.len(), 0);
-                    val_slot.resize(caller.val_ty.len(), u32::MAX);
-                    slot_spec.resize(caller.slots.len(), false);
                     let body_start = if cont_bb_opt.is_some() { before_blks + 1 } else { before_blks };
                     // Mark statically dead folded branches FIRST so return-Phi & const propagation ignore them!
                     if folded_insts_opt.is_some() {
@@ -2565,14 +2355,20 @@ fn run_with_budget(
                             }
                         }
                     }
-                    // Also scan `caller.blocks[bi]` for any `emit_ty_convert` instructions appended to `call_bb`!
-                    record_const_and_stack_in_block(
-                        &caller.blocks[bi],
-                        &mut val_flags,
-                        &mut const_vals,
-                        before_vals,
-                        vt_opt,
-                    );
+                    if track_vals {
+                        val_flags.resize(caller.val_ty.len(), 0);
+                        const_vals.resize(caller.val_ty.len(), 0);
+                        val_slot.resize(caller.val_ty.len(), u32::MAX);
+                        slot_spec.resize(caller.slots.len(), false);
+                        // Also scan `caller.blocks[bi]` for any `emit_ty_convert` instructions appended to `call_bb`!
+                        record_const_and_stack_in_block(
+                            &caller.blocks[bi],
+                            &mut val_flags,
+                            &mut const_vals,
+                            before_vals,
+                            vt_opt,
+                        );
+                    }
                     let cont_idx = cont_bb_opt.map(BlockId::index);
                     let bi_after = caller.blocks[bi].insts.len();
                     let mut delta_insts = if bi_is_cold { (bi_after + 3) / 4 } else { bi_after };
@@ -2589,7 +2385,7 @@ fn run_with_budget(
                         // Wave 116: Cold blocks cloned from a callee are split into `.text.cold` by `layout.rs`;
                         // charge 1/4 weight against `caller_insts`.
                         delta_insts += if blk_cold[b] { (bn + 3) / 4 } else { bn };
-                        if Some(b) != cont_idx && blk_inline_depth[b] != u8::MAX {
+                        if track_vals && Some(b) != cont_idx && blk_inline_depth[b] != u8::MAX {
                             record_const_and_stack_in_block(
                                 &caller.blocks[b],
                                 &mut val_flags,
@@ -2599,27 +2395,30 @@ fn run_with_budget(
                             );
                         }
                     }
-                    propagate_slot_spec_in_range(
-                        caller,
-                        bi,
-                        body_start..new_blks,
-                        &mut val_flags,
-                        &mut val_slot,
-                        &mut slot_spec,
-                    );
-                    if let Some(ci_idx) = cont_idx {
-                        // Wave 122: Propagate callee return constants/specs/stack-ptrs into `orig_dst` (`< before_vals`)
-                        // bound via `Phi` or `Copy`/`Const` in `cont_bb` so chained calls fold in Round 1!
-                        propagate_cont_bb_return_flags(
+                    if track_vals {
+                        propagate_slot_spec_in_range(
                             caller,
-                            ci_idx,
-                            &blk_inline_depth,
+                            bi,
+                            body_start..new_blks,
                             &mut val_flags,
-                            &mut const_vals,
                             &mut val_slot,
                             &mut slot_spec,
-                            vt_opt,
                         );
+                        if let Some(ci_idx) = cont_idx {
+                            // Wave 122: Propagate callee return constants/specs/stack-ptrs into
+                            // `orig_dst` (`< before_vals`) bound via `Phi` or `Copy`/`Const` in
+                            // `cont_bb` so chained calls fold in Round 1!
+                            propagate_cont_bb_return_flags(
+                                caller,
+                                ci_idx,
+                                &blk_inline_depth,
+                                &mut val_flags,
+                                &mut const_vals,
+                                &mut val_slot,
+                                &mut slot_spec,
+                                vt_opt,
+                            );
+                        }
                     }
                     let before_bi_w = if bi_is_cold { (before_bi_insts + 3) / 4 } else { before_bi_insts };
                     if let Some(folded_tot) = folded_insts_opt {
@@ -3489,20 +3288,11 @@ fn estimate_loop_info(f: &SsaFn, cold_fns: &[bool], imports: &[String], n: usize
             if b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
                 return 0;
             }
-            let mut c = 0u16;
-            for inst in &b.insts {
-                if let Inst::Call(ci) = inst {
-                    let is_cold_call = match ci.target {
-                        CallTarget::Direct(cid) => (cid as usize) < n && cold_fns[cid as usize],
-                        CallTarget::Ext(imp) => is_cold_ext_import(imports, imp),
-                        CallTarget::Indirect(_) => false,
-                    };
-                    if !is_cold_call {
-                        c = c.saturating_add(1);
-                    }
-                }
-            }
-            c
+            b.insts
+                .iter()
+                .filter(|i| matches!(i, Inst::Call(ci) if !is_cold_call_target(ci.target, n, cold_fns, imports)))
+                .count()
+                .min(u16::MAX as usize) as u16
         })
         .collect();
 
@@ -3591,11 +3381,26 @@ fn propagate_slot_spec_in_range(
     val_slot: &mut [u32],
     slot_spec: &mut [bool],
 ) {
-    let vlen = flags.len().min(val_slot.len());
-    let slen = slot_spec.len();
+    let (vlen, slen) = (flags.len().min(val_slot.len()), slot_spec.len());
     if slen == 0 || vlen == 0 {
         return;
     }
+    let mark_val = |di: usize, flags: &mut [u8], changed: &mut bool| {
+        if di < vlen && (flags[di] & VAL_FLAG_SPEC) == 0 {
+            flags[di] |= VAL_FLAG_SPEC;
+            *changed = true;
+        }
+    };
+    let mark_slot = |si: usize, slot_spec: &mut [bool], changed: &mut bool| {
+        if si < slen && !slot_spec[si] {
+            slot_spec[si] = true;
+            *changed = true;
+        }
+    };
+    let slot_of = |vi: usize, val_slot: &[u32]| -> Option<usize> {
+        let s = *val_slot.get(vi)?;
+        (s != u32::MAX && (s as usize) < slen).then_some(s as usize)
+    };
     let scan_blk = |b: &crate::ir::Block,
                     flags: &mut [u8],
                     val_slot: &mut [u32],
@@ -3604,108 +3409,57 @@ fn propagate_slot_spec_in_range(
         for inst in &b.insts {
             match *inst {
                 Inst::StackAddr { dst, slot, .. } => {
-                    let di = dst.index();
-                    let si = slot.0 as usize;
+                    let (di, si) = (dst.index(), slot.0 as usize);
                     if di < vlen && si < slen {
                         val_slot[di] = slot.0;
-                        if slot_spec[si] && (flags[di] & VAL_FLAG_SPEC) == 0 {
-                            flags[di] |= VAL_FLAG_SPEC;
-                            *changed = true;
+                        if slot_spec[si] {
+                            mark_val(di, flags, changed);
                         }
                     }
                 }
-                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } => {
-                    let di = dst.index();
-                    let si = src.index();
+                Inst::Copy { dst, src, .. }
+                | Inst::Bitcast { dst, src, .. }
+                | Inst::IntBinImm { dst, op: crate::ir::IntBinOp::Add | crate::ir::IntBinOp::Sub, lhs: src, .. } => {
+                    let (di, si) = (dst.index(), src.index());
                     if di < vlen && si < vlen {
                         if val_slot[si] != u32::MAX {
                             val_slot[di] = val_slot[si];
                         }
-                        if (flags[si] & VAL_FLAG_SPEC) != 0 && (flags[di] & VAL_FLAG_SPEC) == 0 {
-                            flags[di] |= VAL_FLAG_SPEC;
-                            *changed = true;
+                        if (flags[si] & VAL_FLAG_SPEC) != 0 {
+                            mark_val(di, flags, changed);
                         }
                     }
                 }
-                Inst::IntBinImm { dst, op: crate::ir::IntBinOp::Add | crate::ir::IntBinOp::Sub, lhs, .. } => {
-                    let di = dst.index();
-                    let li = lhs.index();
-                    if di < vlen && li < vlen {
-                        if val_slot[li] != u32::MAX {
-                            val_slot[di] = val_slot[li];
-                        }
-                        if (flags[li] & VAL_FLAG_SPEC) != 0 && (flags[di] & VAL_FLAG_SPEC) == 0 {
-                            flags[di] |= VAL_FLAG_SPEC;
-                            *changed = true;
-                        }
+                Inst::SlotStore { slot, val, .. }
+                    if val.index() < vlen && (flags[val.index()] & VAL_FLAG_SPEC) != 0 =>
+                {
+                    mark_slot(slot.0 as usize, slot_spec, changed);
+                }
+                Inst::Store { ptr, val, .. } if val.index() < vlen && (flags[val.index()] & VAL_FLAG_SPEC) != 0 => {
+                    if let Some(s) = slot_of(ptr.index(), val_slot) {
+                        mark_slot(s, slot_spec, changed);
                     }
                 }
-                Inst::SlotStore { slot, val, .. } => {
-                    let vi = val.index();
-                    let si = slot.0 as usize;
-                    if vi < vlen && si < slen && (flags[vi] & VAL_FLAG_SPEC) != 0 && !slot_spec[si] {
-                        slot_spec[si] = true;
-                        *changed = true;
-                    }
-                }
-                Inst::Store { ptr, val, .. } => {
-                    let pi = ptr.index();
-                    let vi = val.index();
-                    if pi < vlen && vi < vlen && (flags[vi] & VAL_FLAG_SPEC) != 0 {
-                        let s = val_slot[pi];
-                        if s != u32::MAX && (s as usize) < slen && !slot_spec[s as usize] {
-                            slot_spec[s as usize] = true;
-                            *changed = true;
-                        }
-                    }
-                }
-                Inst::SlotCopy { dst_slot, src_slot, .. } => {
-                    let di = dst_slot.0 as usize;
-                    let si = src_slot.0 as usize;
-                    if di < slen && si < slen && slot_spec[si] && !slot_spec[di] {
-                        slot_spec[di] = true;
-                        *changed = true;
-                    }
+                Inst::SlotCopy { dst_slot, src_slot, .. }
+                    if (src_slot.0 as usize) < slen && slot_spec[src_slot.0 as usize] =>
+                {
+                    mark_slot(dst_slot.0 as usize, slot_spec, changed);
                 }
                 Inst::MemCpy { dst, src, .. } => {
-                    let di = dst.index();
-                    let si = src.index();
-                    if di < vlen && si < vlen {
-                        let ds = val_slot[di];
-                        let ss = val_slot[si];
-                        if ds != u32::MAX
-                            && ss != u32::MAX
-                            && (ds as usize) < slen
-                            && (ss as usize) < slen
-                            && slot_spec[ss as usize]
-                            && !slot_spec[ds as usize]
-                        {
-                            slot_spec[ds as usize] = true;
-                            *changed = true;
-                        }
+                    if let (Some(ds), Some(ss)) = (slot_of(dst.index(), val_slot), slot_of(src.index(), val_slot))
+                        && slot_spec[ss]
+                    {
+                        mark_slot(ds, slot_spec, changed);
                     }
                 }
-                Inst::SlotLoad { dst, slot, .. } => {
-                    let di = dst.index();
-                    let si = slot.0 as usize;
-                    if di < vlen && si < slen && slot_spec[si] && (flags[di] & VAL_FLAG_SPEC) == 0 {
-                        flags[di] |= VAL_FLAG_SPEC;
-                        *changed = true;
-                    }
+                Inst::SlotLoad { dst, slot, .. } if (slot.0 as usize) < slen && slot_spec[slot.0 as usize] => {
+                    mark_val(dst.index(), flags, changed);
                 }
                 Inst::Load { dst, ptr, .. } => {
-                    let di = dst.index();
-                    let pi = ptr.index();
-                    if di < vlen && pi < vlen {
-                        let s = val_slot[pi];
-                        if s != u32::MAX
-                            && (s as usize) < slen
-                            && slot_spec[s as usize]
-                            && (flags[di] & VAL_FLAG_SPEC) == 0
-                        {
-                            flags[di] |= VAL_FLAG_SPEC;
-                            *changed = true;
-                        }
+                    if let Some(s) = slot_of(ptr.index(), val_slot)
+                        && slot_spec[s]
+                    {
+                        mark_val(dst.index(), flags, changed);
                     }
                 }
                 _ => {}
@@ -3736,11 +3490,14 @@ fn record_const_and_stack_in_block(
     vt_opt: Option<&FxMap<u32, u32>>,
 ) {
     let len = flags.len().min(const_vals.len());
+    let in_range = |v: Val| {
+        let i = v.index();
+        (i >= min_val && i < len).then_some(i)
+    };
     for inst in &b.insts {
         match *inst {
             Inst::Const { dst, ty, val } => {
-                let di = dst.index();
-                if di >= min_val && di < len {
+                if let Some(di) = in_range(dst) {
                     flags[di] |= VAL_FLAG_CONST;
                     if ty.is_scalar_gpr() {
                         flags[di] |= VAL_FLAG_INT_CONST;
@@ -3749,14 +3506,12 @@ fn record_const_and_stack_in_block(
                 }
             }
             Inst::Const128 { dst, .. } => {
-                let di = dst.index();
-                if di >= min_val && di < len {
+                if let Some(di) = in_range(dst) {
                     flags[di] |= VAL_FLAG_CONST;
                 }
             }
             Inst::GlobalAddr { dst, kind: GlobalKind::Data(off) } => {
-                let di = dst.index();
-                if di >= min_val && di < len {
+                if let Some(di) = in_range(dst) {
                     flags[di] |= VAL_FLAG_CONST;
                     // Rust `&dyn FnMut`/`&dyn Fn` vtables live in `m.data` with method 0 at `+24` (`slot 3`)!
                     if vt_opt.is_some_and(|vt| {
@@ -3767,15 +3522,13 @@ fn record_const_and_stack_in_block(
                 }
             }
             Inst::GlobalAddr { dst, kind: GlobalKind::Func(_) | GlobalKind::Rodata(_) } => {
-                let di = dst.index();
-                if di >= min_val && di < len {
+                if let Some(di) = in_range(dst) {
                     flags[di] |= VAL_FLAG_CONST | VAL_FLAG_SPEC;
                 }
             }
             Inst::Copy { dst, ty, src } | Inst::Bitcast { dst, dst_ty: ty, src } => {
-                let di = dst.index();
-                let si = src.index();
-                if di >= min_val && di < len && si < len {
+                if let Some(di) = in_range(dst) && src.index() < len {
+                    let si = src.index();
                     flags[di] |= flags[si];
                     if (flags[si] & VAL_FLAG_INT_CONST) != 0 && ty.is_scalar_gpr() {
                         const_vals[di] = const_vals[si] & ty.mask_u64();
@@ -3784,36 +3537,20 @@ fn record_const_and_stack_in_block(
                     }
                 }
             }
-            Inst::ZExt { dst, dst_ty, src_ty, src } => {
-                let di = dst.index();
-                let si = src.index();
-                if di >= min_val && di < len && si < len && (flags[si] & VAL_FLAG_INT_CONST) != 0 {
+            Inst::ZExt { dst, dst_ty, src_ty, src }
+            | Inst::Trunc { dst, dst_ty, src_ty, src }
+            | Inst::SExt { dst, dst_ty, src_ty, src } => {
+                if let Some(di) = in_range(dst) && src.index() < len && (flags[src.index()] & VAL_FLAG_INT_CONST) != 0 {
+                    let sv = const_vals[src.index()];
                     flags[di] |= VAL_FLAG_CONST | VAL_FLAG_INT_CONST;
-                    const_vals[di] = (const_vals[si] & src_ty.mask_u64()) & dst_ty.mask_u64();
+                    const_vals[di] = match *inst {
+                        Inst::SExt { .. } => (crate::sccp::sext_i64(src_ty, sv) as u64) & dst_ty.mask_u64(),
+                        Inst::ZExt { .. } => (sv & src_ty.mask_u64()) & dst_ty.mask_u64(),
+                        _ => sv & dst_ty.mask_u64(),
+                    };
                 }
             }
-            Inst::Trunc { dst, dst_ty, src, .. } => {
-                let di = dst.index();
-                let si = src.index();
-                if di >= min_val && di < len && si < len && (flags[si] & VAL_FLAG_INT_CONST) != 0 {
-                    flags[di] |= VAL_FLAG_CONST | VAL_FLAG_INT_CONST;
-                    const_vals[di] = const_vals[si] & dst_ty.mask_u64();
-                }
-            }
-            Inst::SExt { dst, dst_ty, src_ty, src } => {
-                let di = dst.index();
-                let si = src.index();
-                if di >= min_val && di < len && si < len && (flags[si] & VAL_FLAG_INT_CONST) != 0 {
-                    flags[di] |= VAL_FLAG_CONST | VAL_FLAG_INT_CONST;
-                    const_vals[di] = (crate::sccp::sext_i64(src_ty, const_vals[si]) as u64) & dst_ty.mask_u64();
-                }
-            }
-            Inst::StackAddr { dst, .. } => {
-                let di = dst.index();
-                if di >= min_val && di < len {
-                    flags[di] |= VAL_FLAG_STACK;
-                }
-            }
+            Inst::StackAddr { dst, .. } => if let Some(di) = in_range(dst) { flags[di] |= VAL_FLAG_STACK; },
             _ => {}
         }
     }
@@ -3928,34 +3665,15 @@ fn estimate_folded_cost_with_args(
             return None;
         }
         let b = &cal.blocks[bi];
-        let mut blk_cold = b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable);
-        if !blk_cold {
-            for inst in &b.insts {
-                if let Inst::Call(ci) = inst {
-                    let is_c = match ci.target {
-                        CallTarget::Direct(c) => (c as usize) < n_fns && cold_fns[c as usize],
-                        CallTarget::Ext(imp) => is_cold_ext_import(imports, imp),
-                        CallTarget::Indirect(_) => false,
-                    };
-                    if is_c {
-                        blk_cold = true;
-                        break;
-                    }
-                }
-            }
-            if !blk_cold
-                && let Terminator::TailCall { target, .. } = b.term
-            {
-                let is_c = match target {
-                    CallTarget::Direct(c) => (c as usize) < n_fns && cold_fns[c as usize],
-                    CallTarget::Ext(imp) => is_cold_ext_import(imports, imp),
-                    CallTarget::Indirect(_) => false,
-                };
-                if is_c {
-                    blk_cold = true;
-                }
-            }
-        }
+        let blk_cold = b.is_cold
+            || matches!(b.term, Terminator::Trap | Terminator::Unreachable)
+            || b.insts.iter().any(|i| {
+                matches!(i, Inst::Call(ci) if is_cold_call_target(ci.target, n_fns, cold_fns, imports))
+            })
+            || matches!(
+                b.term,
+                Terminator::TailCall { target, .. } if is_cold_call_target(target, n_fns, cold_fns, imports)
+            );
         if blk_cold {
             eff_cost += 1;
             total_insts += 1;
@@ -3972,13 +3690,9 @@ fn estimate_folded_cost_with_args(
                     if pred.index() < nb && sc.reachable[pred.index()] {
                         if sc.known[pv.index()] {
                             let v = sc.vals[pv.index()] & phi.ty.mask_u64();
-                            match agreed {
-                                None => agreed = Some(v),
-                                Some(prev) if prev == v => {}
-                                Some(_) => {
-                                    ok = false;
-                                    break;
-                                }
+                            if *agreed.get_or_insert(v) != v {
+                                ok = false;
+                                break;
                             }
                         } else {
                             ok = false;
@@ -3999,121 +3713,15 @@ fn estimate_folded_cost_with_args(
         }
 
         for inst in &b.insts {
+            let folded = try_fold_scalar_inst(inst, |val| sc.known[val.index()].then(|| sc.vals[val.index()]));
+            if let Some((dst, _, v)) = folded {
+                sc.known[dst.index()] = true;
+                sc.vals[dst.index()] = v;
+                continue;
+            }
             match *inst {
-                Inst::Param { .. } => {}
-                Inst::Const { dst, ty, val } => {
-                    if ty.is_scalar_gpr() {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = val & ty.mask_u64();
-                    }
-                }
-                Inst::Const128 { .. } => {
-                    eff_cost += 1;
-                    total_insts += 1;
-                }
-                Inst::Copy { dst, ty, src } | Inst::Bitcast { dst, dst_ty: ty, src } => {
-                    if ty.is_scalar_gpr() && sc.known[src.index()] {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = sc.vals[src.index()] & ty.mask_u64();
-                    }
-                }
-                Inst::ZExt { dst, dst_ty, src_ty, src } => {
-                    if sc.known[src.index()] {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = (sc.vals[src.index()] & src_ty.mask_u64()) & dst_ty.mask_u64();
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::Trunc { dst, dst_ty, src, .. } => {
-                    if sc.known[src.index()] {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = sc.vals[src.index()] & dst_ty.mask_u64();
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::SExt { dst, dst_ty, src_ty, src } => {
-                    if sc.known[src.index()] {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] =
-                            (crate::sccp::sext_i64(src_ty, sc.vals[src.index()]) as u64) & dst_ty.mask_u64();
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::IntBin { dst, ty, op, lhs, rhs } => {
-                    if sc.known[lhs.index()]
-                        && sc.known[rhs.index()]
-                        && let Some(v) = crate::sccp::fold_int_bin(ty, op, sc.vals[lhs.index()], sc.vals[rhs.index()])
-                    {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = v;
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::IntBinImm { dst, ty, op, lhs, imm } => {
-                    if sc.known[lhs.index()]
-                        && let Some(v) = crate::sccp::fold_int_bin(ty, op, sc.vals[lhs.index()], imm)
-                    {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = v;
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::IntUn { dst, ty, op, src } => {
-                    if sc.known[src.index()]
-                        && let Some(v) = crate::sccp::fold_int_un(ty, op, sc.vals[src.index()])
-                    {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = v;
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::ICmp { dst, ty, op, lhs, rhs } => {
-                    if sc.known[lhs.index()]
-                        && sc.known[rhs.index()]
-                        && let Some(v) = crate::sccp::fold_icmp(ty, op, sc.vals[lhs.index()], sc.vals[rhs.index()])
-                    {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = v;
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::ICmpImm { dst, ty, op, lhs, imm } => {
-                    if sc.known[lhs.index()]
-                        && let Some(v) = crate::sccp::fold_icmp(ty, op, sc.vals[lhs.index()], imm)
-                    {
-                        sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = v;
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
-                Inst::Select { dst, ty, cond, tval, fval } => {
-                    if sc.known[cond.index()] {
-                        let pick = if sc.vals[cond.index()] != 0 { tval } else { fval };
-                        if ty.is_scalar_gpr() && sc.known[pick.index()] {
-                            sc.known[dst.index()] = true;
-                            sc.vals[dst.index()] = sc.vals[pick.index()] & ty.mask_u64();
-                        }
-                    } else {
-                        eff_cost += 1;
-                        total_insts += 1;
-                    }
-                }
+                Inst::Param { .. } | Inst::Const { .. } | Inst::Copy { .. } | Inst::Bitcast { .. } => {}
+                Inst::Select { cond, .. } if sc.known[cond.index()] => {}
                 Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
                     if sc.known[lhs.index()]
                         && sc.known[rhs.index()]
@@ -4134,12 +3742,8 @@ fn estimate_folded_cost_with_args(
                     if si < 16 {
                         if cal.slots[si].size <= 16 && ty.bytes() <= 8 && (off == 0 || off == 8) {
                             let w = (off as usize) >> 3;
-                            if sc.known[val.index()] {
-                                sc.slot_known[si][w] = true;
-                                sc.slot_vals[si][w] = sc.vals[val.index()];
-                            } else {
-                                sc.slot_known[si][w] = false;
-                            }
+                            sc.slot_known[si][w] = sc.known[val.index()];
+                            if sc.known[val.index()] { sc.slot_vals[si][w] = sc.vals[val.index()]; }
                         } else {
                             sc.slot_known[si] = [false; 2];
                         }
@@ -4213,63 +3817,26 @@ fn estimate_folded_cost_with_args(
             }
         };
 
-        match &b.term {
-            Terminator::Jump(t) => mark_succ(*t),
-            Terminator::BrIf { cond, then_bb, else_bb } => {
-                if sc.known[cond.index()] {
-                    mark_succ(if sc.vals[cond.index()] != 0 { *then_bb } else { *else_bb });
-                } else {
+        if let Some(tgt) = try_fold_cond_term(&b.term, |v| sc.known[v.index()].then(|| sc.vals[v.index()])) {
+            mark_succ(tgt);
+        } else {
+            match &b.term {
+                Terminator::Jump(t) => mark_succ(*t),
+                Terminator::BrIf { .. }
+                | Terminator::BrICmp { .. }
+                | Terminator::BrICmpImm { .. }
+                | Terminator::Switch { .. } => {
                     eff_cost += 1;
                     total_insts += 1;
-                    mark_succ(*then_bb);
-                    mark_succ(*else_bb);
+                    b.term.for_each_succ(&mut mark_succ);
                 }
-            }
-            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
-                if sc.known[lhs.index()]
-                    && sc.known[rhs.index()]
-                    && let Some(v) = crate::sccp::fold_icmp(*ty, *op, sc.vals[lhs.index()], sc.vals[rhs.index()])
-                {
-                    mark_succ(if v != 0 { *then_bb } else { *else_bb });
-                } else {
-                    eff_cost += 1;
+                Terminator::TailCall { target, .. } => {
+                    let is_thin = matches!(*target, CallTarget::Ext(imp) if is_thin_lock_ext(imports, imp));
+                    eff_cost += if is_thin { 1 } else { 2 };
                     total_insts += 1;
-                    mark_succ(*then_bb);
-                    mark_succ(*else_bb);
                 }
+                Terminator::Ret(_) | Terminator::Trap | Terminator::Unreachable => {}
             }
-            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-                if sc.known[lhs.index()]
-                    && let Some(v) = crate::sccp::fold_icmp(*ty, *op, sc.vals[lhs.index()], *imm)
-                {
-                    mark_succ(if v != 0 { *then_bb } else { *else_bb });
-                } else {
-                    eff_cost += 1;
-                    total_insts += 1;
-                    mark_succ(*then_bb);
-                    mark_succ(*else_bb);
-                }
-            }
-            Terminator::Switch { ty, val, default, cases } => {
-                if sc.known[val.index()] {
-                    let needle = sc.vals[val.index()] & ty.mask_u64();
-                    let tgt = cases.iter().find(|&&(c, _)| c == needle).map_or(*default, |&(_, t)| t);
-                    mark_succ(tgt);
-                } else {
-                    eff_cost += 1;
-                    total_insts += 1;
-                    mark_succ(*default);
-                    for &(_, t) in cases {
-                        mark_succ(t);
-                    }
-                }
-            }
-            Terminator::TailCall { target, .. } => {
-                let is_thin = matches!(*target, CallTarget::Ext(imp) if is_thin_lock_ext(imports, imp));
-                eff_cost += if is_thin { 1 } else { 2 };
-                total_insts += 1;
-            }
-            Terminator::Ret(_) | Terminator::Trap | Terminator::Unreachable => {}
         }
     }
 
@@ -4963,84 +4530,15 @@ fn clone_inst(
     caller_lpad_catch: bool,
 ) -> Inst {
     let mut c = inst.clone();
-    // Remap definitions.
-    match &mut c {
-        Inst::Const { dst, .. }
-        | Inst::Const128 { dst, .. }
-        | Inst::Copy { dst, .. }
-        | Inst::Param { dst, .. }
-        | Inst::StackAddr { dst, .. }
-        | Inst::GlobalAddr { dst, .. }
-        | Inst::ParamAddr { dst, .. }
-        | Inst::IntBin { dst, .. }
-        | Inst::IntBinImm { dst, .. }
-        | Inst::IntUn { dst, .. }
-        | Inst::FltBin { dst, .. }
-        | Inst::FltUn { dst, .. }
-        | Inst::MAdd { dst, .. }
-        | Inst::ICmp { dst, .. }
-        | Inst::ICmpImm { dst, .. }
-        | Inst::FCmp { dst, .. }
-        | Inst::Select { dst, .. }
-        | Inst::ZExt { dst, .. }
-        | Inst::SExt { dst, .. }
-        | Inst::Trunc { dst, .. }
-        | Inst::IntToFlt { dst, .. }
-        | Inst::FltToInt { dst, .. }
-        | Inst::FpExt { dst, .. }
-        | Inst::FpTrunc { dst, .. }
-        | Inst::Bitcast { dst, .. }
-        | Inst::PtrIdx { dst, .. }
-        | Inst::Load { dst, .. }
-        | Inst::LoadIdx { dst, .. }
-        | Inst::SlotLoad { dst, .. }
-        | Inst::AtomicLoad { dst, .. }
-        | Inst::AtomicRmw { dst, .. }
-        | Inst::VecSplat { dst, .. }
-        | Inst::VecLoad { dst, .. }
-        | Inst::VecBin { dst, .. }
-        | Inst::VecUn { dst, .. }
-        | Inst::VecBsl { dst, .. }
-        | Inst::VecExtract { dst, .. }
-        | Inst::VecInsert { dst, .. }
-        | Inst::VecLow { dst, .. }
-        | Inst::VecReduceAdd { dst, .. }
-        | Inst::VecConst { dst, .. }
-        | Inst::VecReduce { dst, .. }
-        | Inst::VecAnyTrue { dst, .. }
-        | Inst::VecFirstTrue { dst, .. }
-        | Inst::VecExt { dst, .. }
-        | Inst::VecTbl { dst, .. } => *dst = map_val(*dst, val_map),
-        Inst::IntOvf { dst_val, dst_ovf, .. } => {
-            *dst_val = map_val(*dst_val, val_map);
-            *dst_ovf = map_val(*dst_ovf, val_map);
+    c.remap_defs(|v| *v = map_val(*v, val_map));
+    if let Inst::Call(ci) = &mut c {
+        if let Some(lp) = &mut ci.lpad {
+            *lp = blk_map[lp.index()];
+        } else if caller_lpad.is_some() {
+            ci.lpad = caller_lpad;
+            ci.lpad_catch = caller_lpad_catch;
         }
-        Inst::AtomicCas { dst_old, dst_ok, .. } => {
-            *dst_old = map_val(*dst_old, val_map);
-            *dst_ok = map_val(*dst_ok, val_map);
-        }
-        Inst::Call(ci) => {
-            for (_, _, v) in &mut ci.rets {
-                *v = map_val(*v, val_map);
-            }
-            if let Some(lp) = &mut ci.lpad {
-                *lp = blk_map[lp.index()];
-            } else if caller_lpad.is_some() {
-                ci.lpad = caller_lpad;
-                ci.lpad_catch = caller_lpad_catch;
-            }
-        }
-        Inst::Store { .. }
-        | Inst::StoreIdx { .. }
-        | Inst::SlotStore { .. }
-        | Inst::SlotCopy { .. }
-        | Inst::MemCpy { .. }
-        | Inst::AtomicStore { .. }
-        | Inst::Fence { .. }
-        | Inst::Prefetch { .. }
-        | Inst::VecStore { .. } => {}
     }
-    // Remap slots.
     match &mut c {
         Inst::StackAddr { slot, .. } | Inst::SlotLoad { slot, .. } | Inst::SlotStore { slot, .. } => {
             *slot = slot_map[slot.index()];
@@ -5051,7 +4549,6 @@ fn clone_inst(
         }
         _ => {}
     }
-    // Remap uses.
     c.remap_uses(|v| *v = map_val(*v, val_map));
     c
 }
@@ -7075,5 +6572,53 @@ mod tests {
 
         let mut fns = vec![Some(f_caller.finish()), Some(f_round.finish())];
         assert_eq!(run_r1(&mut fns, &m, 3), 7, "all 7 blake3::portable::round calls must inline into sole caller compress_pre!");
+    }
+
+    #[test]
+    fn wave130_cold_tiny_tailcall_and_bug_fmt_cold_discount() {
+        for sym in [
+            "__RNvNtCs_12rustc_middle4util3bug7bug_fmt",
+            "__RNvNtCs_12rustc_middle4util3bug12span_bug_fmt",
+            "__RNvMs_12rustc_errorsNtB4_10DiagCtxt9delay_bug",
+            "__RNvNtC4core5slice5index16slice_index_fail",
+        ] {
+            assert!(is_cold_symbol_name(sym), "expected cold symbol classification for {sym}");
+        }
+        assert!(is_cold_diag_caller_name("_ZN12rustc_errors14LintDiagnostic12decorate_lintE"));
+        assert!(is_cold_diag_caller_name(
+            "_ZN4core3fmt3num51_$LT$impl$u20$core..fmt..LowerHex$u20$for$u20$u64$GT$3fmtE"
+        ));
+
+        // 10-inst leaf (total_insts=11, eff_cost=10) vs 4-inst tiny leaf (total_insts=5, eff_cost=4)
+        // called from a cold diagnostic caller via BOTH normal Call and TailCall.
+        let f_mid = make_chain_leaf_named(1, "_w130_mid_leaf10", 10, IntBinOp::Xor);
+        let f_tiny = make_chain_leaf_named(2, "_w130_tiny_leaf4", 3, IntBinOp::Add);
+
+        let (mut f_diag, b0) = FnB::new(0, "_ZN12rustc_errors14LintDiagnostic12decorate_lintE");
+        let p0 = f_diag.param(b0, AbiReg::Gpr(0), Ty::I64);
+        let r_tiny = f_diag.call1(b0, 2, p0);
+        let r_mid = f_diag.call1(b0, 1, r_tiny);
+        f_diag.tail(b0, CallTarget::Direct(1), &[(Ty::I64, r_mid)]);
+
+        let (mut f_other, ob) = FnB::new(3, "_w130_other");
+        let op = f_other.param(ob, AbiReg::Gpr(0), Ty::I64);
+        let r1 = f_other.call1(ob, 1, op);
+        let r2 = f_other.call1(ob, 2, r1);
+        f_other.ret_i64(ob, r2);
+
+        let mut fns = vec![Some(f_diag.finish()), Some(f_mid), Some(f_tiny), Some(f_other.finish())];
+        let mut m = empty_mod(4, 0);
+        m.exports = vec![("diag".into(), 0), ("other".into(), 3)];
+        run_r1(&mut fns, &m, 3);
+        let d = fns[0].as_ref().unwrap();
+        d.verify().unwrap();
+        assert!(!has_direct_call(d, 2), "4-inst tiny leaf must still inline into cold diag caller");
+        assert!(has_direct_call(d, 1), "10-inst leaf Call must stay outlined in cold diag caller");
+        assert!(
+            d.blocks
+                .iter()
+                .any(|b| matches!(b.term, Terminator::TailCall { target: CallTarget::Direct(1), .. })),
+            "10-inst leaf TailCall must stay outlined in cold diag caller"
+        );
     }
 }

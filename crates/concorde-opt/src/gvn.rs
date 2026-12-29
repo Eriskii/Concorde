@@ -427,6 +427,9 @@ fn run_with_attrs_pass(
         if f.blocks.len() > 1 && fold_split_word_phi_repack(f, &dom) {
             changed = true;
         }
+        if f.blocks.len() > 2 && split_packed_i64_phi(f, &dom) {
+            changed = true;
+        }
     }
     let (ic1, cfg1) = instcombine(f, opt_mode, &dom, &preds);
     changed |= ic1;
@@ -1422,6 +1425,321 @@ fn fold_split_word_phi_repack_pass(f: &mut SsaFn, dom: &DomTree) -> bool {
         let new_phi = f.new_val(Ty::I64);
         f.blocks[bi].phis.push(crate::ir::Phi { dst: new_phi, ty: Ty::I64, args: new_args });
         f.blocks[bi].insts[ii] = Inst::Copy { dst: packed_dst, ty: Ty::I64, src: new_phi };
+    }
+    true
+}
+
+/// Wave 130: Splits a packed 2x32-bit `Ty::I64` `Phi` (e.g. inlined `(i32, u32)` / `Option<u32>`
+/// return like `miniz_oxide::HuffmanTable::lookup`) when every use only extracts the low-32 or
+/// high-32 half and at least one incoming arm packs via `Or(lo32, Shl(hi32, 32))`.
+fn split_packed_i64_phi(f: &mut SsaFn, dom: &DomTree) -> bool {
+    crate::check::pass(f, "gvn.split_packed_phi", |f| split_packed_i64_phi_pass(f, dom))
+}
+
+fn split_packed_i64_phi_pass(f: &mut SsaFn, dom: &DomTree) -> bool {
+    let nb = f.blocks.len();
+    if nb < 3 || !f.blocks.iter().any(|b| b.phis.iter().any(|p| p.ty == Ty::I64)) {
+        return false;
+    }
+    let nv = f.val_ty.len();
+    let mut defs = vec![DefInfo::None; nv];
+    let mut is_lpad = vec![false; nb];
+    let mut is_cand_phi = vec![false; nv];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            record_def(inst, &mut defs);
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+                && lp.index() < nb
+            {
+                is_lpad[lp.index()] = true;
+            }
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if is_lpad[bi] {
+            continue;
+        }
+        for phi in &b.phis {
+            if phi.ty == Ty::I64 && phi.args.len() >= 2 {
+                is_cand_phi[phi.dst.index()] = true;
+            }
+        }
+    }
+
+    let mut bad_use = vec![false; nv];
+    let mut uses_lo = vec![false; nv];
+    let mut uses_hi = vec![false; nv];
+    for b in &f.blocks {
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                if v.is_valid() && is_cand_phi[v.index()] {
+                    bad_use[v.index()] = true;
+                }
+            }
+        }
+        b.term.for_each_use(|v| {
+            if v.is_valid() && is_cand_phi[v.index()] {
+                bad_use[v.index()] = true;
+            }
+        });
+        for inst in &b.insts {
+            match *inst {
+                Inst::Trunc { dst_ty: Ty::I8 | Ty::I16 | Ty::I32, src_ty: Ty::I64, src, .. }
+                    if is_cand_phi[src.index()] =>
+                {
+                    uses_lo[src.index()] = true;
+                }
+                Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::And, lhs, imm, .. }
+                    if imm <= 0xFFFF_FFFF && is_cand_phi[lhs.index()] =>
+                {
+                    uses_lo[lhs.index()] = true;
+                }
+                Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm, .. }
+                    if (imm & 63) >= 32 && is_cand_phi[lhs.index()] =>
+                {
+                    uses_hi[lhs.index()] = true;
+                }
+                _ => inst.for_each_use(|v| {
+                    if v.is_valid() && is_cand_phi[v.index()] {
+                        bad_use[v.index()] = true;
+                    }
+                }),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ArmSrc {
+        Val32(Val),
+        Val64Trunc(Val),
+        Val64Hi(Val),
+        Const32(u64),
+    }
+
+    let unwrap_lo32 = |v: Val, defs: &[DefInfo]| -> Option<ArmSrc> {
+        match defs.get(v.index()).copied().unwrap_or(DefInfo::None) {
+            DefInfo::ZExt(Ty::I32, x) => Some(ArmSrc::Val32(x)),
+            DefInfo::ZExt(Ty::I8 | Ty::I16, _) => Some(ArmSrc::Val64Trunc(v)),
+            DefInfo::BinImm(Ty::I64, IntBinOp::And, x, 0xFFFF_FFFF) => Some(ArmSrc::Val64Trunc(x)),
+            DefInfo::BinImm(Ty::I64, IntBinOp::And, _, m) if m <= 0xFFFF_FFFF => {
+                Some(ArmSrc::Val64Trunc(v))
+            }
+            DefInfo::Const(k) if k <= 0xFFFF_FFFF => Some(ArmSrc::Const32(k)),
+            _ => None,
+        }
+    };
+    let unwrap_hi32 = |v: Val, defs: &[DefInfo]| -> Option<ArmSrc> {
+        let DefInfo::BinImm(Ty::I64, IntBinOp::Shl, inner, sh) =
+            defs.get(v.index()).copied().unwrap_or(DefInfo::None)
+        else {
+            return None;
+        };
+        if (sh & 63) != 32 {
+            return None;
+        }
+        match defs.get(inner.index()).copied().unwrap_or(DefInfo::None) {
+            DefInfo::ZExt(Ty::I32, x) => Some(ArmSrc::Val32(x)),
+            DefInfo::Const(k) => Some(ArmSrc::Const32(k & 0xFFFF_FFFF)),
+            _ => Some(ArmSrc::Val64Trunc(inner)),
+        }
+    };
+    let decompose_pack = |v: Val, defs: &[DefInfo]| -> Option<(ArmSrc, ArmSrc)> {
+        let DefInfo::Or(Ty::I64, a, b) = defs.get(v.index()).copied().unwrap_or(DefInfo::None)
+        else {
+            return None;
+        };
+        unwrap_lo32(a, defs)
+            .and_then(|lo| unwrap_hi32(b, defs).map(|hi| (lo, hi)))
+            .or_else(|| unwrap_lo32(b, defs).and_then(|lo| unwrap_hi32(a, defs).map(|hi| (lo, hi))))
+    };
+    let ends_with_lpad = |pbi: usize, f: &SsaFn| {
+        matches!(f.blocks[pbi].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some())
+    };
+
+    struct SplitCand {
+        bi: usize,
+        pi: usize,
+        orig: Val,
+        want_lo: bool,
+        want_hi: bool,
+        arms: Vec<(BlockId, ArmSrc, ArmSrc)>,
+    }
+    let mut cands: Vec<SplitCand> = Vec::new();
+    for bi in 0..nb {
+        if is_lpad[bi] {
+            continue;
+        }
+        for (pi, phi) in f.blocks[bi].phis.iter().enumerate() {
+            let d = phi.dst;
+            if !is_cand_phi[d.index()]
+                || bad_use[d.index()]
+                || (!uses_lo[d.index()] && !uses_hi[d.index()])
+            {
+                continue;
+            }
+            let want_lo = uses_lo[d.index()];
+            let want_hi = uses_hi[d.index()];
+            let mut arms = Vec::with_capacity(phi.args.len());
+            let mut any_pack = false;
+            let mut ok = true;
+            for (idx_a, &(pb, v)) in phi.args.iter().enumerate() {
+                if !dom.is_reachable(pb)
+                    || dom.dominates(BlockId(bi as u32), pb)
+                    || phi.args[..idx_a].iter().any(|&(p2, _)| p2 == pb)
+                {
+                    ok = false;
+                    break;
+                }
+                let (lo_s, hi_s) = if let Some(pair) = decompose_pack(v, &defs) {
+                    any_pack = true;
+                    pair
+                } else if let Some(DefInfo::Const(k)) = defs.get(v.index()).copied() {
+                    (ArmSrc::Const32(k & 0xFFFF_FFFF), ArmSrc::Const32(k >> 32))
+                } else {
+                    (ArmSrc::Val64Trunc(v), ArmSrc::Val64Hi(v))
+                };
+                let needs_emit = (want_lo && !matches!(lo_s, ArmSrc::Val32(_)))
+                    || (want_hi && !matches!(hi_s, ArmSrc::Val32(_)));
+                if needs_emit && ends_with_lpad(pb.index(), f) {
+                    ok = false;
+                    break;
+                }
+                arms.push((pb, lo_s, hi_s));
+            }
+            if ok && any_pack {
+                cands.push(SplitCand { bi, pi, orig: d, want_lo, want_hi, arms });
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+
+    let materialize = |f: &mut SsaFn, pb: BlockId, src: ArmSrc| -> Val {
+        let pbi = pb.index();
+        match src {
+            ArmSrc::Val32(x) => x,
+            ArmSrc::Const32(k) => {
+                let v = f.new_val(Ty::I32);
+                f.blocks[pbi].insts.push(Inst::Const { dst: v, ty: Ty::I32, val: k & 0xFFFF_FFFF });
+                v
+            }
+            ArmSrc::Val64Trunc(x) => {
+                let v = f.new_val(Ty::I32);
+                f.blocks[pbi].insts.push(Inst::Trunc {
+                    dst: v,
+                    dst_ty: Ty::I32,
+                    src_ty: Ty::I64,
+                    src: x,
+                });
+                v
+            }
+            ArmSrc::Val64Hi(x) => {
+                let sh = f.new_val(Ty::I64);
+                let v = f.new_val(Ty::I32);
+                f.blocks[pbi].insts.push(Inst::IntBinImm {
+                    dst: sh,
+                    ty: Ty::I64,
+                    op: IntBinOp::LShr,
+                    lhs: x,
+                    imm: 32,
+                });
+                f.blocks[pbi].insts.push(Inst::Trunc {
+                    dst: v,
+                    dst_ty: Ty::I32,
+                    src_ty: Ty::I64,
+                    src: sh,
+                });
+                v
+            }
+        }
+    };
+
+    let mut map: FxMap<u32, (Option<Val>, Option<Val>)> = FxMap::default();
+    let mut remove_phis: Vec<(usize, usize)> = Vec::new();
+    for c in cands {
+        let p_lo = c.want_lo.then(|| {
+            let args = c.arms.iter().map(|&(pb, lo_s, _)| (pb, materialize(f, pb, lo_s))).collect();
+            let dst = f.new_val(Ty::I32);
+            f.blocks[c.bi].phis.push(crate::ir::Phi { dst, ty: Ty::I32, args });
+            dst
+        });
+        let p_hi = c.want_hi.then(|| {
+            let args = c.arms.iter().map(|&(pb, _, hi_s)| (pb, materialize(f, pb, hi_s))).collect();
+            let dst = f.new_val(Ty::I32);
+            f.blocks[c.bi].phis.push(crate::ir::Phi { dst, ty: Ty::I32, args });
+            dst
+        });
+        map.insert(c.orig.0, (p_lo, p_hi));
+        remove_phis.push((c.bi, c.pi));
+    }
+    remove_phis.sort_unstable_by(|a, b| b.cmp(a));
+    for (bi, pi) in remove_phis {
+        f.blocks[bi].phis.remove(pi);
+    }
+
+    for bi in 0..nb {
+        let has_hit = f.blocks[bi].insts.iter().any(|inst| match *inst {
+            Inst::Trunc { src, .. } | Inst::IntBinImm { lhs: src, .. } => map.contains_key(&src.0),
+            _ => false,
+        });
+        if !has_hit {
+            continue;
+        }
+        let old = std::mem::take(&mut f.blocks[bi].insts);
+        let mut out = Vec::with_capacity(old.len() + 2);
+        for inst in old {
+            match inst {
+                Inst::Trunc { dst, dst_ty: Ty::I32, src_ty: Ty::I64, src }
+                    if let Some(&(Some(p_lo), _)) = map.get(&src.0) =>
+                {
+                    out.push(Inst::Copy { dst, ty: Ty::I32, src: p_lo });
+                }
+                Inst::Trunc { dst, dst_ty: dst_ty @ (Ty::I8 | Ty::I16), src_ty: Ty::I64, src }
+                    if let Some(&(Some(p_lo), _)) = map.get(&src.0) =>
+                {
+                    out.push(Inst::Trunc { dst, dst_ty, src_ty: Ty::I32, src: p_lo });
+                }
+                Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::And, lhs, imm }
+                    if imm <= 0xFFFF_FFFF && let Some(&(Some(p_lo), _)) = map.get(&lhs.0) =>
+                {
+                    if imm == 0xFFFF_FFFF {
+                        out.push(Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: Ty::I32, src: p_lo });
+                    } else {
+                        let z = f.new_val(Ty::I64);
+                        out.push(Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: Ty::I32, src: p_lo });
+                        out.push(Inst::IntBinImm {
+                            dst,
+                            ty: Ty::I64,
+                            op: IntBinOp::And,
+                            lhs: z,
+                            imm,
+                        });
+                    }
+                }
+                Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::LShr, lhs, imm }
+                    if (imm & 63) >= 32 && let Some(&(_, Some(p_hi))) = map.get(&lhs.0) =>
+                {
+                    let rem = imm & 63;
+                    if rem == 32 {
+                        out.push(Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: Ty::I32, src: p_hi });
+                    } else {
+                        let sh = f.new_val(Ty::I32);
+                        out.push(Inst::IntBinImm {
+                            dst: sh,
+                            ty: Ty::I32,
+                            op: IntBinOp::LShr,
+                            lhs: p_hi,
+                            imm: rem - 32,
+                        });
+                        out.push(Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: Ty::I32, src: sh });
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        f.blocks[bi].insts = out;
     }
     true
 }
@@ -5974,10 +6292,20 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 let lo_fits_under = |v: Val, sh: u64| -> bool {
                                     match defs.get(v.index()).copied() {
                                         Some(DefInfo::ZExt(lo_t, _)) => (lo_t.bits() as u64) <= sh,
-                                        Some(DefInfo::BinImm(_, IntBinOp::And, _, m)) if ty.is_scalar_gpr() => {
+                                        Some(DefInfo::BinImm(_, IntBinOp::And, _, m))
+                                            if ty.is_scalar_gpr() =>
+                                        {
                                             sh >= 64 || (m >> sh) == 0
                                         }
-                                        Some(DefInfo::Const(k)) if ty.is_scalar_gpr() => sh >= 64 || (k >> sh) == 0,
+                                        Some(DefInfo::BinImm(lty, IntBinOp::LShr, _, s1))
+                                            if lty == ty && ty.is_scalar_gpr() =>
+                                        {
+                                            (s1 & (bits as u64 - 1)).saturating_add(sh)
+                                                >= bits as u64
+                                        }
+                                        Some(DefInfo::Const(k)) if ty.is_scalar_gpr() => {
+                                            sh >= 64 || (k >> sh) == 0
+                                        }
                                         _ => false,
                                     }
                                 };
@@ -6010,7 +6338,11 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                         _ => None,
                                     }
                                 };
-                                if let Some(DefInfo::Or(oty, a, b)) = defs.get(lhs.index()).copied()
+                                if ty.is_scalar_gpr() && sh > 0 && lo_fits_under(lhs, sh) {
+                                    inst = Inst::Const { dst, ty, val: 0 };
+                                    changed = true;
+                                } else if let Some(DefInfo::Or(oty, a, b)) =
+                                    defs.get(lhs.index()).copied()
                                     && oty == ty
                                 {
                                     if let Some((hi_val, _)) =
@@ -6544,6 +6876,36 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         push_uniq_u32(&mut intra_nz, dst.0);
                     }
                 }
+            }
+            if let Inst::IntOvf {
+                dst_val,
+                dst_ovf,
+                ty: ty @ (Ty::I8 | Ty::I16),
+                op: crate::ir::OvfOp::SubU,
+                lhs,
+                rhs,
+            } = inst
+                && let Some(DefInfo::Const(k)) = defs.get(rhs.index()).copied()
+            {
+                let km = k & ty.mask_u64();
+                let v_inst = if km == 0 {
+                    Inst::Copy { dst: dst_val, ty, src: lhs }
+                } else {
+                    Inst::IntBinImm { dst: dst_val, ty, op: IntBinOp::Sub, lhs, imm: km }
+                };
+                let o_inst = if km == 0 {
+                    Inst::Const { dst: dst_ovf, ty: Ty::I8, val: 0 }
+                } else if km == 1 {
+                    Inst::ICmpImm { dst: dst_ovf, ty, op: ICmpOp::Eq, lhs, imm: 0 }
+                } else {
+                    Inst::ICmpImm { dst: dst_ovf, ty, op: ICmpOp::ULt, lhs, imm: km }
+                };
+                record_def(&v_inst, &mut defs);
+                record_def(&o_inst, &mut defs);
+                out.push(v_inst);
+                out.push(o_inst);
+                changed = true;
+                continue;
             }
             out.push(inst);
         }
@@ -17024,5 +17386,138 @@ mod tests {
         assert!(run(&mut f2, 3));
         f2.verify().unwrap();
         assert!(!f2.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Select { .. })), "BrICmpImm UGt tracing chain must have ZERO Selects:\n{}", crate::dump::text(&f2));
+    }
+
+    /// Wave 130: `split_packed_i64_phi` splits an inlined `(i32, u32)` packed `I64` Phi into
+    /// separate `I32` Phis (`miniz_oxide::HuffmanTable::lookup`), and `IntOvf(SubU, I8, x, 1)`
+    /// lowers to `Sub + ICmpImm(Eq, 0)` with zero `IntOvf` ops remaining.
+    #[test]
+    fn wave130_split_packed_i64_phi_and_u8_sat_sub_live_jit() {
+        let mut f = SsaFn::new(0, "_w130_split_packed_phi".into());
+        let [b0, b_fast, b_slow, b_join] = new_blocks(&mut f);
+        let [sym_in, slow_sym, slow_len] = new_vals(&mut f, Ty::I32);
+        let [fast_len, sym_out, len_out, res] = new_vals(&mut f, Ty::I32);
+        let [fz_lo, fz_hi, f_sh, f_pk, sz_lo, sz_hi, s_sh, s_pk, phi_pk, hi64] =
+            new_vals(&mut f, Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I32, sym_in),
+            (AbiReg::Gpr(1), Ty::I32, slow_sym),
+            (AbiReg::Gpr(2), Ty::I32, slow_len),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: sym_in, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: slow_sym, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: slow_len, ty: Ty::I32, reg: AbiReg::Gpr(2) },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::SGe,
+            lhs: sym_in,
+            imm: 0,
+            then_bb: b_fast,
+            else_bb: b_slow,
+        };
+        f.blocks[b_fast.index()].insts = vec![
+            Inst::IntBinImm { dst: fast_len, ty: Ty::I32, op: IntBinOp::LShr, lhs: sym_in, imm: 9 },
+            Inst::ZExt { dst: fz_lo, dst_ty: Ty::I64, src_ty: Ty::I32, src: sym_in },
+            Inst::ZExt { dst: fz_hi, dst_ty: Ty::I64, src_ty: Ty::I32, src: fast_len },
+            Inst::IntBinImm { dst: f_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: fz_hi, imm: 32 },
+            Inst::IntBin { dst: f_pk, ty: Ty::I64, op: IntBinOp::Or, lhs: fz_lo, rhs: f_sh },
+        ];
+        f.blocks[b_fast.index()].term = Terminator::Jump(b_join);
+        f.blocks[b_slow.index()].insts = vec![
+            Inst::ZExt { dst: sz_lo, dst_ty: Ty::I64, src_ty: Ty::I32, src: slow_sym },
+            Inst::ZExt { dst: sz_hi, dst_ty: Ty::I64, src_ty: Ty::I32, src: slow_len },
+            Inst::IntBinImm { dst: s_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: sz_hi, imm: 32 },
+            Inst::IntBin { dst: s_pk, ty: Ty::I64, op: IntBinOp::Or, lhs: sz_lo, rhs: s_sh },
+        ];
+        f.blocks[b_slow.index()].term = Terminator::Jump(b_join);
+        f.blocks[b_join.index()].phis = vec![Phi {
+            dst: phi_pk,
+            ty: Ty::I64,
+            args: vec![(b_fast, f_pk), (b_slow, s_pk)],
+        }];
+        f.blocks[b_join.index()].insts = vec![
+            Inst::Trunc { dst: sym_out, dst_ty: Ty::I32, src_ty: Ty::I64, src: phi_pk },
+            Inst::IntBinImm { dst: hi64, ty: Ty::I64, op: IntBinOp::LShr, lhs: phi_pk, imm: 32 },
+            Inst::Trunc { dst: len_out, dst_ty: Ty::I32, src_ty: Ty::I64, src: hi64 },
+            Inst::IntBin { dst: res, ty: Ty::I32, op: IntBinOp::Add, lhs: sym_out, rhs: len_out },
+        ];
+        f.blocks[b_join.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, res)]);
+        assert!(run(&mut f, 3));
+        f.verify().unwrap();
+        let has_pack_or = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i,
+                Inst::IntBin { ty: Ty::I64, op: IntBinOp::Or, .. }
+                    | Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Shl | IntBinOp::LShr, .. }
+            )
+        });
+        assert!(!has_pack_or, "packed (i32, u32) Phi must split into I32 Phis");
+
+        let mut f_sat = SsaFn::new(1, "_w130_u8_sat_sub1".into());
+        let sb0 = f_sat.new_block();
+        let [sx, sc0, sc1, sdiff, sovf, sout] = new_vals(&mut f_sat, Ty::I8);
+        f_sat.params = vec![(AbiReg::Gpr(0), Ty::I8, sx)];
+        f_sat.blocks[sb0.index()].insts = vec![
+            Inst::Param { dst: sx, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: sc0, ty: Ty::I8, val: 0 },
+            Inst::Const { dst: sc1, ty: Ty::I8, val: 1 },
+            Inst::IntOvf {
+                dst_val: sdiff,
+                dst_ovf: sovf,
+                ty: Ty::I8,
+                op: OvfOp::SubU,
+                lhs: sx,
+                rhs: sc1,
+            },
+            Inst::Select { dst: sout, ty: Ty::I8, cond: sovf, tval: sc0, fval: sdiff },
+        ];
+        f_sat.blocks[sb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, sout)]);
+        assert!(run(&mut f_sat, 3));
+        f_sat.verify().unwrap();
+        let has_ovf = f_sat.blocks[0].insts.iter().any(|i| matches!(i, Inst::IntOvf { .. }));
+        assert!(!has_ovf, "I8 IntOvf(SubU, x, 1) must fold away");
+
+        // Part 3: `LShr(I64, ZExt(I32, w), 32)` -> `0` (`foldhash` `(u32, u32)` hot lookup).
+        let mut f_zshr = SsaFn::new(2, "_w130_lshr_zext_zero".into());
+        let zb0 = f_zshr.new_block();
+        let zw = f_zshr.new_val(Ty::I32);
+        let [zseed, zx, zhi, zout] = new_vals(&mut f_zshr, Ty::I64);
+        f_zshr.params = vec![(AbiReg::Gpr(0), Ty::I32, zw), (AbiReg::Gpr(1), Ty::I64, zseed)];
+        f_zshr.blocks[zb0.index()].insts = vec![
+            Inst::Param { dst: zw, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: zseed, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::ZExt { dst: zx, dst_ty: Ty::I64, src_ty: Ty::I32, src: zw },
+            Inst::IntBinImm { dst: zhi, ty: Ty::I64, op: IntBinOp::LShr, lhs: zx, imm: 32 },
+            Inst::IntBin { dst: zout, ty: Ty::I64, op: IntBinOp::Xor, lhs: zhi, rhs: zseed },
+        ];
+        f_zshr.blocks[zb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, zout)]);
+        assert!(run(&mut f_zshr, 3));
+        f_zshr.verify().unwrap();
+        let has_lshr_or_xor = f_zshr.blocks[0].insts.iter().any(|i| {
+            matches!(i, Inst::IntBinImm { op: IntBinOp::LShr, .. } | Inst::IntBin { .. })
+        });
+        assert!(!has_lshr_or_xor, "LShr(ZExt(I32), 32) ^ seed must fold straight to seed");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile _w130_split_packed_phi");
+            let nf_sat = crate::emit_a64::compile_fn(&f_sat).expect("compile _w130_u8_sat_sub1");
+            let jit = jit_load_natives(vec![
+                ("_w130_split_packed_phi", nf),
+                ("_w130_u8_sat_sub1", nf_sat),
+            ]);
+            let addr = jit.fn_addr(sym_hash("_w130_split_packed_phi")).unwrap() as usize;
+            let fun: extern "C" fn(i32, i32, i32) -> i32 = unsafe { std::mem::transmute(addr) };
+            let sat_addr = jit.fn_addr(sym_hash("_w130_u8_sat_sub1")).unwrap() as usize;
+            let sat: extern "C" fn(u8) -> u8 = unsafe { std::mem::transmute(sat_addr) };
+            assert_eq!(fun((5 << 9) | 65, 100, 12), ((5 << 9) | 65) + 5);
+            assert_eq!(fun(-1, 200, 13), 213);
+            for x in 0..=255u8 {
+                assert_eq!(sat(x), x.saturating_sub(1));
+            }
+        }
     }
 }

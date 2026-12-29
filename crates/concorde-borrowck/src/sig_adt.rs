@@ -15,6 +15,61 @@ use std::sync::Arc;
 /// at construction, while pattern-matching the variant strips this bit to read only the declared field slot.
 pub(crate) const BOUND_SPILL: u8 = 32;
 
+/// True if `adt` is a plain struct (`2..=8` fields, `>= 2` lifetime params, 0 type params, no outlives bounds)
+/// whose region-carrying fields each use pairwise disjoint sets of `adt`'s declared lifetime parameters
+/// (e.g. `Parser<'f, 'i, 't> { fmt: &'f [u8], inp: &'i [u8], tm: &'t mut Tm }`).
+pub fn struct_disjoint_lt_fields(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) -> bool {
+    if w.kind(adt) != concorde_resolve::consts::dk::STRUCT || !(2..=8).contains(&fields.len()) {
+        return false;
+    }
+    let node = w.defs.get(adt as usize).map_or(u32::MAX, |d| d.node);
+    if ar.kind(node) != k::STRUCT {
+        return false;
+    }
+    let mut lts = SmallU32::default();
+    for c in ar.kids(node).filter(|&c| ar.kind(c) == k::GENERICS) {
+        for g in ar.kids(c).filter(|&g| ar.kind(g) == k::LIFETIME_PARAM) {
+            lts.push(ar.payload(g));
+        }
+    }
+    if lts.len() < 2 {
+        return false;
+    }
+    let mut sc = Scope::default();
+    gather_generics(ar, node, &mut sc);
+    if !sc.params.is_empty() || !sc.outlives.is_empty() {
+        return false;
+    }
+    let mut wk = W::new(ar, &sc, 0, 4096);
+    let mut used_lts: Vec<u64> = Vec::with_capacity(lts.len());
+    let mut atoms: Vec<u64> = Vec::new();
+    for &fd in fields {
+        let fnode = w.defs.get(fd as usize).map_or(u32::MAX, |d| d.node);
+        let Some(fty) = ar.kids(fnode).filter(|&c| is_ty(ar.kind(c))).last() else {
+            return false;
+        };
+        atoms.clear();
+        wk.atoms(ar.strip_parens(fty), &mut atoms);
+        let mut field_lts: Vec<u64> = Vec::new();
+        for &a in &atoms {
+            if a == A_STATIC {
+                continue;
+            }
+            if !is_named(a) || !lts.as_slice().contains(&((a & 0xFFFF_FFFF) as u32)) {
+                return false;
+            }
+            if !field_lts.contains(&a) {
+                if used_lts.contains(&a) {
+                    return false;
+                }
+                field_lts.push(a);
+            }
+        }
+        used_lts.extend(field_lts);
+    }
+    !used_lts.is_empty()
+}
+
 /// Per-field region bucket mask for a multi-region struct or enum variant `S<'a, Rest...>`:
 /// - bit 0 (`1`): field mentions the leading borrow group (`'a`, plus any type param that only co-occurs with `'a`)
 /// - bit 1 (`2`): field mentions the remaining group (`'tcx` / other lifetimes & type params)

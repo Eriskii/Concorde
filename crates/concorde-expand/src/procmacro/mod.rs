@@ -186,6 +186,12 @@ pub trait PmHost: Send {
             })
             .collect()
     }
+
+    /// Whether the host is already built and ready to serve invocations without an in-process build running beside the
+    /// front end (e.g. a serialized host build or a cached host binary). Must not block.
+    fn is_ready(&self) -> bool {
+        false
+    }
 }
 
 /// The program build's proc macros: the host, and the macros of each stub crate (by its index among the libraries).

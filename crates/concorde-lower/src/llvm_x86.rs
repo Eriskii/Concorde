@@ -206,6 +206,9 @@ impl Fx<'_, '_, '_> {
             // SSSE3 / AVX2 `pmaddubsw`: `(a: u8xN, b: i8xN) -> i16x(N/2)` saturating pairwise multiply-add.
             "llvm.x86.ssse3.pmadd.ub.sw.128" | "llvm.x86.avx2.pmadd.ub.sw" => {
                 let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
+                if let Some(v) = self.emit_x86_simd128_bin(2, ap, bp, out, &rtl) {
+                    return Ok(Some(v));
+                }
                 let (lo_k, hi_k) = (self.konst(TY_I32, (-32768i32) as u32 as u64), self.konst(TY_I32, 32767));
                 for i in 0..(rtl.size / 2) {
                     let a0 = self.ld_conv(ap.at(i * 2), TY_I8, TY_I32, false);

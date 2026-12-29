@@ -552,6 +552,8 @@ pub enum X64Inst {
     // ---- 128-bit SSE2 / SSE4.1 SIMD (`V128`) ----
     /// 1-instruction zero (`pxor dst, dst`) or all-ones (`pcmpeqd dst, dst`) vector constant (0 GPR->XMM transfer!).
     VecConst { dst: X64Reg, all_ones: bool },
+    /// 128-bit constant loaded via 1-insn PC-relative `[v]movdqu xmm, [rip + disp32]` from trailing 16B literal pool.
+    VecConst128 { dst: X64Reg, lo: u64, hi: u64 },
     VecSplat { dst: X64Reg, elem: VecElem, src: X64Reg },
     /// 2-address vector binary op (tied `dst == lhs`).
     VecBin { dst: X64Reg, elem: VecElem, op: VecBinOp, lhs: X64Reg, rhs: X64Reg },
@@ -578,8 +580,9 @@ pub enum X64Inst {
     /// Baseline SSE2 `punpcklqdq dst, hi` (tied `dst == lo`, or 3-op `vpunpcklqdq` under `+avx`): packs low 64 bits
     /// of `lo` and low 64 bits of `hi` into `dst[0..64]` and `dst[64..128]`.
     VecUnpackLo64 { dst: X64Reg, lo: X64Reg, hi: X64Reg },
-    /// Baseline SSE2 32-bit lane rotate-by-16 (`pshuflw d, s, 0xB1; pshufhw d, d, 0xB1`, non-destructive, 0 scratch).
-    VecRot32Imm16 { dst: X64Reg, src: X64Reg },
+    /// Baseline SSE2/AVX 32-bit lane rotate-right by `ror_amt` (`1..=31`, non-destructive):
+    /// `ror_amt == 16`: `pshuflw+pshufhw 0xB1` (0 scratch); else `psrld + pslld + por` via `SCRATCH_XMM` (0 spills!).
+    VecRot32Imm { dst: X64Reg, src: X64Reg, ror_amt: u8 },
 
     // ---- Calls & Control Flow ----
     /// Function call. Live ABI arg regs are placed right before via `ParCopy`; returns copied out right after.
@@ -684,25 +687,7 @@ impl X64Inst {
             X64Inst::AdcSbb { dst, is_sub: false, rhs, .. } => Some((dst, rhs)),
             X64Inst::CMov { dst, tval, .. } => Some((dst, tval)),
             X64Inst::FltBin { dst, op, rhs, .. } if matches!(op, FltBinOp::FAdd | FltBinOp::FMul) => Some((dst, rhs)),
-            X64Inst::VecBin { dst, op, rhs, .. }
-                if matches!(
-                    op,
-                    VecBinOp::Add
-                        | VecBinOp::Mul
-                        | VecBinOp::And
-                        | VecBinOp::Or
-                        | VecBinOp::Xor
-                        | VecBinOp::MinS
-                        | VecBinOp::MaxS
-                        | VecBinOp::MinU
-                        | VecBinOp::MaxU
-                        | VecBinOp::CmEq
-                        | VecBinOp::FAdd
-                        | VecBinOp::FMul
-                ) =>
-            {
-                Some((dst, rhs))
-            }
+            X64Inst::VecBin { dst, op, rhs, .. } if Self::vec_bin_is_comm(op) => Some((dst, rhs)),
             _ => None,
         }
     }
@@ -749,6 +734,14 @@ impl X64Inst {
                 VecBinOp::Add
                 | VecBinOp::Sub
                 | VecBinOp::Mul
+                | VecBinOp::AddSatS
+                | VecBinOp::AddSatU
+                | VecBinOp::SubSatS
+                | VecBinOp::SubSatU
+                | VecBinOp::AvgU
+                | VecBinOp::MulHiU
+                | VecBinOp::MaddUbs
+                | VecBinOp::MaddWd
                 | VecBinOp::And
                 | VecBinOp::Or
                 | VecBinOp::Xor
@@ -778,6 +771,11 @@ impl X64Inst {
             op,
             VecBinOp::Add
                 | VecBinOp::Mul
+                | VecBinOp::AddSatS
+                | VecBinOp::AddSatU
+                | VecBinOp::AvgU
+                | VecBinOp::MulHiU
+                | VecBinOp::MaddWd
                 | VecBinOp::And
                 | VecBinOp::Or
                 | VecBinOp::Xor
@@ -817,22 +815,14 @@ impl X64Inst {
                     || (op == VecBinOp::CmGtS && matches!(elem, VecElem::F32 | VecElem::F64))
                 {
                     dst.is_phys() && dst != rhs && dst == lhs
-                } else if matches!(
-                    op,
-                    VecBinOp::Sub
-                        | VecBinOp::CmGtS
-                        | VecBinOp::CmLtS
-                        | VecBinOp::FSub
-                        | VecBinOp::FDiv
-                        | VecBinOp::FMin
-                        | VecBinOp::FMax
-                ) {
+                } else if !Self::vec_bin_is_comm(op) {
                     dst.is_phys() && dst != lhs && dst == rhs
                 } else {
                     false
                 };
                 (false, needs_sx)
             }
+            X64Inst::VecRot32Imm { ror_amt, .. } => (false, ror_amt != 16),
             X64Inst::VecBsl { .. } => (false, true),
             X64Inst::VecExtract { elem: VecElem::I64, lane, .. } => (false, lane & 1 != 0),
             X64Inst::VecAnyTrue { is_mask, .. } => (false, !is_mask),
@@ -886,6 +876,7 @@ impl X64Inst {
             | X64Inst::SlotCopy { .. }
             | X64Inst::Fence { .. }
             | X64Inst::VecConst { .. }
+            | X64Inst::VecConst128 { .. }
             | X64Inst::Jmp(_)
             | X64Inst::Jcc { .. }
             | X64Inst::JmpFcc { .. }
@@ -910,7 +901,7 @@ impl X64Inst {
             | X64Inst::AtomicLoad { ptr: src, .. }
             | X64Inst::VecSplat { src, .. }
             | X64Inst::VecUn { src, .. }
-            | X64Inst::VecRot32Imm16 { src, .. }
+            | X64Inst::VecRot32Imm { src, .. }
             | X64Inst::VecExtract { vec: src, .. }
             | X64Inst::VecReduceAdd { vec: src, .. }
             | X64Inst::VecAnyTrue { vec: src, .. }
@@ -1057,6 +1048,7 @@ impl X64Inst {
             | X64Inst::SlotCopy { .. }
             | X64Inst::Fence { .. }
             | X64Inst::VecConst { .. }
+            | X64Inst::VecConst128 { .. }
             | X64Inst::Jmp(_)
             | X64Inst::Jcc { .. }
             | X64Inst::JmpFcc { .. }
@@ -1086,7 +1078,7 @@ impl X64Inst {
             | X64Inst::AtomicLoad { ptr: src, .. }
             | X64Inst::VecSplat { src, .. }
             | X64Inst::VecUn { src, .. }
-            | X64Inst::VecRot32Imm16 { src, .. }
+            | X64Inst::VecRot32Imm { src, .. }
             | X64Inst::VecExtract { vec: src, .. }
             | X64Inst::VecReduceAdd { vec: src, .. }
             | X64Inst::VecAnyTrue { vec: src, .. }
@@ -1257,6 +1249,7 @@ impl X64Inst {
             | X64Inst::AtomicLoad { dst, .. }
             | X64Inst::AtomicRmw { dst, .. }
             | X64Inst::VecConst { dst, .. }
+            | X64Inst::VecConst128 { dst, .. }
             | X64Inst::VecSplat { dst, .. }
             | X64Inst::VecBin { dst, .. }
             | X64Inst::VecBinMem { dst, .. }
@@ -1270,7 +1263,7 @@ impl X64Inst {
             | X64Inst::VecFirstTrue { dst, .. }
             | X64Inst::VecTbl { dst, .. }
             | X64Inst::VecUnpackLo64 { dst, .. }
-            | X64Inst::VecRot32Imm16 { dst, .. } => f(*dst),
+            | X64Inst::VecRot32Imm { dst, .. } => f(*dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(m.dst);
@@ -1387,6 +1380,7 @@ impl X64Inst {
             | X64Inst::AtomicRmw { dst, .. }
             | X64Inst::AtomicCas { dst_ok: dst, .. }
             | X64Inst::VecConst { dst, .. }
+            | X64Inst::VecConst128 { dst, .. }
             | X64Inst::VecSplat { dst, .. }
             | X64Inst::VecBin { dst, .. }
             | X64Inst::VecBinMem { dst, .. }
@@ -1400,7 +1394,7 @@ impl X64Inst {
             | X64Inst::VecFirstTrue { dst, .. }
             | X64Inst::VecTbl { dst, .. }
             | X64Inst::VecUnpackLo64 { dst, .. }
-            | X64Inst::VecRot32Imm16 { dst, .. } => f(dst),
+            | X64Inst::VecRot32Imm { dst, .. } => f(dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(&mut m.dst);

@@ -3571,6 +3571,14 @@ fn elim_swisstable_swar_00_ff(mf: &mut MFunc, live_in_gpr: &[u32]) {
     let Some(enc_8080) = crate::isel::encode_logical_imm(0x8080_8080_8080_8080, true) else {
         return;
     };
+    if !mf.blocks.iter().any(|b| {
+        b.insts.len() >= 3
+            && b.insts.iter().any(|i| {
+                matches!(*i, MInst::LogicImm { is64: true, op: AluOp::And, enc, .. } if enc == enc_8080)
+            })
+    }) {
+        return;
+    }
     let nb = mf.blocks.len();
     let get_live = |t: u32| live_in_gpr.get(t as usize).copied().unwrap_or(0xFFFF_FFFF);
 
@@ -3948,6 +3956,13 @@ fn elim_swisstable_swar_00_ff(mf: &mut MFunc, live_in_gpr: &[u32]) {
 /// in the same block), every `LdrSpill(_, U64, off)` (even inside a hot loop like `intern_ty`'s SwissTable probe!)
 /// forwards directly to `Mov(_, r)` and the dead `StrSpill` is deleted!
 fn forward_loop_invariant_spills_a64(mf: &mut MFunc) {
+    if !mf.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(*i, MInst::StrSpill { size: MemSize::U64, .. }))
+    }) {
+        return;
+    }
     let mut def_count = [0u32; 31];
     let mut def_pos = [(0usize, 0usize); 31];
     // Map spill `off -> (count, def_bi, def_ii, src_reg)` using a tiny linear Vec (typically <= 16 spill slots).
@@ -4032,7 +4047,7 @@ fn forward_loop_invariant_spills_a64(mf: &mut MFunc) {
 /// in `intern_ty` and `mk_type_list`!).
 fn sink_cold_only_defs_a64(mf: &mut MFunc, live_in_gpr: &[u32]) {
     let nb = mf.blocks.len();
-    if nb < 2 {
+    if nb < 2 || !mf.blocks.iter().any(|b| b.is_cold) {
         return;
     }
     let mut pred_count = vec![0u32; nb];
@@ -4193,7 +4208,15 @@ fn convert_tail_calls_a64(mf: &mut MFunc) {
     let nb = mf.blocks.len();
     if mf.out_args != 0
         || nb == 0
-        || !mf.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, MInst::Call { .. })))
+        || !mf.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, MInst::Call { lpad: None, .. }))
+        })
+        || !mf
+            .blocks
+            .iter()
+            .any(|b| matches!(b.insts.last(), Some(MInst::Ret { .. })))
     {
         return;
     }
@@ -4370,7 +4393,15 @@ fn convert_tail_calls_a64(mf: &mut MFunc) {
 fn prep_entry_shrink_wrap_a64(mf: &mut MFunc, slot_offs: &[u32]) {
     let nb = mf.blocks.len();
     let has_prologue = !mf.frameless || mf.frame_bytes > 0;
-    if !has_prologue || nb < 2 || mf.blocks[0].is_cold || mf.blocks[0].insts.is_empty() {
+    if !has_prologue
+        || nb < 2
+        || mf.blocks[0].is_cold
+        || mf.blocks[0].insts.is_empty()
+        || !mf.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, MInst::BCond { .. } | MInst::Cbz { .. } | MInst::Tbz { .. }))
+    {
         return;
     }
     let mut pred_count = vec![0u32; nb];
@@ -5305,6 +5336,11 @@ struct PeepPassScratch {
     exit_zext_bits: Vec<[u8; 31]>,
     exit_addr_cache: Vec<[Option<AddrCacheKey>; 29]>,
     exit_copy: Vec<[u8; 29]>,
+    tail_falls_into: Vec<bool>,
+    tail_remap: Vec<u32>,
+    tail_hashes: Vec<u64>,
+    tail_dirty: Vec<bool>,
+    tail_seen: concorde_cpu::FxMap<u64, u32>,
 }
 
 impl PeepPassScratch {
@@ -5350,6 +5386,11 @@ impl PeepPassScratch {
             self.exit_addr_cache.shrink_to(0);
             self.exit_copy.clear();
             self.exit_copy.shrink_to(0);
+            self.tail_falls_into = Vec::new();
+            self.tail_remap = Vec::new();
+            self.tail_hashes = Vec::new();
+            self.tail_dirty = Vec::new();
+            self.tail_seen = concorde_cpu::FxMap::default();
         }
     }
 }
@@ -7041,6 +7082,12 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
             }
         }
         let has_p25_branch_cand = (n_blocks > 1 || any_ext_changed)
+            && mf.blocks.iter().any(|blk| {
+                blk.insts.iter().any(|i| {
+                    matches!(*i, MInst::MovImm { .. } | MInst::StrSpill { .. })
+                        || matches!(*i, MInst::StpImm { base, .. } if base == PHYS_SP)
+                })
+            })
             && mf.blocks.iter().enumerate().any(|(bi, blk)| {
                 let len = blk.insts.len();
                 if bi >= 1
@@ -7248,75 +7295,81 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     // Pass 3: thread jumps through empty trampoline blocks (`[MInst::Jump(t)]`) — e.g. loop-latch critical-edge
     // trampolines emptied by pre-regalloc Phi coalescing!
     let mut is_lpad = vec![false; n_blocks];
-    for blk in &mf.blocks {
-        for inst in &blk.insts {
-            if let MInst::Call { lpad: Some(lp), .. } = *inst
-                && (lp as usize) < n_blocks
-            {
-                is_lpad[lp as usize] = true;
-            }
-        }
-    }
-    let mut redirect: Vec<u32> = (0..n_blocks as u32).collect();
-    for bi in 1..n_blocks {
-        if !is_lpad[bi]
-            && mf.blocks[bi].insts.len() == 1
-            && let MInst::Jump(t) = mf.blocks[bi].insts[0]
-            && t as usize != bi
-        {
-            redirect[bi] = t;
-        }
-    }
-    for bi in 0..n_blocks {
-        let mut cur = redirect[bi];
-        for _ in 0..8 {
-            let nxt = redirect[cur as usize];
-            if nxt == cur {
-                break;
-            }
-            cur = nxt;
-        }
-        redirect[bi] = cur;
-    }
-    let mut referenced = vec![false; n_blocks];
-    referenced[0] = true;
-    for (bi, &lp) in is_lpad.iter().enumerate() {
-        if lp {
-            referenced[bi] = true;
-        }
-    }
-    for blk in &mut mf.blocks {
-        for inst in &mut blk.insts {
-            match inst {
-                MInst::Jump(t)
-                | MInst::BCond { target: t, .. }
-                | MInst::Cbz { target: t, .. }
-                | MInst::Tbz { target: t, .. } => {
-                    *t = redirect[*t as usize];
-                    referenced[*t as usize] = true;
+    if mf.has_calls {
+        for blk in &mf.blocks {
+            for inst in &blk.insts {
+                if let MInst::Call { lpad: Some(lp), .. } = *inst
+                    && (lp as usize) < n_blocks
+                {
+                    is_lpad[lp as usize] = true;
                 }
-                _ => {}
             }
         }
     }
-    // Clear unreachable empty trampoline blocks (scanning back to the last NON-EMPTY predecessor block so
-    // consecutive cleared trampolines never leave dead `b target` blocks behind!). If the previous non-empty
-    // block falls through into `[Jump(t)]`, fold `Jump(t)` into that predecessor and clear `bi`!
-    for bi in 1..n_blocks {
-        if !referenced[bi] && redirect[bi] != bi as u32 {
-            let target = redirect[bi];
-            let prev_ne = (0..bi).rev().find(|&p| !mf.blocks[p].insts.is_empty());
-            let prev_falls_through = prev_ne.is_some_and(|p| {
-                !matches!(
-                    mf.blocks[p].insts.last(),
-                    Some(MInst::Jump(_) | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap)
-                )
-            });
-            if !prev_falls_through {
-                mf.blocks[bi].insts.clear();
-            } else if let Some(p) = prev_ne {
-                mf.blocks[p].insts.push(MInst::Jump(target));
-                mf.blocks[bi].insts.clear();
+    let has_empty_jump_tramp = (1..n_blocks).any(|bi| {
+        !is_lpad[bi]
+            && mf.blocks[bi].insts.len() == 1
+            && matches!(mf.blocks[bi].insts[0], MInst::Jump(t) if t as usize != bi)
+    });
+    if has_empty_jump_tramp {
+        let mut redirect: Vec<u32> = (0..n_blocks as u32).collect();
+        for bi in 1..n_blocks {
+            if !is_lpad[bi]
+                && mf.blocks[bi].insts.len() == 1
+                && let MInst::Jump(t) = mf.blocks[bi].insts[0]
+                && t as usize != bi
+            {
+                redirect[bi] = t;
+            }
+        }
+        for bi in 0..n_blocks {
+            let mut cur = redirect[bi];
+            for _ in 0..8 {
+                let nxt = redirect[cur as usize];
+                if nxt == cur {
+                    break;
+                }
+                cur = nxt;
+            }
+            redirect[bi] = cur;
+        }
+        let mut referenced = vec![false; n_blocks];
+        referenced[0] = true;
+        for (bi, &lp) in is_lpad.iter().enumerate() {
+            if lp {
+                referenced[bi] = true;
+            }
+        }
+        for blk in &mut mf.blocks {
+            for inst in &mut blk.insts {
+                match inst {
+                    MInst::Jump(t)
+                    | MInst::BCond { target: t, .. }
+                    | MInst::Cbz { target: t, .. }
+                    | MInst::Tbz { target: t, .. } => {
+                        *t = redirect[*t as usize];
+                        referenced[*t as usize] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for bi in 1..n_blocks {
+            if !referenced[bi] && redirect[bi] != bi as u32 {
+                let target = redirect[bi];
+                let prev_ne = (0..bi).rev().find(|&p| !mf.blocks[p].insts.is_empty());
+                let prev_falls_through = prev_ne.is_some_and(|p| {
+                    !matches!(
+                        mf.blocks[p].insts.last(),
+                        Some(MInst::Jump(_) | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap)
+                    )
+                });
+                if !prev_falls_through {
+                    mf.blocks[bi].insts.clear();
+                } else if let Some(p) = prev_ne {
+                    mf.blocks[p].insts.push(MInst::Jump(target));
+                    mf.blocks[bi].insts.clear();
+                }
             }
         }
     }
@@ -7324,7 +7377,16 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     // Pass 3.2: Inline tiny hot loop-backedge Phi-copy trampolines (`[Mov/MovImm(1..=2), Jump(hdr <= bi)]`).
     // Converts `b.cond tramp; b exit` -> `b.!cond exit; <moves>; b hdr` so the hot backedge takes 1 branch/iter
     // instead of 2 (e.g. unrolled loops whose Phi copy couldn't coalesce onto the induction reg!).
-    if n_blocks > 2 {
+    let has_backedge_tramp = n_blocks > 2
+        && mf.blocks.iter().enumerate().any(|(bi, blk)| {
+            !is_lpad[bi]
+                && (2..=3).contains(&blk.insts.len())
+                && matches!(blk.insts.last(), Some(MInst::Jump(_)))
+                && blk.insts[..blk.insts.len() - 1]
+                    .iter()
+                    .all(|i| matches!(i, MInst::Mov { .. } | MInst::MovImm { .. }))
+        });
+    if has_backedge_tramp {
         let mut ref_cnt = vec![0u32; n_blocks];
         ref_cnt[0] = 1;
         for (bi, &lp) in is_lpad.iter().enumerate() {
@@ -7557,7 +7619,14 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
 
     // Pass 4.3: Tail-duplicate tiny (`<= 2`-insn) frameless `Ret` blocks into hot blocks ending in `Jump(ret_bb)`
     // (replaces unconditional `b .Lret` with direct `ret` / `mov + ret` — zero prologue/epilogue bloat!).
-    if mf.frameless && mf.frame_bytes == 0 && n_blocks >= 2 {
+    if mf.frameless
+        && mf.frame_bytes == 0
+        && n_blocks >= 2
+        && mf.blocks.iter().any(|blk| {
+            (1..=2).contains(&blk.insts.len())
+                && matches!(blk.insts.last(), Some(MInst::Ret { .. }))
+        })
+    {
         let mut tiny_ret: Vec<Option<Vec<MInst>>> = vec![None; n_blocks];
         for (bi, blk) in mf.blocks.iter().enumerate() {
             if (1..=2).contains(&blk.insts.len())
@@ -7654,10 +7723,10 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
         }
     }
 
-    // Pass 4.32 (Wave 128): Bottom-up identical explicitly-terminated tail-block merging (up to 3 rounds).
-    // Collapses byte-identical `PartialEq`/`Hash`/`match` switch arms & return leaves (e.g. `TyKind::eq` 1/2/3-field
-    // variants & `RegionKind::eq`) post-regalloc with ZERO added branches, shrinking `__text` & boosting L1i hit rate!
-    merge_identical_tail_blocks_a64(mf);
+    // Pass 4.32 (Wave 128 + Wave 130): O(N) hash-bucketed, dirty-tracked identical tail-block merging
+    // + cold-only common-suffix tail outlining (`__text` & `__text_cold` shrink with ZERO hot-path impact!).
+    merge_identical_tail_blocks_a64_with_scratch(mf, psc);
+    merge_common_cold_suffixes_a64(mf);
 
     // Pass 4.35: Tail-duplicate tiny hot loop latches (`<= 7` pure non-call insts ending in a backward branch to `hdr`)
     // into hot same-loop switch/match arms ending in `Jump(latch)` (`enum_dispatch_16` & `rustc` `match`-in-loop!),
@@ -7731,29 +7800,48 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     eliminate_cross_block_redundant_cmp_a64(mf, &slot_offs);
 }
 
-/// Wave 128 + Wave 129: Bottom-up identical explicitly-terminated tail-block merging (up to 6 rounds).
+#[inline]
+fn hash_tail_key_a64(is_cold: bool, insts: &[MInst]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = concorde_cpu::Fx::default();
+    is_cold.hash(&mut h);
+    insts.len().hash(&mut h);
+    insts.hash(&mut h);
+    h.finish()
+}
+
+/// Wave 128 + Wave 130: O(N) hash-bucketed, dirty-tracked bottom-up identical tail-block merging.
 ///
-/// Merges byte-identical non-cold/cold blocks (`1..=64` insts, ending in `Ret`/`TailCall`/`Trap`/`Jump`,
-/// no fallthrough predecessor) — including identical unwind landing pads & throwing-call blocks — by redirecting
-/// incoming branches/jumps/jump-table slots/`Call::lpad` targets straight to a canonical block. Round 1 collapses
-/// identical leaves & unwind pads, and subsequent rounds collapse multi-field `PartialEq`/`Hash`/drop chains
-/// bottom-up with ZERO added branches, shrinking `__text` & `__text_cold`!
+/// Merges byte-identical hot (`1..=24` insts) and cold (`1..=128` insts) explicitly-terminated blocks
+/// (`Ret`/`TailCall`/`Trap`/`Jump`, no fallthrough predecessor) — including identical unwind landing
+/// pads & throwing-call blocks — by redirecting incoming branches/jumps/jump-table slots/`Call::lpad`
+/// targets to a canonical block. Hashes each eligible block ONCE into `PeepPassScratch` and only
+/// re-hashes `dirty` blocks whose target actually changed on subsequent rounds.
+#[cfg(test)]
 fn merge_identical_tail_blocks_a64(mf: &mut MFunc) {
+    let mut psc = PeepPassScratch::default();
+    merge_identical_tail_blocks_a64_with_scratch(mf, &mut psc);
+}
+
+fn merge_identical_tail_blocks_a64_with_scratch(mf: &mut MFunc, psc: &mut PeepPassScratch) {
     let nb = mf.blocks.len();
     if nb < 4 {
         return;
     }
 
-    // Zero-allocation 64-bit length pre-filter: only proceed if at least TWO eligible explicitly-terminated
-    // blocks in the same hot/cold partition share the exact same length `1..=64`!
-    let scan_dups = |blocks: &[crate::isel::MBlock]| -> (u64, u64) {
-        let mut seen_hot = 0u64;
-        let mut dup_hot = 0u64;
-        let mut seen_cold = 0u64;
-        let mut dup_cold = 0u64;
+    // Zero-allocation length pre-filter: hot `1..=24` (`u32`) and cold `1..=128` (`u128`).
+    let scan_dups = |blocks: &[crate::isel::MBlock]| -> (u32, u128) {
+        let mut seen_hot = 0u32;
+        let mut dup_hot = 0u32;
+        let mut seen_cold = 0u128;
+        let mut dup_cold = 0u128;
         for blk in &blocks[1..] {
             let len = blk.insts.len();
-            if len == 0 || len > 64 {
+            if len == 0 {
+                continue;
+            }
+            let max_len = if blk.is_cold { 128 } else { 24 };
+            if len > max_len {
                 continue;
             }
             if !matches!(
@@ -7762,35 +7850,49 @@ fn merge_identical_tail_blocks_a64(mf: &mut MFunc) {
             ) {
                 continue;
             }
-            let bit = 1u64 << (len - 1);
             if blk.is_cold {
+                let bit = 1u128 << (len - 1);
                 if (seen_cold & bit) != 0 {
                     dup_cold |= bit;
                 } else {
                     seen_cold |= bit;
                 }
-            } else if (seen_hot & bit) != 0 {
-                dup_hot |= bit;
             } else {
-                seen_hot |= bit;
+                let bit = 1u32 << (len - 1);
+                if (seen_hot & bit) != 0 {
+                    dup_hot |= bit;
+                } else {
+                    seen_hot |= bit;
+                }
             }
         }
         (dup_hot, dup_cold)
     };
 
     let (mut dup_hot, mut dup_cold) = scan_dups(&mf.blocks);
-    if (dup_hot | dup_cold) == 0 {
+    if dup_hot == 0 && dup_cold == 0 {
         return;
     }
 
-    let mut falls_into = vec![false; nb];
-    let mut remap: Vec<u32> = Vec::with_capacity(nb);
-    for round in 0..6 {
+    let falls_into = &mut psc.tail_falls_into;
+    let remap = &mut psc.tail_remap;
+    let hashes = &mut psc.tail_hashes;
+    let dirty = &mut psc.tail_dirty;
+    let seen = &mut psc.tail_seen;
+
+    falls_into.clear();
+    falls_into.resize(nb, false);
+    hashes.clear();
+    hashes.resize(nb, 0u64);
+    dirty.clear();
+    dirty.resize(nb, true);
+
+    for round in 0..4 {
         if round > 0 {
             let (dh, dc) = scan_dups(&mf.blocks);
             dup_hot = dh;
             dup_cold = dc;
-            if (dup_hot | dup_cold) == 0 {
+            if dup_hot == 0 && dup_cold == 0 {
                 break;
             }
         }
@@ -7810,15 +7912,21 @@ fn merge_identical_tail_blocks_a64(mf: &mut MFunc) {
 
         let is_eligible = |bi: usize, blk: &crate::isel::MBlock| -> bool {
             let len = blk.insts.len();
-            if bi == 0 || len == 0 || len > 64 {
+            if bi == 0 || len == 0 {
                 return false;
             }
-            let dup_mask = if blk.is_cold { dup_cold } else { dup_hot };
-            if (dup_mask & (1u64 << (len - 1))) == 0 {
+            if blk.is_cold {
+                if len > 128 || (dup_cold & (1u128 << (len - 1))) == 0 {
+                    return false;
+                }
+            } else if len > 24 || (dup_hot & (1u32 << (len - 1))) == 0 {
                 return false;
             }
             // Never merge a jump-table dispatch block (`[.., Jump(_), Trap]`).
-            if len >= 3 && matches!(blk.insts[len - 1], MInst::Trap) && matches!(blk.insts[len - 2], MInst::Jump(_)) {
+            if len >= 3
+                && matches!(blk.insts[len - 1], MInst::Trap)
+                && matches!(blk.insts[len - 2], MInst::Jump(_))
+            {
                 return false;
             }
             matches!(
@@ -7827,11 +7935,19 @@ fn merge_identical_tail_blocks_a64(mf: &mut MFunc) {
             )
         };
 
-        let mut seen: concorde_cpu::FxMap<(bool, &[MInst]), u32> = concorde_cpu::FxMap::default();
-        // Register fallthrough-entered blocks first so they are preferred as canonical targets (keeping 0 added branches).
+        // Compute `u64` fingerprint ONCE per eligible block, re-hashing ONLY dirty blocks!
+        for (bi, blk) in mf.blocks.iter().enumerate() {
+            if dirty[bi] && is_eligible(bi, blk) {
+                hashes[bi] = hash_tail_key_a64(blk.is_cold, blk.insts.as_slice());
+                dirty[bi] = false;
+            }
+        }
+
+        seen.clear();
+        // Register fallthrough-entered blocks first so they are preferred as canonical targets.
         for (bi, blk) in mf.blocks.iter().enumerate() {
             if falls_into[bi] && is_eligible(bi, blk) {
-                seen.entry((blk.is_cold, blk.insts.as_slice())).or_insert(bi as u32);
+                seen.entry(hashes[bi]).or_insert(bi as u32);
             }
         }
 
@@ -7842,22 +7958,26 @@ fn merge_identical_tail_blocks_a64(mf: &mut MFunc) {
             if falls_into[bi] || !is_eligible(bi, blk) {
                 continue;
             }
-            let key = (blk.is_cold, blk.insts.as_slice());
-            if let Some(&canon) = seen.get(&key) {
-                if canon != bi as u32 {
+            let h = hashes[bi];
+            if let Some(&canon) = seen.get(&h) {
+                let ci = canon as usize;
+                if ci != bi
+                    && mf.blocks[ci].is_cold == blk.is_cold
+                    && mf.blocks[ci].insts == blk.insts
+                {
                     remap[bi] = canon;
                     any_merged = true;
                 }
             } else {
-                seen.insert(key, bi as u32);
+                seen.insert(h, bi as u32);
             }
         }
-        drop(seen);
         if !any_merged {
             break;
         }
 
-        for blk in &mut mf.blocks {
+        for (bi, blk) in mf.blocks.iter_mut().enumerate() {
+            let mut blk_changed = false;
             for inst in &mut blk.insts {
                 match inst {
                     MInst::Jump(t)
@@ -7866,13 +7986,24 @@ fn merge_identical_tail_blocks_a64(mf: &mut MFunc) {
                     | MInst::Tbz { target: t, .. }
                         if (*t as usize) < nb =>
                     {
-                        *t = remap[*t as usize];
+                        let nt = remap[*t as usize];
+                        if nt != *t {
+                            *t = nt;
+                            blk_changed = true;
+                        }
                     }
                     MInst::Call { lpad: Some(lp), .. } if (*lp as usize) < nb => {
-                        *lp = remap[*lp as usize];
+                        let nlp = remap[*lp as usize];
+                        if nlp != *lp {
+                            *lp = nlp;
+                            blk_changed = true;
+                        }
                     }
                     _ => {}
                 }
+            }
+            if blk_changed {
+                dirty[bi] = true;
             }
             for s in &mut blk.succs {
                 if (*s as usize) < nb {
@@ -7884,8 +8015,148 @@ fn merge_identical_tail_blocks_a64(mf: &mut MFunc) {
             if remap[bi] != bi as u32 {
                 mf.blocks[bi].insts.clear();
                 mf.blocks[bi].succs.clear();
+                dirty[bi] = false;
             }
         }
+    }
+}
+
+/// Wave 130: O(N) cold-only common-suffix tail outlining (`__text_cold` shrink, 0 hot impact).
+///
+/// Groups explicitly-terminated `is_cold` blocks (`Trap`/`Ret`/`TailCall`/`Jump`, excluding
+/// jump-tables) by their final 2 instructions, greedily extends the shared suffix backward, and
+/// replaces duplicate tails with a 1-instruction `Jump(shared_tail)` whenever strictly smaller
+/// (`(m - 1) * k > m`, or `k >= 2` reusing an existing exact-length cold tail block).
+fn merge_common_cold_suffixes_a64(mf: &mut MFunc) {
+    let nb = mf.blocks.len();
+    if nb < 3 {
+        return;
+    }
+    let is_cold_tail = |blk: &crate::isel::MBlock| -> bool {
+        let len = blk.insts.len();
+        if !blk.is_cold || len < 2 {
+            return false;
+        }
+        if len >= 3
+            && matches!(blk.insts[len - 1], MInst::Trap)
+            && matches!(blk.insts[len - 2], MInst::Jump(_))
+        {
+            return false;
+        }
+        matches!(
+            blk.insts[len - 1],
+            MInst::Trap | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump(_)
+        )
+    };
+
+    let mut cold_count = 0usize;
+    for blk in &mf.blocks[1..] {
+        if is_cold_tail(blk) {
+            cold_count += 1;
+            if cold_count >= 2 {
+                break;
+            }
+        }
+    }
+    if cold_count < 2 {
+        return;
+    }
+
+    // Group cold tail blocks by the 64-bit FxHash of their last 2 instructions (`O(N)`).
+    let mut groups: concorde_cpu::FxMap<u64, Vec<usize>> = concorde_cpu::FxMap::default();
+    for bi in 1..nb {
+        let blk = &mf.blocks[bi];
+        if !is_cold_tail(blk) {
+            continue;
+        }
+        let len = blk.insts.len();
+        let h = hash_tail_key_a64(true, &blk.insts[len - 2..]);
+        groups.entry(h).or_default().push(bi);
+    }
+
+    let mut new_blocks: Vec<crate::isel::MBlock> = Vec::new();
+    for (_h, members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        // Verify exact 2-inst suffix match against `members[0]` (guards against hash collisions).
+        let rep0 = members[0];
+        let l0 = mf.blocks[rep0].insts.len();
+        let tail2 = [
+            mf.blocks[rep0].insts[l0 - 2].clone(),
+            mf.blocks[rep0].insts[l0 - 1].clone(),
+        ];
+        let matching: Vec<usize> = members
+            .into_iter()
+            .filter(|&bi| {
+                let ins = &mf.blocks[bi].insts;
+                ins.len() >= 2 && ins[ins.len() - 2] == tail2[0] && ins[ins.len() - 1] == tail2[1]
+            })
+            .collect();
+        let m = matching.len();
+        if m < 2 {
+            continue;
+        }
+        // Extend common suffix backward across all `m` matching blocks.
+        let min_len = matching
+            .iter()
+            .map(|&bi| mf.blocks[bi].insts.len())
+            .min()
+            .unwrap_or(2);
+        let mut k = 2usize;
+        while k < min_len {
+            let b0 = &mf.blocks[matching[0]].insts;
+            let cand = &b0[b0.len() - 1 - k];
+            if matching[1..].iter().all(|&bi| {
+                let ins = &mf.blocks[bi].insts;
+                &ins[ins.len() - 1 - k] == cand
+            }) {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Case A: An existing block already has exact length `k` -> reuse it directly (0 new blocks).
+        if let Some(&exact_bi) = matching.iter().find(|&&bi| mf.blocks[bi].insts.len() == k) {
+            let target = exact_bi as u32;
+            for &bi in &matching {
+                if bi == exact_bi {
+                    continue;
+                }
+                let new_len = mf.blocks[bi].insts.len() - k;
+                mf.blocks[bi].insts.truncate(new_len);
+                mf.blocks[bi].insts.push(MInst::Jump(target));
+                mf.blocks[bi].succs.clear();
+                mf.blocks[bi].succs.push(target);
+            }
+            continue;
+        }
+
+        // Case B: Outlining a new shared cold tail saves `m*k - (k + m)` insns; require strict win.
+        if (m - 1) * k <= m {
+            continue;
+        }
+        let target = (nb + new_blocks.len()) as u32;
+        let first_ins = &mf.blocks[matching[0]].insts;
+        let shared_insts = first_ins[first_ins.len() - k..].to_vec();
+        let shared_succs = mf.blocks[matching[0]].succs.clone();
+        new_blocks.push(crate::isel::MBlock {
+            insts: shared_insts,
+            succs: shared_succs,
+            loop_depth: 0,
+            is_cold: true,
+        });
+        for &bi in &matching {
+            let new_len = mf.blocks[bi].insts.len() - k;
+            mf.blocks[bi].insts.truncate(new_len);
+            mf.blocks[bi].insts.push(MInst::Jump(target));
+            mf.blocks[bi].succs.clear();
+            mf.blocks[bi].succs.push(target);
+        }
+    }
+    if !new_blocks.is_empty() {
+        mf.blocks.extend(new_blocks);
     }
 }
 
@@ -8298,7 +8569,12 @@ fn fuse_apple_vec_ternary_a64(mf: &mut MFunc) {
 /// trapping/memory instructions (at most 1 pure flag-preserving register-only ALU op whose dst is dead at `t_early`).
 fn synthesize_ccmp_chains_a64(mf: &mut MFunc) {
     let nb = mf.blocks.len();
-    if nb < 3 {
+    if nb < 3
+        || !mf
+            .blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i, MInst::BCond { .. })))
+    {
         return;
     }
     let mut pred_count = vec![0u32; nb];
@@ -9650,7 +9926,7 @@ fn if_convert_a64(mf: &mut MFunc) {
 /// switch arms), eliminating 1 taken unconditional `b bb_latch` per iteration and enabling `sched_a64` + `subs+b.ne`!
 fn tail_dup_loop_latches_a64(mf: &mut MFunc) {
     let nb = mf.blocks.len();
-    if nb < 4 {
+    if nb < 4 || !mf.blocks.iter().any(|b| b.loop_depth >= 1 && !b.is_cold) {
         return;
     }
     let is_jt = |insts: &[MInst]| -> bool {
@@ -9838,7 +10114,11 @@ fn tail_dup_loop_latches_a64(mf: &mut MFunc) {
 /// already exited with identical NZCV flags (including cross-width 32/64-bit `CmpImm` when `zext_bits[lhs] <= 31`).
 fn eliminate_cross_block_redundant_cmp_a64(mf: &mut MFunc, slot_offs: &[u32]) {
     let nb = mf.blocks.len();
-    if nb < 2 {
+    if nb < 2
+        || !mf.blocks[1..]
+            .iter()
+            .any(|b| b.insts.iter().take(4).any(|i| matches!(i, MInst::CmpImm { .. })))
+    {
         return;
     }
     let mut pred_count = vec![0u32; nb];
@@ -10608,7 +10888,7 @@ fn thread_const_branch_blocks(
 /// Pass 1 forwards a `LdrSpill` to a cached register/constant!
 fn dead_spill_store_elim(mf: &mut MFunc, slot_offs: &[u32]) {
     let nb = mf.blocks.len();
-    if nb == 0 {
+    if nb == 0 || mf.frame_bytes == 0 {
         return;
     }
     // Collect up to 64 distinct `(off, len)` spill slots written by `StrSpill`, bailing on indexed/post-inc SP accesses.
@@ -10961,25 +11241,18 @@ fn run_cfg_zext_elim(mf: &mut MFunc, slot_offs: &[u32]) -> bool {
     if nb == 0 {
         return false;
     }
-    // Fast candidate pre-scan: `eliminate_redundant_zext` ONLY transforms `Extend`, `LogicImm(And)`,
-    // `TstImm` (+ `BCond`), and `ShiftReg` — track per-block presence and skip CFG dataflow if none exist!
-    let mut block_has_cand = vec![false; nb];
-    let mut has_cand = false;
-    for (bi, b) in mf.blocks.iter().enumerate() {
-        if b.insts.iter().any(|i| {
-            matches!(
-                *i,
-                MInst::Extend { .. }
-                    | MInst::LogicImm { op: AluOp::And, .. }
-                    | MInst::TstImm { .. }
-                    | MInst::ShiftReg { .. }
-            )
-        }) {
-            block_has_cand[bi] = true;
-            has_cand = true;
-        }
-    }
-    if !has_cand {
+    // Fast zero-alloc candidate pre-scan: `eliminate_redundant_zext` ONLY transforms `Extend`,
+    // `LogicImm(And)`, `TstImm`, and `ShiftReg` — skip CFG dataflow & allocations if none exist!
+    let is_zext_cand = |i: &MInst| {
+        matches!(
+            *i,
+            MInst::Extend { .. }
+                | MInst::LogicImm { op: AluOp::And, .. }
+                | MInst::TstImm { .. }
+                | MInst::ShiftReg { .. }
+        )
+    };
+    if !mf.blocks.iter().any(|b| b.insts.iter().any(is_zext_cand)) {
         return false;
     }
     if nb == 1 {
@@ -10990,6 +11263,11 @@ fn run_cfg_zext_elim(mf: &mut MFunc, slot_offs: &[u32]) -> bool {
         let after_movs = insts.iter().filter(|i| matches!(i, MInst::Mov { .. })).count();
         return insts.len() < before_len || after_movs > before_movs;
     }
+    let block_has_cand: Vec<bool> = mf
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(is_zext_cand))
+        .collect();
 
     // Build flat CSR `preds` and `succs` (zero `Vec<Vec<usize>>` per-block heap allocations!) + O(nb) `next_ne`.
     let mut next_ne: Vec<Option<usize>> = vec![None; nb];
@@ -11468,13 +11746,28 @@ thread_local! {
     static PEEP_LIVE_SCRATCH: RefCell<PeepLiveScratch> = RefCell::new(PeepLiveScratch::default());
 }
 
-fn compute_live_in_gpr(mf: &MFunc) -> Vec<u32> {
-    let _t = crate::timing::scope("analysis: liveness (peep)");
+pub(crate) fn compute_live_in_gpr(mf: &MFunc) -> Vec<u32> {
     let nb = mf.blocks.len();
-    let mut live_in = vec![0u32; nb];
     if nb == 0 {
-        return live_in;
+        return Vec::new();
     }
+    // Single-block acyclic fast path: no caller reads `live_in[0]` unless `bb0` branches to `0`.
+    if nb == 1
+        && !mf.blocks[0].insts.iter().any(|i| {
+            matches!(
+                *i,
+                MInst::Jump(0)
+                    | MInst::BCond { target: 0, .. }
+                    | MInst::Cbz { target: 0, .. }
+                    | MInst::Tbz { target: 0, .. }
+                    | MInst::Call { lpad: Some(0), .. }
+            )
+        })
+    {
+        return vec![0u32; 1];
+    }
+    let _t = crate::timing::scope("analysis: liveness (peep)");
+    let mut live_in = vec![0u32; nb];
     PEEP_LIVE_SCRATCH.with(|cell| {
         let mut local_fb: Option<PeepLiveScratch> = None;
         let mut borrowed = cell.try_borrow_mut();
@@ -15135,7 +15428,7 @@ fn eliminate_redundant_moves(
 /// Wave 117: Calls `f(phys_num, is_vec)` for every physical FPR/NEON register READ by `inst`
 /// (`is_vec == true` iff the read consumes all 128 bits of `vN`; `false` iff scalar 32/64-bit `sN`/`dN`).
 #[inline]
-fn for_each_fpr_use_a64(inst: &MInst, mut f: impl FnMut(u8, bool)) {
+pub(crate) fn for_each_fpr_use_a64(inst: &MInst, mut f: impl FnMut(u8, bool)) {
     let mut g = |v: VReg, is_vec: bool| {
         if v.is_phys() && v.phys_num() < 32 {
             f(v.phys_num(), is_vec);
@@ -15235,7 +15528,7 @@ fn inst_clobbers_scratch_fpr(inst: &MInst) -> bool {
 }
 
 /// Exact backward CFG liveness for physical FPR/NEON registers `v0..=v31` across all blocks.
-fn compute_live_in_fpr_a64(mf: &MFunc) -> Vec<u32> {
+pub(crate) fn compute_live_in_fpr_a64(mf: &MFunc) -> Vec<u32> {
     let nb = mf.blocks.len();
     let mut live_in = vec![0u32; nb];
     if nb == 0 {
@@ -20937,5 +21230,65 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn wave130_merge_common_cold_suffixes_a64() {
+        let x0 = VReg::phys(0);
+        let x1 = VReg::phys(1);
+        let call_panic = MInst::Call {
+            target: MCallTarget::Direct(42),
+            arg_gpr_mask: 3,
+            arg_fpr_mask: 0,
+            ret_gpr_mask: 0,
+            ret_fpr_mask: 0,
+            clobber_gpr: 0x7FFFF,
+            clobber_fpr: 0xFFFF_00FF,
+            lpad: None,
+            lpad_catch: false,
+        };
+        let mut mf = MFunc::test_new(vec![
+            MBlock::test_new(
+                vec![
+                    MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 1 },
+                    MInst::Cbz { reg: x1, is64: true, nonzero: false, target: 2 },
+                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                ],
+                vec![1, 2],
+            ),
+            // bb1 & bb2: distinct prefixes (`val: 10` vs `val: 20`), identical 4-insn cold tail.
+            MBlock {
+                insts: vec![
+                    MInst::MovImm { dst: x0, is64: true, val: 10 },
+                    MInst::MovImm { dst: x1, is64: true, val: 1 },
+                    MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 4, shift12: false },
+                    call_panic.clone(),
+                    MInst::Trap,
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: true,
+            },
+            MBlock {
+                insts: vec![
+                    MInst::MovImm { dst: x0, is64: true, val: 20 },
+                    MInst::MovImm { dst: x1, is64: true, val: 1 },
+                    MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 4, shift12: false },
+                    call_panic,
+                    MInst::Trap,
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: true,
+            },
+        ]);
+        let before_insts: usize = mf.blocks.iter().map(|b| b.insts.len()).sum();
+        merge_common_cold_suffixes_a64(&mut mf);
+        let after_insts: usize = mf.blocks.iter().map(|b| b.insts.len()).sum();
+        assert_eq!(mf.blocks.len(), 4, "must outline 1 shared cold tail block bb3");
+        assert!(mf.blocks[3].is_cold && mf.blocks[3].insts.len() == 4);
+        assert!(matches!(mf.blocks[1].insts.last(), Some(MInst::Jump(3))));
+        assert!(matches!(mf.blocks[2].insts.last(), Some(MInst::Jump(3))));
+        assert!(after_insts < before_insts, "expected fewer insns: {before_insts} -> {after_insts}");
     }
 }

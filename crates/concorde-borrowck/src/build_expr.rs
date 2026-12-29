@@ -825,14 +825,17 @@ impl B<'_, '_> {
             {
                 let r = self.val_for(ty);
                 self.def_val(r, n);
+                let track_fields = self.adt_def(ty) == Some(odef)
+                    && (2..=8).contains(&fields.len())
+                    && self.shared.struct_disjoint_lt_fields(self.cx, odef);
+                let mut field_vals = [NONE; 8];
+                let mut filled = 0u8;
                 for (i, c) in self.kids(n).into_iter().enumerate() {
                     if self.kind(c) == k::E_PATH && i == 0 {
                         continue;
                     }
-                    let mask = self
-                        .tb
-                        .body
-                        .field_pos(c, fields, |d| self.cx.w.defs[d as usize].name)
+                    let pos = self.tb.body.field_pos(c, fields, |d| self.cx.w.defs[d as usize].name);
+                    let mask = pos
                         .and_then(|pos| self.sigs.struct_fields[&odef].as_deref()?.get(pos).copied())
                         .unwrap_or(3);
                     if mask & 8 != 0
@@ -856,6 +859,13 @@ impl B<'_, '_> {
                     let v = self.val_node(c)?;
                     self.use_val(v, n);
                     self.flow_struct_field(v, r, mask);
+                    if track_fields && let Some(p) = pos && p < 8 {
+                        field_vals[p] = v;
+                        filled |= 1u8 << p;
+                    }
+                }
+                if track_fields && filled == ((1u16 << fields.len()) - 1) as u8 {
+                    self.set_tuple_elems(r, field_vals, fields.len() as u8);
                 }
                 return Ok(Op::val(r, ty));
             }

@@ -88,6 +88,10 @@ pub struct Sig {
     /// Stronger than `self_assoc_only_in_out`: BOTH the return type AND every `&mut` parameter (`state: &mut Self::PartialState`)
     /// never mention the `&self` lifetime and only mention `Self` via associated-type projections (`Self::Assoc`).
     pub self_assoc_only_everywhere: bool,
+    /// `&mut self` method on `impl<'a, 'b, ...> Adt<'a, 'b, ...>` whose impl lifetimes are all pairwise distinct and
+    /// unrelated (no outlives bounds between them) and whose non-`self` inputs carry zero regions, so the call cannot
+    /// flow loans from one disjoint-lifetime field into another.
+    pub self_mut_disjoint_lts: bool,
 }
 
 /// The header arena (the merged tree `World::defs[..].node` indexes).
@@ -588,6 +592,7 @@ pub(crate) fn read_with_future_syms(
     gather_generics(ar, node, &mut sc);
     let parent = w.parent(def);
     let pnode = w.defs.get(parent as usize).map_or(u32::MAX, |d| d.node);
+    let mut impl_disjoint_lts = false;
     match ar.kind(pnode) {
         k::IMPL => {
             gather_generics(ar, pnode, &mut sc);
@@ -613,6 +618,26 @@ pub(crate) fn read_with_future_syms(
                 let promote_impl_lt = |a: u64| {
                     if is_elided(a) { A_NAMED | (1 << 31) | (a & 0xFFFF_FFFF) } else { a }
                 };
+                if let Some(seg) = ar.last_plain_seg(st) {
+                    let (impl_lts, impl_tys) = ar.seg_lts_tys(seg);
+                    if impl_lts.len() >= 2 && impl_tys.is_empty() {
+                        let mut promoted: Vec<u64> = Vec::with_capacity(impl_lts.len());
+                        let mut ok = true;
+                        for &lt in impl_lts.as_slice() {
+                            let a = promote_impl_lt(wk.lifetime(Some(lt)));
+                            if !is_named(a) || promoted.contains(&a) {
+                                ok = false;
+                                break;
+                            }
+                            promoted.push(a);
+                        }
+                        if ok {
+                            impl_disjoint_lts = (0..promoted.len()).all(|i| {
+                                (0..promoted.len()).all(|j| i == j || !reaches(&sc, promoted[i], promoted[j]))
+                            });
+                        }
+                    }
+                }
                 if let Some((top, mut inner, mutable)) = split {
                     let top = promote_impl_lt(top);
                     for a in &mut inner {
@@ -1107,6 +1132,10 @@ pub(crate) fn read_with_future_syms(
                             .is_some_and(|pt| pt != u32::MAX && self_only_in_assoc(ar, pt, 0)))
             })
         };
+    let self_mut_disjoint_lts = self_ref == 2
+        && impl_disjoint_lts
+        && (static_inputs & 1) == 0
+        && inputs.iter().skip(1).all(|inp| inp.top.is_none() && inp.inner.is_empty());
     Sig {
         flows,
         conds,
@@ -1128,6 +1157,7 @@ pub(crate) fn read_with_future_syms(
         returns_split_future: (is_async_fn && !returns_split_out) || returns_split_impl_future,
         self_assoc_only_in_out,
         self_assoc_only_everywhere,
+        self_mut_disjoint_lts,
     }
 }
 

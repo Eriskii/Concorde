@@ -201,21 +201,42 @@ impl CheckedPack {
         codec::decode_pack_trusted(bytes)
     }
 
-    /// Atomically writes this pack to `path` (temp sibling + rename).
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
-        let path = path.as_ref();
+    /// Atomically writes `bytes` to `path` (temp sibling + rename).
+    fn save_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| format!("CheckedPack::save mkdir: {e}"))?;
         }
-        let bytes = self.to_bytes();
         let tmp = path.with_extension(format!("cpack.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("CheckedPack::save write: {e}"))?;
+        std::fs::write(&tmp, bytes).map_err(|e| format!("CheckedPack::save write: {e}"))?;
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("CheckedPack::save rename: {e}")
         })
+    }
+
+    /// Atomically writes this pack to `path` (temp sibling + rename).
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        Self::save_bytes(path.as_ref(), &self.to_bytes())
+    }
+
+    /// Atomically serializes and writes a pack directly from borrowed tables and entries (zero cloning),
+    /// allowing callers to overlap pack serialization with downstream stages such as codegen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_parts(
+        path: impl AsRef<Path>,
+        target: &str,
+        crates: &[CrateStamp],
+        facts: &Facts,
+        world: &World,
+        tcx: &Tcx,
+        entries: &[CheckedEntry],
+        next_closure_def: u32,
+    ) -> Result<(), String> {
+        let prefix_defs = world.defs.len() as u32;
+        let bytes = codec::encode_pack_parts(target, crates, prefix_defs, next_closure_def, facts, world, tcx, entries);
+        Self::save_bytes(path.as_ref(), &bytes)
     }
 
     /// Loads and verifies a [`CheckedPack`] from disk using zero-copy `mmap` (`MappedFile`).

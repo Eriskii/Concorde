@@ -15,7 +15,7 @@ enum HostBacking {
     /// Owned page-aligned anonymous `mmap` (zero-filled and demand-paged like `MTLBuffer`).
     Mmap,
     /// Wrapped external page-aligned memory (`wrap_pages`, `map_file`, `create_output_file`) kept alive until drop.
-    External(#[allow(dead_code)] Box<dyn Any + Send>),
+    External { _keepalive: Box<dyn Any + Send> },
 }
 
 /// Host-memory backing used when no Metal device is available (e.g. headless CI VM).
@@ -89,7 +89,11 @@ impl RawBuffer {
 
     pub(crate) fn wrap_host(ptr: *mut c_void, map_len: usize, keepalive: impl Send + 'static) -> Result<Self, String> {
         let ptr = NonNull::new(ptr.cast::<u8>()).ok_or("null memory")?;
-        Ok(Self::Host(Arc::new(HostBuf { ptr, len: map_len, backing: HostBacking::External(Box::new(keepalive)) })))
+        Ok(Self::Host(Arc::new(HostBuf {
+            ptr,
+            len: map_len,
+            backing: HostBacking::External { _keepalive: Box::new(keepalive) },
+        })))
     }
 
     #[inline]

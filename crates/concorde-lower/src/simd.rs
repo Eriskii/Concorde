@@ -426,6 +426,33 @@ impl Fx<'_, '_, '_> {
                                 }
                             }
                         }
+                        OP_LOAD if matches!(op.ty, TY_I32 | TY_I64) => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            let touches = targets
+                                .iter()
+                                .flatten()
+                                .any(|&t| t < op.d.saturating_add(d_sz) && t.saturating_add(4) > op.d);
+                            if touches {
+                                let load_off = u64::try_from(op.b as i32).ok()?;
+                                let bytes = self.resolve_immut_global_ptr(op.a, load_off, d_sz as usize, lo, i, true)?;
+                                for k in 0..len {
+                                    if let Some(t) = targets[k]
+                                        && t >= op.d
+                                        && t.saturating_add(4) <= op.d.saturating_add(d_sz)
+                                    {
+                                        let off = (t - op.d) as usize;
+                                        found[k] = Some(u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()));
+                                        targets[k] = None;
+                                        need -= 1;
+                                    } else if let Some(t) = targets[k]
+                                        && t < op.d.saturating_add(d_sz)
+                                        && t.saturating_add(4) > op.d
+                                    {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
                         OP_COPY if matches!(op.ty, TY_I32 | TY_I64) => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
                             for k in 0..len {

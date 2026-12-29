@@ -742,3 +742,11 @@ fn pm_bridge_error_formatting_and_server_env_seeding() {
     let methods_rs = SERVER.iter().find(|(p, _)| *p == "server/methods.rs").unwrap().1;
     assert!(methods_rs.contains("a <= b && b <= len"), "span_subspan must allow valid empty subspans (a == b)");
 }
+
+#[test]
+fn pending_is_ready_distinguishes_building_from_cached_spawn() {
+    let building = Pending(Arc::new(Shared::new(true)));
+    assert!(!building.is_ready(), "actively building host must report !is_ready()");
+    let cached = Pending(Arc::new(Shared::new_with(true, true)));
+    assert!(cached.is_ready(), "cached-host spawn with zero build contention must report is_ready()");
+}

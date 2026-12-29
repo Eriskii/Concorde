@@ -264,6 +264,17 @@ struct PendingJumpTable {
     targets: Vec<u32>,
 }
 
+struct PendingVecLit {
+    /// Word index of `ldr q(dst), [pc, #imm19*4]`.
+    ldr_word: usize,
+    /// Low 64 bits of the 128-bit vector literal.
+    lo: u64,
+    /// High 64 bits of the 128-bit vector literal.
+    hi: u64,
+    /// `(bi, ii)` relaxation key if the literal pool is `> ±1 MiB` away.
+    inst_key: (u32, u32),
+}
+
 /// Target ABI flavor for ARM64 machine-code emission (`emit_mfunc_for_target`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum A64Target {
@@ -283,6 +294,7 @@ struct Emitter {
     fixups: Vec<Fixup>,
     pending_cs: Vec<PendingCallSite>,
     jump_tables: Vec<PendingJumpTable>,
+    vec_lits: Vec<PendingVecLit>,
     target: A64Target,
 }
 
@@ -304,6 +316,7 @@ impl Emitter {
             fixups: Vec::new(),
             pending_cs: Vec::new(),
             jump_tables: Vec::new(),
+            vec_lits: Vec::new(),
             target,
         }
     }
@@ -2427,6 +2440,364 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
     })
 }
 
+#[derive(Clone, Copy)]
+enum VecLitAction {
+    Keep,
+    Skip,
+    EmitLit { dst: VReg, lo: u64, hi: u64 },
+}
+
+#[inline]
+fn mov_imm64_words_a64(val: u64) -> u32 {
+    if val == 0 || crate::isel::encode_logical_imm(val, true).is_some() {
+        return 1;
+    }
+    let mut nz = 0u32;
+    let mut nf = 0u32;
+    for k in 0..4u32 {
+        let h = (val >> (k * 16)) & 0xFFFF;
+        if h != 0 {
+            nz += 1;
+        }
+        if h != 0xFFFF {
+            nf += 1;
+        }
+    }
+    nz.min(nf).max(1)
+}
+
+#[inline]
+fn is_vec_lit_barrier(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::Call { .. }
+            | MInst::TailCall { .. }
+            | MInst::Jump(_)
+            | MInst::BCond { .. }
+            | MInst::Cbz { .. }
+            | MInst::Tbz { .. }
+            | MInst::Ret { .. }
+            | MInst::Trap
+            | MInst::ParCopy(_)
+            | MInst::TlsAddr { .. }
+    )
+}
+
+#[inline]
+fn inst_touches_gpr(inst: &MInst, reg: u8) -> bool {
+    let mut hit = false;
+    crate::peep_a64::for_each_phys_def(inst, |r, is_gpr| {
+        if is_gpr && r == reg {
+            hit = true;
+        }
+    });
+    if !hit {
+        crate::peep_a64::for_each_phys_gpr_use(inst, |r| {
+            if r == reg {
+                hit = true;
+            }
+        });
+    }
+    hit
+}
+
+#[inline]
+fn inst_touches_fpr(inst: &MInst, reg: u8) -> bool {
+    let mut hit = false;
+    crate::peep_a64::for_each_phys_def(inst, |r, is_gpr| {
+        if !is_gpr && r == reg {
+            hit = true;
+        }
+    });
+    if !hit {
+        crate::peep_a64::for_each_fpr_use_a64(inst, |r, _| {
+            if r == reg {
+                hit = true;
+            }
+        });
+    }
+    hit
+}
+
+/// Wave 130: Fuses `isel_vec::vec_const` 128-bit constant materializations (`movz/movk + dup.2d`
+/// and `movz/movk + dup.2d + movz/movk + ins.d[1]`) into 1-insn PC-relative `ldr qD, [pc, #off]`
+/// from a deduplicated 16-byte-aligned trailing literal pool (zero GPR pressure, handles `sched_a64`
+/// reordering, and zero compile-time cost when a function has no `VecSplat(I64)`).
+fn plan_vec_lit_fusions_a64(mf: &MFunc) -> Vec<Vec<VecLitAction>> {
+    let has_i64_splat = mf.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(*i, MInst::VecSplat { elem: VecElem::I64, .. }))
+    });
+    if !has_i64_splat {
+        return Vec::new();
+    }
+
+    let live_in_gpr = crate::peep_a64::compute_live_in_gpr(mf);
+    let live_in_fpr = crate::peep_a64::compute_live_in_fpr_a64(mf);
+    let nb = mf.blocks.len();
+    let mut plan: Vec<Vec<VecLitAction>> = Vec::with_capacity(nb);
+
+    for bi in 0..nb {
+        let insts = &mf.blocks[bi].insts;
+        if !insts
+            .iter()
+            .any(|i| matches!(*i, MInst::VecSplat { elem: VecElem::I64, .. }))
+        {
+            plan.push(Vec::new());
+            continue;
+        }
+
+        let n = insts.len();
+        let mut live_after = vec![(0u32, 0u32); n];
+        let mut lg: u32 = match insts.iter().rev().find(|i| !matches!(i, MInst::Nop)) {
+            Some(MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump(_) | MInst::Trap) => 0,
+            _ => live_in_gpr.get(bi + 1).copied().unwrap_or(0xFFFF_FFFF),
+        };
+        let mut lf: u32 = match insts.iter().rev().find(|i| !matches!(i, MInst::Nop)) {
+            Some(MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump(_) | MInst::Trap) => 0,
+            _ => live_in_fpr.get(bi + 1).copied().unwrap_or(0xFFFF_FFFF),
+        };
+
+        for ii in (0..n).rev() {
+            live_after[ii] = (lg, lf);
+            let inst = &insts[ii];
+            match *inst {
+                MInst::Nop => continue,
+                MInst::ParCopy(_) => {
+                    lg = 0xFFFF_FFFF;
+                    lf = 0xFFFF_FFFF;
+                    continue;
+                }
+                MInst::Ret { ret_gpr_mask, ret_fpr_mask } => {
+                    lg = ret_gpr_mask as u32;
+                    lf = ret_fpr_mask as u32;
+                    continue;
+                }
+                MInst::TailCall { target, arg_gpr_mask, arg_fpr_mask } => {
+                    lg = arg_gpr_mask as u32;
+                    if let MCallTarget::Indirect(reg) = target
+                        && reg.is_phys()
+                        && reg.phys_num() < 31
+                    {
+                        lg |= 1u32 << reg.phys_num();
+                    }
+                    lf = arg_fpr_mask as u32;
+                    continue;
+                }
+                MInst::Trap => {
+                    lg = 0;
+                    lf = 0;
+                    continue;
+                }
+                MInst::Jump(t) => {
+                    lg = live_in_gpr.get(t as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    lf = live_in_fpr.get(t as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    continue;
+                }
+                MInst::BCond { target, .. } => {
+                    lg |= live_in_gpr.get(target as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    lf |= live_in_fpr.get(target as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    continue;
+                }
+                MInst::Cbz { reg, target, .. } | MInst::Tbz { reg, target, .. } => {
+                    lg |= live_in_gpr.get(target as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    if reg.is_phys() && reg.phys_num() < 31 {
+                        lg |= 1u32 << reg.phys_num();
+                    }
+                    lf |= live_in_fpr.get(target as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    continue;
+                }
+                MInst::Call {
+                    target,
+                    arg_gpr_mask,
+                    arg_fpr_mask,
+                    ret_gpr_mask,
+                    ret_fpr_mask,
+                    clobber_gpr,
+                    clobber_fpr,
+                    lpad,
+                    ..
+                } => {
+                    let lp_g = lpad.map_or(0, |lp| {
+                        live_in_gpr.get(lp as usize).copied().unwrap_or(0xFFFF_FFFF) & 0x1FF8_0000
+                    });
+                    let lp_f = lpad.map_or(0, |lp| {
+                        live_in_fpr.get(lp as usize).copied().unwrap_or(0) & 0x0000_FF00
+                    });
+                    lg = (lg & !(clobber_gpr | (ret_gpr_mask as u32))) | lp_g | arg_gpr_mask;
+                    if let MCallTarget::Indirect(reg) = target
+                        && reg.is_phys()
+                        && reg.phys_num() < 31
+                    {
+                        lg |= 1u32 << reg.phys_num();
+                    }
+                    lf = (lf & !(clobber_fpr | (ret_fpr_mask as u32))) | lp_f | (arg_fpr_mask as u32);
+                    continue;
+                }
+                MInst::TlsAddr { dst, .. } => {
+                    if dst.is_phys() && dst.phys_num() < 31 {
+                        lg &= !(1u32 << dst.phys_num());
+                    }
+                    lg &= !((1u32 << 0) | (1u32 << 1) | (1u32 << 16) | (1u32 << 17));
+                    continue;
+                }
+                _ => {}
+            }
+            crate::peep_a64::for_each_phys_def(inst, |r, is_gpr| {
+                if is_gpr {
+                    if r < 31 {
+                        lg &= !(1u32 << r);
+                    }
+                } else if r < 32 {
+                    lf &= !(1u32 << r);
+                }
+            });
+            crate::peep_a64::for_each_phys_gpr_use(inst, |r| {
+                if r < 31 {
+                    lg |= 1u32 << r;
+                }
+            });
+            crate::peep_a64::for_each_fpr_use_a64(inst, |r, _| {
+                lf |= 1u32 << r;
+            });
+        }
+
+        let mut acts = vec![VecLitAction::Keep; n];
+        let mut any = false;
+
+        // Pass A: Fuse non-uniform 16-byte `VecConst(lo, hi)`:
+        //   MovImm(r_a, lo) ... VecSplat(v_mid, I64, r_a) ... MovImm(r_b, hi) ... VecInsert(v_dst, I64, v_mid, 1, r_b)
+        for i4 in 0..n {
+            let MInst::VecInsert { dst: v_dst, elem: VecElem::I64, vec: v_mid, lane: 1, val: r_b } = insts[i4] else {
+                continue;
+            };
+            if !v_dst.is_phys() || !v_mid.is_phys() || !r_b.is_phys() || r_b.phys_num() >= 31 {
+                continue;
+            }
+            let (vd, vm, rb) = (v_dst.phys_num(), v_mid.phys_num(), r_b.phys_num());
+            if (live_after[i4].0 & (1u32 << rb)) != 0 {
+                continue;
+            }
+            if vm != vd && (live_after[i4].1 & (1u32 << vm)) != 0 {
+                continue;
+            }
+            // Find `i3 = MovImm { dst: r_b, is64: true, val: hi }` with no touch to `r_b` in `(i3..i4)`.
+            let mut found_i3 = None;
+            for j in (0..i4).rev() {
+                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
+                    break;
+                }
+                if let MInst::MovImm { dst, is64: true, val } = insts[j]
+                    && dst == r_b
+                {
+                    found_i3 = Some((j, val));
+                    break;
+                }
+                if inst_touches_gpr(&insts[j], rb) {
+                    break;
+                }
+            }
+            let Some((i3, hi)) = found_i3 else { continue };
+
+            // Find `i2 = VecSplat { dst: v_mid, elem: I64, src: r_a }` with no touch to `v_mid` in `(i2..i4)`.
+            let mut found_i2 = None;
+            for j in (0..i4).rev() {
+                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
+                    break;
+                }
+                if let MInst::VecSplat { dst, elem: VecElem::I64, src } = insts[j]
+                    && dst == v_mid
+                {
+                    found_i2 = Some((j, src));
+                    break;
+                }
+                if inst_touches_fpr(&insts[j], vm) {
+                    break;
+                }
+            }
+            let Some((i2, r_a)) = found_i2 else { continue };
+            if !r_a.is_phys() || r_a.phys_num() >= 31 {
+                continue;
+            }
+            let ra = r_a.phys_num();
+            if (live_after[i2].0 & (1u32 << ra)) != 0 {
+                continue;
+            }
+
+            // Find `i1 = MovImm { dst: r_a, is64: true, val: lo }` with no touch to `r_a` in `(i1..i2)`.
+            let mut found_i1 = None;
+            for j in (0..i2).rev() {
+                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
+                    break;
+                }
+                if let MInst::MovImm { dst, is64: true, val } = insts[j]
+                    && dst == r_a
+                {
+                    found_i1 = Some((j, val));
+                    break;
+                }
+                if inst_touches_gpr(&insts[j], ra) {
+                    break;
+                }
+            }
+            let Some((i1, lo)) = found_i1 else { continue };
+            if i1 == i3 {
+                continue;
+            }
+            acts[i1] = VecLitAction::Skip;
+            acts[i2] = VecLitAction::Skip;
+            acts[i3] = VecLitAction::Skip;
+            acts[i4] = VecLitAction::EmitLit { dst: v_dst, lo, hi };
+            any = true;
+        }
+
+        // Pass B: Fuse expensive uniform 16-byte `VecConst(lo, lo)` (`>= 3` movz/movk insns):
+        //   MovImm(r_a, lo) ... VecSplat(v_dst, I64, r_a) -> `ldr q(v_dst), [pc, #off]`
+        for i2 in 0..n {
+            if !matches!(acts[i2], VecLitAction::Keep) {
+                continue;
+            }
+            let MInst::VecSplat { dst: v_dst, elem: VecElem::I64, src: r_a } = insts[i2] else {
+                continue;
+            };
+            if !v_dst.is_phys() || !r_a.is_phys() || r_a.phys_num() >= 31 {
+                continue;
+            }
+            let ra = r_a.phys_num();
+            if (live_after[i2].0 & (1u32 << ra)) != 0 {
+                continue;
+            }
+            let mut found_i1 = None;
+            for j in (0..i2).rev() {
+                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
+                    break;
+                }
+                if let MInst::MovImm { dst, is64: true, val } = insts[j]
+                    && dst == r_a
+                {
+                    if mov_imm64_words_a64(val) >= 3 {
+                        found_i1 = Some((j, val));
+                    }
+                    break;
+                }
+                if inst_touches_gpr(&insts[j], ra) {
+                    break;
+                }
+            }
+            if let Some((i1, lo)) = found_i1 {
+                acts[i1] = VecLitAction::Skip;
+                acts[i2] = VecLitAction::EmitLit { dst: v_dst, lo, hi: lo };
+                any = true;
+            }
+        }
+
+        plan.push(if any { acts } else { Vec::new() });
+    }
+
+    plan
+}
+
 fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut EmitScratch) -> Option<NativeFn> {
     let nb = mf.blocks.len();
     let est_words = mf.blocks.iter().map(|b| b.insts.len()).sum::<usize>() + 16;
@@ -2710,10 +3081,45 @@ fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut Em
         None
     };
 
+    let vec_lit_plan = plan_vec_lit_fusions_a64(mf);
+
     for _round in 0..4 {
         let mut em = Emitter::new(est_words + relaxed.len() * 3 + hot_to_cold_stubs.len() + cold_to_hot_stubs.len() + 4, target);
         let mut need_relax = false;
         let mut hoisted_jt_adr: Option<(u32, usize)> = None;
+        let emit_vec_lit_pool =
+            |em: &mut Emitter, relaxed: &mut Vec<(u32, u32)>, need_relax: &mut bool| {
+                let lits = std::mem::take(&mut em.vec_lits);
+                if lits.is_empty() {
+                    return;
+                }
+                while (em.words.len() & 3) != 0 {
+                    em.push(0xD503_201F); // nop (16-byte align literal pool)
+                }
+                let mut placed: Vec<((u64, u64), usize)> = Vec::new();
+                for lit in &lits {
+                    let pool_word = if let Some(&(_, pw)) =
+                        placed.iter().find(|&&(k, _)| k == (lit.lo, lit.hi))
+                    {
+                        pw
+                    } else {
+                        let pw = em.words.len();
+                        em.push(lit.lo as u32);
+                        em.push((lit.lo >> 32) as u32);
+                        em.push(lit.hi as u32);
+                        em.push((lit.hi >> 32) as u32);
+                        placed.push(((lit.lo, lit.hi), pw));
+                        pw
+                    };
+                    let delta = (pool_word as i64) - (lit.ldr_word as i64);
+                    if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+                        relaxed.push(lit.inst_key);
+                        *need_relax = true;
+                    } else {
+                        em.words[lit.ldr_word] |= ((delta as u32) & 0x7_FFFF) << 5;
+                    }
+                }
+            };
         let emit_jump_tables = |em: &mut Emitter,
                                 bb_pc: &[u32],
                                 relaxed: &mut Vec<(u32, u32)>,
@@ -2780,6 +3186,7 @@ fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut Em
                     em.fixups.push(Fixup { word, target_bb: c_tgt, kind: FixupKind::B26, inst_key: (u32::MAX, si as u32) });
                 }
                 emit_jump_tables(&mut em, &bb_pc, &mut *relaxed, &mut need_relax)?;
+                emit_vec_lit_pool(&mut em, &mut *relaxed, &mut need_relax);
                 em.push(concorde_codegen::native::COLD_SPLIT_MARKER);
             }
             // 16-byte align hot loop headers (`pc % 4 == 0`) for Apple Silicon 8-wide fetch alignment.
@@ -2797,6 +3204,39 @@ fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut Em
             while ii < blk.insts.len() {
                 let key = (bi as u32, ii as u32);
                 let is_rel = !relaxed.is_empty() && relaxed.binary_search(&key).is_ok();
+                if let Some(acts) = vec_lit_plan.get(bi)
+                    && let Some(&act) = acts.get(ii)
+                {
+                    match act {
+                        VecLitAction::Skip => {
+                            ii += 1;
+                            continue;
+                        }
+                        VecLitAction::EmitLit { dst, lo, hi } => {
+                            let d = (dst.phys_num() as u32) & 31;
+                            if is_rel {
+                                em.emit_mov_imm(T0, true, lo);
+                                em.push(0x4E08_0C00 | (T0 << 5) | d); // dup vd.2d, x16
+                                if hi != lo {
+                                    em.emit_mov_imm(T0, true, hi);
+                                    em.push(0x4E18_1C00 | (T0 << 5) | d); // ins vd.d[1], x16
+                                }
+                            } else {
+                                let ldr_word = em.words.len();
+                                em.push(0x9C00_0000 | d); // ldr qd, [pc, #imm19*4]
+                                em.vec_lits.push(PendingVecLit {
+                                    ldr_word,
+                                    lo,
+                                    hi,
+                                    inst_key: key,
+                                });
+                            }
+                            ii += 1;
+                            continue;
+                        }
+                        VecLitAction::Keep => {}
+                    }
+                }
                 if let Some((idx_vreg, is64, raw_targets)) = detect_jump_table(&blk.insts[ii..]) {
                     let targets: Vec<u32> = raw_targets.into_iter().map(|t| remap_cond_target(bi, t)).collect();
                     let idx_r = idx_vreg.phys_num() as u32;
@@ -2948,6 +3388,7 @@ fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut Em
 
         // Emit any remaining PC-relative `i32` jump tables right after the function's blocks (zero relocs!).
         emit_jump_tables(&mut em, &bb_pc, &mut *relaxed, &mut need_relax)?;
+        emit_vec_lit_pool(&mut em, &mut *relaxed, &mut need_relax);
 
         // Patch intra-function branch offsets (`B26`, `B19`, `B14`); collect any out-of-range `B14`/`B19` for relaxation.
         for f in &em.fixups {
@@ -10240,5 +10681,63 @@ pub(crate) mod tests {
             5 + 5 + 100 + 200 + ((!0x1234u32) as u64)
         );
         assert_eq!(out_buf, [0, 9, 11], "hoisted StpImm [x3, #8] must store (x7=9, old x1=11)!");
+    }
+
+    /// Wave 130: Verifies PC-relative 16-byte trailing literal pool (`ldr qt, [pc, #imm19*4]`)
+    /// fuses non-uniform 16-byte `VecConst` tables (incl. `sched_a64`-reordered `MovImm` pairs),
+    /// deduplicates identical literals, fuses 4-word uniform `VecConst`s, and executes bit-exact
+    /// live on Apple Silicon `MAP_JIT`!
+    #[test]
+    fn wave130_vec_const_literal_pool_ldr_q_live_jit() {
+        let mut f = SsaFn::new(0, "_w130_veclit".into());
+        let b0 = f.new_block();
+        let out_ptr = f.new_val(Ty::Ptr);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, out_ptr));
+
+        let c_a = f.new_val(Ty::V128);
+        let c_a_dup = f.new_val(Ty::V128);
+        let c_u = f.new_val(Ty::V128);
+        let x1 = f.new_val(Ty::V128);
+        let x2 = f.new_val(Ty::V128);
+        let lo_a: u64 = 0x0706_0504_0302_0100;
+        let hi_a: u64 = 0x0F0E_0D0C_0B0A_0908;
+        let lo_u: u64 = 0x1234_5678_9ABC_DEF0;
+        f.blocks[b0.index()].insts.extend([
+            Inst::VecConst { dst: c_a, lo: lo_a, hi: hi_a },
+            Inst::VecConst { dst: c_a_dup, lo: lo_a, hi: hi_a },
+            Inst::VecConst { dst: c_u, lo: lo_u, hi: lo_u },
+            Inst::VecBin { dst: x1, elem: VecElem::I8, op: VecBinOp::Add, lhs: c_a, rhs: c_u },
+            Inst::VecBin { dst: x2, elem: VecElem::I8, op: VecBinOp::Xor, lhs: x1, rhs: c_a_dup },
+            Inst::Store { ty: Ty::V128, ptr: out_ptr, off: 0, val: x2 },
+        ]);
+        f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        let nf = compile_fn(&f).expect("compile_fn _w130_veclit");
+        let ldr_q_cnt = nf.words.iter().filter(|&&w| (w & 0xFF00_0000) == 0x9C00_0000).count();
+        assert!(
+            ldr_q_cnt >= 2,
+            "expected >= 2 PC-relative `ldr q` literal loads, got {ldr_q_cnt}, words={:#x?}",
+            nf.words
+        );
+        // Should be compact: 3 ldr_q + 2 neon + str + ret + align + 2*4 pool words <= 24 words!
+        assert!(
+            nf.words.len() <= 24,
+            "deduplicated literal pool must stay compact (<=24 words), got {}",
+            nf.words.len()
+        );
+
+        let jit = load_native_jit(vec![("_w130_veclit", nf)]);
+        let func: extern "C" fn(*mut u8) =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w130_veclit")).unwrap() as usize) };
+        let mut got = [0u8; 16];
+        func(got.as_mut_ptr());
+        let mut a = [0u8; 16];
+        a[..8].copy_from_slice(&lo_a.to_le_bytes());
+        a[8..].copy_from_slice(&hi_a.to_le_bytes());
+        let mut u = [0u8; 16];
+        u[..8].copy_from_slice(&lo_u.to_le_bytes());
+        u[8..].copy_from_slice(&lo_u.to_le_bytes());
+        let want: [u8; 16] = std::array::from_fn(|i| a[i].wrapping_add(u[i]) ^ a[i]);
+        assert_eq!(got, want, "ldr q literal pool must execute bit-exact on Apple Silicon!");
     }
 }

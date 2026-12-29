@@ -253,7 +253,7 @@ pub(crate) fn effective_strip_syms_for(
     has_incremental: bool,
     env_strip: Option<&str>,
 ) -> bool {
-    let needs_syms = has_incremental || args.get(1).is_some_and(|a| a == "watch");
+    let needs_syms = (has_incremental && !build_script) || args.get(1).is_some_and(|a| a == "watch");
     if needs_syms {
         return false;
     }
@@ -1698,6 +1698,7 @@ mod tests {
         assert!(effective_strip_syms_for(&fast_g_strip, &codegen_opts(&fast_g_strip), false, 2, false, None));
         let oz_inc = args(&["-Oz", "--incremental"]);
         assert!(!effective_strip_syms_for(&oz_inc, &codegen_opts(&oz_inc), false, 0, true, None));
+        assert!(effective_strip_syms_for(&oz_inc, &codegen_opts(&oz_inc), true, 0, true, None));
         let o3_env = args(&["-O3"]);
         assert!(effective_strip_syms_for(&o3_env, &codegen_opts(&o3_env), false, 0, false, Some("1")));
         assert!(!effective_strip_syms_for(&o3_env, &codegen_opts(&o3_env), false, 0, false, Some("0")));

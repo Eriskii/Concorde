@@ -527,10 +527,24 @@ pub(crate) fn back(
         cfg.incremental_explicit,
         total_body_defs,
         crate::rss::over_fraction(45, 100),
+        cfg.build_script,
     );
     let mut capture_inc = allow_heavy_inc && cfg.inc_capture_out.is_some() && !keep && !cfg.pm_host && !cfg.check_only;
     let capture_check_inc =
         allow_heavy_inc && cfg.check_inc_out.is_some() && !keep && !cfg.pm_host && cfg.check_only;
+    // Disk `PatchMap` incremental builds (`compile_incremental_patch_map`) emit on CPU, so stop GPU keep-awake and
+    // release the cross-process GPU lock right after `co_check` unless GPU merge or GPU superopt still needs it.
+    if capture_inc
+        && !cfg.in_memory
+        && cfg.target.is_host()
+        && cfg.output_kind == crate::pipeline::OutputKind::Bin
+        && sched.caps.has_gpu()
+        && !crate::generate::should_run_superopt(cfg)
+        && std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() != Some(std::ffi::OsStr::new("gpu"))
+    {
+        drop(awake.take());
+        concorde_gpu::release_lock_when_idle();
+    }
     let inc_own_krates = (capture_inc || capture_check_inc).then(|| own.clone());
     let inc_own_files = (capture_inc || capture_check_inc).then(|| crate::pipeline::own_rs_files(&world.ld, cr));
     maybe_defer!(batch);
@@ -944,9 +958,23 @@ pub(crate) fn back(
         let mut undo = crate::codegen::Undo::default();
         let mut pre_saved: Option<crate::inc_patch::PreSavedInc> = None;
         let mut pre_slim: Option<(Vec<concorde_check::typed::TypedBody>, Vec<concorde_check::exec::Verdict>, u32)> = None;
+        let crate_stamps: Vec<concorde_check::inc_pack::CrateStamp> = world
+            .corpus
+            .specs
+            .iter()
+            .enumerate()
+            .map(|(k, s)| concorde_check::inc_pack::CrateStamp {
+                krate: k as u32,
+                name: s.name.clone(),
+                edition: cfg.edition,
+                fingerprint: 0,
+            })
+            .collect();
         if !cfg.in_memory && cfg.inc_capture_out.is_some() {
-            // Overlap `ast-*.ccast`, `fp-*.ccfp`, `stamp_files_parallel`, and `slim_typed_bodies_for_disk_inc`
-            // concurrently with `codegen` so cold `--incremental` builds pay zero critical-path cost for them!
+            // Overlap `ast-*.ccast`, `fp-*.ccfp`, `stamp_files_parallel`, `slim_typed_bodies_for_disk_inc`, AND
+            // `CheckedPack::save_parts` (`checked-*.cckp`) concurrently with `codegen` so cold `--incremental`
+            // builds pay zero critical-path cost for them!
+            p.sworld.set_envs(Vec::new(), Default::default());
             let pre_inc = crate::inc::resolve_inc_dir(cfg)
                 .filter(|d| std::fs::create_dir_all(d).is_ok())
                 .map(|d| (d, crate::inc::build_key(cfg)));
@@ -960,6 +988,7 @@ pub(crate) fn back(
             let own_krates_ref = &own_krates;
             let facts_ref = &p.facts;
             let sworld_ref = &p.sworld;
+            let stamps_ref = &crate_stamps;
             let cname = crate::inc::crate_name_for_cfg(cfg);
             let slim_in = inc_verdicts.take().map(|v| (std::mem::take(&mut keep_alive), v, prior.take()));
             let od_ref = inc_od.as_deref();
@@ -972,35 +1001,22 @@ pub(crate) fn back(
                     let fp_path = dir.join(format!("fp-{key:032x}.ccfp"));
                     let cname = cname.clone();
                     s.spawn(move || {
-                        let mut uniq: Vec<std::path::PathBuf> = Vec::with_capacity(tracked_for_stamp.len());
-                        let mut seen: concorde_cpu::FxSet<std::path::PathBuf> = concorde_cpu::FxSet::default();
-                        for p in tracked_for_stamp {
-                            if seen.insert(p.clone()) {
-                                uniq.push(p.clone());
-                            }
-                        }
-                        uniq.sort();
+                        let uniq = crate::inc::dedup_sorted_paths(tracked_for_stamp);
                         let stamped = crate::inc::stamp_files_parallel(&uniq).ok();
-                        let fp_inputs: Vec<(std::path::PathBuf, String, String, Vec<u8>)> = if !own_files_ref.is_empty() {
-                            own_files_ref
-                                .iter()
-                                .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
-                                .collect()
-                        } else {
-                            uniq.iter()
-                                .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
-                                .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname.clone(), String::new(), b)))
-                                .collect()
-                        };
-                        let fp_ok = concorde_front::inc_diff::fingerprint_files(&fp_inputs)
-                            .ok()
-                            .is_some_and(|fps| concorde_front::FileFingerprint::save_all(&fp_path, &fps).is_ok());
+                        let fp_ok = crate::inc::write_workspace_fingerprints(
+                            &fp_path,
+                            Some(own_files_ref),
+                            &uniq,
+                            &cname,
+                        );
                         (stamped, fp_ok)
                     })
                 });
+                let cp_opt = pre_inc.as_ref().map(|(dir, key)| dir.join(format!("checked-{key:032x}.cckp")));
+                let target_triple = cfg.target.triple;
                 let h_slim = slim_in.map(|(ka, vs, mut pr)| {
                     s.spawn(move || {
-                        let res = slim_typed_bodies_for_disk_inc(
+                        let (tv, vs_out, mc) = slim_typed_bodies_for_disk_inc(
                             ka,
                             vs,
                             own_krates_ref,
@@ -1010,7 +1026,40 @@ pub(crate) fn back(
                             od_ref,
                             true,
                         );
-                        (res, pr)
+                        if let Some(cp) = cp_opt {
+                            let mut next_cl = (sworld_ref.defs.len() as u32).max(mc);
+                            let entries: Vec<concorde_check::inc_pack::CheckedEntry> = tv
+                                .into_iter()
+                                .zip(vs_out)
+                                .map(|(typed, verdict)| {
+                                    for cl in &typed.closures {
+                                        if cl.def != concorde_check::ast::NONE && cl.def >= next_cl {
+                                            next_cl = cl.def + 1;
+                                        }
+                                    }
+                                    concorde_check::inc_pack::CheckedEntry { def: typed.def, verdict, typed }
+                                })
+                                .collect();
+                            let empty_tcx = concorde_ty::solve_cpu::Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
+                            if concorde_check::inc_pack::CheckedPack::save_parts(
+                                &cp,
+                                target_triple,
+                                stamps_ref,
+                                facts_ref,
+                                sworld_ref,
+                                &empty_tcx,
+                                &entries,
+                                next_cl,
+                            )
+                            .is_ok()
+                            {
+                                return (None, Some(cp), pr);
+                            }
+                            let (tv, vs_out): (Vec<_>, Vec<_>) =
+                                entries.into_iter().map(|e| (e.typed, e.verdict)).unzip();
+                            return (Some((tv, vs_out, mc)), None, pr);
+                        }
+                        (Some((tv, vs_out, mc)), None, pr)
                     })
                 });
                 let cg_res = crate::generate::codegen(
@@ -1026,16 +1075,23 @@ pub(crate) fn back(
                 let sig_arena_path = h_ast.and_then(|h| h.join().ok().flatten());
                 let (stamped_inputs, fp_saved) =
                     h_fp_stamp.and_then(|h| h.join().ok()).unwrap_or((None, false));
-                let slim_out = h_slim.and_then(|h| h.join().ok());
+                let (slim_res, checked_pack_path, pr) = match h_slim.and_then(|h| h.join().ok()) {
+                    Some((res, cp, pr)) => (res, cp, pr),
+                    None => (None, None, None),
+                };
                 let pre = pre_inc.map(|_| crate::inc_patch::PreSavedInc {
                     sig_arena_path,
+                    checked_pack_path,
                     fp_saved,
                     stamped_inputs,
                 });
-                (cg_res, pre, slim_out)
+                (cg_res, pre, (slim_res, pr))
             });
-            if let Some((res, pr)) = slim_out {
-                pre_slim = Some(res);
+            let (slim_res, pr) = slim_out;
+            if slim_res.is_some() {
+                pre_slim = slim_res;
+            }
+            if pr.is_some() {
                 prior = pr;
             }
             cg_res?;
@@ -1052,23 +1108,15 @@ pub(crate) fn back(
         if !cfg.in_memory {
             slim_module_for_disk_inc(&mut lowered.m);
         }
-        let has_typed = pre_slim.is_some() || inc_verdicts.is_some();
+        let pre_checked_saved = pre_saved.as_ref().is_some_and(|p| p.checked_pack_path.is_some());
+        let has_typed = pre_checked_saved || pre_slim.is_some() || inc_verdicts.is_some();
         if let (Some(mut prior), true, Some(inc_libs), Some(slot)) =
             (prior, has_typed, inc_lib_krates, cfg.inc_capture_out.as_ref())
         {
-            let crate_stamps: Vec<concorde_check::inc_pack::CrateStamp> = world
-                .corpus
-                .specs
-                .iter()
-                .enumerate()
-                .map(|(k, s)| concorde_check::inc_pack::CrateStamp {
-                    krate: k as u32,
-                    name: s.name.clone(),
-                    edition: cfg.edition,
-                    fingerprint: 0,
-                })
-                .collect();
-            let (typed_vec, verdicts, max_cl, pack_tcx) = if !cfg.in_memory {
+            let (typed_vec, verdicts, max_cl, pack_tcx) = if pre_checked_saved {
+                let empty_tcx = concorde_ty::solve_cpu::Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
+                (Vec::new(), Vec::new(), 0, empty_tcx)
+            } else if !cfg.in_memory {
                 let (tv, vs, mc) = pre_slim.unwrap_or_else(|| {
                     slim_typed_bodies_for_disk_inc(
                         keep_alive,
@@ -1470,8 +1518,13 @@ pub(crate) fn use_inc_patch_lower(capture_inc: bool, keep: bool) -> bool {
 /// `260_000` body defs (covering `rustc` ~210k and large workspaces) while skipping under high memory pressure
 /// (`footprint >= 45%` of RSS watchdog limit) during automatic `concorde cargo` dev incremental so multi-hundred-crate
 /// builds stay well within RAM while still keeping lightweight `NoOp`/`CommentOnly` stamps and shared `std.cpack`.
-pub(crate) fn should_capture_heavy_inc(incremental_explicit: bool, total_body_defs: usize, over_rss_45: bool) -> bool {
-    incremental_explicit || (total_body_defs <= 260_000 && !over_rss_45)
+pub(crate) fn should_capture_heavy_inc(
+    incremental_explicit: bool,
+    total_body_defs: usize,
+    over_rss_45: bool,
+    build_script: bool,
+) -> bool {
+    !build_script && (incremental_explicit || (total_body_defs <= 260_000 && !over_rss_45))
 }
 
 /// Post-lower RSS pressure relief: sheds automatic (non-explicit, on-disk) heavy incremental capture (`Prior`/`PatchMap`
@@ -1616,15 +1669,17 @@ mod tests {
 
     #[test]
     fn heavy_incremental_capture_guards_giant_worlds_unless_explicit() {
-        // Explicit `--incremental` always captures heavy snapshots.
-        assert!(should_capture_heavy_inc(true, 400_000, true));
-        assert!(should_capture_heavy_inc(true, 10_000, false));
+        // Explicit `--incremental` always captures heavy snapshots (except throwaway Cargo `build.rs` scripts).
+        assert!(should_capture_heavy_inc(true, 400_000, true, false));
+        assert!(should_capture_heavy_inc(true, 10_000, false, false));
+        assert!(!should_capture_heavy_inc(true, 10_000, false, true));
+        assert!(!should_capture_heavy_inc(false, 10_000, false, true));
         // Automatic `concorde cargo` dev incremental captures through `rustc`-scale worlds (`<= 260k`), skips above or under high RSS.
-        assert!(should_capture_heavy_inc(false, 60_000, false));
-        assert!(should_capture_heavy_inc(false, 220_000, false));
-        assert!(should_capture_heavy_inc(false, 260_000, false));
-        assert!(!should_capture_heavy_inc(false, 260_001, false));
-        assert!(!should_capture_heavy_inc(false, 60_000, true));
+        assert!(should_capture_heavy_inc(false, 60_000, false, false));
+        assert!(should_capture_heavy_inc(false, 220_000, false, false));
+        assert!(should_capture_heavy_inc(false, 260_000, false, false));
+        assert!(!should_capture_heavy_inc(false, 260_001, false, false));
+        assert!(!should_capture_heavy_inc(false, 60_000, true, false));
         // Post-lower RSS pressure shed: sheds automatic on-disk capture at >= 65% RSS while preserving explicit/in-memory.
         assert!(should_shed_capture_inc(false, false, true));
         assert!(!should_shed_capture_inc(false, false, false));

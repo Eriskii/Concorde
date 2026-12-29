@@ -1329,6 +1329,43 @@ pub fn try_incremental_fast_path(cfg: &Cfg) -> Result<Option<(Vec<PathBuf>, &'st
 /// Records an atomic incremental session snapshot after a successful compiled build (persisting zero-copy
 /// `sig::Arena`, `CheckedPack`, `PriorPack` with embedded `AdtTable`, `PatchMap`, `FileFingerprint`s, and `IncSession`
 /// into `<inc_dir>/`).
+/// Deduplicates and deterministically sorts `paths` before parallel stamping.
+pub(crate) fn dedup_sorted_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut uniq: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    let mut seen: concorde_cpu::FxSet<&Path> = concorde_cpu::FxSet::default();
+    for p in paths {
+        if seen.insert(p.as_path()) {
+            uniq.push(p.clone());
+        }
+    }
+    uniq.sort();
+    uniq
+}
+
+/// Computes and saves item-level AST fingerprints (`fp-*.ccfp`) ONLY for `own` workspace `.rs` files
+/// (avoiding re-lexing 3,500+ registry files on multi-hundred-crate workspaces).
+pub(crate) fn write_workspace_fingerprints(
+    fp_path: &Path,
+    own_files: Option<&[(PathBuf, String, String)]>,
+    fallback_paths: &[PathBuf],
+    cname: &str,
+) -> bool {
+    let fp_inputs: Vec<(PathBuf, String, String, Vec<u8>)> = match own_files.filter(|f| !f.is_empty()) {
+        Some(own) => own
+            .iter()
+            .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
+            .collect(),
+        None => fallback_paths
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
+            .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname.to_string(), String::new(), b)))
+            .collect(),
+    };
+    concorde_front::inc_diff::fingerprint_files(&fp_inputs)
+        .ok()
+        .is_some_and(|fps| concorde_front::FileFingerprint::save_all(fp_path, &fps).is_ok())
+}
+
 pub fn record_success_with_capture(
     cfg: &Cfg,
     tracked_inputs: &[PathBuf],
@@ -1350,15 +1387,7 @@ pub fn record_success_with_capture(
     let inputs = match pre.and_then(|p| p.stamped_inputs.as_ref()) {
         Some(stamped) => stamped.clone(),
         None => {
-            // Deduplicate tracked inputs deterministically before parallel stamping.
-            let mut uniq: Vec<PathBuf> = Vec::with_capacity(tracked_inputs.len());
-            let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
-            for p in tracked_inputs {
-                if seen.insert(p.clone()) {
-                    uniq.push(p.clone());
-                }
-            }
-            uniq.sort();
+            let uniq = dedup_sorted_paths(tracked_inputs);
             let stamped = stamp_files_parallel(&uniq)?;
             uniq_opt = Some(uniq);
             stamped
@@ -1367,32 +1396,14 @@ pub fn record_success_with_capture(
     let pm_ref = patch_map.or_else(|| capture.and_then(|c| c.patch_map.as_ref()));
     let cname = crate_name_for_cfg(cfg);
     let fp_path = inc_dir.join(format!("fp-{key:032x}.ccfp"));
-    let cap_own_files: Option<&[(PathBuf, String, String)]> =
-        capture.filter(|c| !c.own_files.is_empty()).map(|c| c.own_files.as_slice());
-    let uniq_ref = uniq_opt.as_deref();
+    let cap_own_files = capture.map(|c| c.own_files.as_slice());
+    let uniq_ref = uniq_opt.as_deref().unwrap_or(tracked_inputs);
     let write_fps = || {
-        // Save item-level AST fingerprints ONLY for `own` workspace `.rs` files (with their real `crate_name` and
-        // `mod_path`), avoiding re-lexing 3,500+ registry files on multi-hundred-crate Bevy workspaces!
-        let fp_inputs: Vec<(PathBuf, String, String, Vec<u8>)> = match cap_own_files {
-            Some(own_files) => own_files
-                .iter()
-                .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
-                .collect(),
-            None => {
-                let fallback_slice: &[PathBuf] = uniq_ref.unwrap_or(tracked_inputs);
-                fallback_slice
-                    .iter()
-                    .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
-                    .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname.clone(), String::new(), b)))
-                    .collect()
-            }
-        };
-        if let Ok(fps) = concorde_front::inc_diff::fingerprint_files(&fp_inputs) {
-            let _ = concorde_front::FileFingerprint::save_all(&fp_path, &fps);
-        }
+        let _ = write_workspace_fingerprints(&fp_path, cap_own_files, uniq_ref, &cname);
     };
     let need_fp = !pre.is_some_and(|p| p.fp_saved);
     let pre_ast = pre.and_then(|p| p.sig_arena_path.clone());
+    let pre_checked = pre.and_then(|p| p.checked_pack_path.clone());
     let (patch_map_path, sig_arena_path, checked_pack_path, prior_pack_path) = if let Some(cap) = capture {
         let pm_p = pm_ref.map(|_| inc_dir.join(format!("patch-{key:032x}.cmap")));
         let ap = inc_dir.join(format!("ast-{key:032x}.ccast"));
@@ -1408,22 +1419,19 @@ pub fn record_success_with_capture(
             let h_pm = pm_ref.zip(pm_p).map(|(pm, p)| {
                 s.spawn(move || pm.save(&p).map(|()| p))
             });
-            let h_a = if pre_ast.is_none() {
+            let h_a = pre_ast.is_none().then(|| {
                 let ap = ap.clone();
-                Some(s.spawn(move || crate::inc_patch::save_sig_arena_slices(&ap, a_head, a_size, a_pay).is_ok().then_some(ap)))
-            } else {
-                None
-            };
-            let h_c = s.spawn({
+                s.spawn(move || {
+                    crate::inc_patch::save_sig_arena_slices(&ap, a_head, a_size, a_pay).is_ok().then_some(ap)
+                })
+            });
+            let h_c = pre_checked.is_none().then(|| {
                 let cp = cp.clone();
-                move || checked.save(&cp).is_ok().then_some(cp)
+                s.spawn(move || checked.save(&cp).is_ok().then_some(cp))
             });
             let p_ok = concorde_lower::PriorPack::save(&pp, &cap.on_prior.prior, &cap.base_mod).is_ok();
-            let a_opt = match pre_ast {
-                Some(p) => Some(p),
-                None => h_a.and_then(|h| h.join().ok().flatten()),
-            };
-            let c_opt = h_c.join().ok().flatten();
+            let a_opt = pre_ast.or_else(|| h_a.and_then(|h| h.join().ok().flatten()));
+            let c_opt = pre_checked.or_else(|| h_c.and_then(|h| h.join().ok().flatten()));
             let pm_res = match h_pm {
                 Some(h) => match h.join() {
                     Ok(Ok(p)) => Ok(Some(p)),
@@ -1510,14 +1518,7 @@ pub fn record_check_success(
     };
     std::fs::create_dir_all(&inc_dir).map_err(|e| format!("{}: {e}", inc_dir.display()))?;
     let key = build_key(cfg);
-    let mut uniq: Vec<PathBuf> = Vec::with_capacity(tracked_inputs.len());
-    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
-    for p in tracked_inputs {
-        if seen.insert(p.clone()) {
-            uniq.push(p.clone());
-        }
-    }
-    uniq.sort();
+    let uniq = dedup_sorted_paths(tracked_inputs);
     let cname = crate_name_for_cfg(cfg);
     // Overlap all 4 cold `cargo check` persistence tasks (parallel input stamping, `sig::Arena` write, `CheckedPack`
     // write, and workspace `FileFingerprint` extraction + save) in a single scoped fork-join!
@@ -1527,22 +1528,9 @@ pub fn record_check_success(
         let inc_dir_ref = &inc_dir;
         let h_stamps = s.spawn(move || stamp_files_parallel(uniq_ref));
         let h_fp = s.spawn(move || {
-            let fp_inputs: Vec<(PathBuf, String, String, Vec<u8>)> = match capture.filter(|c| !c.own_files.is_empty()) {
-                Some(cap) => cap
-                    .own_files
-                    .iter()
-                    .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
-                    .collect(),
-                None => uniq_ref
-                    .iter()
-                    .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
-                    .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname_ref.clone(), String::new(), b)))
-                    .collect(),
-            };
-            if let Ok(fps) = concorde_front::inc_diff::fingerprint_files(&fp_inputs) {
-                let fp_path = inc_dir_ref.join(format!("fp-{key:032x}.ccfp"));
-                let _ = concorde_front::FileFingerprint::save_all(&fp_path, &fps);
-            }
+            let fp_path = inc_dir_ref.join(format!("fp-{key:032x}.ccfp"));
+            let own = capture.map(|c| c.own_files.as_slice());
+            let _ = write_workspace_fingerprints(&fp_path, own, uniq_ref, cname_ref);
         });
         let (a_opt, c_opt) = if let Some(cap) = capture {
             let ap = inc_dir.join(format!("ast-{key:032x}.ccast"));

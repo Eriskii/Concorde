@@ -1955,96 +1955,50 @@ fn convert_i64_to_ret(f: &mut SsaFn, insts: &mut Vec<Inst>, val: Val, ret_ty: Ty
     }
 }
 
-fn rebuild_bitmask64_fn(f: &mut SsaFn, p_ty: Ty, ret_ty: Ty, mask: u64, domain: DomainShape) {
+fn emit_domain_idx(f: &mut SsaFn, insts: &mut Vec<Inst>, x64: Val, domain: DomainShape) -> Val {
+    match domain {
+        DomainShape::Masked { mask, .. } => Pe::new(f, insts).bimm(Ty::I64, IntBinOp::And, x64, mask),
+        DomainShape::Guarded { min_c, .. } if min_c != 0 => Pe::new(f, insts).bimm(Ty::I64, IntBinOp::Sub, x64, min_c),
+        _ => x64,
+    }
+}
+
+fn finish_bitmask_fn(f: &mut SsaFn, p_ty: Ty, ret_ty: Ty, domain: DomainShape, hi_mask: Option<u64>, lo_mask: u64) {
     reset_single_block_fn(f);
     let p = f.new_val(p_ty);
     f.params.push((AbiReg::Gpr(0), p_ty, p));
     let mut insts = vec![Inst::Param { dst: p, ty: p_ty, reg: AbiReg::Gpr(0) }];
     let x64 = zext_to_i64(f, &mut insts, p, p_ty);
-    let idx = match domain {
-        DomainShape::Masked { mask: m, .. } => {
-            let v = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: v, ty: Ty::I64, op: IntBinOp::And, lhs: x64, imm: m });
-            v
+    let idx = emit_domain_idx(f, &mut insts, x64, domain);
+    let final64 = {
+        let mut e = Pe::new(f, &mut insts);
+        let bit = match hi_mask {
+            None => {
+                let cm = e.c64(lo_mask);
+                e.unpack_word(cm, idx, 1, 0)
+            }
+            Some(hi) => e.unpack_128(lo_mask, hi, idx, 64, 1, 0),
+        };
+        match domain {
+            DomainShape::Guarded { limit, default_ret, .. } => {
+                let in_range = e.cimm(Ty::I64, ICmpOp::ULt, idx, limit as u64);
+                let def = e.c64(default_ret);
+                e.sel(Ty::I64, in_range, bit, def)
+            }
+            _ => bit,
         }
-        DomainShape::Guarded { min_c, .. } if min_c != 0 => {
-            let v = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: v, ty: Ty::I64, op: IntBinOp::Sub, lhs: x64, imm: min_c });
-            v
-        }
-        _ => x64,
-    };
-    let cmask = f.new_val(Ty::I64);
-    insts.push(Inst::Const { dst: cmask, ty: Ty::I64, val: mask });
-    let shifted = f.new_val(Ty::I64);
-    insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cmask, rhs: idx });
-    let bit = f.new_val(Ty::I64);
-    insts.push(Inst::IntBinImm { dst: bit, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 1 });
-    let final64 = match domain {
-        DomainShape::Guarded { limit, default_ret, .. } => {
-            let in_range = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, imm: limit as u64 });
-            let def = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: def, ty: Ty::I64, val: default_ret });
-            let sel = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: sel, ty: Ty::I64, cond: in_range, tval: bit, fval: def });
-            sel
-        }
-        _ => bit,
     };
     let res = convert_i64_to_ret(f, &mut insts, final64, ret_ty);
     f.blocks[0].insts = insts;
     f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
 }
 
+fn rebuild_bitmask64_fn(f: &mut SsaFn, p_ty: Ty, ret_ty: Ty, mask: u64, domain: DomainShape) {
+    finish_bitmask_fn(f, p_ty, ret_ty, domain, None, mask);
+}
+
 fn rebuild_bitmask128_fn(f: &mut SsaFn, p_ty: Ty, ret_ty: Ty, lo_mask: u64, hi_mask: u64, domain: DomainShape) {
-    reset_single_block_fn(f);
-    let p = f.new_val(p_ty);
-    f.params.push((AbiReg::Gpr(0), p_ty, p));
-    let mut insts = vec![Inst::Param { dst: p, ty: p_ty, reg: AbiReg::Gpr(0) }];
-    let x64 = zext_to_i64(f, &mut insts, p, p_ty);
-    let idx = match domain {
-        DomainShape::Masked { mask: m, .. } => {
-            let v = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: v, ty: Ty::I64, op: IntBinOp::And, lhs: x64, imm: m });
-            v
-        }
-        DomainShape::Guarded { min_c, .. } if min_c != 0 => {
-            let v = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: v, ty: Ty::I64, op: IntBinOp::Sub, lhs: x64, imm: min_c });
-            v
-        }
-        _ => x64,
-    };
-    let is_hi = f.new_val(Ty::I8);
-    insts.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx, imm: 64 });
-    let clo = f.new_val(Ty::I64);
-    insts.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo_mask });
-    let chi = f.new_val(Ty::I64);
-    insts.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi_mask });
-    let word = f.new_val(Ty::I64);
-    insts.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-    let bit_idx = f.new_val(Ty::I64);
-    insts.push(Inst::IntBinImm { dst: bit_idx, ty: Ty::I64, op: IntBinOp::And, lhs: idx, imm: 63 });
-    let shifted = f.new_val(Ty::I64);
-    insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: bit_idx });
-    let bit = f.new_val(Ty::I64);
-    insts.push(Inst::IntBinImm { dst: bit, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 1 });
-    let final64 = match domain {
-        DomainShape::Guarded { limit, default_ret, .. } => {
-            let in_range = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, imm: limit as u64 });
-            let def = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: def, ty: Ty::I64, val: default_ret });
-            let sel = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: sel, ty: Ty::I64, cond: in_range, tval: bit, fval: def });
-            sel
-        }
-        _ => bit,
-    };
-    let res = convert_i64_to_ret(f, &mut insts, final64, ret_ty);
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
+    finish_bitmask_fn(f, p_ty, ret_ty, domain, Some(hi_mask), lo_mask);
 }
 
 fn rebuild_rodata_lut_fn(f: &mut SsaFn, p_ty: Ty, ret_ty: Ty, elem_ty: Ty, ro_off: u32, domain: DomainShape) {
@@ -2053,39 +2007,22 @@ fn rebuild_rodata_lut_fn(f: &mut SsaFn, p_ty: Ty, ret_ty: Ty, elem_ty: Ty, ro_of
     f.params.push((AbiReg::Gpr(0), p_ty, p));
     let mut insts = vec![Inst::Param { dst: p, ty: p_ty, reg: AbiReg::Gpr(0) }];
     let x64 = zext_to_i64(f, &mut insts, p, p_ty);
-
+    let idx = emit_domain_idx(f, &mut insts, x64, domain);
     let (safe_idx, guard_opt) = match domain {
-        DomainShape::TotalU8 => (x64, None),
-        DomainShape::Masked { mask, .. } => {
-            let m = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: m, ty: Ty::I64, op: IntBinOp::And, lhs: x64, imm: mask });
-            (m, None)
+        DomainShape::Guarded { limit, default_ret, .. } => {
+            let mut e = Pe::new(f, &mut insts);
+            let in_range = e.cimm(Ty::I64, ICmpOp::ULt, idx, limit as u64);
+            let z0 = e.c64(0);
+            (e.sel(Ty::I64, in_range, idx, z0), Some((in_range, default_ret)))
         }
-        DomainShape::Guarded { min_c, limit, default_ret } => {
-            // 100% branchless AND 100% memory-safe: shift by `min_c`, clamp out-of-range index to 0,
-            // then select `default_ret`!
-            let rel = if min_c == 0 {
-                x64
-            } else {
-                let r = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: x64, imm: min_c });
-                r
-            };
-            let in_range = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: rel, imm: limit as u64 });
-            let zero = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: zero, ty: Ty::I64, val: 0 });
-            let clamped = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: clamped, ty: Ty::I64, cond: in_range, tval: rel, fval: zero });
-            (clamped, Some((in_range, default_ret)))
-        }
+        _ => (idx, None),
     };
-
     let base = f.new_val(Ty::Ptr);
-    insts.push(Inst::GlobalAddr { dst: base, kind: GlobalKind::Rodata(ro_off) });
     let loaded = f.new_val(elem_ty);
-    insts.push(Inst::LoadIdx { dst: loaded, ty: elem_ty, base, idx: safe_idx, scale: elem_ty.log2() });
-
+    insts.extend([
+        Inst::GlobalAddr { dst: base, kind: GlobalKind::Rodata(ro_off) },
+        Inst::LoadIdx { dst: loaded, ty: elem_ty, base, idx: safe_idx, scale: elem_ty.log2() },
+    ]);
     let widened = if elem_ty == ret_ty {
         loaded
     } else if elem_ty.bytes() < ret_ty.bytes() {
@@ -2093,22 +2030,16 @@ fn rebuild_rodata_lut_fn(f: &mut SsaFn, p_ty: Ty, ret_ty: Ty, elem_ty: Ty, ro_of
         insts.push(Inst::ZExt { dst: z, dst_ty: ret_ty, src_ty: elem_ty, src: loaded });
         z
     } else {
-        let t = f.new_val(ret_ty);
-        insts.push(Inst::Trunc { dst: t, dst_ty: ret_ty, src_ty: elem_ty, src: loaded });
-        t
+        Pe::new(f, &mut insts).trunc(ret_ty, elem_ty, loaded)
     };
-
     let res = match guard_opt {
         Some((in_range, default_ret)) => {
-            let def = f.new_val(ret_ty);
-            insts.push(Inst::Const { dst: def, ty: ret_ty, val: default_ret & ret_ty.mask_u64() });
-            let sel = f.new_val(ret_ty);
-            insts.push(Inst::Select { dst: sel, ty: ret_ty, cond: in_range, tval: widened, fval: def });
-            sel
+            let mut e = Pe::new(f, &mut insts);
+            let def = e.c(ret_ty, default_ret & ret_ty.mask_u64());
+            e.sel(ret_ty, in_range, widened, def)
         }
         None => widened,
     };
-
     f.blocks[0].insts = insts;
     f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
 }
@@ -2670,94 +2601,48 @@ fn plan_reg_lut(table: &[u64], ret_ty: Ty, allow_vec_tbl: bool, use_vec_const: b
     let max_v = table.iter().map(|&v| v & mask).max()?;
     let span = max_v - min_v;
 
-    if k <= 32 && span <= 3 {
-        let mut packed = 0u64;
-        for (i, &v) in table.iter().enumerate() {
-            packed |= ((v & mask) - min_v) << (2 * i);
-        }
-        return Some(RegLutPlan::Packed2Bit64 { packed, base: min_v });
-    }
-    if k <= 16 && span <= 15 {
-        let mut packed = 0u64;
-        for (i, &v) in table.iter().enumerate() {
-            packed |= ((v & mask) - min_v) << (4 * i);
-        }
-        return Some(RegLutPlan::Packed4Bit64 { packed, base: min_v });
-    }
-    if k <= 21 && span <= 7 {
-        let mut packed = 0u64;
-        for (i, &v) in table.iter().enumerate() {
-            packed |= ((v & mask) - min_v) << (3 * i);
-        }
-        return Some(RegLutPlan::Packed3Bit64 { packed, base: min_v });
-    }
-    if k <= 8 && span <= 255 {
-        let mut packed = 0u64;
-        for (i, &v) in table.iter().enumerate() {
-            packed |= ((v & mask) - min_v) << (8 * i);
-        }
-        return Some(RegLutPlan::Packed8Bit64 { packed, base: min_v });
-    }
-    if k <= 64 && span <= 3 {
+    let pack1 = |bits: usize| -> u64 {
+        table.iter().enumerate().fold(0u64, |acc, (i, &v)| acc | (((v & mask) - min_v) << (bits * i)))
+    };
+    let pack2 = |per: usize, bits: usize| -> (u64, u64) {
         let (mut lo, mut hi) = (0u64, 0u64);
         for (i, &v) in table.iter().enumerate() {
             let d = (v & mask) - min_v;
-            if i < 32 {
-                lo |= d << (2 * i);
+            if i < per {
+                lo |= d << (bits * i);
             } else {
-                hi |= d << (2 * (i - 32));
+                hi |= d << (bits * (i - per));
             }
         }
+        (lo, hi)
+    };
+    let pack4 = |shift_w: usize, slot_mask: usize, bits: usize| -> [u64; 4] {
+        let mut words = [0u64; 4];
+        for (i, &v) in table.iter().enumerate() {
+            words[i >> shift_w] |= ((v & mask) - min_v) << (bits * (i & slot_mask));
+        }
+        words
+    };
+    if k <= 32 && span <= 3 { return Some(RegLutPlan::Packed2Bit64 { packed: pack1(2), base: min_v }); }
+    if k <= 16 && span <= 15 { return Some(RegLutPlan::Packed4Bit64 { packed: pack1(4), base: min_v }); }
+    if k <= 21 && span <= 7 { return Some(RegLutPlan::Packed3Bit64 { packed: pack1(3), base: min_v }); }
+    if k <= 8 && span <= 255 { return Some(RegLutPlan::Packed8Bit64 { packed: pack1(8), base: min_v }); }
+    if k <= 64 && span <= 3 {
+        let (lo, hi) = pack2(32, 2);
         return Some(RegLutPlan::Packed2Bit128 { lo, hi, base: min_v });
     }
     if k <= 32 && span <= 15 {
-        let (mut lo, mut hi) = (0u64, 0u64);
-        for (i, &v) in table.iter().enumerate() {
-            let d = (v & mask) - min_v;
-            if i < 16 {
-                lo |= d << (4 * i);
-            } else {
-                hi |= d << (4 * (i - 16));
-            }
-        }
+        let (lo, hi) = pack2(16, 4);
         return Some(RegLutPlan::Packed4Bit128 { lo, hi, base: min_v });
     }
     if k <= 42 && span <= 7 {
-        let (mut lo, mut hi) = (0u64, 0u64);
-        for (i, &v) in table.iter().enumerate() {
-            let d = (v & mask) - min_v;
-            if i < 21 {
-                lo |= d << (3 * i);
-            } else {
-                hi |= d << (3 * (i - 21));
-            }
-        }
+        let (lo, hi) = pack2(21, 3);
         return Some(RegLutPlan::Packed3Bit128 { lo, hi, base: min_v });
     }
-    // Wave 117: 4-bit nibble-packed 4-word GPR LUT for 33..=64 entry tables (0 loads on ALL 4 targets!).
-    if k <= 64 && span <= 15 {
-        let mut words = [0u64; 4];
-        for (i, &v) in table.iter().enumerate() {
-            let d = (v & mask) - min_v;
-            words[i >> 4] |= d << (4 * (i & 15));
-        }
-        return Some(RegLutPlan::Packed4Bit256 { words, base: min_v });
-    }
-    // Wave 117: 2-bit packed 4-word GPR LUT for 65..=128 entry 4-class tables (0 loads on ALL 4 targets!).
-    if k <= 128 && span <= 3 {
-        let mut words = [0u64; 4];
-        for (i, &v) in table.iter().enumerate() {
-            let d = (v & mask) - min_v;
-            words[i >> 5] |= d << (2 * (i & 31));
-        }
-        return Some(RegLutPlan::Packed2Bit256 { words, base: min_v });
-    }
-    // Wave 119: Arbitrary 3..=4 distinct `u32`/`u64` values (`K <= 32`) -> 2-bit palette in ONE `u64` (0 loads!).
+    if k <= 64 && span <= 15 { return Some(RegLutPlan::Packed4Bit256 { words: pack4(4, 15, 4), base: min_v }); }
+    if k <= 128 && span <= 3 { return Some(RegLutPlan::Packed2Bit256 { words: pack4(5, 31, 2), base: min_v }); }
     if k <= 32 {
-        let mut palette = [0u64; 4];
-        let mut n_vals = 0usize;
-        let mut packed = 0u64;
-        let mut ok_pal = true;
+        let (mut palette, mut n_vals, mut packed, mut ok_pal) = ([0u64; 4], 0usize, 0u64, true);
         for (i, &v) in table.iter().enumerate() {
             let vm = v & mask;
             let pos = if let Some(p) = palette[..n_vals].iter().position(|&pv| pv == vm) {
@@ -2776,561 +2661,286 @@ fn plan_reg_lut(table: &[u64], ret_ty: Ty, allow_vec_tbl: bool, use_vec_const: b
             return Some(RegLutPlan::Packed2BitPalette64 { packed, palette, n_vals: n_vals as u8 });
         }
     }
-    // Wave 110: Arbitrary 16-entry `u8` (or `base + u8`) hardware `VecTbl` (`tbl` on ARM64 / SSSE3 `pshufb` on x86_64!).
-    if allow_vec_tbl && k <= 16 && span <= 255 {
-        let base = if max_v <= 255 { 0 } else { min_v };
-        let mut bytes = [0u8; 16];
-        for (i, &v) in table.iter().enumerate() {
-            bytes[i] = ((v & mask) - base) as u8;
-        }
-        let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        return Some(RegLutPlan::VecTbl16 { lo, hi, base, use_vec_const });
-    }
-    // Wave 123: Arbitrary 17..=32-entry `u8` (or `base + u8`) dual-bank hardware `VecTbl32` (`2× VecTbl + VecOr`)!
-    // Both ARM64 NEON `tbl` and x86_64 SSSE3 `X64Inst::VecTbl` zero lanes where index byte `>= 16`, so:
-    // - `idx in 0..16`  => `tbl0[idx] | 0 = tbl0[idx]` (since `(idx - 16) as u8 in 240..=255 >= 16`)
-    // - `idx in 16..32` => `0 | tbl1[idx - 16] = tbl1[idx - 16]` (since `idx >= 16`)!
-    if allow_vec_tbl && k <= 32 && span <= 255 {
-        let base = if max_v <= 255 { 0 } else { min_v };
-        let mut b0 = [0u8; 16];
-        let mut b1 = [0u8; 16];
-        for (i, &v) in table.iter().enumerate() {
-            let byte = ((v & mask) - base) as u8;
-            if i < 16 {
-                b0[i] = byte;
-            } else {
-                b1[i - 16] = byte;
-            }
-        }
-        let lo0 = u64::from_le_bytes(b0[0..8].try_into().unwrap());
-        let hi0 = u64::from_le_bytes(b0[8..16].try_into().unwrap());
-        let lo1 = u64::from_le_bytes(b1[0..8].try_into().unwrap());
-        let hi1 = u64::from_le_bytes(b1[8..16].try_into().unwrap());
-        return Some(RegLutPlan::VecTbl32 { lo0, hi0, lo1, hi1, base, use_vec_const });
-    }
-    // Wave 127: Arbitrary 33..=64-entry `u8` (or `base + u8`) 3–4 bank hardware `VecTbl64` (`3..=4 × VecTbl + VecOr`)!
     if allow_vec_tbl && k <= 64 && span <= 255 {
         let base = if max_v <= 255 { 0 } else { min_v };
-        let n_banks = k.div_ceil(16) as u8;
+        let n_banks = k.div_ceil(16);
         let mut banks = [(0u64, 0u64); 4];
-        for b in 0..(n_banks as usize) {
+        for (b, slot) in banks.iter_mut().enumerate().take(n_banks) {
             let mut chunk = [0u8; 16];
-            for j in 0..16 {
-                let idx = b * 16 + j;
-                if idx < k {
-                    chunk[j] = ((table[idx] & mask) - base) as u8;
+            for (j, byte) in chunk.iter_mut().enumerate() {
+                if let Some(&v) = table.get(b * 16 + j) {
+                    *byte = ((v & mask) - base) as u8;
                 }
             }
-            banks[b] = (
+            *slot = (
                 u64::from_le_bytes(chunk[0..8].try_into().unwrap()),
                 u64::from_le_bytes(chunk[8..16].try_into().unwrap()),
             );
         }
-        return Some(RegLutPlan::VecTbl64 { banks, n_banks, base, use_vec_const });
+        return Some(match n_banks {
+            1 => RegLutPlan::VecTbl16 {
+                lo: banks[0].0,
+                hi: banks[0].1,
+                base,
+                use_vec_const,
+            },
+            2 => RegLutPlan::VecTbl32 {
+                lo0: banks[0].0,
+                hi0: banks[0].1,
+                lo1: banks[1].0,
+                hi1: banks[1].1,
+                base,
+                use_vec_const,
+            },
+            _ => RegLutPlan::VecTbl64 {
+                banks,
+                n_banks: n_banks as u8,
+                base,
+                use_vec_const,
+            },
+        });
     }
     None
 }
 
+/// Compact SSA IR emission cursor used across `partial_eval.rs` to eliminate verbose `new_val` + `Inst::*` boilerplate.
+struct Pe<'a> {
+    f: &'a mut SsaFn,
+    out: &'a mut Vec<Inst>,
+}
+
+impl<'a> Pe<'a> {
+    #[inline]
+    fn new(f: &'a mut SsaFn, out: &'a mut Vec<Inst>) -> Self {
+        Self { f, out }
+    }
+    #[inline]
+    fn c(&mut self, ty: Ty, val: u64) -> Val {
+        let dst = self.f.new_val(ty);
+        self.out.push(Inst::Const { dst, ty, val });
+        dst
+    }
+    #[inline]
+    fn c64(&mut self, val: u64) -> Val {
+        self.c(Ty::I64, val)
+    }
+    #[inline]
+    fn bin(&mut self, ty: Ty, op: IntBinOp, lhs: Val, rhs: Val) -> Val {
+        let dst = self.f.new_val(ty);
+        self.out.push(Inst::IntBin { dst, ty, op, lhs, rhs });
+        dst
+    }
+    #[inline]
+    fn bimm(&mut self, ty: Ty, op: IntBinOp, lhs: Val, imm: u64) -> Val {
+        let dst = self.f.new_val(ty);
+        self.out.push(Inst::IntBinImm { dst, ty, op, lhs, imm });
+        dst
+    }
+    #[inline]
+    fn cimm(&mut self, ty: Ty, op: ICmpOp, lhs: Val, imm: u64) -> Val {
+        let dst = self.f.new_val(Ty::I8);
+        self.out.push(Inst::ICmpImm { dst, ty, op, lhs, imm });
+        dst
+    }
+    #[inline]
+    fn sel(&mut self, ty: Ty, cond: Val, tval: Val, fval: Val) -> Val {
+        let dst = self.f.new_val(ty);
+        self.out.push(Inst::Select { dst, ty, cond, tval, fval });
+        dst
+    }
+    #[inline]
+    fn trunc(&mut self, dst_ty: Ty, src_ty: Ty, src: Val) -> Val {
+        let dst = self.f.new_val(dst_ty);
+        self.out.push(Inst::Trunc { dst, dst_ty, src_ty, src });
+        dst
+    }
+    #[inline]
+    fn add_base(&mut self, raw: Val, base: u64) -> Val {
+        if base == 0 { raw } else { self.bimm(Ty::I64, IntBinOp::Add, raw, base) }
+    }
+    #[inline]
+    fn scale_shift(&mut self, idx: Val, mul: u64) -> Val {
+        if mul == 1 {
+            idx
+        } else if mul.is_power_of_two() {
+            self.bimm(Ty::I64, IntBinOp::Shl, idx, mul.trailing_zeros() as u64)
+        } else if mul == 3 {
+            let twice = self.bimm(Ty::I64, IntBinOp::Shl, idx, 1);
+            self.bin(Ty::I64, IntBinOp::Add, twice, idx)
+        } else {
+            self.bimm(Ty::I64, IntBinOp::Mul, idx, mul)
+        }
+    }
+    /// Extracts a `bits`-wide field (`bits ∈ {1,2,3,4,8}`) from a 64-bit word at `slot` and adds `base`.
+    fn unpack_word(&mut self, word: Val, slot: Val, bits: u64, base: u64) -> Val {
+        let sh = self.scale_shift(slot, bits);
+        let shifted = self.bin(Ty::I64, IntBinOp::LShr, word, sh);
+        let raw = self.bimm(Ty::I64, IntBinOp::And, shifted, (1u64 << bits) - 1);
+        self.add_base(raw, base)
+    }
+    /// Selects between 2 packed 64-bit words (`lo`, `hi`) at `split` and extracts a `bits`-wide field.
+    fn unpack_128(&mut self, lo: u64, hi: u64, idx: Val, split: u64, bits: u64, base: u64) -> Val {
+        let is_hi = self.cimm(Ty::I64, ICmpOp::UGe, idx, split);
+        let clo = self.c64(lo);
+        let chi = self.c64(hi);
+        let word = self.sel(Ty::I64, is_hi, chi, clo);
+        let slot = if split.is_power_of_two() {
+            self.bimm(Ty::I64, IntBinOp::And, idx, split - 1)
+        } else {
+            let sub = self.bimm(Ty::I64, IntBinOp::Sub, idx, split);
+            self.sel(Ty::I64, is_hi, sub, idx)
+        };
+        self.unpack_word(word, slot, bits, base)
+    }
+    /// Selects between 4 packed 64-bit words (`words`) at `per_word` (`16` or `32`) and extracts a `bits`-wide field.
+    fn unpack_256(&mut self, words: [u64; 4], idx: Val, per_word: u64, bits: u64, base: u64) -> Val {
+        let b_lo = self.bimm(Ty::I64, IntBinOp::And, idx, per_word);
+        let c_lo = self.cimm(Ty::I64, ICmpOp::Ne, b_lo, 0);
+        let c_hi = self.cimm(Ty::I64, ICmpOp::UGe, idx, per_word * 2);
+        let w = [self.c64(words[0]), self.c64(words[1]), self.c64(words[2]), self.c64(words[3])];
+        let w01 = self.sel(Ty::I64, c_lo, w[1], w[0]);
+        let w23 = self.sel(Ty::I64, c_lo, w[3], w[2]);
+        let word = self.sel(Ty::I64, c_hi, w23, w01);
+        let slot = self.bimm(Ty::I64, IntBinOp::And, idx, per_word - 1);
+        self.unpack_word(word, slot, bits, base)
+    }
+    /// Emits `1..=4` 16-byte `VecTbl` banks OR-reduced into lane 0 + `base`.
+    fn emit_vec_tbl_banks(&mut self, idx64: Val, banks: &[(u64, u64)], base: u64, use_vec_const: bool) -> Val {
+        let idx8 = self.trunc(Ty::I8, Ty::I64, idx64);
+        let mut hits = [Val(0); 4];
+        for (b, &(lo, hi)) in banks.iter().enumerate() {
+            let v_tbl = emit_vec128_const(self.f, self.out, lo, hi, use_vec_const);
+            let idx_b = if b == 0 { idx8 } else { self.bimm(Ty::I8, IntBinOp::Sub, idx8, (b * 16) as u64) };
+            let v_idx = self.f.new_val(Ty::V128);
+            self.out.push(Inst::VecSplat { dst: v_idx, elem: VecElem::I8, src: idx_b });
+            let v_hit = self.f.new_val(Ty::V128);
+            self.out.push(Inst::VecTbl { dst: v_hit, table: v_tbl, idx: v_idx });
+            hits[b] = v_hit;
+        }
+        let vor = |e: &mut Self, lhs: Val, rhs: Val| -> Val {
+            let dst = e.f.new_val(Ty::V128);
+            e.out.push(Inst::VecBin { dst, elem: VecElem::I8, op: crate::ir::VecBinOp::Or, lhs, rhs });
+            dst
+        };
+        let v_res = match banks.len() {
+            1 => hits[0],
+            2 => vor(self, hits[0], hits[1]),
+            3 => {
+                let v01 = vor(self, hits[0], hits[1]);
+                vor(self, v01, hits[2])
+            }
+            _ => {
+                let v01 = vor(self, hits[0], hits[1]);
+                let v23 = vor(self, hits[2], hits[3]);
+                vor(self, v01, v23)
+            }
+        };
+        let raw = self.f.new_val(Ty::I64);
+        self.out.push(Inst::VecExtract { dst: raw, dst_ty: Ty::I64, elem: VecElem::I8, vec: v_res, lane: 0 });
+        self.add_base(raw, base)
+    }
+}
+
 /// Emits zero-load register-only SSA instructions evaluating `plan` at `idx64: Ty::I64`, returning a `Ty::I64` Val.
 fn emit_reg_lut(f: &mut SsaFn, insts: &mut Vec<Inst>, idx64: Val, plan: RegLutPlan) -> Val {
+    let mut e = Pe::new(f, insts);
     match plan {
         RegLutPlan::Affine { slope, base } => {
-            let scaled = if slope == 0 {
-                let z = f.new_val(Ty::I64);
-                insts.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
-                z
-            } else if slope == 1 {
-                idx64
-            } else if slope.is_power_of_two() {
-                let s = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: s, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx64, imm: slope.trailing_zeros() as u64 });
-                s
-            } else {
-                let m = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: m, ty: Ty::I64, op: IntBinOp::Mul, lhs: idx64, imm: slope });
-                m
-            };
-            if base == 0 {
-                scaled
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: scaled, imm: base });
-                res
-            }
+            let scaled = if slope == 0 { e.c64(0) } else { e.scale_shift(idx64, slope) };
+            e.add_base(scaled, base)
         }
         RegLutPlan::StepAffine { shift, slope, base } => {
-            let grp = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: grp, ty: Ty::I64, op: IntBinOp::LShr, lhs: idx64, imm: shift as u64 });
-            emit_reg_lut(f, insts, grp, RegLutPlan::Affine { slope, base })
+            let grp = e.bimm(Ty::I64, IntBinOp::LShr, idx64, shift as u64);
+            emit_reg_lut(e.f, e.out, grp, RegLutPlan::Affine { slope, base })
         }
         RegLutPlan::RangeTable { len, splits, vals } => {
             let n = len as usize;
-            let mut cur = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cur, ty: Ty::I64, val: vals[n - 1] });
+            let mut cur = e.c64(vals[n - 1]);
             for r in (0..n - 1).rev() {
-                let cmp = f.new_val(Ty::I8);
-                insts.push(Inst::ICmpImm { dst: cmp, ty: Ty::I64, op: ICmpOp::ULt, lhs: idx64, imm: splits[r] });
-                let vr = f.new_val(Ty::I64);
-                insts.push(Inst::Const { dst: vr, ty: Ty::I64, val: vals[r] });
-                let sel = f.new_val(Ty::I64);
-                insts.push(Inst::Select { dst: sel, ty: Ty::I64, cond: cmp, tval: vr, fval: cur });
-                cur = sel;
+                let cmp = e.cimm(Ty::I64, ICmpOp::ULt, idx64, splits[r]);
+                let vr = e.c64(vals[r]);
+                cur = e.sel(Ty::I64, cmp, vr, cur);
             }
             cur
         }
         RegLutPlan::Packed2BitPalette64 { packed, palette, n_vals } => {
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx64, imm: 1 });
-            let cp = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cp, ty: Ty::I64, val: packed });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cp, rhs: sh });
-            let tag = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: tag, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 3 });
-            let bit0 = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: bit0, ty: Ty::I64, op: IntBinOp::And, lhs: tag, imm: 1 });
-            let c0 = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: c0, ty: Ty::I64, op: ICmpOp::Ne, lhs: bit0, imm: 0 });
-            let p0 = f.new_val(Ty::I64);
-            let p1 = f.new_val(Ty::I64);
-            let p2 = f.new_val(Ty::I64);
-            insts.extend([
-                Inst::Const { dst: p0, ty: Ty::I64, val: palette[0] },
-                Inst::Const { dst: p1, ty: Ty::I64, val: palette[1] },
-                Inst::Const { dst: p2, ty: Ty::I64, val: palette[2] },
-            ]);
-            let s01 = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: s01, ty: Ty::I64, cond: c0, tval: p1, fval: p0 });
+            let cp = e.c64(packed);
+            let tag = e.unpack_word(cp, idx64, 2, 0);
+            let bit0 = e.bimm(Ty::I64, IntBinOp::And, tag, 1);
+            let c0 = e.cimm(Ty::I64, ICmpOp::Ne, bit0, 0);
+            let (p0, p1, p2) = (e.c64(palette[0]), e.c64(palette[1]), e.c64(palette[2]));
+            let s01 = e.sel(Ty::I64, c0, p1, p0);
             let hi_val = if n_vals >= 4 {
-                let p3 = f.new_val(Ty::I64);
-                insts.push(Inst::Const { dst: p3, ty: Ty::I64, val: palette[3] });
-                let s23 = f.new_val(Ty::I64);
-                insts.push(Inst::Select { dst: s23, ty: Ty::I64, cond: c0, tval: p3, fval: p2 });
-                s23
+                let p3 = e.c64(palette[3]);
+                e.sel(Ty::I64, c0, p3, p2)
             } else {
                 p2
             };
-            let is_hi = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: tag, imm: 2 });
-            let res = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: res, ty: Ty::I64, cond: is_hi, tval: hi_val, fval: s01 });
-            res
+            let is_hi = e.cimm(Ty::I64, ICmpOp::UGe, tag, 2);
+            e.sel(Ty::I64, is_hi, hi_val, s01)
         }
         RegLutPlan::Packed1Bit64 { mask, val0, val1 } => {
-            let cm = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cm, ty: Ty::I64, val: mask });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: idx64 });
-            let bit = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: bit, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-            let cond = f.new_val(Ty::I8);
-            insts.push(Inst::Trunc { dst: cond, dst_ty: Ty::I8, src_ty: Ty::I64, src: bit });
-            let c0 = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: c0, ty: Ty::I64, val: val0 });
-            let c1 = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: c1, ty: Ty::I64, val: val1 });
-            let res = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: res, ty: Ty::I64, cond, tval: c1, fval: c0 });
-            res
+            let cm = e.c64(mask);
+            let bit = e.unpack_word(cm, idx64, 1, 0);
+            let cond = e.trunc(Ty::I8, Ty::I64, bit);
+            let (c0, c1) = (e.c64(val0), e.c64(val1));
+            e.sel(Ty::I64, cond, c1, c0)
         }
         RegLutPlan::Packed1Bit128 { lo, hi, val0, val1 } => {
-            let is_hi = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx64, imm: 64 });
-            let clo = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
-            let chi = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
-            let word = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-            let slot = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: slot, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 63 });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: slot });
-            let bit = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: bit, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-            let cond = f.new_val(Ty::I8);
-            insts.push(Inst::Trunc { dst: cond, dst_ty: Ty::I8, src_ty: Ty::I64, src: bit });
-            let c0 = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: c0, ty: Ty::I64, val: val0 });
-            let c1 = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: c1, ty: Ty::I64, val: val1 });
-            let res = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: res, ty: Ty::I64, cond, tval: c1, fval: c0 });
-            res
+            let bit = e.unpack_128(lo, hi, idx64, 64, 1, 0);
+            let cond = e.trunc(Ty::I8, Ty::I64, bit);
+            let (c0, c1) = (e.c64(val0), e.c64(val1));
+            e.sel(Ty::I64, cond, c1, c0)
         }
         RegLutPlan::Pow2Shift { base, step, off, fixed, invert } => {
-            let stepped = if step == 1 {
-                idx64
-            } else if step.is_power_of_two() {
-                let s = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm {
-                    dst: s,
-                    ty: Ty::I64,
-                    op: IntBinOp::Shl,
-                    lhs: idx64,
-                    imm: step.trailing_zeros() as u64,
-                });
-                s
-            } else {
-                let s = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: s, ty: Ty::I64, op: IntBinOp::Mul, lhs: idx64, imm: step as u64 });
-                s
-            };
-            let sh = if off == 0 {
-                stepped
-            } else {
-                let s = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: s, ty: Ty::I64, op: IntBinOp::Add, lhs: stepped, imm: off as u64 });
-                s
-            };
-            let cb = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cb, ty: Ty::I64, val: base });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::Shl, lhs: cb, rhs: sh });
+            let stepped = e.scale_shift(idx64, step as u64);
+            let sh = e.add_base(stepped, off as u64);
+            let cb = e.c64(base);
+            let shifted = e.bin(Ty::I64, IntBinOp::Shl, cb, sh);
             let with_fixed = if fixed == 0 {
                 shifted
             } else {
-                let cf = f.new_val(Ty::I64);
-                insts.push(Inst::Const { dst: cf, ty: Ty::I64, val: fixed });
-                let o = f.new_val(Ty::I64);
-                insts.push(Inst::IntBin { dst: o, ty: Ty::I64, op: IntBinOp::Or, lhs: shifted, rhs: cf });
-                o
+                let cf = e.c64(fixed);
+                e.bin(Ty::I64, IntBinOp::Or, shifted, cf)
             };
             if invert {
-                let inv = f.new_val(Ty::I64);
-                insts.push(Inst::IntUn { dst: inv, ty: Ty::I64, op: crate::ir::IntUnOp::Not, src: with_fixed });
+                let inv = e.f.new_val(Ty::I64);
+                e.out.push(Inst::IntUn { dst: inv, ty: Ty::I64, op: crate::ir::IntUnOp::Not, src: with_fixed });
                 inv
             } else {
                 with_fixed
             }
         }
         RegLutPlan::Packed2Bit64 { packed, base } => {
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx64, imm: 1 });
-            let cp = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cp, ty: Ty::I64, val: packed });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cp, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 3 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
+            let cp = e.c64(packed);
+            e.unpack_word(cp, idx64, 2, base)
         }
         RegLutPlan::Packed4Bit64 { packed, base } => {
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx64, imm: 2 });
-            let cp = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cp, ty: Ty::I64, val: packed });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cp, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 15 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
+            let cp = e.c64(packed);
+            e.unpack_word(cp, idx64, 4, base)
         }
         RegLutPlan::Packed8Bit64 { packed, base } => {
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx64, imm: 3 });
-            let cp = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cp, ty: Ty::I64, val: packed });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cp, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 255 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
+            let cp = e.c64(packed);
+            e.unpack_word(cp, idx64, 8, base)
         }
         RegLutPlan::Packed3Bit64 { packed, base } => {
-            // `sh = idx * 3 = (idx << 1) + idx` (1-cycle ARM64 `add x, x, x, lsl #1` / x64 `lea [r + r*2]`).
-            let twice = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: twice, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx64, imm: 1 });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::Add, lhs: twice, rhs: idx64 });
-            let cp = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: cp, ty: Ty::I64, val: packed });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cp, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 7 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
+            let cp = e.c64(packed);
+            e.unpack_word(cp, idx64, 3, base)
         }
-        RegLutPlan::Packed2Bit128 { lo, hi, base } => {
-            let is_hi = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx64, imm: 32 });
-            let clo = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
-            let chi = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
-            let word = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-            let slot = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: slot, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 31 });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: slot, imm: 1 });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 3 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
-        }
-        RegLutPlan::Packed4Bit128 { lo, hi, base } => {
-            let is_hi = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx64, imm: 16 });
-            let clo = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
-            let chi = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
-            let word = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-            let slot = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: slot, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 15 });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: slot, imm: 2 });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 15 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
-        }
-        RegLutPlan::Packed3Bit128 { lo, hi, base } => {
-            let is_hi = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx64, imm: 21 });
-            let clo = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
-            let chi = f.new_val(Ty::I64);
-            insts.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
-            let word = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-            let sub = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sub, ty: Ty::I64, op: IntBinOp::Sub, lhs: idx64, imm: 21 });
-            let slot = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: slot, ty: Ty::I64, cond: is_hi, tval: sub, fval: idx64 });
-            let twice = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: twice, ty: Ty::I64, op: IntBinOp::Shl, lhs: slot, imm: 1 });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::Add, lhs: twice, rhs: slot });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 7 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
-        }
-        RegLutPlan::Packed4Bit256 { words, base } => {
-            let b4 = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: b4, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 16 });
-            let c_lo_sel = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: c_lo_sel, ty: Ty::I64, op: ICmpOp::Ne, lhs: b4, imm: 0 });
-            let c_hi_sel = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: c_hi_sel, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx64, imm: 32 });
-            let w0 = f.new_val(Ty::I64);
-            let w1 = f.new_val(Ty::I64);
-            let w2 = f.new_val(Ty::I64);
-            let w3 = f.new_val(Ty::I64);
-            insts.extend([
-                Inst::Const { dst: w0, ty: Ty::I64, val: words[0] },
-                Inst::Const { dst: w1, ty: Ty::I64, val: words[1] },
-                Inst::Const { dst: w2, ty: Ty::I64, val: words[2] },
-                Inst::Const { dst: w3, ty: Ty::I64, val: words[3] },
-            ]);
-            let w01 = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: w01, ty: Ty::I64, cond: c_lo_sel, tval: w1, fval: w0 });
-            let w23 = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: w23, ty: Ty::I64, cond: c_lo_sel, tval: w3, fval: w2 });
-            let word = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: word, ty: Ty::I64, cond: c_hi_sel, tval: w23, fval: w01 });
-            let slot = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: slot, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 15 });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: slot, imm: 2 });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 15 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
-        }
-        RegLutPlan::Packed2Bit256 { words, base } => {
-            let b5 = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: b5, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 32 });
-            let c_lo_sel = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: c_lo_sel, ty: Ty::I64, op: ICmpOp::Ne, lhs: b5, imm: 0 });
-            let c_hi_sel = f.new_val(Ty::I8);
-            insts.push(Inst::ICmpImm { dst: c_hi_sel, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx64, imm: 64 });
-            let w0 = f.new_val(Ty::I64);
-            let w1 = f.new_val(Ty::I64);
-            let w2 = f.new_val(Ty::I64);
-            let w3 = f.new_val(Ty::I64);
-            insts.extend([
-                Inst::Const { dst: w0, ty: Ty::I64, val: words[0] },
-                Inst::Const { dst: w1, ty: Ty::I64, val: words[1] },
-                Inst::Const { dst: w2, ty: Ty::I64, val: words[2] },
-                Inst::Const { dst: w3, ty: Ty::I64, val: words[3] },
-            ]);
-            let w01 = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: w01, ty: Ty::I64, cond: c_lo_sel, tval: w1, fval: w0 });
-            let w23 = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: w23, ty: Ty::I64, cond: c_lo_sel, tval: w3, fval: w2 });
-            let word = f.new_val(Ty::I64);
-            insts.push(Inst::Select { dst: word, ty: Ty::I64, cond: c_hi_sel, tval: w23, fval: w01 });
-            let slot = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: slot, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 31 });
-            let sh = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: slot, imm: 1 });
-            let shifted = f.new_val(Ty::I64);
-            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: sh });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 3 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
-        }
+        RegLutPlan::Packed2Bit128 { lo, hi, base } => e.unpack_128(lo, hi, idx64, 32, 2, base),
+        RegLutPlan::Packed4Bit128 { lo, hi, base } => e.unpack_128(lo, hi, idx64, 16, 4, base),
+        RegLutPlan::Packed3Bit128 { lo, hi, base } => e.unpack_128(lo, hi, idx64, 21, 3, base),
+        RegLutPlan::Packed4Bit256 { words, base } => e.unpack_256(words, idx64, 16, 4, base),
+        RegLutPlan::Packed2Bit256 { words, base } => e.unpack_256(words, idx64, 32, 2, base),
         RegLutPlan::VecTbl16 { lo, hi, base, use_vec_const } => {
-            let v_tbl = emit_vec128_const(f, insts, lo, hi, use_vec_const);
-            let idx8 = f.new_val(Ty::I8);
-            insts.push(Inst::Trunc { dst: idx8, dst_ty: Ty::I8, src_ty: Ty::I64, src: idx64 });
-            let v_idx = f.new_val(Ty::V128);
-            insts.push(Inst::VecSplat { dst: v_idx, elem: VecElem::I8, src: idx8 });
-            let v_res = f.new_val(Ty::V128);
-            insts.push(Inst::VecTbl { dst: v_res, table: v_tbl, idx: v_idx });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::VecExtract { dst: raw, dst_ty: Ty::I64, elem: VecElem::I8, vec: v_res, lane: 0 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
+            e.emit_vec_tbl_banks(idx64, &[(lo, hi)], base, use_vec_const)
         }
         RegLutPlan::VecTbl32 { lo0, hi0, lo1, hi1, base, use_vec_const } => {
-            let v_tbl0 = emit_vec128_const(f, insts, lo0, hi0, use_vec_const);
-            let v_tbl1 = emit_vec128_const(f, insts, lo1, hi1, use_vec_const);
-            let idx8 = f.new_val(Ty::I8);
-            insts.push(Inst::Trunc { dst: idx8, dst_ty: Ty::I8, src_ty: Ty::I64, src: idx64 });
-            let idx8_hi = f.new_val(Ty::I8);
-            insts.push(Inst::IntBinImm { dst: idx8_hi, ty: Ty::I8, op: IntBinOp::Sub, lhs: idx8, imm: 16 });
-            let v_idx0 = f.new_val(Ty::V128);
-            insts.push(Inst::VecSplat { dst: v_idx0, elem: VecElem::I8, src: idx8 });
-            let v_idx1 = f.new_val(Ty::V128);
-            insts.push(Inst::VecSplat { dst: v_idx1, elem: VecElem::I8, src: idx8_hi });
-            let v_lo = f.new_val(Ty::V128);
-            insts.push(Inst::VecTbl { dst: v_lo, table: v_tbl0, idx: v_idx0 });
-            let v_hi = f.new_val(Ty::V128);
-            insts.push(Inst::VecTbl { dst: v_hi, table: v_tbl1, idx: v_idx1 });
-            let v_res = f.new_val(Ty::V128);
-            insts.push(Inst::VecBin {
-                dst: v_res,
-                elem: VecElem::I8,
-                op: crate::ir::VecBinOp::Or,
-                lhs: v_lo,
-                rhs: v_hi,
-            });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::VecExtract { dst: raw, dst_ty: Ty::I64, elem: VecElem::I8, vec: v_res, lane: 0 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
+            e.emit_vec_tbl_banks(idx64, &[(lo0, hi0), (lo1, hi1)], base, use_vec_const)
         }
         RegLutPlan::VecTbl64 { banks, n_banks, base, use_vec_const } => {
-            let idx8 = f.new_val(Ty::I8);
-            insts.push(Inst::Trunc { dst: idx8, dst_ty: Ty::I8, src_ty: Ty::I64, src: idx64 });
             let nb = (n_banks as usize).clamp(3, 4);
-            let mut hits = [Val(0); 4];
-            for b in 0..nb {
-                let v_tbl = emit_vec128_const(f, insts, banks[b].0, banks[b].1, use_vec_const);
-                let idx_b = if b == 0 {
-                    idx8
-                } else {
-                    let s = f.new_val(Ty::I8);
-                    insts.push(Inst::IntBinImm { dst: s, ty: Ty::I8, op: IntBinOp::Sub, lhs: idx8, imm: (b * 16) as u64 });
-                    s
-                };
-                let v_idx = f.new_val(Ty::V128);
-                insts.push(Inst::VecSplat { dst: v_idx, elem: VecElem::I8, src: idx_b });
-                let v_hit = f.new_val(Ty::V128);
-                insts.push(Inst::VecTbl { dst: v_hit, table: v_tbl, idx: v_idx });
-                hits[b] = v_hit;
-            }
-            // Balanced 2-level OR tree: `(h0 | h1) | (h2 [| h3])` (minimal critical-path depth!).
-            let v01 = f.new_val(Ty::V128);
-            insts.push(Inst::VecBin { dst: v01, elem: VecElem::I8, op: crate::ir::VecBinOp::Or, lhs: hits[0], rhs: hits[1] });
-            let v_hi = if nb == 4 {
-                let v23 = f.new_val(Ty::V128);
-                insts.push(Inst::VecBin {
-                    dst: v23,
-                    elem: VecElem::I8,
-                    op: crate::ir::VecBinOp::Or,
-                    lhs: hits[2],
-                    rhs: hits[3],
-                });
-                v23
-            } else {
-                hits[2]
-            };
-            let v_res = f.new_val(Ty::V128);
-            insts.push(Inst::VecBin { dst: v_res, elem: VecElem::I8, op: crate::ir::VecBinOp::Or, lhs: v01, rhs: v_hi });
-            let raw = f.new_val(Ty::I64);
-            insts.push(Inst::VecExtract { dst: raw, dst_ty: Ty::I64, elem: VecElem::I8, vec: v_res, lane: 0 });
-            if base == 0 {
-                raw
-            } else {
-                let res = f.new_val(Ty::I64);
-                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
-                res
-            }
+            e.emit_vec_tbl_banks(idx64, &banks[..nb], base, use_vec_const)
         }
     }
 }
@@ -5086,6 +4696,7 @@ fn block_returns_const_pair(
 
 /// Wave 130: Plans a zero-load scalar lookup over `table[0..limit]` (`limit <= 128`) as either a uniform constant,
 /// 64b/128b boolean bitmask, or `RegLutPlan` (`Affine`/`StepAffine`/`Packed1..4Bit`/`VecTbl16..64`).
+#[derive(Clone, Copy)]
 enum ScalarTablePlan {
     AllConst(u64),
     BoolBitmask,
@@ -5233,13 +4844,123 @@ fn emit_covered_case_guard(
 }
 
 
+fn find_two_target_switch(
+    f: &SsaFn,
+    src_bb: BlockId,
+    default_bb: BlockId,
+    cases: &[(u64, BlockId)],
+    min_true_cases: usize,
+) -> Option<BlockId> {
+    if default_bb == src_bb || !f.blocks[default_bb.index()].phis.is_empty() {
+        return None;
+    }
+    let mut non_def: Option<BlockId> = None;
+    let mut count = 0usize;
+    for &(_, cbb) in cases {
+        if cbb == default_bb {
+            continue;
+        }
+        if cbb == src_bb {
+            return None;
+        }
+        match non_def {
+            None => {
+                if !f.blocks[cbb.index()].phis.is_empty() {
+                    return None;
+                }
+                non_def = Some(cbb);
+                count += 1;
+            }
+            Some(t) if t == cbb => count += 1,
+            Some(_) => return None,
+        }
+    }
+    (count >= min_true_cases).then_some(non_def).flatten()
+}
+
+fn emit_rel_index(f: &mut SsaFn, emit: &mut Vec<Inst>, sw_val: Val, sw_ty: Ty, min_case: u64) -> Val {
+    let raw64 = zext_to_i64(f, emit, sw_val, sw_ty);
+    if min_case == 0 {
+        raw64
+    } else {
+        Pe::new(f, emit).bimm(Ty::I64, IntBinOp::Sub, raw64, min_case)
+    }
+}
+
+fn emit_guarded_rel_index(
+    f: &mut SsaFn,
+    emit: &mut Vec<Inst>,
+    sw_val: Val,
+    sw_ty: Ty,
+    min_case: u64,
+    limit: usize,
+) -> (Val, Val) {
+    let rel64 = emit_rel_index(f, emit, sw_val, sw_ty, min_case);
+    let mut e = Pe::new(f, emit);
+    let in_range = e.cimm(Ty::I64, ICmpOp::ULt, rel64, limit as u64);
+    let z0 = e.c64(0);
+    let safe_idx = e.sel(Ty::I64, in_range, rel64, z0);
+    (safe_idx, in_range)
+}
+
+fn emit_table_or_bitmask(
+    f: &mut SsaFn,
+    emit: &mut Vec<Inst>,
+    x64: Val,
+    table: &[u64],
+    reg_plan: Option<RegLutPlan>,
+) -> Val {
+    if let Some(plan) = reg_plan {
+        return emit_reg_lut(f, emit, x64, plan);
+    }
+    let mut e = Pe::new(f, emit);
+    if table.len() <= 64 {
+        let mut mask = 0u64;
+        for (i, &v) in table.iter().enumerate() {
+            if v != 0 {
+                mask |= 1u64 << i;
+            }
+        }
+        let cm = e.c64(mask);
+        e.unpack_word(cm, x64, 1, 0)
+    } else {
+        let (mut lo, mut hi) = (0u64, 0u64);
+        for (i, &v) in table.iter().enumerate() {
+            if v != 0 {
+                if i < 64 {
+                    lo |= 1u64 << i;
+                } else {
+                    hi |= 1u64 << (i - 64);
+                }
+            }
+        }
+        e.unpack_128(lo, hi, x64, 64, 1, 0)
+    }
+}
+
+fn collect_covered_cases(cases: &[(u64, BlockId)], mask_ty: u64, min_case: u64, limit: usize) -> (bool, u64) {
+    let mut seen = [false; 128];
+    let mut count = 0usize;
+    let mut covered_mask = 0u64;
+    for &(cv, _) in cases {
+        let idx = ((cv & mask_ty) - min_case) as usize;
+        if idx < limit && !seen[idx] {
+            seen[idx] = true;
+            count += 1;
+            if idx < 64 {
+                covered_mask |= 1u64 << idx;
+            }
+        }
+    }
+    (count == limit, covered_mask)
+}
+
 pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: OptTarget) -> usize {
     if f.is_cold || f.blocks.len() < 3 {
         return 0;
     }
     let (allow_vec_tbl, use_vec_const) = vec_tbl_caps(target);
     let preds = f.preds();
-    // Collect constant scalar & `Rodata` pointer definitions once for quick arm-value lookup.
     let mut const_val: Vec<Option<u64>> = vec![None; f.val_ty.len()];
     let mut rodata_val: Vec<Option<u32>> = vec![None; f.val_ty.len()];
     for b in &f.blocks {
@@ -5273,101 +4994,45 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
         let Some(span_u64) = max_case.checked_sub(min_case).and_then(|d| d.checked_add(1)) else { continue };
         let src_bb = BlockId(bi as u32);
         if span_u64 > 128 {
-            // Wave 124 (`I-17` Phase 14B): 2-Cluster Sparse `Switch` Compression!
-            // When cases split at their single largest gap into two dense clusters `[min0..min0+span0)` &
-            // `[min1..min1+span1)` with `span0 <= 64 && span1 <= 64 && span0 + span1 <= 128`:
-            // - Path S1: 2-target control-flow `Switch` (`true_cases >= 4`) -> 2× 64-bit bitmask + ONE `BrIf`!
-            // - Path S2: Direct-`Ret` constant-value `Switch` -> branchless 0-load compressed bitmask / `RegLutPlan` (`VecTbl32`!)
-            // - Path S3: General multi-target sparse `Switch` (`cases >= 6`, `>= 25%` compressed density) -> dense
-            //   `0..(span0+span1)` `Terminator::Switch` unlocking O(1) hardware jump tables with 0 CFG/phi changes!
+            // 2-Cluster Sparse `Switch` Compression (Paths S1/S2/S3).
             if let Some(split) = find_two_cluster_split(&cases, mask_ty) {
                 let total_len = (split.span0 + split.span1) as usize;
                 let map_to_packed = |cv: u64| -> usize {
                     let c = cv & mask_ty;
-                    if c >= split.min1 {
-                        (split.span0 + (c - split.min1)) as usize
-                    } else {
-                        (c - split.min0) as usize
-                    }
+                    if c >= split.min1 { (split.span0 + (c - split.min1)) as usize } else { (c - split.min0) as usize }
                 };
 
-                // Path S1: 2-cluster 2-target control-flow `Switch` -> 2× 64-bit register bitmask + ONE `BrIf`!
-                {
-                    let mut non_def_target: Option<BlockId> = None;
-                    let mut two_target_ok = default_bb != src_bb && f.blocks[default_bb.index()].phis.is_empty();
-                    let mut true_case_count = 0usize;
-                    if two_target_ok {
-                        for &(_, cbb) in &cases {
-                            if cbb == default_bb {
-                                continue;
-                            }
-                            if cbb == src_bb {
-                                two_target_ok = false;
-                                break;
-                            }
-                            match non_def_target {
-                                None => {
-                                    if !f.blocks[cbb.index()].phis.is_empty() {
-                                        two_target_ok = false;
-                                        break;
-                                    }
-                                    non_def_target = Some(cbb);
-                                    true_case_count += 1;
-                                }
-                                Some(t) if t == cbb => true_case_count += 1,
-                                Some(_) => {
-                                    two_target_ok = false;
-                                    break;
-                                }
+                // Path S1: 2-cluster 2-target control-flow `Switch` -> 2× 64-bit register bitmask + ONE `BrIf`.
+                if let Some(true_bb) = find_two_target_switch(f, src_bb, default_bb, &cases, 4) {
+                    let (mut mask0, mut mask1) = (0u64, 0u64);
+                    for &(cv, cbb) in &cases {
+                        if cbb == true_bb {
+                            let c = cv & mask_ty;
+                            if c >= split.min1 {
+                                mask1 |= 1u64 << (c - split.min1);
+                            } else {
+                                mask0 |= 1u64 << (c - split.min0);
                             }
                         }
                     }
-                    if two_target_ok
-                        && true_case_count >= 4
-                        && let Some(true_bb) = non_def_target
-                    {
-                        let (mut mask0, mut mask1) = (0u64, 0u64);
-                        for &(cv, cbb) in &cases {
-                            if cbb == true_bb {
-                                let c = cv & mask_ty;
-                                if c >= split.min1 {
-                                    mask1 |= 1u64 << (c - split.min1);
-                                } else {
-                                    mask0 |= 1u64 << (c - split.min0);
-                                }
-                            }
-                        }
-                        let mut emit = Vec::new();
-                        let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                        let (rel0, rel1, in1, in_either) = emit_two_cluster_pred(f, &mut emit, raw64, split);
-                        let cm0 = f.new_val(Ty::I64);
-                        let cm1 = f.new_val(Ty::I64);
-                        let word = f.new_val(Ty::I64);
-                        let sh_amt = f.new_val(Ty::I64);
-                        let sh = f.new_val(Ty::I64);
-                        let bit = f.new_val(Ty::I64);
-                        let z0 = f.new_val(Ty::I64);
-                        let cond64 = f.new_val(Ty::I64);
-                        let cond8 = f.new_val(Ty::I8);
-                        emit.extend([
-                            Inst::Const { dst: cm0, ty: Ty::I64, val: mask0 },
-                            Inst::Const { dst: cm1, ty: Ty::I64, val: mask1 },
-                            Inst::Select { dst: word, ty: Ty::I64, cond: in1, tval: cm1, fval: cm0 },
-                            Inst::Select { dst: sh_amt, ty: Ty::I64, cond: in1, tval: rel1, fval: rel0 },
-                            Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: sh_amt },
-                            Inst::IntBinImm { dst: bit, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 },
-                            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
-                            Inst::Select { dst: cond64, ty: Ty::I64, cond: in_either, tval: bit, fval: z0 },
-                            Inst::Trunc { dst: cond8, dst_ty: Ty::I8, src_ty: Ty::I64, src: cond64 },
-                        ]);
-                        f.blocks[bi].insts.extend(emit);
-                        f.blocks[bi].term = Terminator::BrIf { cond: cond8, then_bb: true_bb, else_bb: default_bb };
-                        folded += 1;
-                        continue;
-                    }
+                    let mut emit = Vec::new();
+                    let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
+                    let (rel0, rel1, in1, in_either) = emit_two_cluster_pred(f, &mut emit, raw64, split);
+                    let mut e = Pe::new(f, &mut emit);
+                    let (cm0, cm1) = (e.c64(mask0), e.c64(mask1));
+                    let word = e.sel(Ty::I64, in1, cm1, cm0);
+                    let sh_amt = e.sel(Ty::I64, in1, rel1, rel0);
+                    let bit = e.unpack_word(word, sh_amt, 1, 0);
+                    let z0 = e.c64(0);
+                    let cond64 = e.sel(Ty::I64, in_either, bit, z0);
+                    let cond8 = e.trunc(Ty::I8, Ty::I64, cond64);
+                    f.blocks[bi].insts.extend(emit);
+                    f.blocks[bi].term = Terminator::BrIf { cond: cond8, then_bb: true_bb, else_bb: default_bb };
+                    folded += 1;
+                    continue;
                 }
 
-                // Path S2: 2-cluster direct-`Ret` constant-outcome `Switch` -> 0-load compressed bitmask / `RegLutPlan`!
+                // Path S2: 2-cluster direct-`Ret` constant-outcome `Switch` -> 0-load bitmask / `RegLutPlan`.
                 if let Terminator::Ret(def_rets) = &f.blocks[default_bb.index()].term
                     && def_rets.len() == 1
                     && def_rets[0].0 == AbiReg::Gpr(0)
@@ -5387,81 +5052,28 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                     }
                     if ret_ok {
                         let all_bool = table.iter().all(|&v| v <= 1) && def_val <= 1;
-                        let reg_plan =
-                            if all_bool { None } else { plan_reg_lut(&table, ret_ty, allow_vec_tbl, use_vec_const) };
+                        let reg_plan = if all_bool {
+                            None
+                        } else {
+                            plan_reg_lut(&table, ret_ty, allow_vec_tbl, use_vec_const)
+                        };
                         if all_bool || reg_plan.is_some() {
                             let mut emit = Vec::new();
                             let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
                             let (rel0, rel1, in1, in_either) = emit_two_cluster_pred(f, &mut emit, raw64, split);
-                            let idx1 = f.new_val(Ty::I64);
-                            let packed_idx = f.new_val(Ty::I64);
-                            let z0 = f.new_val(Ty::I64);
-                            let safe_idx = f.new_val(Ty::I64);
-                            emit.extend([
-                                Inst::IntBinImm {
-                                    dst: idx1,
-                                    ty: Ty::I64,
-                                    op: IntBinOp::Add,
-                                    lhs: rel1,
-                                    imm: split.span0,
-                                },
-                                Inst::Select { dst: packed_idx, ty: Ty::I64, cond: in1, tval: idx1, fval: rel0 },
-                                Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
-                                Inst::Select { dst: safe_idx, ty: Ty::I64, cond: in_either, tval: packed_idx, fval: z0 },
-                            ]);
-                            let val64 = if let Some(plan) = reg_plan {
-                                emit_reg_lut(f, &mut emit, safe_idx, plan)
-                            } else if total_len <= 64 {
-                                let mut mask = 0u64;
-                                for (i, &v) in table.iter().enumerate() {
-                                    if v != 0 {
-                                        mask |= 1u64 << i;
-                                    }
-                                }
-                                let cm = f.new_val(Ty::I64);
-                                let sh = f.new_val(Ty::I64);
-                                let b = f.new_val(Ty::I64);
-                                emit.extend([
-                                    Inst::Const { dst: cm, ty: Ty::I64, val: mask },
-                                    Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: safe_idx },
-                                    Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 },
-                                ]);
-                                b
-                            } else {
-                                let (mut lo, mut hi) = (0u64, 0u64);
-                                for (i, &v) in table.iter().enumerate() {
-                                    if v != 0 {
-                                        if i < 64 {
-                                            lo |= 1u64 << i;
-                                        } else {
-                                            hi |= 1u64 << (i - 64);
-                                        }
-                                    }
-                                }
-                                let is_hi = f.new_val(Ty::I8);
-                                let clo = f.new_val(Ty::I64);
-                                let chi = f.new_val(Ty::I64);
-                                let word = f.new_val(Ty::I64);
-                                let bidx = f.new_val(Ty::I64);
-                                let sh = f.new_val(Ty::I64);
-                                let b = f.new_val(Ty::I64);
-                                emit.extend([
-                                    Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: safe_idx, imm: 64 },
-                                    Inst::Const { dst: clo, ty: Ty::I64, val: lo },
-                                    Inst::Const { dst: chi, ty: Ty::I64, val: hi },
-                                    Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo },
-                                    Inst::IntBinImm { dst: bidx, ty: Ty::I64, op: IntBinOp::And, lhs: safe_idx, imm: 63 },
-                                    Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: bidx },
-                                    Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 },
-                                ]);
-                                b
+                            let safe_idx = {
+                                let mut e = Pe::new(f, &mut emit);
+                                let idx1 = e.bimm(Ty::I64, IntBinOp::Add, rel1, split.span0);
+                                let packed_idx = e.sel(Ty::I64, in1, idx1, rel0);
+                                let z0 = e.c64(0);
+                                e.sel(Ty::I64, in_either, packed_idx, z0)
                             };
-                            let def_c = f.new_val(Ty::I64);
-                            let sel64 = f.new_val(Ty::I64);
-                            emit.extend([
-                                Inst::Const { dst: def_c, ty: Ty::I64, val: def_val & ret_ty.mask_u64() },
-                                Inst::Select { dst: sel64, ty: Ty::I64, cond: in_either, tval: val64, fval: def_c },
-                            ]);
+                            let val64 = emit_table_or_bitmask(f, &mut emit, safe_idx, &table, reg_plan);
+                            let sel64 = {
+                                let mut e = Pe::new(f, &mut emit);
+                                let def_c = e.c64(def_val & ret_ty.mask_u64());
+                                e.sel(Ty::I64, in_either, val64, def_c)
+                            };
                             let res = convert_i64_to_ret(f, &mut emit, sel64, ret_ty);
                             f.blocks[bi].insts.extend(emit);
                             f.blocks[bi].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
@@ -5471,22 +5083,19 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                     }
                 }
 
-                // Path S3: General multi-target 2-cluster sparse `Switch` -> dense `0..(span0+span1)` jump-table `Switch`!
-                // Keeps identical CFG edges & phis (`0` block/phi changes), unlocking O(1) hardware jump tables!
+                // Path S3: General multi-target 2-cluster sparse `Switch` ->
+                // dense `0..(span0+span1)` jump-table `Switch`.
                 if cases.len() >= 6 && cases.len().saturating_mul(4) >= total_len {
                     let mut emit = Vec::new();
                     let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
                     let (rel0, rel1, in1, in_either) = emit_two_cluster_pred(f, &mut emit, raw64, split);
-                    let idx1 = f.new_val(Ty::I64);
-                    let packed_idx = f.new_val(Ty::I64);
-                    let c_oob = f.new_val(Ty::I64);
-                    let dense_idx = f.new_val(Ty::I64);
-                    emit.extend([
-                        Inst::IntBinImm { dst: idx1, ty: Ty::I64, op: IntBinOp::Add, lhs: rel1, imm: split.span0 },
-                        Inst::Select { dst: packed_idx, ty: Ty::I64, cond: in1, tval: idx1, fval: rel0 },
-                        Inst::Const { dst: c_oob, ty: Ty::I64, val: total_len as u64 },
-                        Inst::Select { dst: dense_idx, ty: Ty::I64, cond: in_either, tval: packed_idx, fval: c_oob },
-                    ]);
+                    let dense_idx = {
+                        let mut e = Pe::new(f, &mut emit);
+                        let idx1 = e.bimm(Ty::I64, IntBinOp::Add, rel1, split.span0);
+                        let packed_idx = e.sel(Ty::I64, in1, idx1, rel0);
+                        let c_oob = e.c64(total_len as u64);
+                        e.sel(Ty::I64, in_either, packed_idx, c_oob)
+                    };
                     let dense_cases: Vec<(u64, BlockId)> =
                         cases.iter().map(|&(cv, cbb)| (map_to_packed(cv) as u64, cbb)).collect();
                     f.blocks[bi].insts.extend(emit);
@@ -5503,113 +5112,31 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
         }
         let limit = span_u64 as usize;
 
-        // Wave 119 Path 0a: 2-target control-flow `Switch` (`if matches!(tok, A | B | C | ...)` branching directly
-        // to `true_bb` vs `default_bb`, even when `true_bb`/`default_bb` have arbitrary bodies or other predecessors!)
-        // -> shifted 64b/128b register bitmask + ONE `BrIf(cond, true_bb, default_bb)`!
-        {
-            let mut non_def_target: Option<BlockId> = None;
-            let mut two_target_ok = default_bb != src_bb && f.blocks[default_bb.index()].phis.is_empty();
-            let mut true_case_count = 0usize;
-            if two_target_ok {
-                for &(_, cbb) in &cases {
-                    if cbb == default_bb {
-                        continue;
-                    }
-                    if cbb == src_bb {
-                        two_target_ok = false;
-                        break;
-                    }
-                    match non_def_target {
-                        None => {
-                            if !f.blocks[cbb.index()].phis.is_empty() {
-                                two_target_ok = false;
-                                break;
-                            }
-                            non_def_target = Some(cbb);
-                            true_case_count += 1;
-                        }
-                        Some(t) if t == cbb => {
-                            true_case_count += 1;
-                        }
-                        Some(_) => {
-                            two_target_ok = false;
-                            break;
-                        }
-                    }
+        // Path 0a: 2-target control-flow `Switch` -> shifted 64b/128b register bitmask + ONE `BrIf`.
+        if let Some(true_bb) = find_two_target_switch(f, src_bb, default_bb, &cases, 3) {
+            let mut tbl = vec![0u64; limit];
+            for &(cv, cbb) in &cases {
+                if cbb == true_bb {
+                    tbl[((cv & mask_ty) - min_case) as usize] = 1;
                 }
             }
-            if two_target_ok
-                && true_case_count >= 3
-                && let Some(true_bb) = non_def_target
-            {
-                let mut emit = Vec::new();
-                let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                let x64 = if min_case == 0 {
-                    raw64
-                } else {
-                    let rel = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBinImm { dst: rel, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-                    rel
-                };
-                let bit64 = if limit <= 64 {
-                    let mut mask = 0u64;
-                    for &(cv, cbb) in &cases {
-                        if cbb == true_bb {
-                            mask |= 1u64 << ((cv & mask_ty) - min_case);
-                        }
-                    }
-                    let cm = f.new_val(Ty::I64);
-                    emit.push(Inst::Const { dst: cm, ty: Ty::I64, val: mask });
-                    let sh = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: x64 });
-                    let b = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-                    b
-                } else {
-                    let (mut lo, mut hi) = (0u64, 0u64);
-                    for &(cv, cbb) in &cases {
-                        if cbb == true_bb {
-                            let idx = (cv & mask_ty) - min_case;
-                            if idx < 64 {
-                                lo |= 1u64 << idx;
-                            } else {
-                                hi |= 1u64 << (idx - 64);
-                            }
-                        }
-                    }
-                    let is_hi = f.new_val(Ty::I8);
-                    emit.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: x64, imm: 64 });
-                    let clo = f.new_val(Ty::I64);
-                    emit.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
-                    let chi = f.new_val(Ty::I64);
-                    emit.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
-                    let word = f.new_val(Ty::I64);
-                    emit.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-                    let bidx = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBinImm { dst: bidx, ty: Ty::I64, op: IntBinOp::And, lhs: x64, imm: 63 });
-                    let sh = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: bidx });
-                    let b = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-                    b
-                };
-                let in_range = f.new_val(Ty::I8);
-                emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: x64, imm: limit as u64 });
-                let z = f.new_val(Ty::I64);
-                emit.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
-                let cond64 = f.new_val(Ty::I64);
-                emit.push(Inst::Select { dst: cond64, ty: Ty::I64, cond: in_range, tval: bit64, fval: z });
-                let cond8 = f.new_val(Ty::I8);
-                emit.push(Inst::Trunc { dst: cond8, dst_ty: Ty::I8, src_ty: Ty::I64, src: cond64 });
-                f.blocks[bi].insts.extend(emit);
-                f.blocks[bi].term = Terminator::BrIf { cond: cond8, then_bb: true_bb, else_bb: default_bb };
-                folded += 1;
-                continue;
-            }
+            let mut emit = Vec::new();
+            let x64 = emit_rel_index(f, &mut emit, sw_val, sw_ty, min_case);
+            let bit64 = emit_table_or_bitmask(f, &mut emit, x64, &tbl, None);
+            let cond8 = {
+                let mut e = Pe::new(f, &mut emit);
+                let in_range = e.cimm(Ty::I64, ICmpOp::ULt, x64, limit as u64);
+                let z = e.c64(0);
+                let cond64 = e.sel(Ty::I64, in_range, bit64, z);
+                e.trunc(Ty::I8, Ty::I64, cond64)
+            };
+            f.blocks[bi].insts.extend(emit);
+            f.blocks[bi].term = Terminator::BrIf { cond: cond8, then_bb: true_bb, else_bb: default_bb };
+            folded += 1;
+            continue;
         }
 
-        // Wave 119 Path 0b: Direct-`Ret` constant-outcome `Switch` (every case arm & `default` returns a constant
-        // scalar of the same `ret_ty` directly!) -> zero-load branchless bitmask / `RegLutPlan` + `Ret` in `src_bb`!
+        // Path 0b: Direct 1-reg `Ret` constant-outcome `Switch` -> branchless bitmask / `RegLutPlan`.
         if let Terminator::Ret(def_rets) = &f.blocks[default_bb.index()].term
             && def_rets.len() == 1
             && def_rets[0].0 == AbiReg::Gpr(0)
@@ -5629,67 +5156,17 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
             if ret_ok {
                 let all_bool = table.iter().all(|&v| v <= 1) && def_val <= 1;
-                let reg_plan =
-                    if all_bool { None } else { plan_reg_lut(&table, ret_ty, allow_vec_tbl, use_vec_const) };
+                let reg_plan = if all_bool { None } else { plan_reg_lut(&table, ret_ty, allow_vec_tbl, use_vec_const) };
                 if all_bool || reg_plan.is_some() {
                     let mut emit = Vec::new();
-                    let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                    let x64 = if min_case == 0 {
-                        raw64
-                    } else {
-                        let rel = f.new_val(Ty::I64);
-                        emit.push(Inst::IntBinImm { dst: rel, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-                        rel
+                    let x64 = emit_rel_index(f, &mut emit, sw_val, sw_ty, min_case);
+                    let val64 = emit_table_or_bitmask(f, &mut emit, x64, &table, reg_plan);
+                    let sel64 = {
+                        let mut e = Pe::new(f, &mut emit);
+                        let in_range = e.cimm(Ty::I64, ICmpOp::ULt, x64, limit as u64);
+                        let def_c = e.c64(def_val & ret_ty.mask_u64());
+                        e.sel(Ty::I64, in_range, val64, def_c)
                     };
-                    let val64 = if let Some(plan) = reg_plan {
-                        emit_reg_lut(f, &mut emit, x64, plan)
-                    } else if limit <= 64 {
-                        let mut mask = 0u64;
-                        for (i, &v) in table.iter().enumerate() {
-                            if v != 0 {
-                                mask |= 1u64 << i;
-                            }
-                        }
-                        let cm = f.new_val(Ty::I64);
-                        emit.push(Inst::Const { dst: cm, ty: Ty::I64, val: mask });
-                        let sh = f.new_val(Ty::I64);
-                        emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: x64 });
-                        let b = f.new_val(Ty::I64);
-                        emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-                        b
-                    } else {
-                        let (mut lo, mut hi) = (0u64, 0u64);
-                        for (i, &v) in table.iter().enumerate() {
-                            if v != 0 {
-                                if i < 64 {
-                                    lo |= 1u64 << i;
-                                } else {
-                                    hi |= 1u64 << (i - 64);
-                                }
-                            }
-                        }
-                        let is_hi = f.new_val(Ty::I8);
-                        emit.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: x64, imm: 64 });
-                        let clo = f.new_val(Ty::I64);
-                        emit.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
-                        let chi = f.new_val(Ty::I64);
-                        emit.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
-                        let word = f.new_val(Ty::I64);
-                        emit.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-                        let bidx = f.new_val(Ty::I64);
-                        emit.push(Inst::IntBinImm { dst: bidx, ty: Ty::I64, op: IntBinOp::And, lhs: x64, imm: 63 });
-                        let sh = f.new_val(Ty::I64);
-                        emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: bidx });
-                        let b = f.new_val(Ty::I64);
-                        emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-                        b
-                    };
-                    let in_range = f.new_val(Ty::I8);
-                    emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: x64, imm: limit as u64 });
-                    let def_c = f.new_val(Ty::I64);
-                    emit.push(Inst::Const { dst: def_c, ty: Ty::I64, val: def_val & ret_ty.mask_u64() });
-                    let sel64 = f.new_val(Ty::I64);
-                    emit.push(Inst::Select { dst: sel64, ty: Ty::I64, cond: in_range, tval: val64, fval: def_c });
                     let res = convert_i64_to_ret(f, &mut emit, sel64, ret_ty);
                     f.blocks[bi].insts.extend(emit);
                     f.blocks[bi].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
@@ -5699,9 +5176,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
         }
 
-        // Wave 130 Path 0c: Direct 2-reg `Ret(Gpr(0), Gpr(1))` constant-outcome `Switch` (`Option<u8|u16|u32|u64>`
-        // or `(u8, u8)` operator precedence/assoc tables in `Lexer::lex_token_trees`, `Ty::decode`, Nushell!) ->
-        // ONE shared range guard + two zero-load bitmasks/`RegLutPlan`s (`VecTbl16..64`) + `Ret` in `src_bb`!
+        // Path 0c: Direct 2-reg `Ret(Gpr(0), Gpr(1))` constant-outcome `Switch` (`Option<T>` / `(T, U)`).
         if let Terminator::Ret(def_rets) = &f.blocks[default_bb.index()].term
             && def_rets.len() == 2
             && let Some(&(_, ty0, _)) = def_rets.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(0))
@@ -5710,9 +5185,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             && matches!(ty1, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
             && let Some((def0, def1)) = block_returns_const_pair(f, default_bb, ty0, ty1, &const_val)
         {
-            let mut tbl0 = vec![def0; limit];
-            let mut tbl1 = vec![def1; limit];
-            let mut ret_ok = true;
+            let (mut tbl0, mut tbl1, mut ret_ok) = (vec![def0; limit], vec![def1; limit], true);
             for &(cv, cbb) in &cases {
                 if let Some((v0, v1)) = block_returns_const_pair(f, cbb, ty0, ty1, &const_val) {
                     let idx = ((cv & mask_ty) - min_case) as usize;
@@ -5728,20 +5201,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                 && let Some(plan1) = plan_scalar_table(&tbl1, def1, ty1, allow_vec_tbl, use_vec_const)
             {
                 let mut emit = Vec::new();
-                let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                let rel64 = if min_case == 0 {
-                    raw64
-                } else {
-                    let r = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-                    r
-                };
-                let in_range = f.new_val(Ty::I8);
-                emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: rel64, imm: limit as u64 });
-                let z0 = f.new_val(Ty::I64);
-                emit.push(Inst::Const { dst: z0, ty: Ty::I64, val: 0 });
-                let safe_idx = f.new_val(Ty::I64);
-                emit.push(Inst::Select { dst: safe_idx, ty: Ty::I64, cond: in_range, tval: rel64, fval: z0 });
+                let (safe_idx, in_range) = emit_guarded_rel_index(f, &mut emit, sw_val, sw_ty, min_case, limit);
                 let res0 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl0, def0, ty0, plan0);
                 let res1 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl1, def1, ty1, plan1);
                 f.blocks[bi].insts.extend(emit);
@@ -5751,34 +5211,52 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
         }
 
-        // Wave 132 Path 0d: Exhaustive (`default = Unreachable`) OR Guarded-Default (`Trap` / cold panic /
-        // dynamic fallback!) Direct-`Ret` 1-reg or 2-reg (`Option<T>`/`(T, U)`) `Switch`!
-        // Unlocks EVERY exhaustive Rust `enum` `match` (`IntTy::bit_width`, `BinOp::precedence`, `Ty::decode`,
-        // `TokenKind::glue`, Nushell `Value::type_name`) where `default_bb` is `Unreachable`/`Trap`/panic!
+        // Path 0d: Exhaustive (`default = Unreachable`) OR Guarded-Default Direct-`Ret` 1-reg or 2-reg `Switch`.
         {
-            let mut seen = [false; 128];
-            let mut seen_count = 0usize;
-            let mut covered_mask = 0u64;
-            for &(cv, _) in &cases {
-                let idx = ((cv & mask_ty) - min_case) as usize;
-                if idx < limit && !seen[idx] {
-                    seen[idx] = true;
-                    seen_count += 1;
-                    if idx < 64 {
-                        covered_mask |= 1u64 << idx;
-                    }
-                }
-            }
-            let is_contiguous = seen_count == limit;
+            let (is_contiguous, covered_mask) = collect_covered_cases(&cases, mask_ty, min_case, limit);
             let def_blk = &f.blocks[default_bb.index()];
-            let def_is_unreachable =
-                def_blk.insts.is_empty() && matches!(def_blk.term, Terminator::Unreachable);
-            let can_guard_default =
-                default_bb != src_bb && def_blk.phis.is_empty() && (is_contiguous || limit <= 64);
-
-            if can_guard_default {
+            let def_is_unreachable = def_blk.insts.is_empty() && matches!(def_blk.term, Terminator::Unreachable);
+            if default_bb != src_bb && def_blk.phis.is_empty() && (is_contiguous || limit <= 64) {
                 let first_arm = cases[0].1;
-                // Sub-path 0d-1: 1-reg constant `Ret(Gpr(0), ret_ty)` across all `cases`.
+                let emit_guarded_ret = |f: &mut SsaFn, entries: &[(&[u64], Ty, ScalarTablePlan)]| {
+                    let mut emit = Vec::new();
+                    let rel64 = emit_rel_index(f, &mut emit, sw_val, sw_ty, min_case);
+                    let mk_rets = |f: &mut SsaFn, buf: &mut Vec<Inst>| -> Vec<(AbiReg, Ty, Val)> {
+                        entries
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(tbl, ty, plan))| {
+                                let v = emit_scalar_table_lookup_in_bounds(
+                                    f, buf, rel64, tbl, ty, plan,
+                                );
+                                (AbiReg::Gpr(i as u8), ty, v)
+                            })
+                            .collect()
+                    };
+                    if is_contiguous && def_is_unreachable {
+                        let rets = mk_rets(f, &mut emit);
+                        f.blocks[bi].insts.extend(emit);
+                        f.blocks[bi].term = Terminator::Ret(rets);
+                    } else {
+                        let lut_bb = f.new_block();
+                        let term = emit_covered_case_guard(
+                            f,
+                            &mut emit,
+                            rel64,
+                            limit,
+                            is_contiguous,
+                            covered_mask,
+                            lut_bb,
+                            default_bb,
+                        );
+                        let mut lut_emit = Vec::new();
+                        let rets = mk_rets(f, &mut lut_emit);
+                        f.blocks[lut_bb.index()].insts = lut_emit;
+                        f.blocks[lut_bb.index()].term = Terminator::Ret(rets);
+                        f.blocks[bi].insts.extend(emit);
+                        f.blocks[bi].term = term;
+                    }
+                };
                 if let Terminator::Ret(r0) = &f.blocks[first_arm.index()].term
                     && r0.len() == 1
                     && r0[0].0 == AbiReg::Gpr(0)
@@ -5787,8 +5265,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                     && let Some(first_val) = block_returns_constant(f, first_arm, ret_ty)
                 {
                     let fill = first_val & ret_ty.mask_u64();
-                    let mut table = vec![fill; limit];
-                    let mut all_ok = true;
+                    let (mut table, mut all_ok) = (vec![fill; limit], true);
                     for &(cv, cbb) in &cases {
                         if let Some(v) = block_returns_constant(f, cbb, ret_ty) {
                             table[((cv & mask_ty) - min_case) as usize] = v & ret_ty.mask_u64();
@@ -5798,53 +5275,14 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                         }
                     }
                     if all_ok
-                        && let Some(plan) = plan_scalar_table(&table, fill, ret_ty, allow_vec_tbl, use_vec_const)
+                        && let Some(plan) =
+                            plan_scalar_table(&table, fill, ret_ty, allow_vec_tbl, use_vec_const)
                     {
-                        let mut emit = Vec::new();
-                        let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                        let rel64 = if min_case == 0 {
-                            raw64
-                        } else {
-                            let r = f.new_val(Ty::I64);
-                            emit.push(Inst::IntBinImm {
-                                dst: r,
-                                ty: Ty::I64,
-                                op: IntBinOp::Sub,
-                                lhs: raw64,
-                                imm: min_case,
-                            });
-                            r
-                        };
-                        if is_contiguous && def_is_unreachable {
-                            let res = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &table, ret_ty, plan);
-                            f.blocks[bi].insts.extend(emit);
-                            f.blocks[bi].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
-                        } else {
-                            let lut_bb = f.new_block();
-                            let term = emit_covered_case_guard(
-                                f,
-                                &mut emit,
-                                rel64,
-                                limit,
-                                is_contiguous,
-                                covered_mask,
-                                lut_bb,
-                                default_bb,
-                            );
-                            let mut lut_emit = Vec::new();
-                            let res = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &table, ret_ty, plan);
-                            f.blocks[lut_bb.index()].insts = lut_emit;
-                            f.blocks[lut_bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
-                            f.blocks[bi].insts.extend(emit);
-                            f.blocks[bi].term = term;
-                        }
+                        emit_guarded_ret(f, &[(&table, ret_ty, plan)]);
                         folded += 1;
                         continue;
                     }
-                }
-
-                // Sub-path 0d-2: 2-reg constant `Ret(Gpr(0), Gpr(1))` (`Option<T>` / `(T, U)`) across all `cases`.
-                if let Terminator::Ret(r0) = &f.blocks[first_arm.index()].term
+                } else if let Terminator::Ret(r0) = &f.blocks[first_arm.index()].term
                     && r0.len() == 2
                     && let Some(&(_, ty0, _)) = r0.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(0))
                     && let Some(&(_, ty1, _)) = r0.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(1))
@@ -5852,9 +5290,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                     && matches!(ty1, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
                     && let Some((f0, f1)) = block_returns_const_pair(f, first_arm, ty0, ty1, &const_val)
                 {
-                    let mut tbl0 = vec![f0; limit];
-                    let mut tbl1 = vec![f1; limit];
-                    let mut all_ok = true;
+                    let (mut tbl0, mut tbl1, mut all_ok) = (vec![f0; limit], vec![f1; limit], true);
                     for &(cv, cbb) in &cases {
                         if let Some((v0, v1)) = block_returns_const_pair(f, cbb, ty0, ty1, &const_val) {
                             let idx = ((cv & mask_ty) - min_case) as usize;
@@ -5869,48 +5305,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                         && let Some(plan0) = plan_scalar_table(&tbl0, f0, ty0, allow_vec_tbl, use_vec_const)
                         && let Some(plan1) = plan_scalar_table(&tbl1, f1, ty1, allow_vec_tbl, use_vec_const)
                     {
-                        let mut emit = Vec::new();
-                        let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                        let rel64 = if min_case == 0 {
-                            raw64
-                        } else {
-                            let r = f.new_val(Ty::I64);
-                            emit.push(Inst::IntBinImm {
-                                dst: r,
-                                ty: Ty::I64,
-                                op: IntBinOp::Sub,
-                                lhs: raw64,
-                                imm: min_case,
-                            });
-                            r
-                        };
-                        if is_contiguous && def_is_unreachable {
-                            let res0 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl0, ty0, plan0);
-                            let res1 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl1, ty1, plan1);
-                            f.blocks[bi].insts.extend(emit);
-                            f.blocks[bi].term =
-                                Terminator::Ret(vec![(AbiReg::Gpr(0), ty0, res0), (AbiReg::Gpr(1), ty1, res1)]);
-                        } else {
-                            let lut_bb = f.new_block();
-                            let term = emit_covered_case_guard(
-                                f,
-                                &mut emit,
-                                rel64,
-                                limit,
-                                is_contiguous,
-                                covered_mask,
-                                lut_bb,
-                                default_bb,
-                            );
-                            let mut lut_emit = Vec::new();
-                            let res0 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl0, ty0, plan0);
-                            let res1 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl1, ty1, plan1);
-                            f.blocks[lut_bb.index()].insts = lut_emit;
-                            f.blocks[lut_bb.index()].term =
-                                Terminator::Ret(vec![(AbiReg::Gpr(0), ty0, res0), (AbiReg::Gpr(1), ty1, res1)]);
-                            f.blocks[bi].insts.extend(emit);
-                            f.blocks[bi].term = term;
-                        }
+                        emit_guarded_ret(f, &[(&tbl0, ty0, plan0), (&tbl1, ty1, plan1)]);
                         folded += 1;
                         continue;
                     }
@@ -5918,18 +5313,15 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
         }
 
-        // Helper: check if `arm_bb` is a pure side-effect-free trampoline jumping straight to `merge_bb`
-        // (with no phis and only `Const` / `GlobalAddr(Rodata)` insts).
         let pure_arm_target = |arm: BlockId| -> Option<BlockId> {
             let b = &f.blocks[arm.index()];
-            if !b.phis.is_empty() {
-                return None;
-            }
-            if !b
-                .insts
-                .iter()
-                .all(|i| matches!(i, Inst::Const { .. } | Inst::GlobalAddr { kind: GlobalKind::Rodata(_), .. }))
-            {
+            let all_pure = b.insts.iter().all(|i| {
+                matches!(
+                    i,
+                    Inst::Const { .. } | Inst::GlobalAddr { kind: GlobalKind::Rodata(_), .. }
+                )
+            });
+            if !b.phis.is_empty() || !all_pure {
                 return None;
             }
             match b.term {
@@ -5938,10 +5330,6 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
         };
 
-        // Determine the single common `merge_bb`! Either `default_bb` is a trampoline to `merge_bb`, or `default_bb`
-        // itself IS `merge_bb` (when `default` jumps directly to merge with a constant phi arg from `bi`!), OR
-        // Wave 132 (`default_external`): `default_bb` is `Unreachable` / `Trap` / cold panic / dynamic fallback, and
-        // ALL `cases` are pure trampolines into a common `merge_bb`!
         let (merge_bb, default_from_src, default_external) = if let Some(m) = pure_arm_target(default_bb) {
             (m, false, false)
         } else if !f.blocks[default_bb.index()].phis.is_empty() {
@@ -5980,13 +5368,10 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
         if str_phi_pair.is_none() && !scalar_phi_pair && !matches!(phi_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
             continue;
         }
-        // Guard against `src_bb` already having an unwind `lpad` edge to `merge_bb` (would duplicate `src_bb` phi pred).
         if f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(c) if c.lpad == Some(merge_bb))) {
             continue;
         }
 
-        // Verify EVERY case arm is a pure trampoline into `merge_bb` (or jumps directly to `merge_bb`) and has
-        // `src_bb` as its sole predecessor!
         let mut arm_set: Vec<BlockId> = Vec::new();
         let mut ok = true;
         for &(_, cbb) in &cases {
@@ -5997,11 +5382,10 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                 }
                 continue;
             }
-            if preds[cbb.index()].len() != 1 || preds[cbb.index()][0] != src_bb {
-                ok = false;
-                break;
-            }
-            if pure_arm_target(cbb) != Some(merge_bb) {
+            let single_pred_to_merge = preds[cbb.index()].len() == 1
+                && preds[cbb.index()][0] == src_bb
+                && pure_arm_target(cbb) == Some(merge_bb);
+            if !single_pred_to_merge {
                 ok = false;
                 break;
             }
@@ -6016,175 +5400,97 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             if preds[default_bb.index()].len() != 1 || preds[default_bb.index()][0] != src_bb {
                 continue;
             }
-            if !arm_set.contains(&default_bb) {
-                arm_set.push(default_bb);
-            }
+            if !arm_set.contains(&default_bb) { arm_set.push(default_bb); }
         }
-        // Wave 130: `merge_bb` MAY ALSO have external predecessors (e.g. `if fast { 0 } else { match tag { ... } }`!)
-        // — we retain every external `(p, v)` phi arg (`p != src_bb && !arm_set.contains(&p)`) and replace only the
-        // switch's arm edges with ONE single `(pred_bb, res)` edge!
         let rewrite_merge_phi = |phi: &mut crate::ir::Phi, pred_bb: BlockId, arm_set: &[BlockId], res: Val| {
             phi.args.retain(|&(p, _)| p != pred_bb && !arm_set.contains(&p));
             phi.args.push((pred_bb, res));
         };
 
-        // Wave 132 Path M-Exh: Exhaustive (`default = Unreachable`) OR Guarded-Default (`Trap` / cold panic /
-        // dynamic fallback!) `merge_bb` 1-Phi or 2-Phi scalar `Switch`!
+        // Path M-Exh: Exhaustive / Guarded-Default `merge_bb` 1-Phi or 2-Phi scalar `Switch`.
         if default_external {
-            if str_phi_pair.is_some() {
-                continue;
-            }
-            let mut seen = [false; 128];
-            let mut seen_count = 0usize;
-            let mut covered_mask = 0u64;
-            for &(cv, _) in &cases {
-                let idx = ((cv & mask_ty) - min_case) as usize;
-                if idx < limit && !seen[idx] {
-                    seen[idx] = true;
-                    seen_count += 1;
-                    if idx < 64 {
-                        covered_mask |= 1u64 << idx;
-                    }
-                }
-            }
-            let is_contiguous = seen_count == limit;
-            if !is_contiguous && limit > 64 {
-                continue;
-            }
+            if str_phi_pair.is_some() { continue; }
+            let (is_contiguous, covered_mask) = collect_covered_cases(&cases, mask_ty, min_case, limit);
+            if !is_contiguous && limit > 64 { continue; }
             let def_blk = &f.blocks[default_bb.index()];
-            let def_is_unreachable =
-                def_blk.insts.is_empty() && matches!(def_blk.term, Terminator::Unreachable);
-            let src_already_pred =
-                f.blocks[merge_bb.index()].phis[0].args.iter().any(|&(p, _)| p == src_bb);
+            let def_is_unreachable = def_blk.insts.is_empty() && matches!(def_blk.term, Terminator::Unreachable);
+            let src_already_pred = f.blocks[merge_bb.index()].phis[0].args.iter().any(|&(p, _)| p == src_bb);
             let zero_branch_unreach = is_contiguous && def_is_unreachable && !src_already_pred;
-            let phi_const = |pi: usize, from: BlockId| -> Option<u64> {
-                let &(_, v) = f.blocks[merge_bb.index()].phis[pi].args.iter().find(|&&(p, _)| p == from)?;
-                const_val.get(v.index()).copied().flatten()
-            };
-            if scalar_phi_pair {
-                let (ty0, ty1) = (f.blocks[merge_bb.index()].phis[0].ty, f.blocks[merge_bb.index()].phis[1].ty);
-                let (Some(f0), Some(f1)) = (phi_const(0, cases[0].1), phi_const(1, cases[0].1)) else {
-                    continue;
+            let n_phis = if scalar_phi_pair { 2 } else { 1 };
+            let mut tables: Vec<(Vec<u64>, Ty, ScalarTablePlan)> = Vec::with_capacity(n_phis);
+            for pi in 0..n_phis {
+                let pty = f.blocks[merge_bb.index()].phis[pi].ty;
+                let phi_const = |from: BlockId| -> Option<u64> {
+                    let &(_, v) = f.blocks[merge_bb.index()].phis[pi].args.iter().find(|&&(p, _)| p == from)?;
+                    const_val.get(v.index()).copied().flatten().map(|c| c & pty.mask_u64())
                 };
-                let (f0, f1) = (f0 & ty0.mask_u64(), f1 & ty1.mask_u64());
-                let mut tbl0 = vec![f0; limit];
-                let mut tbl1 = vec![f1; limit];
+                let Some(fill) = phi_const(cases[0].1) else {
+                    ok = false;
+                    break;
+                };
+                let mut tbl = vec![fill; limit];
                 for &(cv, cbb) in &cases {
-                    let (Some(v0), Some(v1)) = (phi_const(0, cbb), phi_const(1, cbb)) else {
+                    let Some(v) = phi_const(cbb) else {
                         ok = false;
                         break;
                     };
-                    let idx = ((cv & mask_ty) - min_case) as usize;
-                    tbl0[idx] = v0 & ty0.mask_u64();
-                    tbl1[idx] = v1 & ty1.mask_u64();
+                    tbl[((cv & mask_ty) - min_case) as usize] = v;
                 }
                 if !ok {
-                    continue;
+                    break;
                 }
-                let (Some(plan0), Some(plan1)) = (
-                    plan_scalar_table(&tbl0, f0, ty0, allow_vec_tbl, use_vec_const),
-                    plan_scalar_table(&tbl1, f1, ty1, allow_vec_tbl, use_vec_const),
-                ) else {
-                    continue;
+                let Some(plan) = plan_scalar_table(&tbl, fill, pty, allow_vec_tbl, use_vec_const)
+                else {
+                    ok = false;
+                    break;
                 };
-                let mut emit = Vec::new();
-                let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                let rel64 = if min_case == 0 {
-                    raw64
-                } else {
-                    let r = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-                    r
-                };
-                if zero_branch_unreach {
-                    let res0 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl0, ty0, plan0);
-                    let res1 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl1, ty1, plan1);
-                    f.blocks[bi].insts.extend(emit);
-                    f.blocks[bi].term = Terminator::Jump(merge_bb);
-                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res0);
-                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[1], src_bb, &arm_set, res1);
-                } else {
-                    let lut_bb = f.new_block();
-                    let term = emit_covered_case_guard(
-                        f,
-                        &mut emit,
-                        rel64,
-                        limit,
-                        is_contiguous,
-                        covered_mask,
-                        lut_bb,
-                        default_bb,
-                    );
-                    let mut lut_emit = Vec::new();
-                    let res0 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl0, ty0, plan0);
-                    let res1 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl1, ty1, plan1);
-                    f.blocks[lut_bb.index()].insts = lut_emit;
-                    f.blocks[lut_bb.index()].term = Terminator::Jump(merge_bb);
-                    f.blocks[bi].insts.extend(emit);
-                    f.blocks[bi].term = term;
-                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], lut_bb, &arm_set, res0);
-                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[1], lut_bb, &arm_set, res1);
-                }
-                folded += 1;
-                continue;
-            } else {
-                let Some(f0) = phi_const(0, cases[0].1) else { continue };
-                let fill = f0 & phi_ty.mask_u64();
-                let mut table = vec![fill; limit];
-                for &(cv, cbb) in &cases {
-                    let Some(v) = phi_const(0, cbb) else {
-                        ok = false;
-                        break;
-                    };
-                    table[((cv & mask_ty) - min_case) as usize] = v & phi_ty.mask_u64();
-                }
-                if !ok {
-                    continue;
-                }
-                let Some(plan) = plan_scalar_table(&table, fill, phi_ty, allow_vec_tbl, use_vec_const) else {
-                    continue;
-                };
-                let mut emit = Vec::new();
-                let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-                let rel64 = if min_case == 0 {
-                    raw64
-                } else {
-                    let r = f.new_val(Ty::I64);
-                    emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-                    r
-                };
-                if zero_branch_unreach {
-                    let res = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &table, phi_ty, plan);
-                    f.blocks[bi].insts.extend(emit);
-                    f.blocks[bi].term = Terminator::Jump(merge_bb);
-                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res);
-                } else {
-                    let lut_bb = f.new_block();
-                    let term = emit_covered_case_guard(
-                        f,
-                        &mut emit,
-                        rel64,
-                        limit,
-                        is_contiguous,
-                        covered_mask,
-                        lut_bb,
-                        default_bb,
-                    );
-                    let mut lut_emit = Vec::new();
-                    let res = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &table, phi_ty, plan);
-                    f.blocks[lut_bb.index()].insts = lut_emit;
-                    f.blocks[lut_bb.index()].term = Terminator::Jump(merge_bb);
-                    f.blocks[bi].insts.extend(emit);
-                    f.blocks[bi].term = term;
-                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], lut_bb, &arm_set, res);
-                }
-                folded += 1;
+                tables.push((tbl, pty, plan));
+            }
+            if !ok {
                 continue;
             }
+            let mut emit = Vec::new();
+            let rel64 = emit_rel_index(f, &mut emit, sw_val, sw_ty, min_case);
+            if zero_branch_unreach {
+                let res: Vec<Val> = tables
+                    .iter()
+                    .map(|(tbl, ty, plan)| emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, tbl, *ty, *plan))
+                    .collect();
+                f.blocks[bi].insts.extend(emit);
+                f.blocks[bi].term = Terminator::Jump(merge_bb);
+                for (pi, r) in res.into_iter().enumerate() {
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[pi], src_bb, &arm_set, r);
+                }
+            } else {
+                let lut_bb = f.new_block();
+                let term = emit_covered_case_guard(
+                    f,
+                    &mut emit,
+                    rel64,
+                    limit,
+                    is_contiguous,
+                    covered_mask,
+                    lut_bb,
+                    default_bb,
+                );
+                let mut lut_emit = Vec::new();
+                let res: Vec<Val> = tables
+                    .iter()
+                    .map(|(tbl, ty, plan)| emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, tbl, *ty, *plan))
+                    .collect();
+                f.blocks[lut_bb.index()].insts = lut_emit;
+                f.blocks[lut_bb.index()].term = Terminator::Jump(merge_bb);
+                f.blocks[bi].insts.extend(emit);
+                f.blocks[bi].term = term;
+                for (pi, r) in res.into_iter().enumerate() {
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[pi], lut_bb, &arm_set, r);
+                }
+            }
+            folded += 1;
+            continue;
         }
 
-        // Wave 130: Intra-function 2-Phi scalar pair (`Option<u8|u16|u32|u64>` or `(u8, u8)` tuple) `Switch` ->
-        // shared range check + two zero-load bitmasks / `RegLutPlan`s (`VecTbl16..64`)!
+        // Intra-function 2-Phi scalar pair (`Option<T>` / `(T, U)`) `Switch`.
         if scalar_phi_pair {
             let (ty0, ty1) = (f.blocks[merge_bb.index()].phis[0].ty, f.blocks[merge_bb.index()].phis[1].ty);
             let phi_const = |pi: usize, from: BlockId| -> Option<u64> {
@@ -6194,8 +5500,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             let def_from = if default_from_src { src_bb } else { default_bb };
             let (Some(def0), Some(def1)) = (phi_const(0, def_from), phi_const(1, def_from)) else { continue };
             let (def0, def1) = (def0 & ty0.mask_u64(), def1 & ty1.mask_u64());
-            let mut tbl0 = vec![def0; limit];
-            let mut tbl1 = vec![def1; limit];
+            let (mut tbl0, mut tbl1) = (vec![def0; limit], vec![def1; limit]);
             for &(cv, cbb) in &cases {
                 let from = if cbb == merge_bb { src_bb } else { cbb };
                 let (Some(v0), Some(v1)) = (phi_const(0, from), phi_const(1, from)) else {
@@ -6216,23 +5521,9 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                 continue;
             };
             let mut emit = Vec::new();
-            let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-            let rel64 = if min_case == 0 {
-                raw64
-            } else {
-                let r = f.new_val(Ty::I64);
-                emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-                r
-            };
-            let in_range = f.new_val(Ty::I8);
-            emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: rel64, imm: limit as u64 });
-            let z0 = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: z0, ty: Ty::I64, val: 0 });
-            let safe_idx = f.new_val(Ty::I64);
-            emit.push(Inst::Select { dst: safe_idx, ty: Ty::I64, cond: in_range, tval: rel64, fval: z0 });
+            let (safe_idx, in_range) = emit_guarded_rel_index(f, &mut emit, sw_val, sw_ty, min_case, limit);
             let res0 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl0, def0, ty0, plan0);
             let res1 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl1, def1, ty1, plan1);
-
             f.blocks[bi].insts.extend(emit);
             f.blocks[bi].term = Terminator::Jump(merge_bb);
             rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res0);
@@ -6241,7 +5532,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             continue;
         }
 
-        // Wave 118: Intra-function 2-Phi `&'static str` `(Ptr, I64)` switch -> zero-load register-packed `(base + off, len)`!
+        // Intra-function 2-Phi `&'static str` `(Ptr, I64)` switch -> register-packed `(base + off, len)`.
         if let Some((ptr_pi, len_pi)) = str_phi_pair {
             let phi_ro = |from: BlockId| -> Option<u32> {
                 let &(_, v) = f.blocks[merge_bb.index()].phis[ptr_pi].args.iter().find(|&&(p, _)| p == from)?;
@@ -6253,8 +5544,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             };
             let def_from = if default_from_src { src_bb } else { default_bb };
             let (Some(def_ro), Some(def_len)) = (phi_ro(def_from), phi_len(def_from)) else { continue };
-            let mut ro_tbl = vec![def_ro; limit];
-            let mut len_tbl = vec![def_len; limit];
+            let (mut ro_tbl, mut len_tbl) = (vec![def_ro; limit], vec![def_len; limit]);
             for &(cv, cbb) in &cases {
                 let from = if cbb == merge_bb { src_bb } else { cbb };
                 let (Some(ro), Some(ln)) = (phi_ro(from), phi_len(from)) else {
@@ -6265,63 +5555,37 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                 ro_tbl[idx] = ro;
                 len_tbl[idx] = ln;
             }
-            if !ok {
-                continue;
-            }
+            if !ok { continue; }
             let base_ro = ro_tbl.iter().copied().min().unwrap();
             let rel_offs: Vec<u64> = ro_tbl.iter().map(|&o| (o - base_ro) as u64).collect();
             let off_all_eq = rel_offs.iter().all(|&v| v == rel_offs[0]);
             let len_all_eq = len_tbl.iter().all(|&v| v == len_tbl[0]);
             let off_plan = if off_all_eq { None } else { plan_reg_lut(&rel_offs, Ty::I64, allow_vec_tbl, use_vec_const) };
             let len_plan = if len_all_eq { None } else { plan_reg_lut(&len_tbl, Ty::I64, allow_vec_tbl, use_vec_const) };
-            if (!off_all_eq && off_plan.is_none()) || (!len_all_eq && len_plan.is_none()) {
-                continue;
-            }
+            if (!off_all_eq && off_plan.is_none()) || (!len_all_eq && len_plan.is_none()) { continue; }
 
             let mut emit = Vec::new();
-            let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-            let rel64 = if min_case == 0 {
-                raw64
-            } else {
-                let r = f.new_val(Ty::I64);
-                emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-                r
-            };
-            let in_range = f.new_val(Ty::I8);
-            emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: rel64, imm: limit as u64 });
-            let z0 = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: z0, ty: Ty::I64, val: 0 });
-            let safe_idx = f.new_val(Ty::I64);
-            emit.push(Inst::Select { dst: safe_idx, ty: Ty::I64, cond: in_range, tval: rel64, fval: z0 });
+            let (safe_idx, in_range) = emit_guarded_rel_index(f, &mut emit, sw_val, sw_ty, min_case, limit);
             let off_v = match off_plan {
                 Some(pl) => emit_reg_lut(f, &mut emit, safe_idx, pl),
-                None => {
-                    let c = f.new_val(Ty::I64);
-                    emit.push(Inst::Const { dst: c, ty: Ty::I64, val: rel_offs[0] });
-                    c
-                }
+                None => Pe::new(f, &mut emit).c64(rel_offs[0]),
             };
             let len_in = match len_plan {
                 Some(pl) => emit_reg_lut(f, &mut emit, safe_idx, pl),
-                None => {
-                    let c = f.new_val(Ty::I64);
-                    emit.push(Inst::Const { dst: c, ty: Ty::I64, val: len_tbl[0] });
-                    c
-                }
+                None => Pe::new(f, &mut emit).c64(len_tbl[0]),
             };
-            let base_p = f.new_val(Ty::Ptr);
-            emit.push(Inst::GlobalAddr { dst: base_p, kind: GlobalKind::Rodata(base_ro) });
-            let ptr_in = f.new_val(Ty::Ptr);
-            emit.push(Inst::IntBin { dst: ptr_in, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base_p, rhs: off_v });
-            let def_p = f.new_val(Ty::Ptr);
-            emit.push(Inst::GlobalAddr { dst: def_p, kind: GlobalKind::Rodata(def_ro) });
-            let ptr_out = f.new_val(Ty::Ptr);
-            emit.push(Inst::Select { dst: ptr_out, ty: Ty::Ptr, cond: in_range, tval: ptr_in, fval: def_p });
-            let def_l = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: def_l, ty: Ty::I64, val: def_len });
-            let len_out = f.new_val(Ty::I64);
-            emit.push(Inst::Select { dst: len_out, ty: Ty::I64, cond: in_range, tval: len_in, fval: def_l });
-
+            let (ptr_out, len_out) = {
+                let mut e = Pe::new(f, &mut emit);
+                let base_p = e.f.new_val(Ty::Ptr);
+                e.out.push(Inst::GlobalAddr { dst: base_p, kind: GlobalKind::Rodata(base_ro) });
+                let ptr_in = e.bin(Ty::Ptr, IntBinOp::Add, base_p, off_v);
+                let def_p = e.f.new_val(Ty::Ptr);
+                e.out.push(Inst::GlobalAddr { dst: def_p, kind: GlobalKind::Rodata(def_ro) });
+                let ptr_out = e.sel(Ty::Ptr, in_range, ptr_in, def_p);
+                let def_l = e.c64(def_len);
+                let len_out = e.sel(Ty::I64, in_range, len_in, def_l);
+                (ptr_out, len_out)
+            };
             f.blocks[bi].insts.extend(emit);
             f.blocks[bi].term = Terminator::Jump(merge_bb);
             rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[ptr_pi], src_bb, &arm_set, ptr_out);
@@ -6330,18 +5594,12 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             continue;
         }
 
-        // Look up the constant value contributed to `merge_bb.phis[0]` by each predecessor block.
+        // Single-Phi scalar constant switch -> bitmask / `RegLutPlan`.
         let phi_arg_const = |from: BlockId| -> Option<u64> {
             let &(_, v) = f.blocks[merge_bb.index()].phis[0].args.iter().find(|&&(p, _)| p == from)?;
             const_val.get(v.index()).copied().flatten()
         };
-        let default_val = if default_from_src {
-            phi_arg_const(src_bb)
-        } else {
-            phi_arg_const(default_bb)
-        };
-        let Some(default_val) = default_val else { continue };
-
+        let Some(default_val) = phi_arg_const(if default_from_src { src_bb } else { default_bb }) else { continue };
         let mut table = vec![default_val & phi_ty.mask_u64(); limit];
         for &(cv, cbb) in &cases {
             let from = if cbb == merge_bb { src_bb } else { cbb };
@@ -6351,79 +5609,21 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             };
             table[((cv & mask_ty) - min_case) as usize] = v & phi_ty.mask_u64();
         }
-        if !ok {
-            continue;
-        }
-
-        // Check if `table` admits a zero-load register representation:
-        // (a) Boolean bitmask (`<= 64` or `<= 128`), OR (b) `RegLutPlan` (affine / step-affine / pow2-shift / 1/2/3/4-bit / 16-entry `VecTbl`)!
+        if !ok { continue; }
         let all_bool = table.iter().all(|&v| v <= 1) && default_val <= 1;
         let reg_plan = if all_bool { None } else { plan_reg_lut(&table, phi_ty, allow_vec_tbl, use_vec_const) };
-        if !all_bool && reg_plan.is_none() {
-            continue;
-        }
+        if !all_bool && reg_plan.is_none() { continue; }
 
-        // Build branchless zero-load calculation right at the end of `src_bb`!
         let mut emit = Vec::new();
-        let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
-        let x64 = if min_case == 0 {
-            raw64
-        } else {
-            let rel = f.new_val(Ty::I64);
-            emit.push(Inst::IntBinImm { dst: rel, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
-            rel
+        let x64 = emit_rel_index(f, &mut emit, sw_val, sw_ty, min_case);
+        let val64 = emit_table_or_bitmask(f, &mut emit, x64, &table, reg_plan);
+        let sel64 = {
+            let mut e = Pe::new(f, &mut emit);
+            let in_range = e.cimm(Ty::I64, ICmpOp::ULt, x64, limit as u64);
+            let def_c = e.c64(default_val & phi_ty.mask_u64());
+            e.sel(Ty::I64, in_range, val64, def_c)
         };
-        let val64 = if let Some(plan) = reg_plan {
-            emit_reg_lut(f, &mut emit, x64, plan)
-        } else if limit <= 64 {
-            let mut mask = 0u64;
-            for (i, &v) in table.iter().enumerate() {
-                if v != 0 {
-                    mask |= 1u64 << i;
-                }
-            }
-            let cm = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: cm, ty: Ty::I64, val: mask });
-            let sh = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: x64 });
-            let b = f.new_val(Ty::I64);
-            emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-            b
-        } else {
-            let (mut lo, mut hi) = (0u64, 0u64);
-            for (i, &v) in table.iter().enumerate() {
-                if v != 0 {
-                    if i < 64 {
-                        lo |= 1u64 << i;
-                    } else {
-                        hi |= 1u64 << (i - 64);
-                    }
-                }
-            }
-            let is_hi = f.new_val(Ty::I8);
-            emit.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: x64, imm: 64 });
-            let clo = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
-            let chi = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
-            let word = f.new_val(Ty::I64);
-            emit.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-            let bidx = f.new_val(Ty::I64);
-            emit.push(Inst::IntBinImm { dst: bidx, ty: Ty::I64, op: IntBinOp::And, lhs: x64, imm: 63 });
-            let sh = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: bidx });
-            let b = f.new_val(Ty::I64);
-            emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-            b
-        };
-        let in_range = f.new_val(Ty::I8);
-        emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: x64, imm: limit as u64 });
-        let def_c = f.new_val(Ty::I64);
-        emit.push(Inst::Const { dst: def_c, ty: Ty::I64, val: default_val & phi_ty.mask_u64() });
-        let sel64 = f.new_val(Ty::I64);
-        emit.push(Inst::Select { dst: sel64, ty: Ty::I64, cond: in_range, tval: val64, fval: def_c });
         let res = convert_i64_to_ret(f, &mut emit, sel64, phi_ty);
-
         f.blocks[bi].insts.extend(emit);
         f.blocks[bi].term = Terminator::Jump(merge_bb);
         rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res);
@@ -7069,48 +6269,18 @@ fn emit_register_bitmask_membership(
     hi_mask: u64,
 ) -> Val {
     let limit = if use_64 { 64u64 } else { 128u64 };
-    let raw64 = zext_to_i64(f, emit, x, x_ty);
-    let x64 = if base == 0 {
-        raw64
-    } else {
-        let rel = f.new_val(Ty::I64);
-        emit.push(Inst::IntBinImm { dst: rel, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: base });
-        rel
-    };
+    let x64 = emit_rel_index(f, emit, x, x_ty, base);
+    let mut e = Pe::new(f, emit);
     let bit64 = if use_64 {
-        let cm = f.new_val(Ty::I64);
-        emit.push(Inst::Const { dst: cm, ty: Ty::I64, val: lo_mask });
-        let sh = f.new_val(Ty::I64);
-        emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: x64 });
-        let b = f.new_val(Ty::I64);
-        emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-        b
+        let cm = e.c64(lo_mask);
+        e.unpack_word(cm, x64, 1, 0)
     } else {
-        let is_hi = f.new_val(Ty::I8);
-        emit.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: x64, imm: 64 });
-        let clo = f.new_val(Ty::I64);
-        emit.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo_mask });
-        let chi = f.new_val(Ty::I64);
-        emit.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi_mask });
-        let word = f.new_val(Ty::I64);
-        emit.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
-        let bidx = f.new_val(Ty::I64);
-        emit.push(Inst::IntBinImm { dst: bidx, ty: Ty::I64, op: IntBinOp::And, lhs: x64, imm: 63 });
-        let sh = f.new_val(Ty::I64);
-        emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: bidx });
-        let b = f.new_val(Ty::I64);
-        emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
-        b
+        e.unpack_128(lo_mask, hi_mask, x64, 64, 1, 0)
     };
-    let in_range = f.new_val(Ty::I8);
-    emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: x64, imm: limit });
-    let zero = f.new_val(Ty::I64);
-    emit.push(Inst::Const { dst: zero, ty: Ty::I64, val: 0 });
-    let cond64 = f.new_val(Ty::I64);
-    emit.push(Inst::Select { dst: cond64, ty: Ty::I64, cond: in_range, tval: bit64, fval: zero });
-    let cond8 = f.new_val(Ty::I8);
-    emit.push(Inst::Trunc { dst: cond8, dst_ty: Ty::I8, src_ty: Ty::I64, src: cond64 });
-    cond8
+    let in_range = e.cimm(Ty::I64, ICmpOp::ULt, x64, limit);
+    let zero = e.c64(0);
+    let cond64 = e.sel(Ty::I64, in_range, bit64, zero);
+    e.trunc(Ty::I8, Ty::I64, cond64)
 }
 
 /// Wave 126 (`I-17` Phase 16B): Collapses straight-line value-computed multi-range `u8`/`char` membership
@@ -8373,13 +7543,95 @@ fn emit_v128_const(f: &mut SsaFn, emit: &mut Vec<Inst>, lo: u64, hi: u64, use_ve
     }
 }
 
-/// Emits optimal 1- or 2-load unaligned word/SIMD XOR comparison of `dyn_ptr[0..bytes.len()]` against constant `bytes`
-/// (`1 <= bytes.len() <= 32`), returning `diff64: Ty::I64` (`0` iff ALL bytes match!).
-/// - `1..=8 B`: 1–2 GPR loads (`I8`/`I16`/`I32`/`I64`, overlapping `2×I32` `[0..4)` & `[3..7)` for `7 B`).
-/// - `9..=15 B`: 2 overlapping `I64` GPR loads `[0..8)` & `[N-8..N)` (5 pure GPR insns, 0 SIMD crossing!).
-/// - `16 B`: 1× `V128` SIMD `VecLoad + VecXor + VecAnyTrue` (0 `.rodata` loads!).
-/// - `17..=32 B`: 2× overlapping `V128` SIMD `VecLoad([0..16), [N-16..N)) + VecXor + VecOr + VecAnyTrue`!
-/// Every load stays strictly within `[0..bytes.len())` (100% page-safe, ZERO out-of-bounds reads, ZERO `.rodata` loads!).
+/// Unified 1..=32B unaligned GPR/SIMD constant-byte comparison returning `diff64: Ty::I64` (`0` iff equal;
+/// when `ascii_nocase == true`, folds ASCII letters via per-byte `| 0x20` before XOR).
+fn emit_const_bytes_diff(
+    f: &mut SsaFn,
+    emit: &mut Vec<Inst>,
+    dyn_ptr: Val,
+    bytes: &[u8],
+    ascii_nocase: bool,
+    use_vec_const: bool,
+) -> Val {
+    let chunk = |off: usize, width: usize| -> (u64, u64) {
+        let (mut or_m, mut exp) = (0u64, 0u64);
+        for k in 0..width {
+            let b = bytes[off + k];
+            let m = if ascii_nocase && b.is_ascii_alphabetic() { 0x20u8 } else { 0u8 };
+            or_m |= (m as u64) << (8 * k);
+            exp |= ((b | m) as u64) << (8 * k);
+        }
+        (or_m, exp)
+    };
+    let load_chunk = |f: &mut SsaFn, emit: &mut Vec<Inst>, off: usize, ty: Ty| -> Val {
+        let ld = f.new_val(ty);
+        emit.push(Inst::Load { dst: ld, ty, ptr: dyn_ptr, off: off as i32 });
+        let mut v = zext_to_i64(f, emit, ld, ty);
+        let (or_m, exp) = chunk(off, ty.bytes() as usize);
+        let mut e = Pe::new(f, emit);
+        if or_m != 0 {
+            let cm = e.c64(or_m);
+            v = e.bin(Ty::I64, IntBinOp::Or, v, cm);
+        }
+        if exp != 0 {
+            let ce = e.c64(exp);
+            v = e.bin(Ty::I64, IntBinOp::Xor, v, ce);
+        }
+        v
+    };
+    let vload_chunk = |f: &mut SsaFn, emit: &mut Vec<Inst>, off: usize| -> Val {
+        let mut v = f.new_val(Ty::V128);
+        emit.push(Inst::VecLoad { dst: v, ptr: dyn_ptr, off: off as i32 });
+        let ((or_lo, exp_lo), (or_hi, exp_hi)) = (chunk(off, 8), chunk(off + 8, 8));
+        if or_lo != 0 || or_hi != 0 {
+            let vm = emit_v128_const(f, emit, or_lo, or_hi, use_vec_const);
+            let o = f.new_val(Ty::V128);
+            emit.push(Inst::VecBin { dst: o, elem: VecElem::I8, op: VecBinOp::Or, lhs: v, rhs: vm });
+            v = o;
+        }
+        if exp_lo != 0 || exp_hi != 0 {
+            let ve = emit_v128_const(f, emit, exp_lo, exp_hi, use_vec_const);
+            let x = f.new_val(Ty::V128);
+            emit.push(Inst::VecBin { dst: x, elem: VecElem::I8, op: VecBinOp::Xor, lhs: v, rhs: ve });
+            v = x;
+        }
+        v
+    };
+    let n = bytes.len();
+    let gpr_pair = |f: &mut SsaFn, emit: &mut Vec<Inst>, o0: usize, t0: Ty, o1: usize, t1: Ty| -> Val {
+        let a = load_chunk(f, emit, o0, t0);
+        let b = load_chunk(f, emit, o1, t1);
+        Pe::new(f, emit).bin(Ty::I64, IntBinOp::Or, a, b)
+    };
+    match n {
+        1 => load_chunk(f, emit, 0, Ty::I8),
+        2 => load_chunk(f, emit, 0, Ty::I16),
+        3 => gpr_pair(f, emit, 0, Ty::I16, 2, Ty::I8),
+        4 => load_chunk(f, emit, 0, Ty::I32),
+        5 => gpr_pair(f, emit, 0, Ty::I32, 4, Ty::I8),
+        6 => gpr_pair(f, emit, 0, Ty::I32, 4, Ty::I16),
+        7 => gpr_pair(f, emit, 0, Ty::I32, 3, Ty::I32),
+        8 => load_chunk(f, emit, 0, Ty::I64),
+        9..=15 => gpr_pair(f, emit, 0, Ty::I64, n - 8, Ty::I64),
+        16 => {
+            let x = vload_chunk(f, emit, 0);
+            let any = f.new_val(Ty::I64);
+            emit.push(Inst::VecAnyTrue { dst: any, vec: x });
+            any
+        }
+        17..=32 => {
+            let x0 = vload_chunk(f, emit, 0);
+            let x1 = vload_chunk(f, emit, n - 16);
+            let both = f.new_val(Ty::V128);
+            emit.push(Inst::VecBin { dst: both, elem: VecElem::I8, op: VecBinOp::Or, lhs: x0, rhs: x1 });
+            let any = f.new_val(Ty::I64);
+            emit.push(Inst::VecAnyTrue { dst: any, vec: both });
+            any
+        }
+        _ => unreachable!("emit_const_bytes_diff requires 1 <= len <= 32"),
+    }
+}
+
 fn emit_word_cmp_const_bytes(
     f: &mut SsaFn,
     emit: &mut Vec<Inst>,
@@ -8387,110 +7639,20 @@ fn emit_word_cmp_const_bytes(
     bytes: &[u8],
     use_vec_const: bool,
 ) -> Val {
-    let load_xor = |f: &mut SsaFn, emit: &mut Vec<Inst>, off: i32, ty: Ty, expected: u64| -> Val {
-        let ld = f.new_val(ty);
-        emit.push(Inst::Load { dst: ld, ty, ptr: dyn_ptr, off });
-        let z = zext_to_i64(f, emit, ld, ty);
-        if expected == 0 {
-            z
-        } else {
-            let ce = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: ce, ty: Ty::I64, val: expected });
-            let x = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: x, ty: Ty::I64, op: IntBinOp::Xor, lhs: z, rhs: ce });
-            x
-        }
-    };
-    let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as u64;
-    let u32_at = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as u64;
-    let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-    let combine = |f: &mut SsaFn, emit: &mut Vec<Inst>, a: Val, b: Val| -> Val {
-        let r = f.new_val(Ty::I64);
-        emit.push(Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::Or, lhs: a, rhs: b });
-        r
-    };
-    let vload_xor = |f: &mut SsaFn, emit: &mut Vec<Inst>, off: usize| -> Val {
-        let ld = f.new_val(Ty::V128);
-        emit.push(Inst::VecLoad { dst: ld, ptr: dyn_ptr, off: off as i32 });
-        let lo = u64_at(off);
-        let hi = u64_at(off + 8);
-        if lo == 0 && hi == 0 {
-            ld
-        } else {
-            let cv = emit_v128_const(f, emit, lo, hi, use_vec_const);
-            let x = f.new_val(Ty::V128);
-            emit.push(Inst::VecBin { dst: x, elem: VecElem::I8, op: VecBinOp::Xor, lhs: ld, rhs: cv });
-            x
-        }
-    };
-
-    match bytes.len() {
-        1 => load_xor(f, emit, 0, Ty::I8, bytes[0] as u64),
-        2 => load_xor(f, emit, 0, Ty::I16, u16_at(0)),
-        3 => {
-            let a = load_xor(f, emit, 0, Ty::I16, u16_at(0));
-            let b = load_xor(f, emit, 2, Ty::I8, bytes[2] as u64);
-            combine(f, emit, a, b)
-        }
-        4 => load_xor(f, emit, 0, Ty::I32, u32_at(0)),
-        5 => {
-            let a = load_xor(f, emit, 0, Ty::I32, u32_at(0));
-            let b = load_xor(f, emit, 4, Ty::I8, bytes[4] as u64);
-            combine(f, emit, a, b)
-        }
-        6 => {
-            let a = load_xor(f, emit, 0, Ty::I32, u32_at(0));
-            let b = load_xor(f, emit, 4, Ty::I16, u16_at(4));
-            combine(f, emit, a, b)
-        }
-        7 => {
-            // Overlapping 2-load trick: `[0..4)` and `[3..7)` both lie strictly inside `0..7`!
-            let a = load_xor(f, emit, 0, Ty::I32, u32_at(0));
-            let b = load_xor(f, emit, 3, Ty::I32, u32_at(3));
-            combine(f, emit, a, b)
-        }
-        8 => load_xor(f, emit, 0, Ty::I64, u64_at(0)),
-        9..=15 => {
-            // Wave 112: Overlapping 2×`I64` GPR loads `[0..8)` and `[N-8..N)`!
-            let off2 = bytes.len() - 8;
-            let a = load_xor(f, emit, 0, Ty::I64, u64_at(0));
-            let b = load_xor(f, emit, off2 as i32, Ty::I64, u64_at(off2));
-            combine(f, emit, a, b)
-        }
-        16 => {
-            // Wave 112: Single 128-bit SIMD compare (`VecLoad + VecXor + VecAnyTrue`)!
-            let x = vload_xor(f, emit, 0);
-            let any = f.new_val(Ty::I64);
-            emit.push(Inst::VecAnyTrue { dst: any, vec: x });
-            any
-        }
-        17..=32 => {
-            // Wave 112: Overlapping 2×`V128` SIMD compare (`[0..16)` and `[N-16..N)`)!
-            let off2 = bytes.len() - 16;
-            let x0 = vload_xor(f, emit, 0);
-            let x1 = vload_xor(f, emit, off2);
-            let both = f.new_val(Ty::V128);
-            emit.push(Inst::VecBin { dst: both, elem: VecElem::I8, op: VecBinOp::Or, lhs: x0, rhs: x1 });
-            let any = f.new_val(Ty::I64);
-            emit.push(Inst::VecAnyTrue { dst: any, vec: both });
-            any
-        }
-        _ => unreachable!("emit_word_cmp_const_bytes requires 1 <= len <= 32"),
-    }
+    emit_const_bytes_diff(f, emit, dyn_ptr, bytes, false, use_vec_const)
 }
 
-/// Emits a branchless big-endian `IntUnOp::Bswap` lexicographic comparison (`-1 / 0 / +1` in `ret_ty`)
-/// between `dyn_ptr[0..bytes.len()]` and compile-time constant `bytes` (`1 <= bytes.len() <= 16`).
-///
-/// - `1B`: `Load(I8)`
-/// - `2B`: `Load(I16) + Bswap(I16)` (`rev16` / `rol16`)
-/// - `3B`: `(Bswap(Load(I16, 0)) << 8) | Load(I8, 2)`
-/// - `4B`: `Load(I32) + Bswap(I32)` (`rev w` / `bswap e`)
-/// - `5..=7B`: 2 overlapping `Load(I32) + Bswap(I32)` packed into one big-endian `I64`!
-/// - `8B`: `Load(I64) + Bswap(I64)` (`rev x` / `bswap r`)
-/// - `9..=16B`: 2 overlapping `Load(I64) + Bswap(I64)` + branchless `Select` 128-bit unsigned compare!
-///
-/// 0 branches, 0 loops, 0 calls, 100% portable across ARM64 & x86_64!
+fn emit_ascii_case_cmp_const_bytes(
+    f: &mut SsaFn,
+    emit: &mut Vec<Inst>,
+    dyn_ptr: Val,
+    bytes: &[u8],
+    use_vec_const: bool,
+) -> Val {
+    emit_const_bytes_diff(f, emit, dyn_ptr, bytes, true, use_vec_const)
+}
+
+/// Branchless big-endian `Bswap` lexicographic comparison (`-1 / 0 / +1` in `ret_ty`) for `1..=16` bytes.
 fn emit_lex_cmp_const_bytes(
     f: &mut SsaFn,
     emit: &mut Vec<Inst>,
@@ -8500,275 +7662,65 @@ fn emit_lex_cmp_const_bytes(
     dst: Val,
     ret_ty: Ty,
 ) {
-    let emit_ord_u64 = |f: &mut SsaFn, emit: &mut Vec<Inst>, lhs: Val, rhs: Val| {
-        let gt = f.new_val(Ty::I8);
-        emit.push(Inst::ICmp { dst: gt, ty: Ty::I64, op: ICmpOp::UGt, lhs, rhs });
-        let lt = f.new_val(Ty::I8);
-        emit.push(Inst::ICmp { dst: lt, ty: Ty::I64, op: ICmpOp::ULt, lhs, rhs });
-        let gt64 = f.new_val(Ty::I64);
-        emit.push(Inst::ZExt { dst: gt64, dst_ty: Ty::I64, src_ty: Ty::I8, src: gt });
-        let lt64 = f.new_val(Ty::I64);
-        emit.push(Inst::ZExt { dst: lt64, dst_ty: Ty::I64, src_ty: Ty::I8, src: lt });
-        if ret_ty == Ty::I64 {
-            emit.push(Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: gt64, rhs: lt64 });
+    let load_be = |f: &mut SsaFn, emit: &mut Vec<Inst>, off: i32, ty: Ty| -> Val {
+        let ld = f.new_val(ty);
+        emit.push(Inst::Load { dst: ld, ty, ptr: dyn_ptr, off });
+        let be = if ty == Ty::I8 {
+            ld
         } else {
-            let diff = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: diff, ty: Ty::I64, op: IntBinOp::Sub, lhs: gt64, rhs: lt64 });
-            emit.push(Inst::Trunc { dst, dst_ty: ret_ty, src_ty: Ty::I64, src: diff });
-        }
+            let b = f.new_val(ty);
+            emit.push(Inst::IntUn { dst: b, ty, op: IntUnOp::Bswap, src: ld });
+            b
+        };
+        zext_to_i64(f, emit, be, ty)
     };
-
+    let be_const = |slice: &[u8]| slice.iter().fold(0u64, |acc, &b| (acc << 8) | b as u64);
     let n = bytes.len();
     let (a64, k64) = match n {
-        1 => {
-            let ld = f.new_val(Ty::I8);
-            emit.push(Inst::Load { dst: ld, ty: Ty::I8, ptr: dyn_ptr, off: 0 });
-            let a = f.new_val(Ty::I64);
-            emit.push(Inst::ZExt { dst: a, dst_ty: Ty::I64, src_ty: Ty::I8, src: ld });
-            let k = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: k, ty: Ty::I64, val: bytes[0] as u64 });
-            (a, k)
-        }
-        2 => {
-            let ld = f.new_val(Ty::I16);
-            emit.push(Inst::Load { dst: ld, ty: Ty::I16, ptr: dyn_ptr, off: 0 });
-            let be = f.new_val(Ty::I16);
-            emit.push(Inst::IntUn { dst: be, ty: Ty::I16, op: IntUnOp::Bswap, src: ld });
-            let a = f.new_val(Ty::I64);
-            emit.push(Inst::ZExt { dst: a, dst_ty: Ty::I64, src_ty: Ty::I16, src: be });
-            let k = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: k, ty: Ty::I64, val: u16::from_be_bytes([bytes[0], bytes[1]]) as u64 });
-            (a, k)
-        }
+        1 => (load_be(f, emit, 0, Ty::I8), Pe::new(f, emit).c64(bytes[0] as u64)),
+        2 => (load_be(f, emit, 0, Ty::I16), Pe::new(f, emit).c64(be_const(&bytes[..2]))),
         3 => {
-            let ld0 = f.new_val(Ty::I16);
-            emit.push(Inst::Load { dst: ld0, ty: Ty::I16, ptr: dyn_ptr, off: 0 });
-            let be0 = f.new_val(Ty::I16);
-            emit.push(Inst::IntUn { dst: be0, ty: Ty::I16, op: IntUnOp::Bswap, src: ld0 });
-            let z0 = f.new_val(Ty::I64);
-            emit.push(Inst::ZExt { dst: z0, dst_ty: Ty::I64, src_ty: Ty::I16, src: be0 });
-            let hi = f.new_val(Ty::I64);
-            emit.push(Inst::IntBinImm { dst: hi, ty: Ty::I64, op: IntBinOp::Shl, lhs: z0, imm: 8 });
-            let ld2 = f.new_val(Ty::I8);
-            emit.push(Inst::Load { dst: ld2, ty: Ty::I8, ptr: dyn_ptr, off: 2 });
-            let z2 = f.new_val(Ty::I64);
-            emit.push(Inst::ZExt { dst: z2, dst_ty: Ty::I64, src_ty: Ty::I8, src: ld2 });
-            let a = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: a, ty: Ty::I64, op: IntBinOp::Or, lhs: hi, rhs: z2 });
-            let kv = ((bytes[0] as u64) << 16) | ((bytes[1] as u64) << 8) | (bytes[2] as u64);
-            let k = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: k, ty: Ty::I64, val: kv });
-            (a, k)
+            let z0 = load_be(f, emit, 0, Ty::I16);
+            let z2 = load_be(f, emit, 2, Ty::I8);
+            let mut e = Pe::new(f, emit);
+            let hi = e.bimm(Ty::I64, IntBinOp::Shl, z0, 8);
+            (e.bin(Ty::I64, IntBinOp::Or, hi, z2), e.c64(be_const(&bytes[..3])))
         }
-        4 => {
-            let ld = f.new_val(Ty::I32);
-            emit.push(Inst::Load { dst: ld, ty: Ty::I32, ptr: dyn_ptr, off: 0 });
-            let be = f.new_val(Ty::I32);
-            emit.push(Inst::IntUn { dst: be, ty: Ty::I32, op: IntUnOp::Bswap, src: ld });
-            let a = f.new_val(Ty::I64);
-            emit.push(Inst::ZExt { dst: a, dst_ty: Ty::I64, src_ty: Ty::I32, src: be });
-            let kv = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
-            let k = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: k, ty: Ty::I64, val: kv });
-            (a, k)
-        }
+        4 => (load_be(f, emit, 0, Ty::I32), Pe::new(f, emit).c64(be_const(&bytes[..4]))),
         5..=7 => {
-            let ld0 = f.new_val(Ty::I32);
-            emit.push(Inst::Load { dst: ld0, ty: Ty::I32, ptr: dyn_ptr, off: 0 });
-            let be0 = f.new_val(Ty::I32);
-            emit.push(Inst::IntUn { dst: be0, ty: Ty::I32, op: IntUnOp::Bswap, src: ld0 });
-            let z0 = f.new_val(Ty::I64);
-            emit.push(Inst::ZExt { dst: z0, dst_ty: Ty::I64, src_ty: Ty::I32, src: be0 });
-            let hi = f.new_val(Ty::I64);
-            emit.push(Inst::IntBinImm { dst: hi, ty: Ty::I64, op: IntBinOp::Shl, lhs: z0, imm: 32 });
-            let ld1 = f.new_val(Ty::I32);
-            emit.push(Inst::Load { dst: ld1, ty: Ty::I32, ptr: dyn_ptr, off: (n - 4) as i32 });
-            let be1 = f.new_val(Ty::I32);
-            emit.push(Inst::IntUn { dst: be1, ty: Ty::I32, op: IntUnOp::Bswap, src: ld1 });
-            let z1 = f.new_val(Ty::I64);
-            emit.push(Inst::ZExt { dst: z1, dst_ty: Ty::I64, src_ty: Ty::I32, src: be1 });
-            let a = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: a, ty: Ty::I64, op: IntBinOp::Or, lhs: hi, rhs: z1 });
-            let k_hi = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
-            let k_lo = u32::from_be_bytes([bytes[n - 4], bytes[n - 3], bytes[n - 2], bytes[n - 1]]) as u64;
-            let k = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: k, ty: Ty::I64, val: (k_hi << 32) | k_lo });
-            (a, k)
+            let z0 = load_be(f, emit, 0, Ty::I32);
+            let z1 = load_be(f, emit, (n - 4) as i32, Ty::I32);
+            let mut e = Pe::new(f, emit);
+            let hi = e.bimm(Ty::I64, IntBinOp::Shl, z0, 32);
+            let kv = (be_const(&bytes[..4]) << 32) | be_const(&bytes[n - 4..]);
+            (e.bin(Ty::I64, IntBinOp::Or, hi, z1), e.c64(kv))
         }
-        8 => {
-            let ld = f.new_val(Ty::I64);
-            emit.push(Inst::Load { dst: ld, ty: Ty::I64, ptr: dyn_ptr, off: 0 });
-            let a = f.new_val(Ty::I64);
-            emit.push(Inst::IntUn { dst: a, ty: Ty::I64, op: IntUnOp::Bswap, src: ld });
-            let kv = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
-            let k = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: k, ty: Ty::I64, val: kv });
-            (a, k)
-        }
+        8 => (load_be(f, emit, 0, Ty::I64), Pe::new(f, emit).c64(be_const(&bytes[..8]))),
         9..=16 => {
-            let ld0 = f.new_val(Ty::I64);
-            emit.push(Inst::Load { dst: ld0, ty: Ty::I64, ptr: dyn_ptr, off: 0 });
-            let a_hi = f.new_val(Ty::I64);
-            emit.push(Inst::IntUn { dst: a_hi, ty: Ty::I64, op: IntUnOp::Bswap, src: ld0 });
-            let ld1 = f.new_val(Ty::I64);
-            emit.push(Inst::Load { dst: ld1, ty: Ty::I64, ptr: dyn_ptr, off: (n - 8) as i32 });
-            let a_lo = f.new_val(Ty::I64);
-            emit.push(Inst::IntUn { dst: a_lo, ty: Ty::I64, op: IntUnOp::Bswap, src: ld1 });
-            let k_hi = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: k_hi, ty: Ty::I64, val: u64::from_be_bytes(bytes[0..8].try_into().unwrap()) });
-            let k_lo = f.new_val(Ty::I64);
-            emit.push(Inst::Const {
-                dst: k_lo,
-                ty: Ty::I64,
-                val: u64::from_be_bytes(bytes[n - 8..n].try_into().unwrap()),
-            });
-            let hi_eq = f.new_val(Ty::I8);
-            emit.push(Inst::ICmp { dst: hi_eq, ty: Ty::I64, op: ICmpOp::Eq, lhs: a_hi, rhs: k_hi });
-            let a_sel = f.new_val(Ty::I64);
-            emit.push(Inst::Select { dst: a_sel, ty: Ty::I64, cond: hi_eq, tval: a_lo, fval: a_hi });
-            let k_sel = f.new_val(Ty::I64);
-            emit.push(Inst::Select { dst: k_sel, ty: Ty::I64, cond: hi_eq, tval: k_lo, fval: k_hi });
-            (a_sel, k_sel)
+            let a_hi = load_be(f, emit, 0, Ty::I64);
+            let a_lo = load_be(f, emit, (n - 8) as i32, Ty::I64);
+            let mut e = Pe::new(f, emit);
+            let k_hi = e.c64(be_const(&bytes[..8]));
+            let k_lo = e.c64(be_const(&bytes[n - 8..]));
+            let hi_eq = e.f.new_val(Ty::I8);
+            e.out.push(Inst::ICmp { dst: hi_eq, ty: Ty::I64, op: ICmpOp::Eq, lhs: a_hi, rhs: k_hi });
+            (e.sel(Ty::I64, hi_eq, a_lo, a_hi), e.sel(Ty::I64, hi_eq, k_lo, k_hi))
         }
         _ => unreachable!("emit_lex_cmp_const_bytes requires 1 <= len <= 16"),
     };
-
-    if const_is_lhs {
-        emit_ord_u64(f, emit, k64, a64);
+    let (lhs, rhs) = if const_is_lhs { (k64, a64) } else { (a64, k64) };
+    let (gt, lt, gt64, lt64) = (f.new_val(Ty::I8), f.new_val(Ty::I8), f.new_val(Ty::I64), f.new_val(Ty::I64));
+    emit.extend([
+        Inst::ICmp { dst: gt, ty: Ty::I64, op: ICmpOp::UGt, lhs, rhs },
+        Inst::ICmp { dst: lt, ty: Ty::I64, op: ICmpOp::ULt, lhs, rhs },
+        Inst::ZExt { dst: gt64, dst_ty: Ty::I64, src_ty: Ty::I8, src: gt },
+        Inst::ZExt { dst: lt64, dst_ty: Ty::I64, src_ty: Ty::I8, src: lt },
+    ]);
+    if ret_ty == Ty::I64 {
+        emit.push(Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: gt64, rhs: lt64 });
     } else {
-        emit_ord_u64(f, emit, a64, k64);
-    }
-}
-
-/// Wave 119 + Wave 126: Emits optimal 1–2 load unaligned GPR/SIMD ASCII case-insensitive comparison of
-/// `dyn_ptr[0..bytes.len()]` against constant `bytes` (`1 <= bytes.len() <= 32`), returning `diff64: Ty::I64`
-/// (`0` iff ALL bytes match ignoring ASCII case!).
-///
-/// Exact per-byte mask (`or_mask[i] = 0x20` iff `bytes[i].is_ascii_alphabetic()`, else `0x00`,
-/// `expected[i] = bytes[i] | or_mask[i]`):
-/// - `1..=15 B`: 1–2 GPR loads + `(word | or_mask) ^ expected` (ZERO SIMD crossing!).
-/// - `16 B`: 1× `V128` SIMD `VecLoad + VecOr(or_mask) + VecXor(expected) + VecAnyTrue`!
-/// - `17..=32 B`: 2× overlapping `V128` SIMD (`[0..16)` & `[N-16..N)`) + `VecOr` + `VecAnyTrue`!
-///
-/// Cost: 0 branches, 0 loops, 0 calls, 0 `.rodata` loads, 100% page-safe across ARM64 & x86_64!
-fn emit_ascii_case_cmp_const_bytes(
-    f: &mut SsaFn,
-    emit: &mut Vec<Inst>,
-    dyn_ptr: Val,
-    bytes: &[u8],
-    use_vec_const: bool,
-) -> Val {
-    let chunk_masks = |off: usize, width: usize| -> (u64, u64) {
-        let mut or_m = 0u64;
-        let mut exp = 0u64;
-        for k in 0..width {
-            let b = bytes[off + k];
-            let m = if b.is_ascii_alphabetic() { 0x20u8 } else { 0x00u8 };
-            or_m |= (m as u64) << (8 * k);
-            exp |= ((b | m) as u64) << (8 * k);
-        }
-        (or_m, exp)
-    };
-    let load_fold_xor = |f: &mut SsaFn, emit: &mut Vec<Inst>, off: usize, ty: Ty| -> Val {
-        let ld = f.new_val(ty);
-        emit.push(Inst::Load { dst: ld, ty, ptr: dyn_ptr, off: off as i32 });
-        let z = zext_to_i64(f, emit, ld, ty);
-        let (or_m, exp) = chunk_masks(off, ty.bytes() as usize);
-        let folded = if or_m == 0 {
-            z
-        } else {
-            let cm = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: cm, ty: Ty::I64, val: or_m });
-            let o = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: o, ty: Ty::I64, op: IntBinOp::Or, lhs: z, rhs: cm });
-            o
-        };
-        if exp == 0 {
-            folded
-        } else {
-            let ce = f.new_val(Ty::I64);
-            emit.push(Inst::Const { dst: ce, ty: Ty::I64, val: exp });
-            let x = f.new_val(Ty::I64);
-            emit.push(Inst::IntBin { dst: x, ty: Ty::I64, op: IntBinOp::Xor, lhs: folded, rhs: ce });
-            x
-        }
-    };
-    let vload_fold_xor = |f: &mut SsaFn, emit: &mut Vec<Inst>, off: usize| -> Val {
-        let ld = f.new_val(Ty::V128);
-        emit.push(Inst::VecLoad { dst: ld, ptr: dyn_ptr, off: off as i32 });
-        let (or_lo, exp_lo) = chunk_masks(off, 8);
-        let (or_hi, exp_hi) = chunk_masks(off + 8, 8);
-        let folded = if or_lo == 0 && or_hi == 0 {
-            ld
-        } else {
-            let vm = emit_v128_const(f, emit, or_lo, or_hi, use_vec_const);
-            let o = f.new_val(Ty::V128);
-            emit.push(Inst::VecBin { dst: o, elem: VecElem::I8, op: VecBinOp::Or, lhs: ld, rhs: vm });
-            o
-        };
-        if exp_lo == 0 && exp_hi == 0 {
-            folded
-        } else {
-            let ve = emit_v128_const(f, emit, exp_lo, exp_hi, use_vec_const);
-            let x = f.new_val(Ty::V128);
-            emit.push(Inst::VecBin { dst: x, elem: VecElem::I8, op: VecBinOp::Xor, lhs: folded, rhs: ve });
-            x
-        }
-    };
-    let combine = |f: &mut SsaFn, emit: &mut Vec<Inst>, a: Val, b: Val| -> Val {
-        let r = f.new_val(Ty::I64);
-        emit.push(Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::Or, lhs: a, rhs: b });
-        r
-    };
-
-    match bytes.len() {
-        1 => load_fold_xor(f, emit, 0, Ty::I8),
-        2 => load_fold_xor(f, emit, 0, Ty::I16),
-        3 => {
-            let a = load_fold_xor(f, emit, 0, Ty::I16);
-            let b = load_fold_xor(f, emit, 2, Ty::I8);
-            combine(f, emit, a, b)
-        }
-        4 => load_fold_xor(f, emit, 0, Ty::I32),
-        5 => {
-            let a = load_fold_xor(f, emit, 0, Ty::I32);
-            let b = load_fold_xor(f, emit, 4, Ty::I8);
-            combine(f, emit, a, b)
-        }
-        6 => {
-            let a = load_fold_xor(f, emit, 0, Ty::I32);
-            let b = load_fold_xor(f, emit, 4, Ty::I16);
-            combine(f, emit, a, b)
-        }
-        7 => {
-            let a = load_fold_xor(f, emit, 0, Ty::I32);
-            let b = load_fold_xor(f, emit, 3, Ty::I32);
-            combine(f, emit, a, b)
-        }
-        8 => load_fold_xor(f, emit, 0, Ty::I64),
-        9..=15 => {
-            let off2 = bytes.len() - 8;
-            let a = load_fold_xor(f, emit, 0, Ty::I64);
-            let b = load_fold_xor(f, emit, off2, Ty::I64);
-            combine(f, emit, a, b)
-        }
-        16 => {
-            let x = vload_fold_xor(f, emit, 0);
-            let any = f.new_val(Ty::I64);
-            emit.push(Inst::VecAnyTrue { dst: any, vec: x });
-            any
-        }
-        17..=32 => {
-            let off2 = bytes.len() - 16;
-            let x0 = vload_fold_xor(f, emit, 0);
-            let x1 = vload_fold_xor(f, emit, off2);
-            let both = f.new_val(Ty::V128);
-            emit.push(Inst::VecBin { dst: both, elem: VecElem::I8, op: VecBinOp::Or, lhs: x0, rhs: x1 });
-            let any = f.new_val(Ty::I64);
-            emit.push(Inst::VecAnyTrue { dst: any, vec: both });
-            any
-        }
-        _ => unreachable!("emit_ascii_case_cmp_const_bytes requires 1 <= len <= 32"),
+        let diff = Pe::new(f, emit).bin(Ty::I64, IntBinOp::Sub, gt64, lt64);
+        emit.push(Inst::Trunc { dst, dst_ty: ret_ty, src_ty: Ty::I64, src: diff });
     }
 }
 

@@ -1914,13 +1914,25 @@ fn build_tables() -> X86Tables {
         cmpge.stf_rsp(0, true, S_D);
         b.def(OP_SIMD64, TY_I64, 3, cmpge);
 
-        // 128-bit SSSE3 `pshufb` (`OP_SIMD64`, `ty = TY_I128`, `sub = 0`): `_mm_shuffle_epi8(a, b)`!
-        let mut pshufb = XAsm::new();
-        pshufb.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(0, S_A); // movdqu xmm0, [rsp + S_A]
-        pshufb.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(1, S_B); // movdqu xmm1, [rsp + S_B]
-        pshufb.slice(&[0x66, 0x0F, 0x38, 0x00, 0xC1]); // pshufb xmm0, xmm1
-        pshufb.b(0xF3).slice(&[0x0F, 0x7F]).mem_rsp_hole(0, S_D); // movdqu [rsp + S_D], xmm0
-        b.def(OP_SIMD64, TY_I128, 0, pshufb);
+        // 128-bit SSE2/SSSE3 binary ops (`OP_SIMD64`, `ty = TY_I128`, `sub = 0..=7`):
+        // 0=pshufb, 1=psubusb, 2=pmaddubsw, 3=pmaddwd, 4=pavgb, 5=pmulhuw, 6=paddusb, 7=psubsb.
+        for &(sub, op_bytes) in &[
+            (0u8, &[0x66u8, 0x0F, 0x38, 0x00, 0xC1][..]), // pshufb xmm0, xmm1
+            (1, &[0x66, 0x0F, 0xD8, 0xC1][..]),           // psubusb xmm0, xmm1
+            (2, &[0x66, 0x0F, 0x38, 0x04, 0xC1][..]),     // pmaddubsw xmm0, xmm1
+            (3, &[0x66, 0x0F, 0xF5, 0xC1][..]),           // pmaddwd xmm0, xmm1
+            (4, &[0x66, 0x0F, 0xE0, 0xC1][..]),           // pavgb xmm0, xmm1
+            (5, &[0x66, 0x0F, 0xE4, 0xC1][..]),           // pmulhuw xmm0, xmm1
+            (6, &[0x66, 0x0F, 0xDC, 0xC1][..]),           // paddusb xmm0, xmm1
+            (7, &[0x66, 0x0F, 0xE8, 0xC1][..]),           // psubsb xmm0, xmm1
+        ] {
+            let mut v = XAsm::new();
+            v.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(0, S_A); // movdqu xmm0, [rsp + S_A]
+            v.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(1, S_B); // movdqu xmm1, [rsp + S_B]
+            v.slice(op_bytes);
+            v.b(0xF3).slice(&[0x0F, 0x7F]).mem_rsp_hole(0, S_D); // movdqu [rsp + S_D], xmm0
+            b.def(OP_SIMD64, TY_I128, sub, v);
+        }
     }
 
     let lut_u32 = b.lut.chunks_exact(2).map(|c| (c[0] as u32) | ((c[1] as u32) << 16)).collect();

@@ -83,9 +83,14 @@ fn wrap_subslice<T: Copy>(
     lo: usize,
     len: usize,
 ) -> Result<GpuBuffer<T>, String> {
-    struct Keep(#[allow(dead_code)] GpuBuffer<u8>);
+    struct Keep(GpuBuffer<u8>);
     // SAFETY: the buffer is only held, never used, by the deallocator that drops it.
     unsafe impl Send for Keep {}
+    impl Drop for Keep {
+        fn drop(&mut self) {
+            let _ = &self.0;
+        }
+    }
     let keep = Keep(buf.reinterpret::<u8>());
     // SAFETY: `lo` is page-aligned and `lo + len <= buf.len()`; `keep` retains the backing buffer.
     unsafe { ctx.wrap_pages(buf.as_slice().as_ptr().add(lo) as *mut T, len, keep) }

@@ -210,10 +210,17 @@ struct Shared {
     /// (`share.rs`) this starts `false` until `start_thread` spawns after the host executable is written, so an
     /// invocation before the handoff fails immediately instead of hanging forever.
     may_wait: std::sync::atomic::AtomicBool,
+    /// True when the host binary is already cached on disk and only needs a `~1-2 ms` `posix_spawn` (zero compiler
+    /// threads / zero GPU contention), so `front` can immediately run at full `PoolRole::Shared` speed.
+    cached_spawn: bool,
 }
 
 impl Shared {
     fn new(may_wait: bool) -> Shared {
+        Self::new_with(may_wait, false)
+    }
+
+    fn new_with(may_wait: bool, cached_spawn: bool) -> Shared {
         Shared {
             state: Mutex::new(State::Building),
             ready: Condvar::new(),
@@ -221,6 +228,7 @@ impl Shared {
             waited_us: Default::default(),
             listed: Default::default(),
             may_wait: std::sync::atomic::AtomicBool::new(may_wait),
+            cached_spawn,
         }
     }
 
@@ -258,6 +266,10 @@ impl Pending {
 }
 
 impl PmHost for Pending {
+    fn is_ready(&self) -> bool {
+        self.0.cached_spawn || self.0.state.try_lock().is_ok_and(|s| matches!(&*s, State::Ready(_)))
+    }
+
     fn expand(
         &mut self,
         index: u32,
@@ -459,7 +471,7 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
     {
         let scratch = make_scratch_dir()?;
         let dir = scratch.0.clone();
-        let shared = Arc::new(Shared::new(true));
+        let shared = Arc::new(Shared::new_with(true, true));
         let listed = cached.decls;
         let _ = shared.listed.set(decl_sigs(&listed));
         let (sh, env) = (shared.clone(), cfg.env_set.clone());

@@ -488,6 +488,10 @@ pub(crate) fn finish_tail(
     Ok(())
 }
 
+fn pm_host_ready(opts: &Options) -> bool {
+    opts.pm.as_ref().is_some_and(|p| p.host.lock().is_ok_and(|h| h.is_ready()))
+}
+
 fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front, R) -> Result<HostBack, String>>(
     opts: &Options,
     t0: Instant,
@@ -497,8 +501,15 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let mut tm = Timings::default();
     // Separate critical-path proc-macro host builds (Host #1 on `shared_pool()`, Host #2 on `host2_pool()` at P-core
     // QoS) from the background program build (`MAIN` on `beside_pool()` at `Qos::Utility` during `0..250ms`) so Host
-    // #2 never serializes behind `MAIN` on `beside_pool().job_lock` or runs on E-cores!
-    let role = PoolRole::of(opts.pm.is_some(), opts.share.is_some(), !opts.pm_host_crates.is_empty());
+    // #2 never serializes behind `MAIN` on `beside_pool().job_lock` or runs on E-cores. When the proc-macro host is
+    // already built and ready (serialized giant-graph host or cached host binary), run `MAIN` at full
+    // `PoolRole::Shared` speed (all P-cores + GPU) with zero artificial throttling.
+    let pm_ready_at_start = pm_host_ready(opts);
+    let role = PoolRole::of(
+        opts.pm.is_some() && !pm_ready_at_start,
+        opts.share.is_some(),
+        !opts.pm_host_crates.is_empty(),
+    );
     let beside = role == PoolRole::ProgramBeside;
     if beside {
         concorde_cpu::set_beside(true);
@@ -766,7 +777,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     if trace::front("") {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    let mut early = if defer_pass1_gpu {
+    let mut early = if defer_pass1_gpu || (opts.pm.is_some() && pm_ready_at_start && host.is_none()) {
         None
     } else {
         match &gpu_parser {
@@ -868,11 +879,14 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         }
     };
     let mut pre_pm_done: Option<(usize, Vec<bool>)> = None;
+    let skip_pre_pm_bodies = host.is_none() && (pm_ready_at_start || pm_host_ready(opts));
     if pm_split {
         // Every body of the crates that cannot see a proc macro's output (the std graph, the libraries that do not use
         // the proc-macro crates), while the host is being built; then the proc macros (their invocations wait for the
-        // host) and what their outputs hold. The order is the same whenever the host comes up.
-        if opts.bodies {
+        // host) and what their outputs hold. Skip the Pass-1 body split when the host is already ready
+        // (`host.is_none()`), overlapping all body pre-parsing behind the proc-macro IPC turn and expanding all
+        // bodies in one unified pass.
+        if opts.bodies && !skip_pre_pm_bodies {
             let tb = Instant::now();
             let _span = trace::span("front: bodies before the proc macros");
             let gpu = if defer_pass1_gpu { None } else { gpu_parser.as_ref().map(|p| (&ctx, p)) };
@@ -992,8 +1006,16 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
                     }
                 }
                 let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
-                early =
-                    crate::early::Early::start_filtered_with_budget(&ex, (&ctx, p), &skip2, done_before, 82, 12_000_000)?;
+                let (early_pct, early_cap) =
+                    if !conserve_rss && pre_pm_done.is_none() { (88, 24_000_000) } else { (82, 12_000_000) };
+                early = crate::early::Early::start_filtered_with_budget(
+                    &ex,
+                    (&ctx, p),
+                    &skip2,
+                    done_before,
+                    early_pct,
+                    early_cap,
+                )?;
                 if defer_gpu_lock && early.is_some() {
                     concorde_gpu::release_lock_when_idle();
                 }
@@ -1374,6 +1396,36 @@ mod tests {
         assert_eq!(PoolRole::of(true, false, true), PoolRole::HostBeside);
         // Background `MAIN` program waiting on Host #2 gets `ProgramBeside`.
         assert_eq!(PoolRole::of(true, false, false), PoolRole::ProgramBeside);
+        // When `PmHost::is_ready()` is true (serialized or cached host), `pm_host_ready` promotes `MAIN` to `Shared`.
+        struct StubHost(bool);
+        impl concorde_expand::procmacro::PmHost for StubHost {
+            fn expand(
+                &mut self,
+                _: u32,
+                _: [concorde_expand::procmacro::PmSpan; 3],
+                _: Option<&[concorde_expand::procmacro::PmTok]>,
+                _: &[concorde_expand::procmacro::PmTok],
+                _: &mut dyn concorde_expand::procmacro::PmServices,
+            ) -> Result<concorde_expand::procmacro::PmOut, String> {
+                Ok(Default::default())
+            }
+            fn is_ready(&self) -> bool {
+                self.0
+            }
+        }
+        let mut opts = Options::new("/sysroot");
+        assert!(!pm_host_ready(&opts));
+        opts.pm = Some(concorde_expand::procmacro::PmSetup {
+            host: std::sync::Arc::new(std::sync::Mutex::new(Box::new(StubHost(false)))),
+            crates: vec![],
+        });
+        assert!(!pm_host_ready(&opts));
+        opts.pm = Some(concorde_expand::procmacro::PmSetup {
+            host: std::sync::Arc::new(std::sync::Mutex::new(Box::new(StubHost(true)))),
+            crates: vec![],
+        });
+        assert!(pm_host_ready(&opts));
+        assert_eq!(PoolRole::of(opts.pm.is_some() && !pm_host_ready(&opts), false, false), PoolRole::Shared);
     }
 
     #[test]

@@ -343,44 +343,48 @@ impl<'w> Chk<'w> {
                     }
                     if w.kind(o) == dk::IMPL {
                         push_extra(w.trait_of_impl(o), false);
+                    } else if w.kind(o) == dk::TRAIT {
+                        push_extra(o, false);
                     }
                     o = w.parent(o);
                 }
                 if imp != NONE && w.kind(imp) == dk::IMPL {
                     push_extra(w.trait_of_impl(imp), false);
                 }
+                // Only compute `bound_traits` (and their supertraits) to detect `Deref` predicates for autoderef.
+                // Never add `where`-clause traits or their supertraits into lexical `TraitScope`: per Rust rules,
+                // bounds on type parameters (`T: PrimInt` where `PrimInt: NumCast`) are only inherent candidates on
+                // that parameter (`param_bound_traits`), never in lexical scope for unrelated types like `usize::from`.
                 sc.tmp.bound_traits.clear();
-                let mut d = def;
-                for _ in 0..4 {
-                    if d == NONE {
-                        break;
-                    }
-                    if w.kind(d) == dk::TRAIT && !sc.tmp.bound_traits.contains(&d) {
-                        sc.tmp.bound_traits.push(d);
-                    }
-                    for pr in w.preds_of(d) {
-                        if pr.kind == ppk::TRAIT && pr.a != 0 && !sc.tmp.bound_traits.contains(&pr.b) {
-                            sc.tmp.bound_traits.push(pr.b);
+                if env != 0 {
+                    let mut d = def;
+                    for _ in 0..4 {
+                        if d == NONE {
+                            break;
                         }
-                    }
-                    d = w.generics_parent(d);
-                }
-                // Supertraits.
-                let mut i = 0;
-                while i < sc.tmp.bound_traits.len() && sc.tmp.bound_traits.len() < 64 {
-                    let t = sc.tmp.bound_traits[i];
-                    for pr in w.preds_of(t) {
-                        if pr.kind == ppk::TRAIT
-                            && pr.tags & ppk::TAG_SUPER != 0
-                            && !sc.tmp.bound_traits.contains(&pr.b)
-                        {
-                            sc.tmp.bound_traits.push(pr.b);
+                        if w.kind(d) == dk::TRAIT && !sc.tmp.bound_traits.contains(&d) {
+                            sc.tmp.bound_traits.push(d);
                         }
+                        for pr in w.preds_of(d) {
+                            if pr.kind == ppk::TRAIT && pr.a != 0 && !sc.tmp.bound_traits.contains(&pr.b) {
+                                sc.tmp.bound_traits.push(pr.b);
+                            }
+                        }
+                        d = w.generics_parent(d);
                     }
-                    i += 1;
-                }
-                for &t in &sc.tmp.bound_traits {
-                    push_extra(t, true);
+                    let mut i = 0;
+                    while i < sc.tmp.bound_traits.len() && sc.tmp.bound_traits.len() < 64 {
+                        let t = sc.tmp.bound_traits[i];
+                        for pr in w.preds_of(t) {
+                            if pr.kind == ppk::TRAIT
+                                && pr.tags & ppk::TAG_SUPER != 0
+                                && !sc.tmp.bound_traits.contains(&pr.b)
+                            {
+                                sc.tmp.bound_traits.push(pr.b);
+                            }
+                        }
+                        i += 1;
+                    }
                 }
                 let out = if !has_alias && sc.tmp.extras.is_empty() {
                     TraitScope::Borrowed(base_scope)
@@ -982,5 +986,142 @@ mod tests {
         let chk2 = Chk::new_with_scratch_warm(&f, &w, s, &lang_clone, vec![&b5], sc);
         assert_eq!(&*chk2.bi[0].traits, &[1u32, 2][..]);
         assert_eq!(chk2.bi[0].traits.as_ptr(), ptr1, "warm sibling body must reuse cached Arc<[u32]> trait scope");
+    }
+
+    /// Regression for `rav1e-0.8.1` (`#3788`): `T: PrimInt` where `PrimInt: NumCast` must NOT leak unimported
+    /// supertrait `NumCast` into lexical `TraitScope` (where `usize: NumCast` would hijack prelude `usize::from`),
+    /// while `T::from(...)` still finds `NumCast::from` via `param_bound_traits`.
+    #[test]
+    fn where_clause_supertrait_does_not_leak_into_lexical_scope() {
+        use crate::ast::k;
+        use concorde_resolve::consts::res;
+        use concorde_ty::consts::{pk as ppk, tk};
+        use concorde_ty::solve_cpu::goal::Clause;
+        use concorde_ty::solve_cpu::world::{NS_VALUE, Pred};
+
+        let mut tcx = base_tcx();
+        let usize_ty = ty::UINT0 + 5;
+        let p0 = tcx.mk(tk::PARAM, 0, 7);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let tref_self_numcast = tcx.intern_list(&[p0]);
+        let tref_usize_numcast = tcx.intern_list(&[usize_ty]);
+        let tref_usize_from_bool = tcx.intern_list(&[usize_ty, ty::BOOL]);
+        let tref_t_primint = tcx.intern_list(&[p0]);
+        let numcast_from_sig = fn_sig(&mut tcx, &[p1], ty::UNIT);
+        let from_from_sig = fn_sig(&mut tcx, &[p1], usize_ty);
+        let setup_sig = fn_sig(&mut tcx, &[ty::BOOL], usize_ty);
+        let setup_t_sig = fn_sig(&mut tcx, &[ty::BOOL], ty::UNIT);
+        tcx.freeze();
+
+        let mut w = empty_world(11);
+        let sym_from = 1u32;
+        w.defs = vec![
+            def(dk::MOD, NONE, 0),
+            def(dk::TRAIT, 0, 2),      // 1: NumCast (NOT imported)
+            def(dk::TRAIT, 0, 3),      // 2: PrimInt: NumCast (imported)
+            def(dk::TRAIT, 0, 4),      // 3: From<T> (prelude / imported)
+            def(dk::FN, 0, 5),         // 4: fn setup<T: PrimInt>(a: bool) -> usize
+            def(dk::ASSOC_FN, 1, sym_from), // 5: NumCast::from<U>(U) -> ()
+            def(dk::ASSOC_FN, 3, sym_from), // 6: From::from(T) -> Self
+            def(dk::IMPL, 0, 0),       // 7: impl NumCast for usize
+            def(dk::IMPL, 0, 0),       // 8: impl From<bool> for usize
+            def(dk::FN, 0, 6),         // 9: fn setup_t<T: PrimInt>(a: bool) -> ()
+            def(dk::TY_PARAM, 4, 7),   // 10: T
+        ];
+        w.gen_total[1] = 1;
+        w.gen_total[2] = 1;
+        w.gen_total[3] = 2;
+        (w.gen_total[4], w.gen_own[4], w.ty_of[4]) = (1, 1, setup_sig);
+        (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (2, 1, numcast_from_sig);
+        (w.gen_total[6], w.gen_own[6], w.ty_of[6]) = (2, 0, from_from_sig);
+        (w.impl_trait[7], w.ty_of[7]) = (1, usize_ty);
+        (w.impl_trait[8], w.ty_of[8]) = (3, usize_ty);
+        (w.gen_total[9], w.gen_own[9], w.ty_of[9]) = (1, 1, setup_t_sig);
+
+        // Pred 0: PrimInt: NumCast (TAG_SUPER); Pred 1: setup<T: PrimInt>; Pred 2: setup_t<T: PrimInt>.
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_SUPER, neg: false, a: tref_self_numcast, b: 1 });
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: tref_t_primint, b: 2 });
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: tref_t_primint, b: 2 });
+        (w.pred_first[2], w.pred_count[2]) = (0, 1);
+        (w.pred_first[4], w.pred_count[4]) = (1, 1);
+        (w.pred_first[9], w.pred_count[9]) = (2, 1);
+
+        let simp_usize = concorde_ty::solve_cpu::simp_of(&tcx, usize_ty);
+        w.impls.push(crate::test_util::impl_rec(7, 1, usize_ty, simp_usize, tref_usize_numcast));
+        w.impls.push(crate::test_util::impl_rec(8, 3, usize_ty, simp_usize, tref_usize_from_bool));
+        w.tent = vec![[1, simp_usize, 0], [3, simp_usize, 1]];
+        w.tseg[1] = [0, 0, 1];
+        w.tseg[3] = [1, 1, 2];
+        w.assoc.insert((1, NS_VALUE | sym_from), 5);
+        w.assoc.insert((3, NS_VALUE | sym_from), 6);
+        let mut env_of = concorde_ty::solve_cpu::tcx::FxMap::default();
+        env_of.insert(4, 1);
+        env_of.insert(9, 1);
+        w.set_envs(
+            vec![
+                vec![],
+                vec![
+                    Clause::Trait { trait_def: 2, args: tref_t_primint },
+                    Clause::Trait { trait_def: 1, args: tref_t_primint },
+                ],
+            ],
+            env_of,
+        );
+
+        let mut f = empty_facts(&w);
+        f.syms = ["", "from", "NumCast", "PrimInt", "From", "setup", "setup_t", "T"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // Only PrimInt (2) and From (3) are in scope; NumCast (1) is NOT.
+        f.scope_traits.insert(0, vec![2, 3]);
+        f.param_index.insert(10, 0);
+
+        let mut path_usize_from = 0;
+        let b_usize = Ast::fn_body(4, 1, 0, |a, blk, _| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                a.wrap(k::E_CALL, 0, 0, st, |a, call| {
+                    path_usize_from = a.wrap(k::E_PATH, 0, 0, call, |a, p| {
+                        a.0.res[p as usize] = res::make(res::PRIM, 11); // usize
+                        a.0.rest[p as usize] = 1;
+                        a.node(k::PATH_SEG, 0, sym_from, p);
+                        p
+                    });
+                    a.lit(call, crate::ast::lit::BOOL, 1);
+                });
+            });
+        });
+
+        let mut path_t_from = 0;
+        let b_param = Ast::fn_body(9, 1, 0, |a, blk, _| {
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+                a.wrap(k::E_CALL, 0, 0, st, |a, call| {
+                    path_t_from = a.wrap(k::E_PATH, 0, 0, call, |a, p| {
+                        a.0.res[p as usize] = res::make(res::DEF, 10); // T
+                        a.0.rest[p as usize] = 1;
+                        a.node(k::PATH_SEG, 0, sym_from, p);
+                        p
+                    });
+                    a.lit(call, crate::ast::lit::BOOL, 1);
+                });
+            });
+        });
+
+        let lang = Lang::new(&f);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b_usize, &b_param]);
+        assert!(!chk.bi[0].traits.contains(&1), "unimported supertrait NumCast must NOT leak into TraitScope");
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean, Verdict::Clean]);
+        assert_eq!(
+            typed[0].callee.get(&path_usize_from).map(|&(d, _)| d),
+            Some(6),
+            "usize::from(bool) must resolve to From::from"
+        );
+        assert_eq!(
+            typed[1].callee.get(&path_t_from).map(|&(d, _)| d),
+            Some(5),
+            "T::from(bool) must resolve to NumCast::from via param_bound_traits"
+        );
     }
 }

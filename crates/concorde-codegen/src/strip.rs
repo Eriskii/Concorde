@@ -866,28 +866,59 @@ pub fn fold_identical_ex(m: &mut ModuleBuf, plan: &mut Funcs, max_rounds: usize,
                 compute_sigs(0, live_rs.len());
             }
 
-            let mut elig_meta: Vec<(usize, usize)> = Vec::with_capacity(live_rs.len());
-            let mut sig_first: FxMap<u64, u32> = FxMap::with_capacity_and_hasher(live_rs.len(), Default::default());
-            let mut need_hash: Vec<bool> = Vec::with_capacity(live_rs.len());
-            for (&r, &(sig, active_end)) in live_rs.iter().zip(&pre_sigs) {
-                if active_end == 0 {
-                    continue;
+            // Filter unique pre-signatures via 16-bucket radix sort (parallelized across cores, zero FxMap allocation).
+            let need_hash = vec![false; live_rs.len()];
+            {
+                let mut buckets: [Vec<(u64, u32)>; 16] = std::array::from_fn(|_| Vec::new());
+                let est = live_rs.len() / 16 + 16;
+                for b in &mut buckets {
+                    b.reserve(est);
                 }
-                let idx = elig_meta.len() as u32;
-                elig_meta.push((r, active_end as usize));
-                match sig_first.get(&sig) {
-                    None => {
-                        sig_first.insert(sig, idx);
-                        need_hash.push(false);
+                for (i, &(sig, active_end)) in pre_sigs.iter().enumerate() {
+                    if active_end != 0 {
+                        buckets[(sig >> 60) as usize].push((sig, i as u32));
                     }
-                    Some(&first_idx) => {
-                        need_hash[first_idx as usize] = true;
-                        need_hash.push(true);
+                }
+                let need_atomic: &[AtomicBool] = unsafe {
+                    // SAFETY: `AtomicBool` has identical size and alignment to `bool`; each `i` is unique across buckets.
+                    std::slice::from_raw_parts(need_hash.as_ptr() as *const AtomicBool, need_hash.len())
+                };
+                let process_sig_bucket = |b: &mut Vec<(u64, u32)>| {
+                    b.sort_unstable_by_key(|&(sig, _)| sig);
+                    let mut j = 0usize;
+                    while j < b.len() {
+                        let sig = b[j].0;
+                        let mut k = j + 1;
+                        while k < b.len() && b[k].0 == sig {
+                            k += 1;
+                        }
+                        if k - j >= 2 {
+                            for &(_, idx) in &b[j..k] {
+                                need_atomic[idx as usize].store(true, Ordering::Relaxed);
+                            }
+                        }
+                        j = k;
+                    }
+                };
+                if live_rs.len() >= 4096 {
+                    let b_ptr = buckets.as_mut_ptr() as usize;
+                    shared_pool().for_each_claimed(16, 1, |bi| {
+                        // SAFETY: each worker owns its disjoint bucket `bi < 16`.
+                        let b = unsafe { &mut *(b_ptr as *mut Vec<(u64, u32)>).add(bi) };
+                        process_sig_bucket(b);
+                    });
+                } else {
+                    for b in &mut buckets {
+                        process_sig_bucket(b);
                     }
                 }
             }
-            let cands: Vec<(usize, usize)> =
-                elig_meta.into_iter().zip(need_hash).filter_map(|(item, keep)| keep.then_some(item)).collect();
+            let cands: Vec<(usize, usize)> = live_rs
+                .iter()
+                .zip(&pre_sigs)
+                .zip(&need_hash)
+                .filter_map(|((&r, &(_, active_end)), &keep)| keep.then_some((r, active_end as usize)))
+                .collect();
             if cands.len() < 2 {
                 break;
             }
@@ -923,91 +954,82 @@ pub fn fold_identical_ex(m: &mut ModuleBuf, plan: &mut Funcs, max_rounds: usize,
             (cands, hashes)
         };
 
-        // Group exact equivalence classes deterministically, storing singletons inline in `first_class`
-        // (`SINGLETON_BIT | r`) so unique hashes incur zero heap `Vec` allocations; only duplicate matches
-        // materialize a `Vec` in `classes`.
-        const SINGLETON_BIT: usize = 1usize << (usize::BITS - 1);
+        // Group exact equivalence classes deterministically via 16-bucket radix sort + parallel `funcs_equal`.
         let mut classes: Vec<Vec<(usize, usize)>> = Vec::new(); // elements: (r, len)
-        let mut first_class: FxMap<(u64, u32), usize> = FxMap::with_capacity_and_hasher(cands.len(), Default::default());
-        let mut extra_classes: FxMap<(u64, u32), Vec<usize>> = Default::default();
         {
             let ops = m.ops();
             let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
+            let mut buckets: [Vec<(u64, u32, u32)>; 16] = std::array::from_fn(|_| Vec::new());
             for (&(r, _), &(h, len)) in cands.iter().zip(&hashes) {
-                if len == 0 {
-                    continue;
+                if len != 0 {
+                    buckets[(h >> 60) as usize].push((h, len, r as u32));
                 }
-                let key = (h, len);
-                let s2 = plan.starts[r] as usize;
-                match first_class.get_mut(&key) {
-                    None => {
-                        first_class.insert(key, SINGLETON_BIT | r);
+            }
+            let mut b_classes: [Vec<Vec<(usize, usize)>>; 16] = std::array::from_fn(|_| Vec::new());
+            let starts = &plan.starts;
+            let of_id_ref = &plan.of_id;
+            let tc_ref = &thunk_canon;
+            let group_bucket = |b: &mut Vec<(u64, u32, u32)>, out_cls: &mut Vec<Vec<(usize, usize)>>| {
+                b.sort_unstable();
+                let mut j = 0usize;
+                let mut run_cls: Vec<Vec<(usize, usize)>> = Vec::new();
+                while j < b.len() {
+                    let (h, len, _) = b[j];
+                    let mut k = j + 1;
+                    while k < b.len() && b[k].0 == h && b[k].1 == len {
+                        k += 1;
                     }
-                    Some(slot) => {
-                        let raw = *slot;
-                        if (raw & SINGLETON_BIT) != 0 {
-                            let r1 = raw & !SINGLETON_BIT;
-                            let s1 = plan.starts[r1] as usize;
-                            if funcs_equal(ops, bfo, r1 as u32, s1, r as u32, s2, len as usize, &plan.of_id, &thunk_canon) {
-                                let cid = classes.len();
-                                classes.push(vec![(r1, len as usize), (r, len as usize)]);
-                                *slot = cid;
+                    if k - j >= 2 {
+                        run_cls.clear();
+                        for &(_, _, r_u32) in &b[j..k] {
+                            let r = r_u32 as usize;
+                            let s2 = starts[r] as usize;
+                            if let Some(cls) = run_cls.iter_mut().find(|cls| {
+                                let (rp, _) = cls[0];
+                                funcs_equal(
+                                    ops,
+                                    bfo,
+                                    rp as u32,
+                                    starts[rp] as usize,
+                                    r_u32,
+                                    s2,
+                                    len as usize,
+                                    of_id_ref,
+                                    tc_ref,
+                                )
+                            }) {
+                                cls.push((r, len as usize));
                             } else {
-                                let extras = extra_classes.entry(key).or_default();
-                                if let Some(&ecid) = extras.iter().find(|&&ecid| {
-                                    let (rp, _) = classes[ecid][0];
-                                    funcs_equal(
-                                        ops,
-                                        bfo,
-                                        rp as u32,
-                                        plan.starts[rp] as usize,
-                                        r as u32,
-                                        s2,
-                                        len as usize,
-                                        &plan.of_id,
-                                        &thunk_canon,
-                                    )
-                                }) {
-                                    classes[ecid].push((r, len as usize));
-                                } else {
-                                    let ncid = classes.len();
-                                    classes.push(vec![(r, len as usize)]);
-                                    extras.push(ncid);
-                                }
+                                run_cls.push(vec![(r, len as usize)]);
                             }
-                        } else {
-                            let cid = raw;
-                            let (r1, _) = classes[cid][0];
-                            let s1 = plan.starts[r1] as usize;
-                            if funcs_equal(ops, bfo, r1 as u32, s1, r as u32, s2, len as usize, &plan.of_id, &thunk_canon) {
-                                classes[cid].push((r, len as usize));
-                            } else {
-                                let extras = extra_classes.entry(key).or_default();
-                                if let Some(&ecid) = extras.iter().find(|&&ecid| {
-                                    let (rp, _) = classes[ecid][0];
-                                    funcs_equal(
-                                        ops,
-                                        bfo,
-                                        rp as u32,
-                                        plan.starts[rp] as usize,
-                                        r as u32,
-                                        s2,
-                                        len as usize,
-                                        &plan.of_id,
-                                        &thunk_canon,
-                                    )
-                                }) {
-                                    classes[ecid].push((r, len as usize));
-                                } else {
-                                    let ncid = classes.len();
-                                    classes.push(vec![(r, len as usize)]);
-                                    extras.push(ncid);
-                                }
+                        }
+                        for cls in run_cls.drain(..) {
+                            if cls.len() >= 2 {
+                                out_cls.push(cls);
                             }
                         }
                     }
+                    j = k;
+                }
+            };
+            if cands.len() >= 1024 {
+                let b_ptr = buckets.as_mut_ptr() as usize;
+                let c_ptr = b_classes.as_mut_ptr() as usize;
+                shared_pool().for_each_claimed(16, 1, |bi| {
+                    // SAFETY: each worker owns its disjoint bucket `bi < 16`.
+                    let b = unsafe { &mut *(b_ptr as *mut Vec<(u64, u32, u32)>).add(bi) };
+                    let out_cls = unsafe { &mut *(c_ptr as *mut Vec<Vec<(usize, usize)>>).add(bi) };
+                    group_bucket(b, out_cls);
+                });
+            } else {
+                for (b, out_cls) in buckets.iter_mut().zip(b_classes.iter_mut()) {
+                    group_bucket(b, out_cls);
                 }
             }
+            for bc in b_classes {
+                classes.extend(bc);
+            }
+            classes.sort_unstable_by_key(|cls| cls[0].0);
         }
 
         let mut direct_folds: Vec<(usize, usize)> = Vec::new();
@@ -2319,5 +2341,56 @@ mod wave120_tests {
         // Execute live on Apple Silicon ARM64!
         let mut jit = JitImage::load(&m, JitConfig::default()).unwrap();
         assert_eq!(jit.run(&["w121"]).unwrap(), 117);
+    }
+
+    #[test]
+    fn wave130_parallel_radix_icf_folds_4200_live_functions_deterministically() {
+        use crate::builder::FuncBuilder;
+        use crate::ir::Caps;
+        use concorde_gpu::MetalContext;
+
+        // 4,200 live helper functions = 1,400 distinct bodies × 3 identical copies each,
+        // exercising both parallel 16-bucket radix paths (`live_rs >= 4096` and `cands >= 1024`).
+        const GROUPS: usize = 1400;
+        const COPIES: usize = 3;
+        const HELPERS: usize = GROUPS * COPIES;
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 65_536, funcs: HELPERS + 4, blocks: 64 }).unwrap();
+        let f_entry = m.declare_func();
+        let mut helpers = Vec::with_capacity(HELPERS);
+        for _ in 0..HELPERS {
+            helpers.push(m.declare_func());
+        }
+        m.entry_func = f_entry.0;
+        for (i, &fid) in helpers.iter().enumerate() {
+            let group = (i % GROUPS) as u64;
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let k = b.konst_new(TY_I64, group.wrapping_mul(7) + 1);
+            b.ret_val(TY_I64, k);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, f_entry, 0);
+            let acc = b.konst_new(TY_I64, 0);
+            let rv = b.slot(TY_I64);
+            for &fid in &helpers {
+                b.op(OP_CALL, TY_I64, 0, 0, fid.0, 0);
+                b.op(OP_RETVAL, TY_I64, 0, rv, 0, 0);
+                b.bin(OP_ADD, TY_I64, acc, acc, rv);
+            }
+            b.ret_val(TY_I64, acc);
+            b.finish();
+        }
+        let mut plan = Funcs::reachable(&m);
+        let folded = fold_identical_ex(&mut m, &mut plan, 1, false);
+        assert_eq!(folded, GROUPS * (COPIES - 1));
+        for g in 0..GROUPS {
+            let canon_r = plan.of_id[helpers[g].0 as usize];
+            assert!(plan.live[canon_r as usize]);
+            for c in 1..COPIES {
+                let dup_fid = helpers[c * GROUPS + g].0 as usize;
+                assert_eq!(plan.of_id[dup_fid], canon_r);
+            }
+        }
     }
 }

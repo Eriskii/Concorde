@@ -101,8 +101,6 @@ pub struct Answer {
 }
 
 pub mod af {
-    /// An auto trait assumed to hold without evaluation.
-    pub const AUTO_ASSUMED: u8 = 1;
     /// The answer rests on a provisional cycle result and is not cached beyond its root.
     pub const CYCLE: u8 = 2;
     /// Nested obligations of the selected candidate were evaluated and hold.

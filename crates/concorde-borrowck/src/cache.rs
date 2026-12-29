@@ -1008,6 +1008,24 @@ impl SharedCache {
         self.struct_fields.lock().unwrap_or_else(|e| e.into_inner()).insert(adt, val.clone());
         val
     }
+
+    /// Lock-free cached `sig::struct_disjoint_lt_fields` (bits 10..12 of `def_bits`).
+    pub fn struct_disjoint_lt_fields(&self, cx: &Cx<'_>, adt: u32) -> bool {
+        let Some(slot) = self.def_bits.get(adt as usize) else {
+            return false;
+        };
+        let bits = (slot.load(Ordering::Relaxed) >> 10) & 3;
+        if bits != 0 {
+            return bits == 2;
+        }
+        let v = cx
+            .f
+            .fields
+            .get(&adt)
+            .is_some_and(|fs| crate::sig_adt::struct_disjoint_lt_fields(cx.ar, cx.w, fs, adt));
+        slot.fetch_or((if v { 2u16 } else { 1u16 }) << 10, Ordering::Relaxed);
+        v
+    }
 }
 
 /// Whether type `t` (with enclosing ADT generic args in `env[..env_len]`) can carry any lifetime/region that a

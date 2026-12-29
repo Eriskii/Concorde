@@ -343,6 +343,22 @@ fn fold_global_const_paths<'a>(
     std::borrow::Cow::Owned(out)
 }
 
+/// Looks up a crate root module (`parent == u32::MAX`, `kind == dk::MOD`, matching `name`) in O(`n_crates`) via
+/// `r.croot_def` instead of linearly scanning all `d.defs`.
+pub(super) fn find_root_mod<'a>(d: &'a Dump<'_>, name: u32) -> Option<&'a concorde_resolve::output::Def> {
+    for &id in d.r.croot_def.as_slice() {
+        if let Some(def) = d.defs.get(id as usize)
+            && def.parent == u32::MAX
+            && def.kind == dk::MOD
+            && def.name == name
+            && def.cidx != u32::MAX
+        {
+            return Some(def);
+        }
+    }
+    None
+}
+
 /// Resolves a qualified path `segs` (`crate::Limb::BITS`, `::crypto_bigint::Limb::BITS`, `Limb::BITS`, `Self::BITS`)
 /// to its integer value when it names a `dk::CONST` or an inherent associated constant (`dk::ASSOC_CONST`).
 #[allow(clippy::too_many_arguments)]
@@ -364,9 +380,6 @@ fn resolve_path_const_val(
         let recs = facts.inherent.get(&simp)?;
         let key = concorde_ty::solve_cpu::world::NS_VALUE | (sym & 0x7FFF_FFFF);
         recs.iter().find_map(|&ri| w.assoc.get(&(w.impls[ri as usize].def, key)).copied())
-    };
-    let find_root_mod = |name: u32| {
-        d.defs.iter().find(|def| def.parent == u32::MAX && def.kind == dk::MOD && def.name == name && def.cidx != u32::MAX)
     };
     let r = d.r;
     let def_rec = d.defs.get(owner as usize)?;
@@ -392,7 +405,7 @@ fn resolve_path_const_val(
     let mut cur_cidx = def_rec.module;
     let mut start = 0usize;
     if global {
-        cur_cidx = find_root_mod(segs[0])?.cidx;
+        cur_cidx = find_root_mod(d, segs[0])?.cidx;
         start = 1;
     } else if segs[0] == concorde_lex::sym::KW_CRATE {
         let croot = r.croot.as_slice().get(def_rec.krate as usize).copied().unwrap_or(u32::MAX);
@@ -414,7 +427,7 @@ fn resolve_path_const_val(
     for idx in start..segs.len() - 1 {
         let mut found = lookup_mod_def(r, cur_cidx, NS_TYPE, segs[idx], |_| true);
         if found.is_none() && idx == 0 && !global {
-            found = find_root_mod(segs[0]).map(|x| x.id);
+            found = find_root_mod(d, segs[0]).map(|x| x.id);
         }
         let target = found?;
         let dk_ = w.kind(target);

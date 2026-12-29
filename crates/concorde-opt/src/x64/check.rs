@@ -38,8 +38,9 @@ fn elem_class(e: VecElem) -> X64RegClass {
     if matches!(e, VecElem::F32 | VecElem::F64) { X64RegClass::Xmm } else { X64RegClass::Gpr }
 }
 
-/// The registers `inst` reads and those it writes. A register it leaves with no useful value is in neither.
-pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
+/// The registers `inst` reads and those it writes (`bits 0..16` = GPR, `bits 16..32` = XMM).
+/// When `strict` is `false` (for `undefined_read`), spill saves, `Ret`, and self-zeroing `xor/sub/sbb r, r` are ignored.
+pub(super) fn phys_rw_masks(inst: &X64Inst, strict: bool) -> (u32, u32) {
     use X64RegClass::{Gpr, Xmm};
     let (g, x) = (|r| bit(r, Gpr), |r| bit(r, Xmm));
     let mem = |m: &X64Mem| {
@@ -50,8 +51,8 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
     match inst {
         X64Inst::Mov { dst, src, class } => (bit(*src, *class), bit(*dst, *class)),
         X64Inst::Load { dst, size, mem: m } => (mem(m), bit(*dst, size.class())),
-        // Saving a register to a spill slot is not a use of its value: the allocator saves registers it borrows.
-        X64Inst::Store { mem: X64Mem::Spill { .. }, .. } => (0, 0),
+        // Saving a register to a spill slot is not a use of its value for `undefined_read`.
+        X64Inst::Store { mem: X64Mem::Spill { .. }, .. } if !strict => (0, 0),
         X64Inst::Store { src, size, mem: m } => (mem(m) | bit(*src, size.class()), 0),
         X64Inst::StoreImm { mem: m, .. } | X64Inst::AluToMemImm { mem: m, .. } => (mem(m), 0),
         X64Inst::AluToMem { mem: m, src, .. } => (mem(m) | g(*src), 0),
@@ -68,7 +69,7 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
         X64Inst::Fma { dst, acc, a, b, .. } => (x(*acc) | x(*a) | x(*b), x(*dst)),
         X64Inst::FltUn { dst, src, .. }
         | X64Inst::VecUn { dst, src, .. }
-        | X64Inst::VecRot32Imm16 { dst, src }
+        | X64Inst::VecRot32Imm { dst, src, .. }
         | X64Inst::FpCvt { dst, src, .. } => {
             (x(*src), x(*dst))
         }
@@ -78,7 +79,7 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
         X64Inst::FltToInt { dst, src, .. } => (x(*src), g(*dst)),
         X64Inst::MovGprXmm { dst, src, to_xmm: true, .. } => (g(*src), x(*dst)),
         X64Inst::MovGprXmm { dst, src, to_xmm: false, .. } => (x(*src), g(*dst)),
-        X64Inst::VecConst { dst, .. } => (0, x(*dst)),
+        X64Inst::VecConst { dst, .. } | X64Inst::VecConst128 { dst, .. } => (0, x(*dst)),
         X64Inst::VecSplat { dst, elem, src } => (bit(*src, elem_class(*elem)), x(*dst)),
         X64Inst::VecBsl { dst, mask, tval, fval } => (x(*mask) | x(*tval) | x(*fval), x(*dst)),
         X64Inst::VecBlendv { dst, fval, tval } => (x(*fval) | x(*tval) | 1 << 16, x(*dst)),
@@ -99,17 +100,20 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
             let t = if let X64CallTarget::Indirect(r) = target { g(*r) } else { 0 };
             (t | *arg_gpr_mask as u32 | (*arg_xmm_mask as u32) << 16, 0)
         }
-        // Which registers return values depends on the callers too; an unwritten one is not an error by itself.
-        X64Inst::Ret { .. } => (0, 0),
+        X64Inst::Ret { ret_gpr_mask, ret_xmm_mask } => {
+            if strict { (*ret_gpr_mask as u32 | (*ret_xmm_mask as u32) << 16, 0) } else { (0, 0) }
+        }
         X64Inst::ParCopy(moves) => {
             moves.iter().fold((0, 0), |(r, w), m| (r | bit(m.src, m.class), w | bit(m.dst, m.class)))
         }
         X64Inst::JmpTable { idx, tmp, .. } => (g(*idx), if tmp.is_phys() { g(*tmp) } else { 0 }),
         // `xor r, r` and `sbb r, r` read a register for form only.
-        X64Inst::Alu { dst, lhs, rhs, op: super::mir::X64AluOp::Xor | super::mir::X64AluOp::Sub, .. } if lhs == rhs => {
+        X64Inst::Alu { dst, lhs, rhs, op: super::mir::X64AluOp::Xor | super::mir::X64AluOp::Sub, .. }
+            if !strict && lhs == rhs =>
+        {
             (0, g(*dst))
         }
-        X64Inst::AdcSbb { dst, lhs, rhs, is_sub: true, .. } if lhs == rhs => (0, g(*dst)),
+        X64Inst::AdcSbb { dst, lhs, rhs, is_sub: true, .. } if !strict && lhs == rhs => (0, g(*dst)),
         _ => {
             let (mut r, mut w) = (0, 0);
             inst.for_each_use(|u| r |= bit(u, Gpr));
@@ -117,6 +121,12 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
             (r, w)
         }
     }
+}
+
+/// The registers `inst` reads and those it writes. A register it leaves with no useful value is in neither.
+#[inline]
+pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
+    phys_rw_masks(inst, false)
 }
 
 /// The registers `inst` destroys.
@@ -357,6 +367,7 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::StoreImm { .. }
         | X64Inst::Prefetch { .. }
         | X64Inst::VecConst { .. }
+        | X64Inst::VecConst128 { .. }
         | X64Inst::VecSplat { .. }
         | X64Inst::VecBin { .. }
         | X64Inst::VecBinMem { .. }
@@ -367,7 +378,7 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::VecInsert { .. }
         | X64Inst::VecTbl { .. }
         | X64Inst::VecUnpackLo64 { .. }
-        | X64Inst::VecRot32Imm16 { .. } => before,
+        | X64Inst::VecRot32Imm { .. } => before,
         _ => Flags::Lost,
     }
 }

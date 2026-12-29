@@ -175,7 +175,7 @@ pub(super) fn pred_bound_consts(
     w: &mut World,
     tcx: &mut Tcx,
     impl_self: &concorde_cpu::FxMap<u32, (u32, u32)>,
-    memo: &[u8],
+    memo: &mut Vec<u8>,
     pred_cands: &[&concorde_resolve::output::Def],
     sites: &mut Vec<(u32, u32)>,
 ) {
@@ -205,7 +205,7 @@ pub(super) fn pred_bound_consts(
             match p.kind {
                 concorde_ty::consts::pk::TRAIT if valid_list(tcx, p.a) => {
                     let l = tcx.list(p.a).to_vec();
-                    if !l.iter().any(|&x| is_cand_arg_memo(tcx, x, memo)) {
+                    if !l.iter().any(|&x| is_cand_arg_memo(tcx, x, rw.memo)) {
                         continue;
                     }
                     let Some((b, ws)) = find_matching_trait_bound(dump, paths, tcx, &bounds, p.b, &l) else {
@@ -217,7 +217,7 @@ pub(super) fn pred_bound_consts(
                     }
                 }
                 concorde_ty::consts::pk::PROJ if tcx.kind(p.a) == tk::ALIAS_PROJ => {
-                    if !is_cand_arg_memo(tcx, p.a, memo) && !is_cand_arg_memo(tcx, p.b, memo) {
+                    if !is_cand_arg_memo(tcx, p.a, rw.memo) && !is_cand_arg_memo(tcx, p.b, rw.memo) {
                         continue;
                     }
                     let item = tcx.ent(p.a)[1];
@@ -231,11 +231,11 @@ pub(super) fn pred_bound_consts(
                     let mut na = p.a;
                     let mut nb = p.b;
                     if let Some(tn) = term_node
-                        && is_cand_arg_memo(tcx, nb, memo)
+                        && is_cand_arg_memo(tcx, nb, rw.memo)
                     {
                         nb = rw.walk_kid(tcx, nb, tn);
                     }
-                    if is_cand_arg_memo(tcx, na, memo) {
+                    if is_cand_arg_memo(tcx, na, rw.memo) {
                         let new_a = rw.walk_bound_args(tcx, &alias_args, b, ws);
                         if new_a != alias_args {
                             na = tcx.alias(item, &new_a);
@@ -262,7 +262,7 @@ pub(super) fn opaque_bound_consts(
     facts: &crate::facts::Facts,
     w: &mut World,
     tcx: &mut Tcx,
-    memo: &[u8],
+    memo: &mut Vec<u8>,
     sites: &mut Vec<(u32, u32)>,
 ) {
     for od in dump.defs.len()..w.defs.len() {

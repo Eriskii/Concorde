@@ -973,73 +973,85 @@ fn run_sccp_with_scratch(
 ) -> bool {
     let nb = f.blocks.len();
     let nv = f.val_ty.len();
+    let single_acyclic = nb == 1
+        && f.blocks[0].phis.is_empty()
+        && matches!(
+            f.blocks[0].term,
+            Terminator::Ret(_) | Terminator::TailCall { .. } | Terminator::Trap | Terminator::Unreachable
+        )
+        && !f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()));
 
-    // Wave 126/127: Build flat 2-pass CSR use-lists inside reusable thread-local `SccpScratch` buffers
-    // (0 steady-state heap allocations per function!).
+    // Wave 126/127: Build flat 2-pass CSR use-lists inside reusable thread-local `SccpScratch`
+    // (skipped completely on single-block acyclic functions where 1 forward pass is exact!).
     let use_off = &mut sc.use_off;
-    use_off.clear();
-    use_off.resize(nv + 1, 0);
-    for b in &f.blocks {
-        for phi in &b.phis {
-            for &(_, v) in &phi.args {
-                if v.is_valid() {
-                    use_off[v.index() + 1] += 1;
-                }
-            }
-        }
-        for inst in &b.insts {
-            inst.for_each_use(|v| {
-                if v.is_valid() {
-                    use_off[v.index() + 1] += 1;
-                }
-            });
-        }
-        b.term.for_each_use(|v| {
-            if v.is_valid() {
-                use_off[v.index() + 1] += 1;
-            }
-        });
-    }
-    for i in 1..=nv {
-        use_off[i] += use_off[i - 1];
-    }
-    let total_uses = use_off[nv] as usize;
     let use_buf = &mut sc.use_buf;
-    use_buf.clear();
-    use_buf.resize(total_uses, UseSite::Term(0));
-    let cursor = &mut sc.cursor;
-    cursor.clear();
-    cursor.extend_from_slice(&use_off[..nv]);
-    for (bi, b) in f.blocks.iter().enumerate() {
-        let b32 = bi as u32;
-        for (pi, phi) in b.phis.iter().enumerate() {
-            let site = UseSite::Phi(b32, pi as u32);
-            for &(_, v) in &phi.args {
-                if v.is_valid() {
-                    let pos = cursor[v.index()] as usize;
-                    use_buf[pos] = site;
-                    cursor[v.index()] = (pos + 1) as u32;
+    if !single_acyclic {
+        use_off.clear();
+        use_off.resize(nv + 1, 0);
+        for b in &f.blocks {
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    if v.is_valid() {
+                        use_off[v.index() + 1] += 1;
+                    }
                 }
             }
+            for inst in &b.insts {
+                inst.for_each_use(|v| {
+                    if v.is_valid() {
+                        use_off[v.index() + 1] += 1;
+                    }
+                });
+            }
+            b.term.for_each_use(|v| {
+                if v.is_valid() {
+                    use_off[v.index() + 1] += 1;
+                }
+            });
         }
-        for (ii, inst) in b.insts.iter().enumerate() {
-            let site = UseSite::Inst(b32, ii as u32);
-            inst.for_each_use(|v| {
+        for i in 1..=nv {
+            use_off[i] += use_off[i - 1];
+        }
+        let total_uses = use_off[nv] as usize;
+        use_buf.clear();
+        use_buf.resize(total_uses, UseSite::Term(0));
+        let cursor = &mut sc.cursor;
+        cursor.clear();
+        cursor.extend_from_slice(&use_off[..nv]);
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let b32 = bi as u32;
+            for (pi, phi) in b.phis.iter().enumerate() {
+                let site = UseSite::Phi(b32, pi as u32);
+                for &(_, v) in &phi.args {
+                    if v.is_valid() {
+                        let pos = cursor[v.index()] as usize;
+                        use_buf[pos] = site;
+                        cursor[v.index()] = (pos + 1) as u32;
+                    }
+                }
+            }
+            for (ii, inst) in b.insts.iter().enumerate() {
+                let site = UseSite::Inst(b32, ii as u32);
+                inst.for_each_use(|v| {
+                    if v.is_valid() {
+                        let pos = cursor[v.index()] as usize;
+                        use_buf[pos] = site;
+                        cursor[v.index()] = (pos + 1) as u32;
+                    }
+                });
+            }
+            let tsite = UseSite::Term(b32);
+            b.term.for_each_use(|v| {
                 if v.is_valid() {
                     let pos = cursor[v.index()] as usize;
-                    use_buf[pos] = site;
+                    use_buf[pos] = tsite;
                     cursor[v.index()] = (pos + 1) as u32;
                 }
             });
         }
-        let tsite = UseSite::Term(b32);
-        b.term.for_each_use(|v| {
-            if v.is_valid() {
-                let pos = cursor[v.index()] as usize;
-                use_buf[pos] = tsite;
-                cursor[v.index()] = (pos + 1) as u32;
-            }
-        });
     }
 
     let lat = &mut sc.lat;
@@ -1583,37 +1595,51 @@ fn run_sccp_with_scratch(
         }
     };
 
-    // Main Wegman-Zadeck worklist loop.
-    while !cfg_wl.is_empty() || !ssa_wl.is_empty() {
-        while let Some((_, dst)) = cfg_wl.pop() {
-            let bi = dst as usize;
-            let first = !exec_block[bi];
-            exec_block[bi] = true;
-            for pi in 0..f.blocks[bi].phis.len() {
-                eval_phi(f, bi, pi, lat, exec_edges, ssa_wl);
-            }
-            if first {
-                for ii in 0..f.blocks[bi].insts.len() {
-                    eval_inst(f, bi, ii, lat, exec_edges, cfg_wl, ssa_wl);
-                }
-                eval_term(f, bi, lat, exec_edges, cfg_wl);
-            }
+    if single_acyclic {
+        exec_block[0] = true;
+        for ii in 0..f.blocks[0].insts.len() {
+            eval_inst(f, 0, ii, lat, exec_edges, cfg_wl, ssa_wl);
         }
-        while let Some(v) = ssa_wl.pop() {
-            let start = use_off[v as usize] as usize;
-            let end = use_off[v as usize + 1] as usize;
-            for &site in &use_buf[start..end] {
-                match site {
-                    UseSite::Phi(b, pi) if exec_block[b as usize] => {
-                        eval_phi(f, b as usize, pi as usize, lat, exec_edges, ssa_wl);
+    } else {
+        // Main Wegman-Zadeck worklist loop.
+        while !cfg_wl.is_empty() || !ssa_wl.is_empty() {
+            while let Some((_, dst)) = cfg_wl.pop() {
+                let bi = dst as usize;
+                let first = !exec_block[bi];
+                exec_block[bi] = true;
+                for pi in 0..f.blocks[bi].phis.len() {
+                    eval_phi(f, bi, pi, lat, exec_edges, ssa_wl);
+                }
+                if first {
+                    for ii in 0..f.blocks[bi].insts.len() {
+                        eval_inst(f, bi, ii, lat, exec_edges, cfg_wl, ssa_wl);
                     }
-                    UseSite::Inst(b, ii) if exec_block[b as usize] => {
-                        eval_inst(f, b as usize, ii as usize, lat, exec_edges, cfg_wl, ssa_wl);
+                    eval_term(f, bi, lat, exec_edges, cfg_wl);
+                }
+            }
+            while let Some(v) = ssa_wl.pop() {
+                let start = use_off[v as usize] as usize;
+                let end = use_off[v as usize + 1] as usize;
+                for &site in &use_buf[start..end] {
+                    match site {
+                        UseSite::Phi(b, pi) if exec_block[b as usize] => {
+                            let d = f.blocks[b as usize].phis[pi as usize].dst;
+                            if lat[d.index()] != Lat::Overdefined {
+                                eval_phi(f, b as usize, pi as usize, lat, exec_edges, ssa_wl);
+                            }
+                        }
+                        UseSite::Inst(b, ii) if exec_block[b as usize] => {
+                            let inst = &f.blocks[b as usize].insts[ii as usize];
+                            if inst.dst().is_some_and(|d| lat[d.index()] == Lat::Overdefined) {
+                                continue;
+                            }
+                            eval_inst(f, b as usize, ii as usize, lat, exec_edges, cfg_wl, ssa_wl);
+                        }
+                        UseSite::Term(b) if exec_block[b as usize] => {
+                            eval_term(f, b as usize, lat, exec_edges, cfg_wl);
+                        }
+                        _ => {}
                     }
-                    UseSite::Term(b) if exec_block[b as usize] => {
-                        eval_term(f, b as usize, lat, exec_edges, cfg_wl);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -1628,25 +1654,27 @@ fn run_sccp_with_scratch(
             continue;
         }
         // Replace constant Phis with `Const` instructions at the top of the block.
-        let mut keep_phis = Vec::with_capacity(f.blocks[bi].phis.len());
-        let old_phis = std::mem::take(&mut f.blocks[bi].phis);
-        for mut phi in old_phis {
-            if let Lat::Const(c) = lat[phi.dst.index()]
-                && phi.ty != Ty::I128
-                && phi.ty != Ty::V128
-            {
-                new_consts.push((bi, phi.dst, phi.ty, c));
-                changed = true;
-            } else {
-                let before = phi.args.len();
-                phi.args.retain(|&(p, _)| exec_edges.contains(&(p.0, bi as u32)));
-                if phi.args.len() != before {
+        if !f.blocks[bi].phis.is_empty() {
+            let mut keep_phis = Vec::with_capacity(f.blocks[bi].phis.len());
+            let old_phis = std::mem::take(&mut f.blocks[bi].phis);
+            for mut phi in old_phis {
+                if let Lat::Const(c) = lat[phi.dst.index()]
+                    && phi.ty != Ty::I128
+                    && phi.ty != Ty::V128
+                {
+                    new_consts.push((bi, phi.dst, phi.ty, c));
                     changed = true;
+                } else {
+                    let before = phi.args.len();
+                    phi.args.retain(|&(p, _)| exec_edges.contains(&(p.0, bi as u32)));
+                    if phi.args.len() != before {
+                        changed = true;
+                    }
+                    keep_phis.push(phi);
                 }
-                keep_phis.push(phi);
             }
+            f.blocks[bi].phis = keep_phis;
         }
-        f.blocks[bi].phis = keep_phis;
 
         // Replace pure constant-valued instructions with `Inst::Const`, materialize constant `Inst::IntOvf`,
         // and devirtualize indirect calls whose callee resolved to a known `Lat::FuncAddr(fid)`.
@@ -1931,6 +1959,9 @@ pub(crate) fn compact_unreachable_blocks(f: &mut SsaFn) -> bool {
 
 /// Eliminates `Phi` nodes where every incoming argument (ignoring self-references) is the same value `v`.
 pub(crate) fn simplify_trivial_phis(f: &mut SsaFn) -> bool {
+    if !f.blocks.iter().any(|b| !b.phis.is_empty()) {
+        return false;
+    }
     let nv = f.val_ty.len();
     let mut repl: Vec<Val> = (0..nv as u32).map(Val).collect();
     let mut any = false;
@@ -1985,6 +2016,13 @@ fn collect_lpad_targets(f: &SsaFn) -> Vec<bool> {
 /// Threads edges through empty unconditional-jump blocks `P -> T -> S` when `S` has no `Phi`s (safe & fast).
 fn thread_empty_jumps(f: &mut SsaFn) -> bool {
     let nb = f.blocks.len();
+    if nb <= 1
+        || !f.blocks[1..]
+            .iter()
+            .any(|b| b.phis.is_empty() && b.insts.is_empty() && matches!(b.term, Terminator::Jump(_)))
+    {
+        return false;
+    }
     let is_lpad = collect_lpad_targets(f);
     let mut target: Vec<Option<BlockId>> = vec![None; nb];
     for bi in 1..nb {

@@ -27,7 +27,7 @@ mod tests;
 use bounds::{opaque_bound_consts, paren_bound_seg, pred_bound_consts};
 pub(super) use const_eval::check_variant_discriminants;
 use const_eval::{
-    const_item_value, eval_const_item, eval_const_span, find_const_in_mod, identity_args,
+    const_item_value, eval_const_item, eval_const_span, find_const_in_mod, find_root_mod, identity_args,
     last_path_seg, len_item_in_scope, literal_len, lookup_mod_def, param_default_of, paren_bound_tys,
     rewrite_param_defaults, seg_type_args, typenum_uint_value, usize_value,
 };
@@ -91,22 +91,34 @@ fn ty_kids_have_candidate(tcx: &Tcx, kd: u32, a: u32, b: u32, mut check: impl Fn
 }
 
 #[inline]
-fn is_cand_arg(tcx: &Tcx, x: u32) -> bool {
-    if x & CONST_TAG != 0 { is_expr(tcx, x) } else { has_candidate(tcx, x) }
+pub(super) fn has_candidate_with_memo(tcx: &Tcx, t: u32, memo: &mut Vec<u8>) -> bool {
+    if t == 0 || t as usize >= tcx.n_ents() {
+        return false;
+    }
+    if (t as usize) >= memo.len() {
+        memo.resize(tcx.n_ents(), 0);
+    }
+    let m = memo[t as usize];
+    if m != 0 {
+        return m == 2;
+    }
+    has_candidate_memo(tcx, t, memo)
 }
 
 #[inline]
-fn has_candidate_with_memo(tcx: &Tcx, t: u32, memo: &[u8]) -> bool {
-    if let Some(&m) = memo.get(t as usize) {
+pub(super) fn is_cand_arg_memo(tcx: &Tcx, x: u32, memo: &mut Vec<u8>) -> bool {
+    if x & CONST_TAG != 0 { is_expr(tcx, x) } else { has_candidate_with_memo(tcx, x, memo) }
+}
+
+#[inline]
+fn is_cand_arg_ro(tcx: &Tcx, x: u32, memo: &[u8]) -> bool {
+    if x & CONST_TAG != 0 {
+        is_expr(tcx, x)
+    } else if let Some(&m) = memo.get(x as usize) {
         m == 2
     } else {
-        has_candidate(tcx, t)
+        false
     }
-}
-
-#[inline]
-pub(super) fn is_cand_arg_memo(tcx: &Tcx, x: u32, memo: &[u8]) -> bool {
-    if x & CONST_TAG != 0 { is_expr(tcx, x) } else { has_candidate_with_memo(tcx, x, memo) }
 }
 
 fn has_const_item_uneval(tcx: &Tcx, t: u32, depth: u8) -> bool {
@@ -130,16 +142,6 @@ fn has_const_item_uneval(tcx: &Tcx, t: u32, depth: u8) -> bool {
         }
         _ => false,
     }
-}
-
-/// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`),
-/// inspected directly without per-node `Vec` allocations.
-fn has_candidate(tcx: &Tcx, t: u32) -> bool {
-    if t == 0 || t as usize >= tcx.n_ents() {
-        return false;
-    }
-    let [kd, a, b, _] = tcx.ent(t);
-    ty_kids_have_candidate(tcx, kd, a, b, |c| is_cand_arg(tcx, c))
 }
 
 fn has_candidate_memo(tcx: &Tcx, t: u32, memo: &mut [u8]) -> bool {
@@ -176,8 +178,8 @@ pub(super) struct Rw<'a, 'b> {
     /// The self types of the impls rewritten so far, `impl -> (before, after)`: `Self` in their items' signatures.
     pub(super) impl_self: &'a concorde_cpu::FxMap<u32, (u32, u32)>,
     pub(super) facts: &'a crate::facts::Facts,
-    /// Precomputed per-type candidate memo (`1` = no candidate, `2` = has candidate) for `t < memo.len()`.
-    pub(super) memo: &'a [u8],
+    /// Precomputed (and lazily extended) per-type candidate memo (`1` = no candidate, `2` = has candidate).
+    pub(super) memo: &'a mut Vec<u8>,
 }
 
 
@@ -295,12 +297,6 @@ impl Rw<'_, '_> {
         if segs.len() < 2 {
             return None;
         }
-        let find_root_mod = |name: u32| {
-            self.d
-                .defs
-                .iter()
-                .find(|d| d.parent == u32::MAX && d.kind == dk::MOD && d.name == name && d.cidx != u32::MAX)
-        };
         let def_rec = self.d.defs.get(self.def as usize)?;
         let mut cur_cidx = def_rec.module;
         let mut start = 0usize;
@@ -317,7 +313,7 @@ impl Rw<'_, '_> {
             return None;
         }
         if global {
-            cur_cidx = find_root_mod(segs[0])?.cidx;
+            cur_cidx = find_root_mod(self.d, segs[0])?.cidx;
             start = 1;
         } else if segs[0] == concorde_lex::sym::KW_CRATE {
             let croot = r.croot.as_slice().get(def_rec.krate as usize).copied().unwrap_or(u32::MAX);
@@ -339,7 +335,7 @@ impl Rw<'_, '_> {
         for idx in start..segs.len() - 1 {
             let mut found = lookup_mod_def(r, cur_cidx, concorde_resolve::consts::NS_TYPE, segs[idx], |_| true);
             if found.is_none() && idx == 0 && !global && !braced && (cast.is_none() || segs.len() > 2) {
-                found = find_root_mod(segs[0]).map(|d| d.id);
+                found = find_root_mod(self.d, segs[0]).map(|d| d.id);
             }
             let d = found?;
             let dk_ = self.w.kind(d);
@@ -607,7 +603,7 @@ impl Rw<'_, '_> {
         if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
             return t;
         }
-        if self.memo.get(t as usize) == Some(&1) && !(self.values_only && has_const_item_uneval(tcx, t, 0)) {
+        if !has_candidate_with_memo(tcx, t, self.memo) && !(self.values_only && has_const_item_uneval(tcx, t, 0)) {
             return t;
         }
         let d = self.d;
@@ -770,7 +766,7 @@ impl Rw<'_, '_> {
             let c = self.d.out_of(m)?;
             explicit.push(self.walk_kid(tcx, c, m));
         }
-        subst_alias(tcx, self.facts, alias, at, ng, &explicit)
+        subst_alias(tcx, self.facts, alias, at, ng, &explicit, self.memo)
     }
 
     pub(super) fn walk_trait_args(&mut self, tcx: &mut Tcx, args: &[u32], n: u32) -> Vec<u32> {
@@ -815,7 +811,7 @@ impl Rw<'_, '_> {
         };
         if let Some(ws_node) = ws
             && !out.is_empty()
-            && is_cand_arg(tcx, out[0])
+            && is_cand_arg_memo(tcx, out[0], self.memo)
         {
             let new_self = self.walk_kid(tcx, out[0], ws_node);
             out[0] = new_self;
@@ -839,6 +835,7 @@ fn subst_alias(
     at: u32,
     ng: usize,
     explicit: &[u32],
+    memo: &mut Vec<u8>,
 ) -> Option<u32> {
     if explicit.len() > ng {
         return None;
@@ -847,7 +844,7 @@ fn subst_alias(
     args.extend_from_slice(explicit);
     for i in explicit.len()..ng {
         let dt = param_default_of(facts, alias, i as u32)?;
-        if is_cand_arg(tcx, dt) {
+        if is_cand_arg_memo(tcx, dt, memo) {
             return None;
         }
         args.push(tcx.subst(dt, &args));
@@ -997,7 +994,7 @@ pub(super) fn anon_consts(
         for (ri, r) in impls_slice.iter().enumerate() {
             if r.def != u32::MAX {
                 let st = ty_of.get(r.def as usize).copied().unwrap_or(0);
-                if st != 0 && memo.get(st as usize) == Some(&2) {
+                if st != 0 && (memo.get(st as usize) == Some(&2) || has_const_item_uneval(tcx_ref, st, 0)) {
                     self_recs.entry(r.def).or_default().push(ri);
                 }
             }
@@ -1051,10 +1048,10 @@ pub(super) fn anon_consts(
                         let p = preds[i];
                         match p.kind {
                             concorde_ty::consts::pk::TRAIT if valid_list(tcx_ref, p.a) => {
-                                tcx_ref.list(p.a).iter().any(|&x| is_cand_arg_memo(tcx_ref, x, memo))
+                                tcx_ref.list(p.a).iter().any(|&x| is_cand_arg_ro(tcx_ref, x, memo))
                             }
                             concorde_ty::consts::pk::PROJ => {
-                                is_cand_arg_memo(tcx_ref, p.a, memo) || is_cand_arg_memo(tcx_ref, p.b, memo)
+                                is_cand_arg_ro(tcx_ref, p.a, memo) || is_cand_arg_ro(tcx_ref, p.b, memo)
                             }
                             _ => false,
                         }
@@ -1129,6 +1126,7 @@ pub(super) fn anon_consts(
     let rewrite_one = |def: &concorde_resolve::output::Def,
                            w: &mut World,
                            tcx: &mut Tcx,
+                           memo: &mut Vec<u8>,
                            impl_self: &mut concorde_cpu::FxMap<u32, (u32, u32)>,
                            sites: &mut Vec<(u32, u32)>,
                            trefs: &mut Vec<(usize, u32)>|
@@ -1137,7 +1135,7 @@ pub(super) fn anon_consts(
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
         // `self`, `&self`, `&mut self` of an item of a rewritten impl (no type node to walk).
         let self_ty = (def.kind == dk::ASSOC_FN).then(|| impl_self.get(&w.parent(def.id)).copied()).flatten();
-        let comps = components(dump, tcx, def.kind, def.node, t, memo, self_ty.is_some());
+        let comps = components(dump, tcx, def.kind, def.node, t, memo.as_slice(), self_ty.is_some());
         // A generic fn's own parameters; a field's are its ADT's (its type is substituted with the ADT's arguments).
         let generics = match def.kind {
             dk::FN | dk::ASSOC_FN => Some(def.id),
@@ -1205,7 +1203,7 @@ pub(super) fn anon_consts(
             // An impl's self type is also its record's, and the first argument of its trait ref.
             if def.kind == dk::IMPL {
                 impl_self.insert(def.id, (t, nt));
-                let update_rec = |rec: &mut concorde_ty::solve_cpu::world::ImplRec, tcx: &mut Tcx| {
+                let update_rec = |rec: &mut concorde_ty::solve_cpu::world::ImplRec, tcx: &mut Tcx, memo: &mut Vec<u8>| {
                     if rec.self_ty == t {
                         rec.self_ty = nt;
                     }
@@ -1224,11 +1222,15 @@ pub(super) fn anon_consts(
                 };
                 if let Some(ris) = self_recs.get(&def.id) {
                     for &ri in ris {
-                        update_rec(&mut w.impls[ri], tcx);
+                        update_rec(&mut w.impls[ri], tcx, memo);
+                    }
+                } else if let Some(ris) = tref_recs.get(&def.id) {
+                    for &ri in ris {
+                        update_rec(&mut w.impls[ri], tcx, memo);
                     }
                 } else {
                     for rec in w.impls.iter_mut().filter(|r| r.def == def.id) {
-                        update_rec(rec, tcx);
+                        update_rec(rec, tcx, memo);
                     }
                 }
             }
@@ -1236,29 +1238,47 @@ pub(super) fn anon_consts(
         }
         false
     };
-    for _ in 0..4 {
-        let mut changed = false;
-        for &def in &aliases {
-            if !has_candidate_with_memo(tcx, w.ty_of[def.id as usize], memo) {
-                continue;
+    {
+        let _s = concorde_cpu::trace::span("anon rewrite: aliases");
+        for _ in 0..4 {
+            let mut changed = false;
+            for &def in &aliases {
+                if !has_candidate_with_memo(tcx, w.ty_of[def.id as usize], &mut cand_memo) {
+                    continue;
+                }
+                if rewrite_one(def, w, tcx, &mut cand_memo, &mut impl_self, &mut sites, &mut trefs) {
+                    changed = true;
+                }
             }
-            if rewrite_one(def, w, tcx, &mut impl_self, &mut sites, &mut trefs) {
-                changed = true;
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
+    }
+    {
+        let _s = concorde_cpu::trace::span("anon rewrite: impl_cands");
+        for &def in &impl_cands {
+            rewrite_one(def, w, tcx, &mut cand_memo, &mut impl_self, &mut sites, &mut trefs);
         }
     }
-    for &def in &impl_cands {
-        rewrite_one(def, w, tcx, &mut impl_self, &mut sites, &mut trefs);
+    {
+        let _s = concorde_cpu::trace::span("anon rewrite: cands");
+        for &def in cands.iter().filter(|d| !matches!(d.kind, dk::TY_ALIAS | dk::IMPL)) {
+            rewrite_one(def, w, tcx, &mut cand_memo, &mut impl_self, &mut sites, &mut trefs);
+        }
     }
-    for &def in cands.iter().filter(|d| !matches!(d.kind, dk::TY_ALIAS | dk::IMPL)) {
-        rewrite_one(def, w, tcx, &mut impl_self, &mut sites, &mut trefs);
+    {
+        let _s = concorde_cpu::trace::span("anon rewrite: pred_bound_consts");
+        pred_bound_consts(dump, &paths, facts, w, tcx, &impl_self, &mut cand_memo, &pred_cands, &mut sites);
     }
-    pred_bound_consts(dump, &paths, facts, w, tcx, &impl_self, memo, &pred_cands, &mut sites);
-    rewrite_shorthand_proj_trefs(w, tcx, memo, &tref_recs);
-    opaque_bound_consts(dump, &paths, facts, w, tcx, memo, &mut sites);
+    {
+        let _s = concorde_cpu::trace::span("anon rewrite: shorthand_proj_trefs");
+        rewrite_shorthand_proj_trefs(w, tcx, &mut cand_memo, &tref_recs);
+    }
+    {
+        let _s = concorde_cpu::trace::span("anon rewrite: opaque_bound_consts");
+        opaque_bound_consts(dump, &paths, facts, w, tcx, &mut cand_memo, &mut sites);
+    }
     drop(sp);
     sites.extend_from_slice(discr_sites);
     sites
@@ -1270,10 +1290,10 @@ pub(super) fn anon_consts(
 fn rewrite_shorthand_proj_trefs(
     w: &mut World,
     tcx: &mut Tcx,
-    memo: &[u8],
+    memo: &mut Vec<u8>,
     tref_recs: &concorde_cpu::FxMap<u32, Vec<usize>>,
 ) {
-    fn subst_proj(w: &World, def: u32, tcx: &mut Tcx, memo: &[u8], t: u32, depth: u8) -> u32 {
+    fn subst_proj(w: &World, def: u32, tcx: &mut Tcx, memo: &mut Vec<u8>, t: u32, depth: u8) -> u32 {
         if depth > 8 || t == 0 || t & CONST_TAG != 0 || !has_candidate_with_memo(tcx, t, memo) {
             return t;
         }

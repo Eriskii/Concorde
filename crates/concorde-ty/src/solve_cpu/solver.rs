@@ -146,9 +146,8 @@ impl RawVars {
 
 /// A solver's owned memory (`Solver::into_owned`), freed when dropped (nothing reads it).
 #[allow(clippy::type_complexity)]
-pub struct Owned(
-    #[allow(dead_code)]
-    Box<(
+pub struct Owned {
+    _inner: Box<(
         Option<Tcx>,
         Vec<Node>,
         FxMap<Key, u32>,
@@ -158,7 +157,7 @@ pub struct Owned(
         FxMap<u32, u32>,
         FxMap<(u32, u32), u32>,
     )>,
-);
+}
 
 pub struct Solver<'w> {
     pub tcx: Tcx,
@@ -329,14 +328,14 @@ impl<'w> Solver<'w> {
     /// another thread (a check worker's solvers, which the check would otherwise wait for at its end).
     pub fn into_owned(self) -> Owned {
         let (tcx, mut o) = self.split_tcx();
-        o.0.0 = Some(tcx);
+        o._inner.0 = Some(tcx);
         o
     }
 
     /// The interner, and the rest of what the solver owns (`into_owned`).
     pub fn split_tcx(self) -> (Tcx, Owned) {
         let Solver { tcx, nodes, cache, raw, envs, want, def_envs, opaque_envs, .. } = self;
-        (tcx, Owned(Box::new((None, nodes, cache, raw, envs, want, def_envs, opaque_envs))))
+        (tcx, Owned { _inner: Box::new((None, nodes, cache, raw, envs, want, def_envs, opaque_envs)) })
     }
 
     pub fn add_env(&mut self, clauses: Vec<Clause>) -> u32 {

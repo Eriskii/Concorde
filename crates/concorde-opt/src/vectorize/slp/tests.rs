@@ -3485,3 +3485,175 @@ fn wave129_vec3a_truncate_pack_pure_vec_cse_and_exit_phi_live_jit() {
         assert_eq!(g0(buf.as_ptr(), 1), g1(buf.as_ptr(), 1));
     }
 }
+
+/// Wave 130: Verifies (1) `propagate_copies` unlocks ARM64 by-element `fmul.4s v_d, v_col, v_p.s[lane]` with ZERO
+/// `dup.4s` on `glam`'s `VecInsert(VecSplat(I64, dup32))`, (2) dominator-scoped cross-block pure `V128` CSE, and
+/// (3) `hoist_loop_vconsts` hoists non-trivial (`lo != hi`) `VecConst` out of call-free loops ONLY (never past a call).
+#[test]
+fn wave130_glam_copy_prop_by_elem_fmul_cross_block_cse_and_vconst_hoist_live_jit() {
+    use crate::ir::{AbiReg, CallInfo, CallTarget};
+
+    // 1. `glam` dup32 `VecInsert(VecSplat(I64)) -> FMul` + dominated child duplicate `VecTbl`:
+    let mut f = SsaFn::new(0, "_f0".into());
+    let (b0, b1, b2) = (f.new_block(), f.new_block(), f.new_block());
+    let (pv, pc, po, fl) = (f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, pv),
+        (AbiReg::Gpr(1), Ty::Ptr, pc),
+        (AbiReg::Gpr(2), Ty::Ptr, po),
+        (AbiReg::Gpr(3), Ty::I64, fl),
+    ];
+    let (vp, col, ex0, tr, zx, sh, pk, sp, ins, prod, tbl_a, tbl_b, sum) = (
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I32),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+    );
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: pv, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+        Inst::Param { dst: pc, reg: AbiReg::Gpr(1), ty: Ty::Ptr },
+        Inst::Param { dst: po, reg: AbiReg::Gpr(2), ty: Ty::Ptr },
+        Inst::Param { dst: fl, reg: AbiReg::Gpr(3), ty: Ty::I64 },
+        Inst::VecLoad { dst: vp, ptr: pv, off: 0 },
+        Inst::VecLoad { dst: col, ptr: pc, off: 0 },
+        Inst::VecExtract { dst: ex0, dst_ty: Ty::I64, elem: VecElem::I64, vec: vp, lane: 0 },
+        Inst::Trunc { dst: tr, dst_ty: Ty::I32, src_ty: Ty::I64, src: ex0 },
+        Inst::ZExt { dst: zx, src_ty: Ty::I32, dst_ty: Ty::I64, src: tr },
+        Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: ex0, imm: 32 },
+        Inst::IntBin { dst: pk, ty: Ty::I64, op: IntBinOp::Or, lhs: zx, rhs: sh },
+        Inst::VecSplat { dst: sp, elem: VecElem::I64, src: pk },
+        Inst::VecInsert { dst: ins, elem: VecElem::I64, vec: sp, lane: 1, val: pk },
+        Inst::VecBin { dst: prod, elem: VecElem::F32, op: VecBinOp::FMul, lhs: col, rhs: ins },
+        Inst::VecTbl { dst: tbl_a, table: vp, idx: col },
+        Inst::VecStore { ptr: po, off: 0, val: prod },
+    ];
+    f.blocks[b0.index()].term =
+        Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: fl, imm: 0, then_bb: b1, else_bb: b2 };
+    f.blocks[b1.index()].insts = vec![
+        Inst::VecTbl { dst: tbl_b, table: vp, idx: col },
+        Inst::VecBin { dst: sum, elem: VecElem::I8, op: VecBinOp::Add, lhs: tbl_a, rhs: tbl_b },
+        Inst::VecStore { ptr: po, off: 16, val: sum },
+    ];
+    f.blocks[b1.index()].term = Terminator::Jump(b2);
+    f.blocks[b2.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    let mut fv = f.clone();
+    assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 3);
+    fv.verify().unwrap();
+    assert!(
+        !fv.blocks[b1.index()].insts.iter().any(|i| matches!(i, Inst::VecTbl { .. })),
+        "cross-block dominator CSE must eliminate duplicate VecTbl in b1:\n{}",
+        crate::dump::text(&fv)
+    );
+    assert!(
+        !fv.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::Copy { .. })),
+        "propagate_copies + DCE must leave zero stale Copy in b0:\n{}",
+        crate::dump::text(&fv)
+    );
+
+    // 2. `hoist_loop_vconsts`: hoists non-trivial (`lo != hi`) `VecConst` out of call-free loops only (never calls)!
+    let build_vconst_loop = |with_call: bool| -> (SsaFn, BlockId, BlockId) {
+        let mut g = SsaFn::new(0, "vconst_loop".into());
+        let (pre, hdr, exit) = (g.new_block(), g.new_block(), g.new_block());
+        let (pin, pout, n) = (g.new_val(Ty::Ptr), g.new_val(Ty::Ptr), g.new_val(Ty::I64));
+        let (z0, iv, iv_n, vx, vc, vr, off) = (
+            g.new_val(Ty::I64),
+            g.new_val(Ty::I64),
+            g.new_val(Ty::I64),
+            g.new_val(Ty::V128),
+            g.new_val(Ty::V128),
+            g.new_val(Ty::V128),
+            g.new_val(Ty::Ptr),
+        );
+        g.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pin), (AbiReg::Gpr(1), Ty::Ptr, pout), (AbiReg::Gpr(2), Ty::I64, n)];
+        g.blocks[pre.index()].insts = vec![
+            Inst::Param { dst: pin, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+            Inst::Param { dst: pout, reg: AbiReg::Gpr(1), ty: Ty::Ptr },
+            Inst::Param { dst: n, reg: AbiReg::Gpr(2), ty: Ty::I64 },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        g.blocks[pre.index()].term = Terminator::Jump(hdr);
+        g.blocks[hdr.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(pre, z0), (hdr, iv_n)] }];
+        let mut h_insts = vec![
+            Inst::PtrIdx { dst: off, base: pin, idx: iv, scale: 4 },
+            Inst::VecLoad { dst: vx, ptr: off, off: 0 },
+            Inst::VecConst { dst: vc, lo: 0x0706_0504_0302_0100, hi: 0x0F0E_0D0C_0B0A_0908 },
+            Inst::VecTbl { dst: vr, table: vc, idx: vx },
+            Inst::VecStore { ptr: pout, off: 0, val: vr },
+        ];
+        if with_call {
+            h_insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(77),
+                args: vec![],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })));
+        }
+        h_insts.push(Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 });
+        g.blocks[hdr.index()].insts = h_insts;
+        g.blocks[hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, rhs: n, then_bb: hdr, else_bb: exit };
+        g.blocks[exit.index()].term = Terminator::Ret(vec![]);
+        g.verify().unwrap();
+        (g, pre, hdr)
+    };
+    let (mut g_cf, pre_cf, hdr_cf) = build_vconst_loop(false);
+    assert!(runs_of_stores(&mut g_cf, OptTarget::Arm64Macos) >= 1);
+    g_cf.verify().unwrap();
+    assert!(
+        g_cf.blocks[pre_cf.index()].insts.iter().any(|i| matches!(i, Inst::VecConst { .. }))
+            && !g_cf.blocks[hdr_cf.index()].insts.iter().any(|i| matches!(i, Inst::VecConst { .. })),
+        "call-free loop VecConst table must hoist to preheader:\n{}",
+        crate::dump::text(&g_cf)
+    );
+    let (mut g_call, pre_call, hdr_call) = build_vconst_loop(true);
+    let _ = runs_of_stores(&mut g_call, OptTarget::Arm64Macos);
+    g_call.verify().unwrap();
+    assert!(
+        !g_call.blocks[pre_call.index()].insts.iter().any(|i| matches!(i, Inst::VecConst { .. }))
+            && g_call.blocks[hdr_call.index()].insts.iter().any(|i| matches!(i, Inst::VecConst { .. })),
+        "call-containing loop MUST NOT hoist VecConst across Call:\n{}",
+        crate::dump::text(&g_call)
+    );
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let nf_s = crate::emit_a64::compile_fn(&f).unwrap();
+        let nf_v = crate::emit_a64::compile_fn(&fv).unwrap();
+        // Verify ZERO `dup.4s` (`0x4E04_0400`) and direct by-element `fmul.4s` (`0x4F80_9000` mask `0xFF80_F400`)!
+        assert!(
+            nf_v.words.iter().all(|&w| (w & 0xFFE0_FC00) != 0x4E04_0400),
+            "propagate_copies + isel_vec must emit ZERO dup.4s!"
+        );
+        assert!(
+            nf_v.words.iter().any(|&w| (w & 0xFF80_F400) == 0x4F80_9000),
+            "must emit ARM64 by-element fmul.4s v_d, v_col, v_p.s[lane]!"
+        );
+        let j = jit(vec![nf_s, nf_v]);
+        let f0: extern "C" fn(*const f32, *const f32, *mut u8, u64) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f1: extern "C" fn(*const f32, *const f32, *mut u8, u64) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let vp_in = [2.5f32, -1.25, 3.0, 4.0];
+        let col_in = [1.5f32, 2.0, -3.5, 0.25];
+        for fl in [0u64, 1] {
+            let (mut o0, mut o1) = ([0u8; 32], [0u8; 32]);
+            f0(vp_in.as_ptr(), col_in.as_ptr(), o0.as_mut_ptr(), fl);
+            f1(vp_in.as_ptr(), col_in.as_ptr(), o1.as_mut_ptr(), fl);
+            assert_eq!(o0, o1, "live JIT wave130 glam by-elem fmul + cross-block CSE mismatch fl={fl}");
+        }
+    }
+}

@@ -3,6 +3,14 @@ use super::*;
 use crate::test_util::base_tcx;
 use concorde_ty::consts::ty;
 
+fn has_candidate(tcx: &Tcx, t: u32) -> bool {
+    has_candidate_with_memo(tcx, t, &mut Vec::new())
+}
+
+fn is_cand_arg(tcx: &Tcx, x: u32) -> bool {
+    is_cand_arg_memo(tcx, x, &mut Vec::new())
+}
+
 /// Regression for `wgpu_core::command::render` (`type AttachmentDataVec<T> = ArrayVec<T, MAX_TOTAL_ATTACHMENTS>`):
 /// generic type aliases whose body was rewritten to hold `ck::UNEVAL` must substitute use-site arguments (and any
 /// omitted default parameters) cleanly into the rewritten alias body.
@@ -21,7 +29,8 @@ fn generic_type_alias_substitutes_rewritten_const_and_default() {
     let expected = tcx.mk(tk::ADT, 2, expected_args);
 
     let mut facts = crate::facts::Facts::default();
-    let got = subst_alias(&mut tcx, &facts, 3, av_body, 1, &[attach_ty]);
+    let mut memo = Vec::new();
+    let got = subst_alias(&mut tcx, &facts, 3, av_body, 1, &[attach_ty], &mut memo);
     assert_eq!(got, Some(expected));
     assert!(!has_candidate(&tcx, got.unwrap()));
 
@@ -35,7 +44,7 @@ fn generic_type_alias_substitutes_rewritten_const_and_default() {
     facts.param_index.insert(7, 1);
     facts.param_default.insert(7, ty::UNIT);
 
-    let got_def = subst_alias(&mut tcx, &facts, 5, pair_body, 2, &[attach_ty]);
+    let got_def = subst_alias(&mut tcx, &facts, 5, pair_body, 2, &[attach_ty], &mut memo);
     assert_eq!(got_def, Some(expected_pair));
     assert!(!has_candidate(&tcx, got_def.unwrap()));
 }

@@ -335,7 +335,9 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                 };
                 let loop_lookahead: u8 = if leads_to_loop[s.index()] && !unlikely_inner_loop { 0 } else { 1 };
                 let has_call = matches!(sb.term, Terminator::TailCall { .. })
-                    || sb.insts.iter().any(|i| matches!(i, Inst::Call(_)));
+                    || sb.insts.iter().any(|i| {
+                        matches!(i, Inst::Call(_) | Inst::AtomicCas { .. } | Inst::AtomicRmw { .. })
+                    });
                 let call_pen: u8 = if has_call { 1 } else { 0 };
                 scored.push((
                     loop_prio,
@@ -512,6 +514,273 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                 }
             }
             _ => {}
+        }
+    }
+
+    // 4. Wave 130: Split hot fallthrough critical edges (`bi -> bi + 1` where `bi` has 2 distinct branch targets,
+    // neither block is cold, and `bi + 1` has non-trivial Phi inputs from `bi`) IN PLACE right between `bi` and
+    // `bi + 1`. Otherwise both ARM64 `isel.rs` and x86_64 `x64/isel.rs` append a tail Phi-copy trampoline at the
+    // very end of the function (`b tail; ...; tail: mov r, k; b bi+1`), paying 2 taken branches + an I-cache hop
+    // on hot fast paths (`16,891` sites across `rustc-main`, incl. `intern_ty`/`intern_predicate`/`mk_args`!).
+    if nb >= 2 {
+        let mut is_lpad_final = vec![false; nb];
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if let Inst::Call(ci) = inst
+                    && let Some(lp) = ci.lpad
+                    && lp.index() < nb
+                {
+                    is_lpad_final[lp.index()] = true;
+                }
+            }
+        }
+        // `0` = none, `1` = split `else_bb == bi + 1`, `2` = split `then_bb == bi + 1` (for `BrIf`).
+        let mut split_kind = vec![0u8; nb];
+        let mut n_splits = 0usize;
+        for bi in 0..(nb - 1) {
+            if f.blocks[bi].is_cold || f.blocks[bi + 1].is_cold || is_lpad_final[bi + 1] {
+                continue;
+            }
+            if f.blocks[bi + 1].phis.is_empty() {
+                continue;
+            }
+            let next = BlockId((bi + 1) as u32);
+            let kind = match f.blocks[bi].term {
+                Terminator::BrICmp { then_bb, else_bb, .. }
+                | Terminator::BrICmpImm { then_bb, else_bb, .. }
+                    if else_bb == next && then_bb != next =>
+                {
+                    1
+                }
+                Terminator::BrIf { then_bb, else_bb, .. } if else_bb == next && then_bb != next => 1,
+                Terminator::BrIf { then_bb, else_bb, .. } if then_bb == next && else_bb != next => 2,
+                _ => 0,
+            };
+            if kind == 0 {
+                continue;
+            }
+            let src_bb = BlockId(bi as u32);
+            let needs_copy = f.blocks[bi + 1]
+                .phis
+                .iter()
+                .any(|phi| phi.args.len() >= 2 && phi.args.iter().any(|&(p, v)| p == src_bb && v.is_valid()));
+            if needs_copy {
+                split_kind[bi] = kind;
+                n_splits += 1;
+            }
+        }
+        if n_splits > 0 {
+            let mut old_to_new = Vec::with_capacity(nb);
+            let mut cur_id = 0u32;
+            for &sk in &split_kind {
+                old_to_new.push(BlockId(cur_id));
+                cur_id += 1;
+                if sk != 0 {
+                    cur_id += 1;
+                }
+            }
+            let depths: Vec<u16> = f.blocks.iter().map(|b| b.loop_depth).collect();
+            let old_blocks = std::mem::take(&mut f.blocks);
+            let mut final_blocks = Vec::with_capacity(cur_id as usize);
+            for (bi, mut blk) in old_blocks.into_iter().enumerate() {
+                for phi in &mut blk.phis {
+                    for (p, _) in &mut phi.args {
+                        let pi = p.index();
+                        *p = if pi + 1 == bi && split_kind[pi] != 0 {
+                            BlockId(old_to_new[pi].0 + 1)
+                        } else {
+                            old_to_new[pi]
+                        };
+                    }
+                }
+                for inst in &mut blk.insts {
+                    if let Inst::Call(ci) = inst
+                        && let Some(lp) = &mut ci.lpad
+                    {
+                        *lp = old_to_new[lp.index()];
+                    }
+                }
+                let sk = split_kind[bi];
+                if sk != 0 {
+                    let edge_bb = BlockId(old_to_new[bi].0 + 1);
+                    match &mut blk.term {
+                        Terminator::BrICmp { then_bb, else_bb, .. }
+                        | Terminator::BrICmpImm { then_bb, else_bb, .. }
+                        | Terminator::BrIf { then_bb, else_bb, .. } => {
+                            if sk == 1 {
+                                *then_bb = old_to_new[then_bb.index()];
+                                *else_bb = edge_bb;
+                            } else {
+                                *then_bb = edge_bb;
+                                *else_bb = old_to_new[else_bb.index()];
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    final_blocks.push(blk);
+                    final_blocks.push(crate::ir::Block {
+                        phis: Vec::new(),
+                        insts: Vec::new(),
+                        term: Terminator::Jump(old_to_new[bi + 1]),
+                        loop_depth: depths[bi].min(depths[bi + 1]),
+                        is_cold: false,
+                    });
+                } else {
+                    blk.term.remap_succs(|s| *s = old_to_new[s.index()]);
+                    final_blocks.push(blk);
+                }
+            }
+            f.blocks = final_blocks;
+        }
+    }
+
+    // 4b. Wave 130: Pre-target splitting for hot taken critical edges and conditional loop backedges.
+    // Whenever hot block `ti` (`1 <= ti < nb`) has Phi nodes and `ti - 1` does NOT fall through into `ti`
+    // (or `ti` is a loop header `depth[ti] > depth[ti - 1]` with a hot conditional backedge `src >= ti`),
+    // inserting a single inline `edge_bb` (`Jump(ti)`) immediately BEFORE `ti` lets `src -> edge_bb`
+    // execute its Phi copies and fall straight through into `ti` (`1` branch instead of `2`, eliminating
+    // cold tail `b.cc tramp -> mov -> b ti` double-jumps!).
+    let nb2 = f.blocks.len();
+    if nb2 >= 2 {
+        let mut is_lpad2 = vec![false; nb2];
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if let Inst::Call(ci) = inst
+                    && let Some(lp) = ci.lpad
+                    && lp.index() < nb2
+                {
+                    is_lpad2[lp.index()] = true;
+                }
+            }
+        }
+        let mut split_src: Vec<Option<usize>> = vec![None; nb2];
+        let mut n_pre_splits = 0usize;
+        for ti in 1..nb2 {
+            if f.blocks[ti].is_cold
+                || is_lpad2[ti]
+                || f.blocks[ti].phis.is_empty()
+                || f.blocks[ti].phis.iter().all(|phi| phi.args.len() < 2)
+            {
+                continue;
+            }
+            let t_id = BlockId(ti as u32);
+            let prev_targets_t = match &f.blocks[ti - 1].term {
+                Terminator::Jump(s) => *s == t_id,
+                Terminator::BrIf { then_bb, else_bb, .. }
+                | Terminator::BrICmp { then_bb, else_bb, .. }
+                | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                    *then_bb == t_id || *else_bb == t_id
+                }
+                Terminator::Switch { default, cases, .. } => {
+                    *default == t_id || cases.iter().any(|&(_, c)| c == t_id)
+                }
+                _ => false,
+            };
+            let t_depth = f.blocks[ti].loop_depth;
+            let is_loop_hdr_entry = t_depth > f.blocks[ti - 1].loop_depth;
+            if prev_targets_t && !is_loop_hdr_entry {
+                continue;
+            }
+            let mut best: Option<(bool, u16, usize, usize)> = None;
+            for &(p, v) in &f.blocks[ti].phis[0].args {
+                let si = p.index();
+                if si == ti - 1 || si >= nb2 || f.blocks[si].is_cold {
+                    continue;
+                }
+                let is_cond_edge = match f.blocks[si].term {
+                    Terminator::BrIf { then_bb, else_bb, .. }
+                    | Terminator::BrICmp { then_bb, else_bb, .. }
+                    | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                        then_bb != else_bb && (then_bb == t_id || else_bb == t_id)
+                    }
+                    _ => false,
+                };
+                if !is_cond_edge {
+                    continue;
+                }
+                let is_backedge = si >= ti && f.blocks[si].loop_depth >= t_depth;
+                if prev_targets_t && !is_backedge {
+                    continue;
+                }
+                let has_valid = v.is_valid()
+                    || f.blocks[ti]
+                        .phis
+                        .iter()
+                        .any(|phi| phi.args.iter().any(|&(pp, pv)| pp == p && pv.is_valid()));
+                if !has_valid {
+                    continue;
+                }
+                let dist = (si as isize - ti as isize).unsigned_abs();
+                let cand = (is_backedge, f.blocks[si].loop_depth, usize::MAX - dist, si);
+                if best.is_none_or(|b| cand > b) {
+                    best = Some(cand);
+                }
+            }
+            if let Some((_, _, _, si)) = best {
+                split_src[ti] = Some(si);
+                n_pre_splits += 1;
+            }
+        }
+        if n_pre_splits > 0 {
+            let mut old_to_new = Vec::with_capacity(nb2);
+            let mut cur_id = 0u32;
+            for &src in &split_src {
+                if src.is_some() {
+                    cur_id += 1;
+                }
+                old_to_new.push(BlockId(cur_id));
+                cur_id += 1;
+            }
+            let depths: Vec<u16> = f.blocks.iter().map(|b| b.loop_depth).collect();
+            let old_blocks = std::mem::take(&mut f.blocks);
+            let mut final_blocks = Vec::with_capacity(cur_id as usize);
+            for (bi, mut blk) in old_blocks.into_iter().enumerate() {
+                if let Some(si) = split_src[bi] {
+                    final_blocks.push(crate::ir::Block {
+                        phis: Vec::new(),
+                        insts: Vec::new(),
+                        term: Terminator::Jump(old_to_new[bi]),
+                        loop_depth: depths[si].min(depths[bi]),
+                        is_cold: false,
+                    });
+                }
+                for phi in &mut blk.phis {
+                    for (p, _) in &mut phi.args {
+                        let pi = p.index();
+                        *p = if split_src[bi] == Some(pi) {
+                            BlockId(old_to_new[bi].0 - 1)
+                        } else {
+                            old_to_new[pi]
+                        };
+                    }
+                }
+                for inst in &mut blk.insts {
+                    if let Inst::Call(ci) = inst
+                        && let Some(lp) = &mut ci.lpad
+                    {
+                        *lp = old_to_new[lp.index()];
+                    }
+                }
+                match &mut blk.term {
+                    Terminator::BrIf { then_bb, else_bb, .. }
+                    | Terminator::BrICmp { then_bb, else_bb, .. }
+                    | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                        let remap_edge = |tgt: BlockId| -> BlockId {
+                            let ti = tgt.index();
+                            if split_src[ti] == Some(bi) {
+                                BlockId(old_to_new[ti].0 - 1)
+                            } else {
+                                old_to_new[ti]
+                            }
+                        };
+                        *then_bb = remap_edge(*then_bb);
+                        *else_bb = remap_edge(*else_bb);
+                    }
+                    _ => blk.term.remap_succs(|s| *s = old_to_new[s.index()]),
+                }
+                final_blocks.push(blk);
+            }
+            f.blocks = final_blocks;
         }
     }
 }
@@ -1928,6 +2197,247 @@ mod tests {
         assert!(
             transitions <= 2,
             "Tier-1 tail must pack modules contiguously (got {transitions} transitions in tail={tail:?})"
+        );
+    }
+
+    #[test]
+    fn wave130_hot_fallthrough_critical_edge_split_and_atomic_fast_path_zero_trampoline() {
+        use crate::ir::{AbiReg, AtomicOrd, ICmpOp, IntBinOp, Phi, Ty};
+
+        // 1. Hot fallthrough critical edge (`intern_ty` sharded-lock shape):
+        //    entry: if mode == 2 -> mt_lock else -> st_lock
+        //    st_lock: if flag == 1 -> trap else -> join(is_mt=0)   <-- critical edge!
+        //    mt_lock: cas; -> join(is_mt=1)
+        //    join(is_mt = phi[(st_lock, 0), (mt_lock, 1)]): if is_mt == 0 -> st_unlock else -> mt_unlock(cas)
+        //    st_unlock: store 0 -> ret; mt_unlock: cas -> ret
+        let mut f = SsaFn::new(0, "intern_lock_shape".into());
+        let p_mode = f.new_val(Ty::I64);
+        let p_flag = f.new_val(Ty::I64);
+        let p_lock = f.new_val(Ty::Ptr);
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::I64, p_mode),
+            (AbiReg::Gpr(1), Ty::I64, p_flag),
+            (AbiReg::Gpr(2), Ty::Ptr, p_lock),
+        ]);
+        let (b_ent, b_st, b_mt, b_trap, b_join, b_st_u, b_mt_u, b_ret) = (
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+            f.new_block(),
+        );
+        let c0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        f.blocks[b_ent.index()].insts.extend([
+            Inst::Param { dst: p_mode, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_flag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_lock, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+        ]);
+        f.blocks[b_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p_mode,
+            imm: 2,
+            then_bb: b_mt,
+            else_bb: b_st,
+        };
+        f.blocks[b_st.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p_flag,
+            imm: 1,
+            then_bb: b_trap,
+            else_bb: b_join,
+        };
+        f.blocks[b_trap.index()].term = Terminator::Trap;
+        let (cas_old1, cas_ok1) = (f.new_val(Ty::I64), f.new_val(Ty::I8));
+        f.blocks[b_mt.index()].insts.push(Inst::AtomicCas {
+            dst_old: cas_old1,
+            dst_ok: cas_ok1,
+            ty: Ty::I64,
+            ord: AtomicOrd::AcqRel,
+            ptr: p_lock,
+            expected: c0,
+            desired: c1,
+        });
+        f.blocks[b_mt.index()].term = Terminator::Jump(b_join);
+
+        let is_mt = f.new_val(Ty::I64);
+        f.blocks[b_join.index()].phis.push(Phi {
+            dst: is_mt,
+            ty: Ty::I64,
+            args: vec![(b_st, c0), (b_mt, c1)],
+        });
+        let rv = f.new_val(Ty::I64);
+        f.blocks[b_join.index()].insts.push(Inst::IntBinImm {
+            dst: rv,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: is_mt,
+            imm: 42,
+        });
+        f.blocks[b_join.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: is_mt,
+            imm: 0,
+            then_bb: b_st_u,
+            else_bb: b_mt_u,
+        };
+        f.blocks[b_st_u.index()].insts.push(Inst::Store { ty: Ty::I64, ptr: p_lock, off: 0, val: c0 });
+        f.blocks[b_st_u.index()].term = Terminator::Jump(b_ret);
+        let (cas_old2, cas_ok2) = (f.new_val(Ty::I64), f.new_val(Ty::I8));
+        f.blocks[b_mt_u.index()].insts.push(Inst::AtomicCas {
+            dst_old: cas_old2,
+            dst_ok: cas_ok2,
+            ty: Ty::I64,
+            ord: AtomicOrd::AcqRel,
+            ptr: p_lock,
+            expected: c1,
+            desired: c0,
+        });
+        f.blocks[b_mt_u.index()].term = Terminator::Jump(b_ret);
+        f.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
+        f.verify().unwrap();
+
+        // Check Rule 5b: `b_join` predicts non-atomic `b_st_u` (850) over `AtomicCas` `b_mt_u` (150)!
+        let bpi = crate::prefetch::estimate_branch_probs(&f);
+        assert!(bpi.edge_prob_permille(b_join, b_st_u) >= 850);
+        assert!(bpi.edge_prob_permille(b_join, b_mt_u) <= 150);
+
+        order_blocks(&mut f);
+        f.verify().unwrap();
+
+        // 1. `st_lock -> edge_bb -> join` must be split in place so `st_lock`'s fallthrough `else_bb` is `edge_bb`
+        //    which immediately jumps to `edge_bb + 1` (join) -> ZERO tail trampoline in ARM64 machine code!
+        let has_inline_edge = f.blocks.iter().enumerate().any(|(i, b)| {
+            b.insts.is_empty()
+                && b.phis.is_empty()
+                && matches!(b.term, Terminator::Jump(t) if t.index() == i + 1 && !f.blocks[i + 1].phis.is_empty())
+        });
+        assert!(has_inline_edge, "hot fallthrough critical edge must be split in place:\n{f:?}");
+
+        // 2. Non-atomic `st_unlock` (`Store`) must immediately precede `ret` as the fallthrough of `join`!
+        let join_i = f.blocks.iter().position(|b| !b.phis.is_empty()).unwrap();
+        assert!(
+            f.blocks[join_i + 1].insts.iter().any(|i| matches!(i, Inst::Store { .. })),
+            "non-atomic fast unlock must be immediate fallthrough after join:\n{f:?}"
+        );
+
+        // 3. Compile through real ARM64 `emit_a64::compile_fn` and confirm ZERO `b tramp -> k insns -> b pc+4`!
+        let nf = crate::emit_a64::compile_fn(&f).expect("emit_a64 must compile cleanly");
+        for (i, &w) in nf.words.iter().enumerate() {
+            if (w >> 26) == 0b000101 {
+                let mut imm = (w & 0x03ff_ffff) as i32;
+                if (imm & 0x0200_0000) != 0 {
+                    imm -= 0x0400_0000;
+                }
+                let tgt = i as isize + imm as isize;
+                if tgt > i as isize && (tgt as usize) + 1 < nf.words.len() {
+                    let ti = tgt as usize;
+                    for k in 1..=3 {
+                        if ti + k < nf.words.len() && (nf.words[ti + k] >> 26) == 0b000101 {
+                            let mut back = (nf.words[ti + k] & 0x03ff_ffff) as i32;
+                            if (back & 0x0200_0000) != 0 {
+                                back -= 0x0400_0000;
+                            }
+                            assert_ne!(
+                                (ti + k) as isize + back as isize,
+                                (i + 1) as isize,
+                                "must NOT emit tail Phi trampoline jumping back to pc+4 (at word {i} -> {ti})"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave130_pre_target_loop_backedge_and_taken_edge_split_zero_tail_trampoline() {
+        use crate::ir::{AbiReg, ICmpOp, IntBinOp, Phi, Ty};
+
+        // Tight loop whose conditional backedge carries a Phi update back to header `b_hdr`.
+        // Step 4b places `edge_bb` immediately BEFORE `b_hdr` so the backedge runs
+        // `b.cc edge_bb -> mov -> /* fallthrough into b_hdr */` (1 branch/iter, 0 tail `b b_hdr`!).
+        let mut f = SsaFn::new(1, "loop_backedge_phi".into());
+        let n = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, n));
+        let b0 = f.new_block();
+        let b_hdr = f.new_block();
+        let b_exit = f.new_block();
+        f.blocks[b_hdr.index()].loop_depth = 1;
+
+        let c0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].insts.push(Inst::Const { dst: c0, ty: Ty::I64, val: 0 });
+        f.blocks[b0.index()].insts.push(Inst::Const { dst: c1, ty: Ty::I64, val: 1 });
+        f.blocks[b0.index()].term = Terminator::Jump(b_hdr);
+
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let next_iv = f.new_val(Ty::I64);
+        let next_acc = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis.push(Phi {
+            dst: iv,
+            ty: Ty::I64,
+            args: vec![(b0, c0), (b_hdr, next_iv)],
+        });
+        f.blocks[b_hdr.index()].phis.push(Phi {
+            dst: acc,
+            ty: Ty::I64,
+            args: vec![(b0, c1), (b_hdr, next_acc)],
+        });
+        f.blocks[b_hdr.index()].insts.push(Inst::IntBin {
+            dst: next_acc,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: acc,
+            rhs: iv,
+        });
+        f.blocks[b_hdr.index()].insts.push(Inst::IntBinImm {
+            dst: next_iv,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: iv,
+            imm: 1,
+        });
+        f.blocks[b_hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: next_iv,
+            rhs: n,
+            then_bb: b_hdr,
+            else_bb: b_exit,
+        };
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, next_acc)]);
+        f.verify().unwrap();
+
+        order_blocks(&mut f);
+        f.verify().unwrap();
+
+        let hdr_i = f.blocks.iter().position(|b| !b.phis.is_empty()).unwrap();
+        assert!(hdr_i >= 1, "loop header must follow its pre-target backedge split block:\n{f:?}");
+        assert!(
+            f.blocks[hdr_i - 1].insts.is_empty()
+                && f.blocks[hdr_i - 1].phis.is_empty()
+                && matches!(f.blocks[hdr_i - 1].term, Terminator::Jump(t) if t.index() == hdr_i),
+            "backedge split block must sit immediately before header and fall through:\n{f:?}"
+        );
+        let nf = crate::emit_a64::compile_fn(&f).expect("emit_a64 must compile cleanly");
+        // Only 1 unconditional `b` is allowed in the entire function (entry skipping over `edge_bb` into `b_hdr`),
+        // NEVER a second unconditional `b` backedge trampoline at the tail!
+        let uncond_b = nf.words.iter().filter(|&&w| (w >> 26) == 0b000101).count();
+        assert!(
+            uncond_b <= 1,
+            "loop backedge must not emit a tail unconditional `b` trampoline (found {uncond_b} `b` insns)"
         );
     }
 }

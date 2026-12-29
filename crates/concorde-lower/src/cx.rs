@@ -150,6 +150,9 @@ pub struct Cx<'a> {
     /// across `worklist::scan_range`, `eii_build`, `opt_policy()`, `func_id`, and `lower_key_kind`.
     pub krate_table: Option<std::sync::Arc<KrateTable>>,
     pub small_reserve: u32,
+    /// Dynamic outgoing stack-argument reservation override set by `Fx::with_far_retry` for functions whose calls
+    /// exceed default `OUT_ARGS` (`192 B` on ARM64 / `256 B` on x86_64, e.g. `rav1e::daala_fdct64` at `208 B`).
+    pub out_args_override: u32,
     /// Stashed exact `(fid, fn_start, objs)` from `Fx::finish` when `b.needs_far() == true` so `with_far_retry`
     /// installs `func_frame_objs` on `ModuleBuf` right after `b.finish()` runs `far::legalize`.
     pub did_far_frame_objs: Option<(u32, usize, Vec<(u32, u32)>)>,
@@ -452,6 +455,7 @@ impl<'a> Cx<'a> {
             libs: Default::default(),
             krate_table: None,
             small_reserve: 0,
+            out_args_override: 0,
             did_far_frame_objs: None,
             coro: Default::default(),
             mangle: Default::default(),

@@ -202,11 +202,20 @@ impl Fx<'_, '_, '_> {
 
     fn call_target(&mut self, target: Target, args: &[(u8, Slot)], rty: Option<u8>, padded: bool) -> Option<Slot> {
         let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        let out_args = crate::fx::effective_out_args(self.cx);
         match (target, padded) {
-            (Target::Direct(f), true) => self.with_pad(|b| crate::abi::emit_call_for(b, is_x86, f, args, rty)),
-            (Target::Indirect(p), true) => self.with_pad(|b| crate::abi::emit_call_ind_for(b, is_x86, p, args, rty)),
-            (Target::Direct(f), false) => crate::abi::emit_call_for(&mut self.b, is_x86, f, args, rty),
-            (Target::Indirect(p), false) => crate::abi::emit_call_ind_for(&mut self.b, is_x86, p, args, rty),
+            (Target::Direct(f), true) => {
+                self.with_pad(|b| crate::abi::emit_call_for_limit(b, is_x86, out_args, f, args, rty))
+            }
+            (Target::Indirect(p), true) => {
+                self.with_pad(|b| crate::abi::emit_call_ind_for_limit(b, is_x86, out_args, p, args, rty))
+            }
+            (Target::Direct(f), false) => {
+                crate::abi::emit_call_for_limit(&mut self.b, is_x86, out_args, f, args, rty)
+            }
+            (Target::Indirect(p), false) => {
+                crate::abi::emit_call_ind_for_limit(&mut self.b, is_x86, out_args, p, args, rty)
+            }
         }
     }
 
@@ -1704,7 +1713,7 @@ impl Fx<'_, '_, '_> {
     /// argument (16, aligned, for `I128`) after C's default promotions (`f32` to `f64`, narrow integers to `int`): how
     /// Apple arm64 passes them, and where a C-variadic definition's `VaList` reads them (`va_list_param`).
     fn variadic_args(&mut self, vals: &[(V, u32)], mut stk: u32) -> R<()> {
-        let out_args = crate::fx::out_args_for(self.cx.target.arch == concorde_load::Arch::X86_64);
+        let out_args = crate::fx::effective_out_args(self.cx);
         for &(v, t) in vals {
             let ty = self.tl(t)?.sc.ok_or("C-variadic argument of an aggregate type")?;
             let s = self.sc(v, ty)?;
@@ -1714,6 +1723,10 @@ impl Fx<'_, '_, '_> {
             }
             let size = if ty == TY_I128 { 16 } else { 8 };
             if stk + size > out_args {
+                let need = stk + size;
+                if need <= crate::fx::MAX_OUT_ARGS {
+                    panic!("call needs {need} B of outgoing stack arguments, {out_args} reserved");
+                }
                 return Err("C-variadic call with more stack arguments than reserved".into());
             }
             self.b.op(OP_ARGSTK, ty, 0, 0, s, stk);
@@ -1882,7 +1895,11 @@ impl Fx<'_, '_, '_> {
                 _ => push_gpr(&mut moves, &mut ni, &mut stk, ty, s),
             }
         }
-        if stk > crate::fx::OUT_ARGS {
+        let out_args = crate::fx::effective_out_args(self.cx);
+        if stk > out_args {
+            if stk <= crate::fx::MAX_OUT_ARGS {
+                panic!("call needs {stk} B of outgoing stack arguments, {out_args} reserved");
+            }
             return Err("C call with more stack arguments than reserved".into());
         }
         if is_darwin && let Some(n) = fixed {
@@ -2031,7 +2048,11 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
-        if stk > crate::fx::OUT_ARGS_X86 {
+        let out_args = crate::fx::effective_out_args(self.cx);
+        if stk > out_args {
+            if stk <= crate::fx::MAX_OUT_ARGS {
+                panic!("call needs {stk} B of outgoing stack arguments, {out_args} reserved");
+            }
             return Err("C call with more stack arguments than reserved".into());
         }
         for (op, ty, at, s) in moves {

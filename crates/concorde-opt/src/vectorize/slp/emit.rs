@@ -113,7 +113,13 @@ struct Writer<'a> {
 
 /// Replaces the tree's scalar instructions. Constants go to the end of `pre`, if there is a block before the loop.
 /// Returns `(succ_bb, count)` for every unique-predecessor successor block that received sunk `VecExtract`s.
-pub fn write(f: &mut SsaFn, w: (&Defs, &[Vec<BlockId>]), seg: &Segment, p: &Plan, pre: Option<BlockId>) -> Vec<(BlockId, usize)> {
+pub fn write(
+    f: &mut SsaFn,
+    w: (&Defs, &[Vec<BlockId>]),
+    seg: &Segment,
+    p: &Plan,
+    pre: Option<BlockId>,
+) -> Vec<(BlockId, usize)> {
     debug_assert!(View { f, defs: w.0, preds: w.1 }.f.blocks.len() > seg.block);
     let mut g = Writer {
         f,
@@ -705,11 +711,7 @@ impl Writer<'_> {
                     } else {
                         m0
                     };
-                    if e.is_float() && (is_and == is_eq) {
-                        self.un(VecElem::I8, U::Not, m)
-                    } else {
-                        m
-                    }
+                    if e.is_float() && (is_and == is_eq) { self.un(VecElem::I8, U::Not, m) } else { m }
                 };
                 let any = self.push(Ty::I64, |d| Inst::VecAnyTrue { dst: d, vec });
                 // `is_and == true`: true iff `any == 0` (no mismatch / no equal lane); `is_and == false`: true iff `any != 0`.

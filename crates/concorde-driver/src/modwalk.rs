@@ -373,6 +373,67 @@ fn has_mod_or_include_keyword(src: &str) -> bool {
     false
 }
 
+/// Extracts every `path = "..."` target from an attribute token slice, including unconditional `#[path = "..."]`,
+/// conditional `#[cfg_attr(<cond>, path = "...")]`, multi-item `#[cfg_attr(<cond>, allow(...), path = "...")]`, and
+/// nested `cfg_attr` attributes. Returns `true` iff an unconditional top-level `#[path = "..."]` was found.
+fn extract_path_attrs<'a>(t: &[Tok<'a>], out: &mut Vec<&'a str>) -> bool {
+    if let (Some(Tok::Word("path")), Some(Tok::Punct(b'=')), Some(Tok::Str(p))) =
+        (t.first(), t.get(1), t.get(2))
+    {
+        if !out.contains(p) {
+            out.push(p);
+        }
+        return true;
+    }
+    if t.first() == Some(&Tok::Word("cfg_attr")) && t.get(1) == Some(&Tok::Punct(b'(')) {
+        // Skip `<cond>` up to the first top-level `,` inside `cfg_attr(<cond>, <attr>...)`.
+        let mut depth = 1usize;
+        let mut k = 2usize;
+        let mut first_comma = None;
+        while k < t.len() && depth > 0 {
+            match t[k] {
+                Tok::Punct(b'(' | b'[' | b'{') => depth += 1,
+                Tok::Punct(b')' | b']' | b'}') => depth -= 1,
+                Tok::Punct(b',') if depth == 1 => {
+                    first_comma = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        let Some(mut start) = first_comma.map(|c| c + 1) else {
+            return false;
+        };
+        // Walk each top-level comma-separated sub-attribute inside `cfg_attr(...)`.
+        depth = 1;
+        let mut i = start;
+        while i < t.len() && depth > 0 {
+            match t[i] {
+                Tok::Punct(b'(' | b'[' | b'{') => depth += 1,
+                Tok::Punct(b')' | b']' | b'}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if start < i {
+                            extract_path_attrs(&t[start..i], out);
+                        }
+                        break;
+                    }
+                }
+                Tok::Punct(b',') if depth == 1 => {
+                    if start < i {
+                        extract_path_attrs(&t[start..i], out);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
 /// The source files (`mod name;`, `include!("...")`) and data files (`include_str!("...")`, `include_bytes!("...")`)
 /// named by a file with text `src` (`file_dir`: the file's parent directory, for `include*!` paths; `mod_dir`: where
 /// its own module's children live). When `include_tests` is false, `#[cfg(test)]` modules are skipped.
@@ -387,7 +448,8 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
     // The directories of the inline modules around the current token, and the brace depth each was opened at.
     let mut inline: Vec<(PathBuf, usize)> = vec![];
     let mut depth = 0usize;
-    let mut path_attr: Option<&str> = None;
+    let mut path_attrs: Vec<&str> = Vec::new();
+    let mut has_uncond_path = false;
     let mut skip_mod = false;
 
     while let Some(tok) = scan.next_interesting() {
@@ -398,10 +460,12 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                 if inline.last().is_some_and(|x| x.1 == depth) {
                     inline.pop();
                 }
-                path_attr = None;
+                path_attrs.clear();
+                has_uncond_path = false;
                 skip_mod = false;
             }
-            // `#[path = "x.rs"]`, `#[cfg(test)]`, and `#[cfg_attr(all(), cfg(any()))]` apply to the `mod` item they precede.
+            // `#[path = "x.rs"]`, `#[cfg_attr(..., path = "x.rs")]`, `#[cfg(test)]`, and
+            // `#[cfg_attr(all(), cfg(any()))]` apply to the `mod` item they precede.
             Tok::Punct(b'#') => {
                 let mut peek = scan;
                 if peek.next_tok() == Some(Tok::Punct(b'[')) {
@@ -434,10 +498,8 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                         }
                     }
                     let slice: &[Tok<'_>] = if overflow.is_empty() { &small[..n_small] } else { &overflow };
-                    if let (Some(Tok::Word("path")), Some(Tok::Punct(b'=')), Some(Tok::Str(p))) =
-                        (slice.first(), slice.get(1), slice.get(2))
-                    {
-                        path_attr = Some(p);
+                    if extract_path_attrs(slice, &mut path_attrs) {
+                        has_uncond_path = true;
                     } else if is_skip_mod_attr(slice, 0, include_tests) {
                         skip_mod = true;
                     }
@@ -474,7 +536,8 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                         } else {
                             scan = peek;
                         }
-                        path_attr = None;
+                        path_attrs.clear();
+                        has_uncond_path = false;
                         skip_mod = false;
                         continue;
                     }
@@ -483,32 +546,34 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                     let mut p2 = peek;
                     match p2.next_tok() {
                         Some(Tok::Punct(b';')) => {
-                            let found = match path_attr {
-                                Some(p) => Some(here.join(p)).filter(|f| f.is_file()),
-                                None => {
-                                    let f = here.join(format!("{name}.rs"));
-                                    if f.is_file() {
-                                        Some(f)
-                                    } else {
-                                        let m = here.join(name).join("mod.rs");
-                                        m.is_file().then_some(m)
-                                    }
+                            for &p in &path_attrs {
+                                let f = here.join(p);
+                                if f.is_file() {
+                                    let stem_dir = f.parent().unwrap_or(here).to_path_buf();
+                                    out.push((f, stem_dir));
                                 }
-                            };
-                            if let Some(f) = found {
-                                // A file module's children live in `name/` next to it, unless it is a `mod.rs` or
-                                // named by `#[path]` (then next to it).
-                                let stem_dir = if path_attr.is_some() || f.file_name().is_some_and(|n| n == "mod.rs") {
-                                    f.parent().unwrap_or(here).to_path_buf()
+                            }
+                            if !has_uncond_path {
+                                let f = here.join(format!("{name}.rs"));
+                                let found = if f.is_file() {
+                                    Some(f)
                                 } else {
-                                    here.join(name)
+                                    let m = here.join(name).join("mod.rs");
+                                    m.is_file().then_some(m)
                                 };
-                                out.push((f, stem_dir));
+                                if let Some(f) = found {
+                                    let stem_dir = if f.file_name().is_some_and(|n| n == "mod.rs") {
+                                        f.parent().unwrap_or(here).to_path_buf()
+                                    } else {
+                                        here.join(name)
+                                    };
+                                    out.push((f, stem_dir));
+                                }
                             }
                             scan = p2;
                         }
                         Some(Tok::Punct(b'{')) => {
-                            let d = match path_attr {
+                            let d = match path_attrs.last() {
                                 Some(p) => here.join(p),
                                 None => here.join(name),
                             };
@@ -521,11 +586,13 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                         }
                     }
                 }
-                path_attr = None;
+                path_attrs.clear();
+                has_uncond_path = false;
                 skip_mod = false;
             }
             Tok::Punct(b';') => {
-                path_attr = None;
+                path_attrs.clear();
+                has_uncond_path = false;
                 skip_mod = false;
             }
             _ => {}
@@ -1068,6 +1135,40 @@ mod tests {
         let files = crate_files(&lib_rs);
         assert_eq!(files.len(), 2, "expected lib.rs + async.rs, got: {:?}", files.iter().map(|f| &f.0).collect::<Vec<_>>());
         assert!(files.iter().any(|(_, t)| t.contains("futures_core")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cfg_attr_path_mod_decl_walks_all_targets_like_tempfile() {
+        let d = std::env::temp_dir().join(format!("concorde-modwalk-cfgattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let imp = d.join("imp");
+        std::fs::create_dir_all(&imp).unwrap();
+        let lib_rs = d.join("lib.rs");
+        std::fs::write(&lib_rs, "mod imp;\n").unwrap();
+        std::fs::write(
+            imp.join("mod.rs"),
+            concat!(
+                "#[cfg_attr(any(unix, target_os = \"redox\", target_os = \"wasi\"), path = \"unix.rs\")]\n",
+                "#[cfg_attr(windows, path = \"windows.rs\")]\n",
+                "#[cfg_attr(unix, allow(dead_code), cfg_attr(target_os = \"macos\", path = \"mac.rs\"))]\n",
+                "mod platform;\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(imp.join("unix.rs"), "use rustix::fs;\npub fn f() {}\n").unwrap();
+        std::fs::write(imp.join("windows.rs"), "use windows_sys::Win32;\npub fn f() {}\n").unwrap();
+        std::fs::write(imp.join("mac.rs"), "pub fn m() {}\n").unwrap();
+
+        let files = crate_files(&lib_rs);
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.iter().any(|n| n == "unix.rs"), "missing unix.rs: {names:?}");
+        assert!(names.iter().any(|n| n == "windows.rs"), "missing windows.rs: {names:?}");
+        assert!(names.iter().any(|n| n == "mac.rs"), "missing mac.rs: {names:?}");
+        assert!(files.iter().any(|(_, t)| t.contains("rustix")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

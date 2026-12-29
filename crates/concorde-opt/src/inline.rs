@@ -1510,7 +1510,18 @@ pub(crate) struct CgsccCtx<'a> {
 
 /// Runs whole-program cross-crate bottom-up SCC Fat-LTO inlining across `fns` and returns total calls inlined.
 pub fn run(fns: &mut [Option<SsaFn>], m: &ModuleBuf, cfg: &OptConfig) -> usize {
-    run_with_budget(fns, m, cfg, None, InlineBudget::for_mode(cfg.opt_mode), None).0
+    let prof = crate::pgo_profile::active_profile();
+    run_with_profile(fns, m, cfg, prof.as_deref())
+}
+
+/// Runs whole-program cross-crate bottom-up SCC Fat-LTO inlining with an explicit P2-1 PGO profile.
+pub fn run_with_profile(
+    fns: &mut [Option<SsaFn>],
+    m: &ModuleBuf,
+    cfg: &OptConfig,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) -> usize {
+    run_with_budget(fns, m, cfg, None, InlineBudget::for_mode(cfg.opt_mode), None, profile).0
 }
 
 /// Whole-program bottom-up CGSCC Fat-LTO inlining, returning `(total_inlined, modified_fns, cgscc_simplified_fns)`.
@@ -1521,7 +1532,20 @@ pub(crate) fn run_with_cgscc(
     fn_ranges_hint: Option<&[(u32, u32)]>,
     cgscc: Option<&CgsccCtx<'_>>,
 ) -> (usize, Vec<bool>, Vec<bool>) {
-    run_with_budget(fns, m, cfg, fn_ranges_hint, InlineBudget::for_mode(cfg.opt_mode), cgscc)
+    let prof = crate::pgo_profile::active_profile();
+    run_with_cgscc_and_profile(fns, m, cfg, fn_ranges_hint, cgscc, prof.as_deref())
+}
+
+/// Whole-program bottom-up CGSCC Fat-LTO inlining with an explicit P2-1 PGO profile.
+pub(crate) fn run_with_cgscc_and_profile(
+    fns: &mut [Option<SsaFn>],
+    m: &ModuleBuf,
+    cfg: &OptConfig,
+    fn_ranges_hint: Option<&[(u32, u32)]>,
+    cgscc: Option<&CgsccCtx<'_>>,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) -> (usize, Vec<bool>, Vec<bool>) {
+    run_with_budget(fns, m, cfg, fn_ranges_hint, InlineBudget::for_mode(cfg.opt_mode), cgscc, profile)
 }
 
 /// Targeted Round-2 Fat-LTO inlining with vtable/rodata specialization context.
@@ -1532,8 +1556,16 @@ pub(crate) fn run_round2_with_cgscc(
     fn_ranges_hint: Option<&[(u32, u32)]>,
     cgscc: Option<&CgsccCtx<'_>>,
 ) -> (usize, Vec<bool>) {
-    let (tot, mod_fns, _) =
-        run_with_budget(fns, m, cfg, fn_ranges_hint, InlineBudget::for_mode_round2(cfg.opt_mode), cgscc);
+    let prof = crate::pgo_profile::active_profile();
+    let (tot, mod_fns, _) = run_with_budget(
+        fns,
+        m,
+        cfg,
+        fn_ranges_hint,
+        InlineBudget::for_mode_round2(cfg.opt_mode),
+        cgscc,
+        prof.as_deref(),
+    );
     (tot, mod_fns)
 }
 
@@ -1544,11 +1576,13 @@ fn run_with_budget(
     fn_ranges_hint: Option<&[(u32, u32)]>,
     budget: InlineBudget,
     cgscc: Option<&CgsccCtx<'_>>,
+    profile: Option<&crate::pgo_profile::ProfileData>,
 ) -> (usize, Vec<bool>, Vec<bool>) {
     let n = fns.len();
     if n == 0 || cfg.opt_mode == 0 {
         return (0, vec![false; n], vec![false; n]);
     }
+    let active_prof = profile.filter(|p| !p.is_empty());
 
     // 1. Build whole-program call graph, total direct call-site counts, and address-taken / exported flags in parallel.
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -1607,6 +1641,33 @@ fn run_with_budget(
     };
     let fn_hints_ref: &[u8] = &m.fn_hints;
     let hint_of = |fid: u32| -> u8 { fn_hints_ref.get(fid as usize).copied().unwrap_or(0) };
+    // P2-1: Build a collision-checked canonical-symbol index ONLY when an active PGO profile carries indirect targets.
+    let mut canon_by_hash: FxMap<u64, (u32, String)> = FxMap::default();
+    if let Some(prof) = active_prof
+        && ((prof.flags & crate::pgo_profile::FLAG_HAS_INDIRECT_TARGETS) != 0
+            || prof.funcs.iter().any(|fp| fp.call_edges.iter().any(|e| e.is_indirect)))
+    {
+        for (fid, f_opt) in fns.iter().enumerate() {
+            let Some(f) = f_opt.as_ref() else {
+                continue;
+            };
+            if f.name.is_empty() {
+                continue;
+            }
+            let c = canon_of_ref[fid];
+            let canon_name = crate::pgo_profile::canonical_symbol_name(&f.name);
+            let h = crate::pgo_profile::fn_name_hash(canon_name);
+            canon_by_hash
+                .entry(h)
+                .and_modify(|prev| {
+                    if prev.0 != c {
+                        prev.0 = u32::MAX;
+                    }
+                })
+                .or_insert_with(|| (c, canon_name.to_string()));
+        }
+    }
+    let canon_by_hash_ref = &canon_by_hash;
     let fns_ref: &[Option<SsaFn>] = fns;
     let callees_raw = DisjointMut::new(&mut callees);
     shared_pool().for_each_claimed(n, 32, |fid| {
@@ -1638,6 +1699,7 @@ fn run_with_budget(
                         || rust_alloc_wrapper_kind(&cf.name) != 0
                         || is_closure_callee_name(&cf.name))
             };
+            let mut has_indirect_call = false;
             for b in &f.blocks {
                 for inst in &b.insts {
                     match inst {
@@ -1651,6 +1713,8 @@ fn run_with_budget(
                                 if callee_can_inline(raw_c, c) {
                                     edges.push(c);
                                 }
+                            } else if matches!(ci.target, CallTarget::Indirect(_)) {
+                                has_indirect_call = true;
                             }
                         }
                         Inst::GlobalAddr { kind: GlobalKind::Func(raw_c), .. } => {
@@ -1669,6 +1733,24 @@ fn run_with_budget(
                     call_counts[c as usize].fetch_add(1, Ordering::Relaxed);
                     all_callees.push(c);
                     if callee_can_inline(raw_c, c) {
+                        edges.push(c);
+                    }
+                }
+            }
+            // P2-1: Add profiled dominant indirect targets as SCC ordering edges (without mutating direct
+            // `call_counts`) so hot `dyn Trait` callees land strictly below their callers before peeling!
+            if has_indirect_call
+                && caller_can_inline
+                && !canon_by_hash_ref.is_empty()
+                && let Some(prof) = active_prof
+            {
+                for (target_name, _, _) in
+                    prof.hot_indirect_targets(&f.name, None, PGO_INDIRECT_PEEL_MIN_PERMILLE)
+                {
+                    if let Some(c) = resolve_pgo_indirect_target(target_name, canon_by_hash_ref)
+                        && c != fid as u32
+                        && callee_can_inline(c, c)
+                    {
                         edges.push(c);
                     }
                 }
@@ -1875,7 +1957,10 @@ fn run_with_budget(
             let _t = crate::timing::function("inline", caller);
             let caller_is_alloc_grow = is_alloc_grow_caller_name(&caller.name);
             let caller_alloc_grow_only = caller.is_cold && caller_is_alloc_grow;
-            let caller_diag_tiny_only = is_cold_diag_caller_name(&caller.name);
+            let pgo_caller_cold = active_prof.is_some_and(|p| p.is_cold_func(&caller.name));
+            let pgo_caller_hot = active_prof.is_some_and(|p| p.is_hot_func(&caller.name));
+            let caller_diag_tiny_only =
+                is_cold_diag_caller_name(&caller.name) || (pgo_caller_cold && !caller_alloc_grow_only);
             if (caller.is_cold && !caller_alloc_grow_only)
                 || caller.blocks.is_empty()
                 || (budget.is_round2 && caller_diag_tiny_only)
@@ -1910,6 +1995,7 @@ fn run_with_budget(
             let mut tiny_inlines = 0usize;
             let mut intra_scc_inlines = 0usize;
             let mut chained_lpad_inlines = 0usize;
+            let mut peeled_indirect_sites = 0usize;
             let mut did_const_collapse = false;
             let mut fold_scratch = FoldScratch::default();
 
@@ -1955,6 +2041,7 @@ fn run_with_budget(
             let mut blk_inline_depth: Vec<u8> = vec![0; nb_init];
             let mut blk_scc_depth: Vec<u8> = vec![0; nb_init];
             let mut blk_scc_origin: Vec<u32> = vec![fid; nb_init];
+            let mut orig_blk_id: Vec<u32> = (0..nb_init as u32).collect();
             let mut caller_insts: usize = caller
                 .blocks
                 .iter()
@@ -2069,12 +2156,24 @@ fn run_with_budget(
                     let is_always_hint = (sum.hint & FN_HINT_INLINE_ALWAYS) != 0;
                     let is_inline_small = (sum.hint & FN_HINT_INLINE) != 0 && sum.eff_cost <= INLINE_SMALL_MAX_COST;
                     let is_single_caller = call_cnt_ref[cid] == 1 && !addr_ref[cid];
+                    let (pgo_callee_cold, pgo_edge_hot) = match active_prof {
+                        Some(prof) => {
+                            let edge_cnt = prof.call_edge_count(&caller_ro.name, &cal.name);
+                            let edge_hot = edge_cnt > 0
+                                && (edge_cnt >= prof.hot_threshold_samples
+                                    || (pgo_caller_hot
+                                        && edge_cnt.saturating_mul(10) >= prof.hot_threshold_samples.max(1)));
+                            (prof.is_cold_func(&cal.name), edge_hot)
+                        }
+                        None => (false, false),
+                    };
                     let r2_tiny_ok = !budget.is_round2
                         || (!bi_is_cold
                             && caller_insts < budget.max_caller_insts
                             && (loop_d > 0
                                 || is_single_caller
                                 || is_always_hint
+                                || pgo_edge_hot
                                 || (sum.hint & FN_HINT_INLINE) != 0
                                 || sum.is_small_drop_helper
                                 || sum.is_tiny_closure
@@ -2115,6 +2214,7 @@ fn run_with_budget(
                     let allow_here = allow_normal
                         || is_sole_caller_fn_leaf
                         || ((is_always_hint
+                            || pgo_edge_hot
                             || has_spec_arg
                             || has_int_const_arg
                             || sum.is_tiny_closure
@@ -2154,12 +2254,36 @@ fn run_with_budget(
                     if caller_alloc_grow_only && !alloc_wrapper_ok && !grow_tiny_clos {
                         return None;
                     }
+                    if pgo_callee_cold && !pgo_edge_hot && !is_always_hint && !use_tiny_bypass && !alloc_wrapper_ok {
+                        return None;
+                    }
+                    // P2-1: For multi-caller non-`#[inline(always)]` callees whose `>= 95%` fast path is tiny
+                    // compared to a large `< 5%` slow path, defer full inlining to Profile-Guided Partial Inlining
+                    // so callers stay compact instead of duplicating cold slow-path baggage!
+                    if let Some(prof) = active_prof
+                        && ci_opt.is_some()
+                        && !is_single_caller
+                        && !is_always_hint
+                        && !use_tiny_bypass
+                        && !alloc_wrapper_ok
+                        && sum.total_insts >= 64
+                        && let Some(plan) = find_pgo_partial_inline_plan(cal, prof, imports_ref)
+                        && plan.fast_insts.saturating_mul(2) < sum.total_insts
+                    {
+                        return None;
+                    }
+                    let pgo_hot_edge_ok = pgo_edge_hot
+                        && !bi_is_cold
+                        && !sum.has_catch_lpad
+                        && sum.n_lpad_blks <= 2
+                        && eff_sum.eff_cost <= budget.hot_small_helper_max.saturating_add(160)
+                        && sum.total_insts <= 480;
                     if !callee_fits_budget(
                         sum,
                         eff_sum,
                         use_tiny_bypass,
                         is_sole_caller_fn_leaf,
-                        is_always_hint,
+                        is_always_hint || pgo_edge_hot,
                         alloc_wrapper_ok,
                         folded_insts_opt.is_some(),
                         sole_loop_closure_r2 && eff_sum.eff_cost <= 350,
@@ -2178,6 +2302,7 @@ fn run_with_budget(
                     if !use_tiny_bypass
                         && !alloc_wrapper_ok
                         && !is_sole_caller_fn_leaf
+                        && !pgo_hot_edge_ok
                         && !should_inline_with_raw(
                             eff_sum,
                             sum.total_insts,
@@ -2330,6 +2455,7 @@ fn run_with_budget(
                     blk_inline_depth.resize(new_blks, child_depth);
                     blk_scc_depth.resize(new_blks, child_scc_depth);
                     blk_scc_origin.resize(new_blks, child_scc_origin);
+                    orig_blk_id.resize(new_blks, u32::MAX);
                     if let Some(cont_bb) = cont_bb_opt {
                         // Continuation block stays at the caller's own inline depth so remaining calls in `bi` run!
                         blk_inline_depth[cont_bb.index()] = cur_in_depth;
@@ -2338,6 +2464,7 @@ fn run_with_budget(
                         blk_depth[cont_bb.index()] = loop_d;
                         blk_loop_sibling_call[cont_bb.index()] = loop_sib_call;
                         blk_cold[cont_bb.index()] = bi_is_cold;
+                        orig_blk_id[cont_bb.index()] = orig_blk_id[bi];
                     }
                     let body_start = if cont_bb_opt.is_some() { before_blks + 1 } else { before_blks };
                     // Mark statically dead folded branches FIRST so return-Phi & const propagation ignore them!
@@ -2430,6 +2557,276 @@ fn run_with_budget(
                     for s in &caller.slots[before_slots..] {
                         if !s.dead {
                             caller_slot_bytes = caller_slot_bytes.saturating_add(s.size);
+                        }
+                    }
+                } else if allow_normal
+                    && let Some(prof) = active_prof
+                {
+                    // P2-1(a): Profile-Guided Partial Inlining for hot callees with >= 95% fast path / < 5% slow path
+                    // that exceeded full-inlining budget. Exiles the < 5% fallback call into `.text.cold`!
+                    let mut partial_cand: Option<(usize, u32, bool, PartialInlinePlan)> = None;
+                    for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
+                        let Inst::Call(ci) = inst else {
+                            continue;
+                        };
+                        let CallTarget::Direct(raw_callee) = ci.target else {
+                            continue;
+                        };
+                        if (raw_callee as usize) >= n || (hint_of(raw_callee) & FN_HINT_INLINE_NEVER) != 0 {
+                            continue;
+                        }
+                        let callee_id = canon_of_ref[raw_callee as usize];
+                        let cid = callee_id as usize;
+                        if cid >= n || callee_id == fid {
+                            continue;
+                        }
+                        let callee_scc = scc_of_ref[cid];
+                        let (sum, cal, is_same_scc) = if callee_scc == my_scc {
+                            if cur_scc_depth >= INTRA_SCC_MAX_DEPTH
+                                || intra_scc_inlines >= INTRA_SCC_MAX_PER_CALLER
+                                || cur_scc_origin == callee_id
+                            {
+                                continue;
+                            }
+                            let Some((&s, c)) =
+                                scc_summaries_ref.get(&callee_id).zip(scc_clones_ref.get(&callee_id))
+                            else {
+                                continue;
+                            };
+                            (s, c, true)
+                        } else {
+                            if scc_level_ref[callee_scc as usize] >= my_lv {
+                                continue;
+                            }
+                            // SAFETY: `callee_id` has strictly lower `scc_level < my_lv`, immutable during level `lv`.
+                            let s = unsafe { *sum_ptr.get_mut(cid) };
+                            let Some(c) = (unsafe { fns_ptr.get_mut(cid) }).as_ref() else {
+                                continue;
+                            };
+                            (s, c, false)
+                        };
+                        if !sum.eligible || cal.is_cold || cal.blocks.len() < 3 {
+                            continue;
+                        }
+                        let edge_cnt = prof.call_edge_count(&caller.name, &cal.name);
+                        let is_hot_site = pgo_caller_hot
+                            || prof.is_hot_func(&cal.name)
+                            || (edge_cnt > 0 && edge_cnt >= prof.hot_threshold_samples.max(1));
+                        if !is_hot_site {
+                            continue;
+                        }
+                        let Some(plan) = find_pgo_partial_inline_plan(cal, prof, imports_ref) else {
+                            continue;
+                        };
+                        if caller_insts + plan.fast_insts > budget.max_caller_insts
+                            || raw_caller_insts + plan.fast_insts + 2 > budget.max_caller_insts.saturating_mul(3)
+                        {
+                            continue;
+                        }
+                        if !abi_can_inline_call(ci, cal, &plan.cloned_blks) {
+                            continue;
+                        }
+                        partial_cand = Some((ii, callee_id, is_same_scc, plan));
+                        break;
+                    }
+
+                    if let Some((call_idx, callee_id, is_same_scc, plan)) = partial_cand {
+                        let cal = if is_same_scc {
+                            scc_clones_ref.get(&callee_id).unwrap()
+                        } else {
+                            unsafe { fns_ptr.get_mut(callee_id as usize) }.as_ref().unwrap()
+                        };
+                        let (before_blks, before_slots, before_vals, before_bi_insts) = (
+                            caller.blocks.len(),
+                            caller.slots.len(),
+                            caller.val_ty.len(),
+                            caller.blocks[bi].insts.len(),
+                        );
+                        if let Some(cont_bb) =
+                            partial_inline_normal_call(caller, BlockId(bi as u32), call_idx, callee_id, cal, &plan)
+                        {
+                            inlined_here += 1;
+                            normal_inlines += 1;
+                            if is_same_scc {
+                                intra_scc_inlines += 1;
+                            }
+                            let new_blks = caller.blocks.len();
+                            let slow_idx = new_blks - 1;
+                            let child_depth = cur_in_depth.saturating_add(1).min(3);
+                            let child_scc_depth =
+                                if is_same_scc { cur_scc_depth.saturating_add(1) } else { cur_scc_depth };
+                            let child_scc_origin = if is_same_scc { callee_id } else { cur_scc_origin };
+                            blk_depth.resize(new_blks, loop_d);
+                            blk_loop_sibling_call.resize(new_blks, loop_sib_call);
+                            blk_cold.resize(new_blks, bi_is_cold);
+                            blk_inline_depth.resize(new_blks, child_depth);
+                            blk_scc_depth.resize(new_blks, child_scc_depth);
+                            blk_scc_origin.resize(new_blks, child_scc_origin);
+                            orig_blk_id.resize(new_blks, u32::MAX);
+
+                            blk_inline_depth[cont_bb.index()] = cur_in_depth;
+                            blk_scc_depth[cont_bb.index()] = cur_scc_depth;
+                            blk_scc_origin[cont_bb.index()] = cur_scc_origin;
+                            blk_depth[cont_bb.index()] = loop_d;
+                            blk_loop_sibling_call[cont_bb.index()] = loop_sib_call;
+                            blk_cold[cont_bb.index()] = bi_is_cold;
+                            orig_blk_id[cont_bb.index()] = orig_blk_id[bi];
+
+                            // Never re-inline or re-partial-inline the exiled `< 5%` slow fallback call!
+                            blk_cold[slow_idx] = true;
+                            blk_inline_depth[slow_idx] = u8::MAX;
+
+                            if track_vals {
+                                val_flags.resize(caller.val_ty.len(), 0);
+                                const_vals.resize(caller.val_ty.len(), 0);
+                                val_slot.resize(caller.val_ty.len(), u32::MAX);
+                                slot_spec.resize(caller.slots.len(), false);
+                                record_const_and_stack_in_block(
+                                    &caller.blocks[bi],
+                                    &mut val_flags,
+                                    &mut const_vals,
+                                    before_vals,
+                                    vt_opt,
+                                );
+                            }
+                            let bi_after = caller.blocks[bi].insts.len();
+                            let mut delta_insts = if bi_is_cold { (bi_after + 3) / 4 } else { bi_after };
+                            let mut raw_delta_insts = bi_after;
+                            for b in before_blks..new_blks {
+                                let bn = caller.blocks[b].insts.len();
+                                raw_delta_insts += bn;
+                                if b != cont_bb.index() {
+                                    blk_depth[b] = caller.blocks[b].loop_depth.max(loop_d);
+                                    blk_cold[b] =
+                                        bi_is_cold || caller.blocks[b].is_cold || blk_inline_depth[b] == u8::MAX;
+                                }
+                                delta_insts += if blk_cold[b] { (bn + 3) / 4 } else { bn };
+                                if track_vals && b != cont_bb.index() && blk_inline_depth[b] != u8::MAX {
+                                    record_const_and_stack_in_block(
+                                        &caller.blocks[b],
+                                        &mut val_flags,
+                                        &mut const_vals,
+                                        before_vals,
+                                        vt_opt,
+                                    );
+                                }
+                            }
+                            let before_bi_w = if bi_is_cold { (before_bi_insts + 3) / 4 } else { before_bi_insts };
+                            caller_insts = caller_insts.saturating_sub(before_bi_w) + delta_insts;
+                            raw_caller_insts = raw_caller_insts.saturating_sub(before_bi_insts) + raw_delta_insts;
+                            for s in &caller.slots[before_slots..] {
+                                if !s.dead {
+                                    caller_slot_bytes = caller_slot_bytes.saturating_add(s.size);
+                                }
+                            }
+                        }
+                    } else if peeled_indirect_sites < PGO_MAX_INDIRECT_PEELS_PER_CALLER
+                        && !canon_by_hash_ref.is_empty()
+                    {
+                        // P2-1(c): Profile-Guided `dyn Trait` / Indirect-Call Hot-Target Peeling (`>= 70%` target).
+                        let orig_bb = orig_blk_id[bi];
+                        let bb_filter = (orig_bb != u32::MAX).then_some(orig_bb);
+                        let hot_targets =
+                            prof.hot_indirect_targets(&caller.name, bb_filter, PGO_INDIRECT_PEEL_MIN_PERMILLE);
+                        let mut peel_cand: Option<(usize, u32, bool, bool)> = None;
+                        if !hot_targets.is_empty() {
+                            'peel_scan: for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
+                                let Inst::Call(ci) = inst else {
+                                    continue;
+                                };
+                                if !matches!(ci.target, CallTarget::Indirect(_)) {
+                                    continue;
+                                }
+                                for &(target_name, _, share) in &hot_targets {
+                                    let Some(hot_cid) =
+                                        resolve_pgo_indirect_target(target_name, canon_by_hash_ref)
+                                    else {
+                                        continue;
+                                    };
+                                    let hcid = hot_cid as usize;
+                                    if hcid >= n
+                                        || hot_cid == fid
+                                        || (hint_of(hot_cid) & FN_HINT_INLINE_NEVER) != 0
+                                    {
+                                        continue;
+                                    }
+                                    let hot_scc = scc_of_ref[hcid];
+                                    let (sum, cal, is_same_scc) = if hot_scc == my_scc {
+                                        if cur_scc_depth >= INTRA_SCC_MAX_DEPTH
+                                            || intra_scc_inlines >= INTRA_SCC_MAX_PER_CALLER
+                                            || cur_scc_origin == hot_cid
+                                        {
+                                            continue;
+                                        }
+                                        let Some((&s, c)) =
+                                            scc_summaries_ref.get(&hot_cid).zip(scc_clones_ref.get(&hot_cid))
+                                        else {
+                                            continue;
+                                        };
+                                        (s, c, true)
+                                    } else {
+                                        if scc_level_ref[hot_scc as usize] >= my_lv {
+                                            continue;
+                                        }
+                                        let s = unsafe { *sum_ptr.get_mut(hcid) };
+                                        let Some(c) = (unsafe { fns_ptr.get_mut(hcid) }).as_ref() else {
+                                            continue;
+                                        };
+                                        (s, c, false)
+                                    };
+                                    if !sum.eligible || cal.is_cold || sum.total_insts > 480 {
+                                        continue;
+                                    }
+                                    let cal_rpo = cal.rpo();
+                                    if !abi_can_inline_call(ci, cal, &cal_rpo) {
+                                        continue;
+                                    }
+                                    let cold_fb = share >= PGO_INDIRECT_COLD_FALLBACK_PERMILLE;
+                                    peel_cand = Some((ii, hot_cid, is_same_scc, cold_fb));
+                                    break 'peel_scan;
+                                }
+                            }
+                        }
+                        if let Some((call_idx, hot_cid, is_same_scc, cold_fb)) = peel_cand {
+                            let cal = if is_same_scc {
+                                scc_clones_ref.get(&hot_cid).unwrap()
+                            } else {
+                                unsafe { fns_ptr.get_mut(hot_cid as usize) }.as_ref().unwrap()
+                            };
+                            let before_bi_insts = caller.blocks[bi].insts.len();
+                            if let Some((fast_bb, fallback_bb, cont_bb)) =
+                                peel_hot_indirect_call(caller, BlockId(bi as u32), call_idx, hot_cid, cal, cold_fb)
+                            {
+                                inlined_here += 1;
+                                peeled_indirect_sites += 1;
+                                let new_blks = caller.blocks.len();
+                                blk_depth.resize(new_blks, loop_d);
+                                blk_loop_sibling_call.resize(new_blks, loop_sib_call);
+                                blk_cold.resize(new_blks, bi_is_cold);
+                                blk_inline_depth.resize(new_blks, cur_in_depth);
+                                blk_scc_depth.resize(new_blks, cur_scc_depth);
+                                blk_scc_origin.resize(new_blks, cur_scc_origin);
+                                orig_blk_id.resize(new_blks, u32::MAX);
+
+                                orig_blk_id[cont_bb.index()] = orig_blk_id[bi];
+                                // `fallback_bb` keeps the original indirect call and must NEVER be peeled again!
+                                blk_cold[fallback_bb.index()] = bi_is_cold || cold_fb;
+                                blk_inline_depth[fallback_bb.index()] = u8::MAX;
+                                // `fast_bb` keeps `cur_in_depth` so the loop immediately visits & inlines `hot_cid`!
+                                blk_inline_depth[fast_bb.index()] = cur_in_depth;
+
+                                if track_vals {
+                                    val_flags.resize(caller.val_ty.len(), 0);
+                                    const_vals.resize(caller.val_ty.len(), 0);
+                                    val_slot.resize(caller.val_ty.len(), u32::MAX);
+                                    slot_spec.resize(caller.slots.len(), false);
+                                }
+                                let added = 3usize;
+                                caller_insts = caller_insts.saturating_add(added);
+                                raw_caller_insts = raw_caller_insts.saturating_add(
+                                    caller.blocks[bi].insts.len().saturating_sub(before_bi_insts) + added,
+                                );
+                            }
                         }
                     }
                 }
@@ -4041,20 +4438,13 @@ fn can_chain_cleanup_lpad(
     true
 }
 
-/// Inlines normal `Inst::Call` at `(call_bb, call_idx)` into `caller`. Returns `Some(cont_bb)` on success.
-fn inline_normal_call(
+/// Splits `call_bb` at `call_idx`, extracting the `CallInfo`, moving trailing instructions/terminator to a fresh
+/// `cont_bb`, fixing successor Phis, and snapshotting any `(call_bb, v)` incoming values on `ci.lpad`'s Phis.
+fn split_call_block(
     caller: &mut SsaFn,
     call_bb: BlockId,
     call_idx: usize,
-    cal: &SsaFn,
-    cal_rpo: &[BlockId],
-    imports: &[String],
-) -> Option<BlockId> {
-    if cal_rpo.is_empty() {
-        return None;
-    }
-
-    // Extract the `CallInfo` and split `call_bb` into `(call_bb, cont_bb)`.
+) -> (Box<CallInfo>, BlockId, Vec<Option<Val>>, u16, bool) {
     let tail_insts = caller.blocks[call_bb.index()].insts.split_off(call_idx + 1);
     let call_inst = caller.blocks[call_bb.index()].insts.pop().unwrap();
     let Inst::Call(ci) = call_inst else { unreachable!() };
@@ -4062,7 +4452,6 @@ fn inline_normal_call(
     let caller_loop_depth = caller.blocks[call_bb.index()].loop_depth;
     let caller_is_cold = caller.blocks[call_bb.index()].is_cold;
 
-    // Snapshot any incoming `(call_bb, v)` entries in `ci.lpad`'s Phi nodes BEFORE splitting `call_bb`.
     let lpad_phi_vals: Vec<Option<Val>> = match ci.lpad {
         Some(lp) if !caller.blocks[lp.index()].phis.is_empty() => caller.blocks[lp.index()]
             .phis
@@ -4078,10 +4467,8 @@ fn inline_normal_call(
     caller.blocks[cont_bb.index()].loop_depth = caller_loop_depth;
     caller.blocks[cont_bb.index()].is_cold = caller_is_cold;
 
-    // Fix `Phi` predecessors in every successor now reached from `cont_bb` instead of `call_bb`!
     fix_phis_after_split(caller, call_bb, cont_bb);
 
-    // If `ci.lpad` had Phi nodes and neither `call_bb` nor `cont_bb` still targets `lp`, drop stale `(call_bb, _)`.
     if let Some(lp) = ci.lpad
         && !lpad_phi_vals.is_empty()
     {
@@ -4095,6 +4482,79 @@ fn inline_normal_call(
             }
         }
     }
+
+    (ci, cont_bb, lpad_phi_vals, caller_loop_depth, caller_is_cold)
+}
+
+/// Binds `ci_rets` in `cont_bb` from `returns` via `Phi` (multi-return), `Copy` (single-return), or zero `Const`.
+fn bind_cont_bb_rets(
+    caller: &mut SsaFn,
+    cont_bb: BlockId,
+    ci_rets: &[(AbiReg, Ty, Val)],
+    returns: &[(BlockId, Vec<Val>)],
+) {
+    if ci_rets.is_empty() {
+        return;
+    }
+    if returns.is_empty() {
+        let mut prefix = Vec::with_capacity(ci_rets.len());
+        for &(_, dst_ty, orig_dst) in ci_rets {
+            if dst_ty == Ty::I128 {
+                prefix.push(Inst::Const128 { dst: orig_dst, lo: 0, hi: 0 });
+            } else if dst_ty == Ty::V128 {
+                let z = caller.new_val(Ty::I64);
+                prefix.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
+                prefix.push(Inst::VecSplat { dst: orig_dst, elem: VecElem::I64, src: z });
+            } else {
+                prefix.push(Inst::Const { dst: orig_dst, ty: dst_ty, val: 0 });
+            }
+        }
+        prefix.extend(std::mem::take(&mut caller.blocks[cont_bb.index()].insts));
+        caller.blocks[cont_bb.index()].insts = prefix;
+    } else if returns.len() == 1 {
+        let mut prefix = Vec::with_capacity(ci_rets.len());
+        for (ri, &(_, dst_ty, orig_dst)) in ci_rets.iter().enumerate() {
+            prefix.push(Inst::Copy { dst: orig_dst, ty: dst_ty, src: returns[0].1[ri] });
+        }
+        prefix.extend(std::mem::take(&mut caller.blocks[cont_bb.index()].insts));
+        caller.blocks[cont_bb.index()].insts = prefix;
+    } else {
+        for (ri, &(_, dst_ty, orig_dst)) in ci_rets.iter().enumerate() {
+            let args: Vec<(BlockId, Val)> = returns.iter().map(|(b, vs)| (*b, vs[ri])).collect();
+            caller.blocks[cont_bb.index()].phis.push(Phi { dst: orig_dst, ty: dst_ty, args });
+        }
+    }
+}
+
+/// Appends `(nb, orig_v)` edges to `lp`'s Phi nodes for each block in `lpad_callers` that invokes `lp`.
+fn append_lpad_phi_edges(caller: &mut SsaFn, lp: BlockId, lpad_phi_vals: &[Option<Val>], lpad_callers: &[BlockId]) {
+    if lpad_phi_vals.is_empty() || lpad_callers.is_empty() {
+        return;
+    }
+    for (phi, orig_v) in caller.blocks[lp.index()].phis.iter_mut().zip(lpad_phi_vals.iter()) {
+        if let Some(v) = *orig_v {
+            for &nb in lpad_callers {
+                if !phi.args.iter().any(|&(p, _)| p == nb) {
+                    phi.args.push((nb, v));
+                }
+            }
+        }
+    }
+}
+
+/// Inlines normal `Inst::Call` at `(call_bb, call_idx)` into `caller`. Returns `Some(cont_bb)` on success.
+fn inline_normal_call(
+    caller: &mut SsaFn,
+    call_bb: BlockId,
+    call_idx: usize,
+    cal: &SsaFn,
+    cal_rpo: &[BlockId],
+    imports: &[String],
+) -> Option<BlockId> {
+    if cal_rpo.is_empty() {
+        return None;
+    }
+    let (ci, cont_bb, lpad_phi_vals, caller_loop_depth, caller_is_cold) = split_call_block(caller, call_bb, call_idx);
 
     let (slot_map, blk_map, val_map) =
         setup_inlined_callee(caller, call_bb, cal, cal_rpo, &ci.args, caller_loop_depth, caller_is_cold);
@@ -4194,28 +4654,17 @@ fn inline_normal_call(
     if let Some(lp) = ci.lpad
         && !lpad_phi_vals.is_empty()
     {
-        let mut lpad_callers: Vec<BlockId> = Vec::new();
-        for &old_b in cal_rpo {
-            let new_b = blk_map[old_b.index()];
-            if caller.blocks[new_b.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(i, Inst::Call(c) if c.lpad == Some(lp)))
-            {
-                lpad_callers.push(new_b);
-            }
-        }
-        if !lpad_callers.is_empty() {
-            for (phi, orig_v) in caller.blocks[lp.index()].phis.iter_mut().zip(lpad_phi_vals.iter()) {
-                if let Some(v) = *orig_v {
-                    for &nb in &lpad_callers {
-                        if !phi.args.iter().any(|&(p, _)| p == nb) {
-                            phi.args.push((nb, v));
-                        }
-                    }
-                }
-            }
-        }
+        let lpad_callers: Vec<BlockId> = cal_rpo
+            .iter()
+            .map(|&old_b| blk_map[old_b.index()])
+            .filter(|&nb| {
+                caller.blocks[nb.index()]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, Inst::Call(c) if c.lpad == Some(lp)))
+            })
+            .collect();
+        append_lpad_phi_edges(caller, lp, &lpad_phi_vals, &lpad_callers);
     }
 
     // Chain intercepted callee `__Unwind_Resume(exc)` blocks directly into `caller_lp`:
@@ -4305,39 +4754,575 @@ fn inline_normal_call(
         }
     }
 
-    // Bind `ci.rets` into `cont_bb` via `Phi` (multiple returns), `Copy` (single return), or `Const 0` (diverging).
-    if !ci.rets.is_empty() {
-        if returns.is_empty() {
-            let mut prefix = Vec::with_capacity(ci.rets.len());
-            for &(_, dst_ty, orig_dst) in &ci.rets {
-                if dst_ty == Ty::I128 {
-                    prefix.push(Inst::Const128 { dst: orig_dst, lo: 0, hi: 0 });
-                } else if dst_ty == Ty::V128 {
-                    let z = caller.new_val(Ty::I64);
-                    prefix.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
-                    prefix.push(Inst::VecSplat { dst: orig_dst, elem: VecElem::I64, src: z });
-                } else {
-                    prefix.push(Inst::Const { dst: orig_dst, ty: dst_ty, val: 0 });
+    bind_cont_bb_rets(caller, cont_bb, &ci.rets, &returns);
+    Some(cont_bb)
+}
+
+/// Maximum number of blocks (`ENTRY` + fast-path blocks) cloned by P2-1 Profile-Guided Partial Inlining.
+const PARTIAL_INLINE_MAX_FAST_BLKS: usize = 5;
+/// Maximum total instructions + phis across `ENTRY` + fast-path blocks for P2-1 Partial Inlining.
+const PARTIAL_INLINE_MAX_FAST_INSTS: usize = 28;
+/// Minimum dynamic branch probability (`950` permille = `95%`) on the fast edge for P2-1 Partial Inlining.
+const PGO_PARTIAL_INLINE_MIN_PERMILLE: u16 = 950;
+/// Minimum dominant target share (`700` permille = `70%`) for P2-1 `dyn Trait` / indirect-call peeling.
+const PGO_INDIRECT_PEEL_MIN_PERMILLE: u16 = 700;
+/// Dominant target share (`900` permille = `90%`) above which the peeled indirect fallback is marked cold.
+const PGO_INDIRECT_COLD_FALLBACK_PERMILLE: u16 = 900;
+/// Maximum number of indirect call sites peeled per caller to prevent code-size bloat.
+const PGO_MAX_INDIRECT_PEELS_PER_CALLER: usize = 8;
+
+/// Queries `prof` for a `>= 95%` entry branch split on `cal` and validates its [`PartialInlinePlan`].
+fn find_pgo_partial_inline_plan(
+    cal: &SsaFn,
+    prof: &crate::pgo_profile::ProfileData,
+    imports: &[String],
+) -> Option<PartialInlinePlan> {
+    if cal.blocks.len() < 3 {
+        return None;
+    }
+    let (t_bb, e_bb) = entry_cond_succs(&cal.blocks[0].term)?;
+    let p_then = prof.branch_prob_permille(&cal.name, 0, t_bb.0, e_bb.0)?;
+    let (fast_bb, slow_bb) = if p_then >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
+        (t_bb, e_bb)
+    } else if 1000u16.saturating_sub(p_then) >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
+        (e_bb, t_bb)
+    } else {
+        return None;
+    };
+    find_partial_inline_plan(cal, fast_bb, slow_bb, imports)
+}
+
+/// Resolves a profiled indirect target symbol name to its unique canonical `FuncId` (collision-checked).
+#[inline]
+fn resolve_pgo_indirect_target(target_name: &str, canon_by_hash: &FxMap<u64, (u32, String)>) -> Option<u32> {
+    let canon = crate::pgo_profile::canonical_symbol_name(target_name);
+    let h = crate::pgo_profile::fn_name_hash(canon);
+    let (cid, stored) = canon_by_hash.get(&h)?;
+    if *cid == u32::MAX || stored != canon {
+        return None;
+    }
+    Some(*cid)
+}
+
+/// Validated plan for P2-1 Profile-Guided Partial Inlining of a callee's `>= 95%` hot fast path while
+/// exiling the `< 5%` slow path into a cold fallback call to the original out-of-line callee.
+#[derive(Clone, Debug)]
+struct PartialInlinePlan {
+    /// Entry block (`BlockId::ENTRY`) followed by the acyclic fast-path blocks in RPO order.
+    cloned_blks: Vec<BlockId>,
+    /// The cold entry-branch target redirected to `slow_call_bb` (`CallTarget::Direct(callee_id)`).
+    slow_bb: BlockId,
+    /// Instruction + phi count of `cloned_blks` (excluding the cold slow path).
+    fast_insts: usize,
+}
+
+/// Strictly pure & non-trapping entry-block instructions that can safely re-execute inside the out-of-line
+/// callee if the `< 5%` slow branch is taken (zero stores, zero atomics, zero calls, zero stack-slot ops,
+/// zero trapping integer div/rem).
+fn is_partial_inline_entry_pure(inst: &Inst) -> bool {
+    match inst {
+        Inst::Param { .. }
+        | Inst::Const { .. }
+        | Inst::Const128 { .. }
+        | Inst::Copy { .. }
+        | Inst::Bitcast { .. }
+        | Inst::ZExt { .. }
+        | Inst::SExt { .. }
+        | Inst::Trunc { .. }
+        | Inst::IntUn { .. }
+        | Inst::FltBin { .. }
+        | Inst::FltUn { .. }
+        | Inst::MAdd { .. }
+        | Inst::ICmp { .. }
+        | Inst::ICmpImm { .. }
+        | Inst::FCmp { .. }
+        | Inst::Select { .. }
+        | Inst::IntToFlt { .. }
+        | Inst::FltToInt { .. }
+        | Inst::FpExt { .. }
+        | Inst::FpTrunc { .. }
+        | Inst::PtrIdx { .. }
+        | Inst::Load { .. }
+        | Inst::LoadIdx { .. }
+        | Inst::GlobalAddr { .. } => true,
+        Inst::IntBin { op, .. } | Inst::IntBinImm { op, .. } => !matches!(
+            op,
+            crate::ir::IntBinOp::SDiv
+                | crate::ir::IntBinOp::UDiv
+                | crate::ir::IntBinOp::SRem
+                | crate::ir::IntBinOp::URem
+        ),
+        _ => false,
+    }
+}
+
+/// Returns the `(then_bb, else_bb)` pair of a 2-way conditional entry terminator, if any.
+fn entry_cond_succs(term: &Terminator) -> Option<(BlockId, BlockId)> {
+    match *term {
+        Terminator::BrIf { then_bb, else_bb, .. }
+        | Terminator::BrICmp { then_bb, else_bb, .. }
+        | Terminator::BrICmpImm { then_bb, else_bb, .. }
+            if then_bb != else_bb =>
+        {
+            Some((then_bb, else_bb))
+        }
+        _ => None,
+    }
+}
+
+/// Verifies whether callee `cal` can be soundly partially inlined along `(fast_bb, slow_bb)` at `BlockId::ENTRY`.
+/// Enforces:
+/// 1. Entry block `0` has no phis, ends in a 2-way branch `(fast_bb, slow_bb)`, and is strictly side-effect-free.
+/// 2. The fast subgraph starting at `fast_bb` is small (`<= 5` blocks total, `<= 28` insts), acyclic, lpad-free,
+///    contains at least one `Ret`/`TailCall`, never jumps back to `ENTRY` or `slow_bb`, and never uses a value
+///    defined outside `{ENTRY} ∪ fast_blks` (Phis on shared post-slow merge blocks cleanly drop `slow_bb` edges!).
+fn find_partial_inline_plan(
+    cal: &SsaFn,
+    fast_bb: BlockId,
+    slow_bb: BlockId,
+    imports: &[String],
+) -> Option<PartialInlinePlan> {
+    let nb = cal.blocks.len();
+    if nb < 3
+        || fast_bb == slow_bb
+        || fast_bb == BlockId::ENTRY
+        || slow_bb == BlockId::ENTRY
+        || fast_bb.index() >= nb
+        || slow_bb.index() >= nb
+    {
+        return None;
+    }
+    let entry = &cal.blocks[0];
+    if !entry.phis.is_empty() {
+        return None;
+    }
+    let (t_bb, e_bb) = entry_cond_succs(&entry.term)?;
+    if !((t_bb == fast_bb && e_bb == slow_bb) || (t_bb == slow_bb && e_bb == fast_bb)) {
+        return None;
+    }
+    if !entry.insts.iter().all(is_partial_inline_entry_pure) {
+        return None;
+    }
+
+    // DFS postorder from `fast_bb` to check acyclicity, collect fast subgraph, and ensure no path reaches `slow_bb`.
+    let mut state = vec![0u8; nb]; // 0 = unvisited, 1 = on-stack, 2 = done
+    let mut postorder: Vec<BlockId> = Vec::new();
+    let mut stack: Vec<(BlockId, bool)> = vec![(fast_bb, false)];
+    let mut has_return = false;
+    while let Some((bb, expanded)) = stack.pop() {
+        let bi = bb.index();
+        if expanded {
+            state[bi] = 2;
+            postorder.push(bb);
+            continue;
+        }
+        if state[bi] == 2 {
+            continue;
+        }
+        if state[bi] == 1 {
+            return None; // cycle in fast path
+        }
+        if bb == BlockId::ENTRY || bb == slow_bb {
+            return None;
+        }
+        let b = &cal.blocks[bi];
+        if matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
+            return None;
+        }
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && (ci.lpad.is_some() || is_unwind_resume_target(ci.target, imports))
+            {
+                return None;
+            }
+        }
+        if let Terminator::TailCall { target, .. } = b.term
+            && is_unwind_resume_target(target, imports)
+        {
+            return None;
+        }
+        if matches!(b.term, Terminator::Ret(_) | Terminator::TailCall { .. }) {
+            has_return = true;
+        }
+        state[bi] = 1;
+        stack.push((bb, true));
+        let mut bad_edge = false;
+        b.term.for_each_succ(|s| {
+            let si = s.index();
+            if si >= nb || s == BlockId::ENTRY || s == slow_bb || state[si] == 1 {
+                bad_edge = true;
+            } else if state[si] == 0 {
+                stack.push((s, false));
+            }
+        });
+        if bad_edge {
+            return None;
+        }
+    }
+    if !has_return {
+        return None;
+    }
+    postorder.reverse();
+
+    let mut cloned_blks = Vec::with_capacity(1 + postorder.len());
+    cloned_blks.push(BlockId::ENTRY);
+    cloned_blks.extend(postorder);
+    if cloned_blks.len() > PARTIAL_INLINE_MAX_FAST_BLKS {
+        return None;
+    }
+    let fast_insts: usize = cloned_blks
+        .iter()
+        .map(|&bb| cal.blocks[bb.index()].insts.len() + cal.blocks[bb.index()].phis.len())
+        .sum();
+    if fast_insts > PARTIAL_INLINE_MAX_FAST_INSTS {
+        return None;
+    }
+
+    // Strict use-def closure check: every value used in `cloned_blks` (and at least one kept incoming edge
+    // of every Phi in `cloned_blks`) must be defined inside `cloned_blks`!
+    let mut in_cloned = vec![false; nb];
+    for &bb in &cloned_blks {
+        in_cloned[bb.index()] = true;
+    }
+    let mut defined = vec![false; cal.val_ty.len()];
+    for &bb in &cloned_blks {
+        let b = &cal.blocks[bb.index()];
+        for phi in &b.phis {
+            defined[phi.dst.index()] = true;
+        }
+        for inst in &b.insts {
+            inst.for_each_def(|v| defined[v.index()] = true);
+        }
+    }
+    let mut all_ok = true;
+    for &bb in &cloned_blks {
+        let b = &cal.blocks[bb.index()];
+        for phi in &b.phis {
+            let mut kept_edges = 0usize;
+            for &(pred, pv) in &phi.args {
+                if pred.index() < nb && in_cloned[pred.index()] {
+                    kept_edges += 1;
+                    if !pv.is_valid() || !defined[pv.index()] {
+                        return None;
+                    }
                 }
             }
-            prefix.extend(std::mem::take(&mut caller.blocks[cont_bb.index()].insts));
-            caller.blocks[cont_bb.index()].insts = prefix;
-        } else if returns.len() == 1 {
-            let mut prefix = Vec::with_capacity(ci.rets.len());
-            for (ri, &(_, dst_ty, orig_dst)) in ci.rets.iter().enumerate() {
-                prefix.push(Inst::Copy { dst: orig_dst, ty: dst_ty, src: returns[0].1[ri] });
+            if kept_edges == 0 {
+                return None;
             }
-            prefix.extend(std::mem::take(&mut caller.blocks[cont_bb.index()].insts));
-            caller.blocks[cont_bb.index()].insts = prefix;
-        } else {
-            for (ri, &(_, dst_ty, orig_dst)) in ci.rets.iter().enumerate() {
-                let args: Vec<(BlockId, Val)> = returns.iter().map(|(b, vs)| (*b, vs[ri])).collect();
-                caller.blocks[cont_bb.index()].phis.push(Phi { dst: orig_dst, ty: dst_ty, args });
+        }
+        for inst in &b.insts {
+            inst.for_each_use(|v| {
+                if v.is_valid() && !defined[v.index()] {
+                    all_ok = false;
+                }
+            });
+        }
+        b.term.for_each_use(|v| {
+            if v.is_valid() && !defined[v.index()] {
+                all_ok = false;
             }
+        });
+        if !all_ok {
+            return None;
         }
     }
 
+    Some(PartialInlinePlan { cloned_blks, slow_bb, fast_insts })
+}
+
+/// Clones only the stack slots actually referenced by `blks` inside `cal` (so partial inlining never bloats
+/// the caller's stack frame with giant slow-path locals).
+fn clone_slots_subset(caller: &mut SsaFn, cal: &SsaFn, blks: &[BlockId]) -> Vec<SlotId> {
+    let mut used = vec![false; cal.slots.len()];
+    for &bb in blks {
+        for inst in &cal.blocks[bb.index()].insts {
+            match *inst {
+                Inst::StackAddr { slot, .. } | Inst::SlotLoad { slot, .. } | Inst::SlotStore { slot, .. } => {
+                    if slot.index() < used.len() {
+                        used[slot.index()] = true;
+                    }
+                }
+                Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                    if dst_slot.index() < used.len() {
+                        used[dst_slot.index()] = true;
+                    }
+                    if src_slot.index() < used.len() {
+                        used[src_slot.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut map = vec![SlotId(u32::MAX); cal.slots.len()];
+    for (si, s) in cal.slots.iter().enumerate() {
+        if used[si] {
+            let id = caller.new_slot(s.size, s.align, u32::MAX);
+            caller.slots[id.index()].escaped = s.escaped;
+            caller.slots[id.index()].dead = s.dead;
+            map[si] = id;
+        }
+    }
+    map
+}
+
+/// P2-1 Profile-Guided Partial Inlining: clones `plan.cloned_blks` (`ENTRY` + `>= 95%` hot fast path) directly
+/// into `caller` at `(call_bb, call_idx)` and routes the `< 5%` cold edge to a newly created cold fallback block
+/// (`is_cold = true`) that calls `CallTarget::Direct(callee_id)` with the original arguments.
+fn partial_inline_normal_call(
+    caller: &mut SsaFn,
+    call_bb: BlockId,
+    call_idx: usize,
+    callee_id: u32,
+    cal: &SsaFn,
+    plan: &PartialInlinePlan,
+) -> Option<BlockId> {
+    let Inst::Call(ci_ref) = &caller.blocks[call_bb.index()].insts[call_idx] else {
+        return None;
+    };
+    if !abi_can_inline_call(ci_ref, cal, &plan.cloned_blks) {
+        return None;
+    }
+
+    let (ci, cont_bb, lpad_phi_vals, caller_loop_depth, caller_is_cold) = split_call_block(caller, call_bb, call_idx);
+    let slot_map = clone_slots_subset(caller, cal, &plan.cloned_blks);
+    caller.out_args = caller.out_args.max(cal.out_args);
+
+    let mut blk_map = vec![BlockId::INVALID; cal.blocks.len()];
+    for &old_b in &plan.cloned_blks {
+        let nb = caller.new_block();
+        blk_map[old_b.index()] = nb;
+        caller.blocks[nb.index()].loop_depth = caller_loop_depth.saturating_add(cal.blocks[old_b.index()].loop_depth);
+        caller.blocks[nb.index()].is_cold = caller_is_cold || cal.blocks[old_b.index()].is_cold;
+    }
+
+    // Cold fallback block (`< 5%` branch): invokes the original out-of-line callee and merges into `cont_bb`.
+    let slow_call_bb = caller.new_block();
+    caller.blocks[slow_call_bb.index()].loop_depth = caller_loop_depth;
+    caller.blocks[slow_call_bb.index()].is_cold = true;
+
+    let mut val_map = vec![Val::INVALID; cal.val_ty.len()];
+    let mut conv_insts = Vec::new();
+    for &old_b in &plan.cloned_blks {
+        let b = &cal.blocks[old_b.index()];
+        for phi in &b.phis {
+            val_map[phi.dst.index()] = caller.new_val(phi.ty);
+        }
+        for inst in &b.insts {
+            if old_b == BlockId::ENTRY
+                && let Inst::Param { dst, ty, reg } = *inst
+            {
+                let (arg_reg, arg_ty, arg_val) = find_abi_arg(&ci.args, reg).unwrap();
+                let sext = matches!(arg_reg, AbiReg::GprSext(_)) || matches!(reg, AbiReg::GprSext(_));
+                val_map[dst.index()] = emit_ty_convert(caller, &mut conv_insts, arg_val, arg_ty, ty, sext);
+            } else {
+                inst.for_each_def(|v| {
+                    val_map[v.index()] = caller.new_val(cal.val_ty(v));
+                });
+            }
+        }
+    }
+    clone_nonnull(caller, cal, &mut val_map, &mut conv_insts);
+    caller.blocks[call_bb.index()].insts.extend(conv_insts);
+    caller.blocks[call_bb.index()].term = Terminator::Jump(blk_map[BlockId::ENTRY.index()]);
+
+    let mut returns: Vec<(BlockId, Vec<Val>)> = Vec::new();
+    let mut lpad_callers: Vec<BlockId> = Vec::new();
+    for &old_b in &plan.cloned_blks {
+        let new_b = blk_map[old_b.index()];
+        let src_b = &cal.blocks[old_b.index()];
+        // NOTE: `blk_map[plan.slow_bb]` intentionally remains `BlockId::INVALID` here so Phis on shared
+        // post-slow merge blocks drop their incoming edge from `slow_bb` cleanly!
+        let new_phis = clone_block_phis(&src_b.phis, &blk_map, &val_map);
+        let mut new_insts = Vec::with_capacity(src_b.insts.len());
+        for inst in &src_b.insts {
+            if old_b == BlockId::ENTRY && matches!(inst, Inst::Param { .. }) {
+                continue;
+            }
+            let cloned = clone_inst(inst, &val_map, &slot_map, &blk_map, ci.lpad, ci.lpad_catch);
+            if let Inst::Call(ref c) = cloned
+                && c.lpad.is_some()
+                && !lpad_callers.contains(&new_b)
+            {
+                lpad_callers.push(new_b);
+            }
+            new_insts.push(cloned);
+        }
+        let new_term = match &src_b.term {
+            Terminator::Ret(ret_vals) => {
+                let mut matched = Vec::with_capacity(ci.rets.len());
+                for &(want_reg, want_ty, _) in &ci.rets {
+                    let (got_reg, got_ty, got_val) = find_abi_arg(ret_vals, want_reg).unwrap();
+                    let mapped_v = map_val(got_val, &val_map);
+                    let sext = matches!(got_reg, AbiReg::GprSext(_)) || matches!(want_reg, AbiReg::GprSext(_));
+                    matched.push(emit_ty_convert(caller, &mut new_insts, mapped_v, got_ty, want_ty, sext));
+                }
+                returns.push((new_b, matched));
+                Terminator::Jump(cont_bb)
+            }
+            Terminator::TailCall { target, args } => {
+                let mapped_target = match *target {
+                    CallTarget::Direct(f) => CallTarget::Direct(f),
+                    CallTarget::Ext(e) => CallTarget::Ext(e),
+                    CallTarget::Indirect(v) => CallTarget::Indirect(map_val(v, &val_map)),
+                };
+                let mapped_args: Vec<(AbiReg, Ty, Val)> =
+                    args.iter().map(|&(r, t, v)| (r, t, map_val(v, &val_map))).collect();
+                let mut call_rets = Vec::with_capacity(ci.rets.len());
+                let mut matched = Vec::with_capacity(ci.rets.len());
+                for &(want_reg, want_ty, _) in &ci.rets {
+                    let rv = caller.new_val(want_ty);
+                    call_rets.push((want_reg, want_ty, rv));
+                    matched.push(rv);
+                }
+                new_insts.push(Inst::Call(Box::new(CallInfo {
+                    target: mapped_target,
+                    args: mapped_args,
+                    rets: call_rets,
+                    lpad: ci.lpad,
+                    lpad_catch: ci.lpad_catch,
+                })));
+                if ci.lpad.is_some() && !lpad_callers.contains(&new_b) {
+                    lpad_callers.push(new_b);
+                }
+                returns.push((new_b, matched));
+                Terminator::Jump(cont_bb)
+            }
+            other if old_b == BlockId::ENTRY => {
+                let mut t = other.clone();
+                t.remap_uses(|v| *v = map_val(*v, &val_map));
+                t.remap_succs(|s| {
+                    *s = if *s == plan.slow_bb { slow_call_bb } else { blk_map[s.index()] };
+                });
+                t
+            }
+            other => clone_term(other, &val_map, &blk_map),
+        };
+        caller.blocks[new_b.index()].phis = new_phis;
+        caller.blocks[new_b.index()].insts = new_insts;
+        caller.blocks[new_b.index()].term = new_term;
+    }
+
+    // Populate `slow_call_bb` with the cold out-of-line call to `callee_id`.
+    let mut slow_rets = Vec::with_capacity(ci.rets.len());
+    let mut slow_vals = Vec::with_capacity(ci.rets.len());
+    for &(reg, ty, _) in &ci.rets {
+        let v = caller.new_val(ty);
+        slow_rets.push((reg, ty, v));
+        slow_vals.push(v);
+    }
+    caller.blocks[slow_call_bb.index()].insts.push(Inst::Call(Box::new(CallInfo {
+        target: CallTarget::Direct(callee_id),
+        args: ci.args,
+        rets: slow_rets,
+        lpad: ci.lpad,
+        lpad_catch: ci.lpad_catch,
+    })));
+    caller.blocks[slow_call_bb.index()].term = Terminator::Jump(cont_bb);
+    returns.push((slow_call_bb, slow_vals));
+    if ci.lpad.is_some() {
+        lpad_callers.push(slow_call_bb);
+    }
+
+    if let Some(lp) = ci.lpad {
+        append_lpad_phi_edges(caller, lp, &lpad_phi_vals, &lpad_callers);
+    }
+    bind_cont_bb_rets(caller, cont_bb, &ci.rets, &returns);
     Some(cont_bb)
+}
+
+/// P2-1 Profile-Guided `dyn Trait` / Indirect-Call Hot-Target Peeling:
+/// transforms an indirect call `CallTarget::Indirect(fn_ptr)` at `(call_bb, call_idx)` into:
+/// ```text
+///   hot_addr = GlobalAddr(Func(hot_callee_id))
+///   if fn_ptr == hot_addr { fast_bb: Direct(hot_callee_id) } else { fallback_bb: Indirect(fn_ptr) }
+///   cont_bb: Phi(fast_ret, fallback_ret)
+/// ```
+/// The caller's inliner loop immediately visits `fast_bb` and inlines `hot_callee_id` directly!
+/// Returns `Some((fast_bb, fallback_bb, cont_bb))` on success (or `None` on ABI mismatch).
+fn peel_hot_indirect_call(
+    caller: &mut SsaFn,
+    call_bb: BlockId,
+    call_idx: usize,
+    hot_callee_id: u32,
+    cal: &SsaFn,
+    cold_fallback: bool,
+) -> Option<(BlockId, BlockId, BlockId)> {
+    let cal_rpo = cal.rpo();
+    let fn_ptr = match &caller.blocks[call_bb.index()].insts[call_idx] {
+        Inst::Call(ci) => {
+            let CallTarget::Indirect(ptr) = ci.target else {
+                return None;
+            };
+            if !abi_can_inline_call(ci, cal, &cal_rpo) {
+                return None;
+            }
+            ptr
+        }
+        _ => return None,
+    };
+
+    let (ci, cont_bb, lpad_phi_vals, caller_loop_depth, caller_is_cold) = split_call_block(caller, call_bb, call_idx);
+
+    let hot_addr = caller.new_val(Ty::Ptr);
+    caller.blocks[call_bb.index()]
+        .insts
+        .push(Inst::GlobalAddr { dst: hot_addr, kind: GlobalKind::Func(hot_callee_id) });
+
+    let fast_bb = caller.new_block();
+    caller.blocks[fast_bb.index()].loop_depth = caller_loop_depth;
+    caller.blocks[fast_bb.index()].is_cold = caller_is_cold;
+
+    let fallback_bb = caller.new_block();
+    caller.blocks[fallback_bb.index()].loop_depth = caller_loop_depth;
+    caller.blocks[fallback_bb.index()].is_cold = caller_is_cold || cold_fallback;
+
+    caller.blocks[call_bb.index()].term = Terminator::BrICmp {
+        ty: Ty::Ptr,
+        op: crate::ir::ICmpOp::Eq,
+        lhs: fn_ptr,
+        rhs: hot_addr,
+        then_bb: fast_bb,
+        else_bb: fallback_bb,
+    };
+
+    let mut fast_rets = Vec::with_capacity(ci.rets.len());
+    let mut fast_vals = Vec::with_capacity(ci.rets.len());
+    let mut slow_rets = Vec::with_capacity(ci.rets.len());
+    let mut slow_vals = Vec::with_capacity(ci.rets.len());
+    for &(reg, ty, _) in &ci.rets {
+        let fv = caller.new_val(ty);
+        fast_rets.push((reg, ty, fv));
+        fast_vals.push(fv);
+        let sv = caller.new_val(ty);
+        slow_rets.push((reg, ty, sv));
+        slow_vals.push(sv);
+    }
+
+    caller.blocks[fast_bb.index()].insts.push(Inst::Call(Box::new(CallInfo {
+        target: CallTarget::Direct(hot_callee_id),
+        args: ci.args.clone(),
+        rets: fast_rets,
+        lpad: ci.lpad,
+        lpad_catch: ci.lpad_catch,
+    })));
+    caller.blocks[fast_bb.index()].term = Terminator::Jump(cont_bb);
+
+    caller.blocks[fallback_bb.index()].insts.push(Inst::Call(Box::new(CallInfo {
+        target: CallTarget::Indirect(fn_ptr),
+        args: ci.args,
+        rets: slow_rets,
+        lpad: ci.lpad,
+        lpad_catch: ci.lpad_catch,
+    })));
+    caller.blocks[fallback_bb.index()].term = Terminator::Jump(cont_bb);
+
+    if let Some(lp) = ci.lpad {
+        append_lpad_phi_edges(caller, lp, &lpad_phi_vals, &[fast_bb, fallback_bb]);
+    }
+    bind_cont_bb_rets(caller, cont_bb, &ci.rets, &[(fast_bb, fast_vals), (fallback_bb, slow_vals)]);
+    Some((fast_bb, fallback_bb, cont_bb))
 }
 
 fn setup_inlined_callee(
@@ -6620,5 +7605,392 @@ mod tests {
                 .any(|b| matches!(b.term, Terminator::TailCall { target: CallTarget::Direct(1), .. })),
             "10-inst leaf TailCall must stay outlined in cold diag caller"
         );
+    }
+
+    #[test]
+    fn wave131_pgo_partial_inlining_fast_path_and_hostile_negative_soundness_live_jit() {
+        use crate::pgo_profile::ProfileData;
+
+        // Build a `Vec::push`-like callee with a 3-inst fast path (`x < 1000`) and a 160-inst slow path
+        // joining at a shared merge block with a `Phi`!
+        let build_skewed_callee = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let b_fast = f.blk();
+            let b_slow = f.blk();
+            let b_merge = f.blk();
+            let x = f.param(b0, AbiReg::Gpr(0), Ty::I64);
+            f.br_imm(b0, ICmpOp::SLt, Ty::I64, x, 1000, b_fast, b_slow);
+
+            let c3 = f.konst(b_fast, Ty::I64, 3);
+            let m3 = f.bin(b_fast, Ty::I64, IntBinOp::Mul, x, c3);
+            let fast_v = f.bin_imm(b_fast, Ty::I64, IntBinOp::Add, m3, 7);
+            f.jump(b_fast, b_merge);
+
+            let slow_v = f.chain(b_slow, Ty::I64, IntBinOp::Add, x, 160, |i| (i as u64) + 1);
+            f.jump(b_slow, b_merge);
+
+            let merged = f.0.new_val(Ty::I64);
+            f.0.blocks[b_merge.index()].phis.push(Phi {
+                dst: merged,
+                ty: Ty::I64,
+                args: vec![(b_fast, fast_v), (b_slow, slow_v)],
+            });
+            f.ret_i64(b_merge, merged);
+            f.finish()
+        };
+
+        // 4 callers keep the 170-inst callee from full-inlining at -O3 depth-0 without PGO.
+        let mut fns: Vec<Option<SsaFn>> = vec![
+            Some(make_i64_caller(0, "_w131_pi_hot_caller", 1)),
+            Some(build_skewed_callee(1, "_w131_pi_skewed_callee")),
+            Some(make_i64_caller(2, "_w131_pi_peer_a", 1)),
+            Some(make_i64_caller(3, "_w131_pi_peer_b", 1)),
+            Some(make_i64_caller(4, "_w131_pi_peer_c", 1)),
+        ];
+        let mut m = empty_mod(5, 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.exports = vec![
+            ("_w131_pi_hot_caller".into(), 0),
+            ("_w131_pi_peer_a".into(), 2),
+            ("_w131_pi_peer_b".into(), 3),
+            ("_w131_pi_peer_c".into(), 4),
+        ];
+
+        let mut prof = ProfileData::new();
+        prof.record_sample("_w131_pi_hot_caller", 10_000);
+        prof.record_sample("_w131_pi_skewed_callee", 10_000);
+        prof.record_call_edge("_w131_pi_hot_caller", "_w131_pi_skewed_callee", 10_000, false);
+        prof.record_branch_edge("_w131_pi_skewed_callee", 0, 1, 980);
+        prof.record_branch_edge("_w131_pi_skewed_callee", 0, 2, 20);
+        prof.finalize();
+
+        let cfg = OptConfig::for_mode(3);
+        let inl = run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+        assert!(inl >= 1, "expected P2-1 partial inline in hot caller, got {inl}");
+
+        let caller = fns[0].as_ref().unwrap();
+        caller.verify().expect("partially inlined caller must verify");
+        assert!(
+            caller.inst_count() < 40,
+            "partial inline must NOT drag 160-inst slow path inline (got {} insts)",
+            caller.inst_count()
+        );
+        let cold_fallback_exists = caller.blocks.iter().any(|b| {
+            b.is_cold
+                && b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(1)))
+        });
+        assert!(cold_fallback_exists, "partial inline must exile < 5% fallback call into a cold block");
+
+        // Live Apple M5 MAP_JIT execution of BOTH fast path (< 1000) and slow fallback (>= 1000)!
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf0 = crate::emit_a64::compile_fn(fns[0].as_ref().unwrap()).expect("compile caller");
+            let nf1 = crate::emit_a64::compile_fn(fns[1].as_ref().unwrap()).expect("compile callee");
+            let jit = crate::emit_a64::tests::load_native_jit(vec![
+                ("_w131_pi_hot_caller", nf0),
+                ("_w131_pi_skewed_callee", nf1),
+            ]);
+            let f_exec: extern "C" fn(i64) -> i64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w131_pi_hot_caller")).unwrap() as usize) };
+            let slow_delta: i64 = (1i64..=160).sum();
+            for x in [-50i64, -1, 0, 1, 42, 999, 1000, 1001, 5000, 12345] {
+                let expected = if x < 1000 { x.wrapping_mul(3).wrapping_add(7) } else { x.wrapping_add(slow_delta) };
+                assert_eq!(f_exec(x), expected, "live M5 MAP_JIT partial-inline mismatch at x={x}");
+            }
+        }
+
+        // Hostile negative (i): `Store` in entry block MUST be rejected by `find_partial_inline_plan`.
+        {
+            let (mut f_st, b0) = FnB::new(1, "_w131_neg_store");
+            let (bf, bs) = (f_st.blk(), f_st.blk());
+            let ps = f_st.gpr(b0, &[Ty::Ptr, Ty::I64]);
+            f_st.push(b0, Inst::Store { ty: Ty::I64, ptr: ps[0], off: 0, val: ps[1] });
+            f_st.br_imm(b0, ICmpOp::SLt, Ty::I64, ps[1], 10, bf, bs);
+            f_st.ret_i64(bf, ps[1]);
+            let sv = f_st.chain(bs, Ty::I64, IntBinOp::Add, ps[1], 160, |_| 1);
+            f_st.ret_i64(bs, sv);
+            let f_st = f_st.finish();
+            assert!(
+                find_partial_inline_plan(&f_st, bf, bs, &[]).is_none(),
+                "Store in entry block must reject partial inlining!"
+            );
+        }
+
+        // Hostile negative (ii): `SDiv` in entry block MUST be rejected (trapping op).
+        {
+            let (mut f_div, b0) = FnB::new(1, "_w131_neg_sdiv");
+            let (bf, bs) = (f_div.blk(), f_div.blk());
+            let ps = f_div.gpr(b0, &[Ty::I64, Ty::I64]);
+            let q = f_div.bin(b0, Ty::I64, IntBinOp::SDiv, ps[0], ps[1]);
+            f_div.br_imm(b0, ICmpOp::SLt, Ty::I64, q, 10, bf, bs);
+            f_div.ret_i64(bf, q);
+            let sv = f_div.chain(bs, Ty::I64, IntBinOp::Add, q, 160, |_| 1);
+            f_div.ret_i64(bs, sv);
+            let f_div = f_div.finish();
+            assert!(
+                find_partial_inline_plan(&f_div, bf, bs, &[]).is_none(),
+                "trapping SDiv in entry block must reject partial inlining!"
+            );
+        }
+
+        // Hostile negative (iii): `< 95%` (80%) branch probability MUST NOT partial-inline.
+        {
+            let mut fns_80: Vec<Option<SsaFn>> = vec![
+                Some(make_i64_caller(0, "_w131_pi80_caller", 1)),
+                Some(build_skewed_callee(1, "_w131_pi80_callee")),
+                Some(make_i64_caller(2, "_w131_pi80_p1", 1)),
+                Some(make_i64_caller(3, "_w131_pi80_p2", 1)),
+                Some(make_i64_caller(4, "_w131_pi80_p3", 1)),
+            ];
+            let mut m80 = empty_mod(5, 0);
+            m80.names = fns_80.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            let mut p80 = ProfileData::new();
+            p80.record_sample("_w131_pi80_caller", 10_000);
+            p80.record_sample("_w131_pi80_callee", 10_000);
+            p80.record_branch_edge("_w131_pi80_callee", 0, 1, 800);
+            p80.record_branch_edge("_w131_pi80_callee", 0, 2, 200);
+            p80.finalize();
+            assert_eq!(
+                run_with_profile(&mut fns_80, &m80, &cfg, Some(&p80)),
+                0,
+                "80% branch prob (< 95%) must NOT trigger partial inlining!"
+            );
+        }
+
+        // Hostile negative (iv): `FN_HINT_INLINE_NEVER` MUST NOT partial-inline.
+        {
+            let mut fns_nev: Vec<Option<SsaFn>> = vec![
+                Some(make_i64_caller(0, "_w131_pi_nev_caller", 1)),
+                Some(build_skewed_callee(1, "_w131_pi_nev_callee")),
+            ];
+            let mut m_nev = empty_mod(2, 0);
+            m_nev.names = fns_nev.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            m_nev.set_fn_hint(1, FN_HINT_INLINE_NEVER);
+            let mut p_nev = ProfileData::new();
+            p_nev.record_sample("_w131_pi_nev_caller", 10_000);
+            p_nev.record_sample("_w131_pi_nev_callee", 10_000);
+            p_nev.record_branch_edge("_w131_pi_nev_callee", 0, 1, 990);
+            p_nev.record_branch_edge("_w131_pi_nev_callee", 0, 2, 10);
+            p_nev.finalize();
+            assert_eq!(
+                run_with_profile(&mut fns_nev, &m_nev, &cfg, Some(&p_nev)),
+                0,
+                "#[inline(never)] callee must NEVER partially inline!"
+            );
+        }
+    }
+
+    #[test]
+    fn wave131_pgo_dyn_trait_indirect_peeling_and_inline_live_jit() {
+        use crate::pgo_profile::ProfileData;
+
+        // Caller dispatches `res = fn_ptr(x)` via `CallTarget::Indirect(fn_ptr)` and returns `res + 1`.
+        let make_dispatch = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let ps = f.gpr(b0, &[Ty::Ptr, Ty::I64]);
+            let rv = f.0.new_val(Ty::I64);
+            f.push(
+                b0,
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Indirect(ps[0]),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, ps[1])],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            );
+            let out = f.bin_imm(b0, Ty::I64, IntBinOp::Add, rv, 1);
+            f.ret_i64(b0, out);
+            f.finish()
+        };
+
+        let make_hot_impl = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let x = f.param(b0, AbiReg::Gpr(0), Ty::I64);
+            let c5 = f.konst(b0, Ty::I64, 5);
+            let m5 = f.bin(b0, Ty::I64, IntBinOp::Mul, x, c5);
+            let out = f.bin_imm(b0, Ty::I64, IntBinOp::Xor, m5, 0x1234);
+            f.ret_i64(b0, out);
+            f.finish()
+        };
+
+        let make_cold_impl = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let x = f.param(b0, AbiReg::Gpr(0), Ty::I64);
+            let c11 = f.konst(b0, Ty::I64, 11);
+            let m11 = f.bin(b0, Ty::I64, IntBinOp::Mul, x, c11);
+            let out = f.bin_imm(b0, Ty::I64, IntBinOp::Add, m11, 99);
+            f.ret_i64(b0, out);
+            f.finish()
+        };
+
+        let mut fns = vec![
+            Some(make_dispatch(0, "_w131_dyn_dispatch")),
+            Some(make_hot_impl(1, "_w131_hot_trait_impl")),
+            Some(make_cold_impl(2, "_w131_cold_trait_impl")),
+        ];
+        let mut m = empty_mod(3, 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.exports = vec![
+            ("_w131_dyn_dispatch".into(), 0),
+            ("_w131_hot_trait_impl".into(), 1),
+            ("_w131_cold_trait_impl".into(), 2),
+        ];
+
+        let mut prof = ProfileData::new();
+        prof.record_sample("_w131_dyn_dispatch", 10_000);
+        prof.record_sample("_w131_hot_trait_impl", 9_200);
+        prof.record_sample("_w131_cold_trait_impl", 800);
+        prof.record_callsite_edge("_w131_dyn_dispatch", 0, "_w131_hot_trait_impl", 9_200, true);
+        prof.record_callsite_edge("_w131_dyn_dispatch", 0, "_w131_cold_trait_impl", 800, true);
+        prof.finalize();
+
+        let cfg = OptConfig::for_mode(3);
+        let inl = run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+        assert!(inl >= 2, "expected indirect peel + direct inline of hot_trait_impl, got {inl}");
+
+        let disp = fns[0].as_ref().unwrap();
+        disp.verify().expect("peeled + inlined dispatcher must verify");
+        assert!(
+            !has_direct_call(disp, 1),
+            "peeled direct call to _w131_hot_trait_impl must be inlined immediately!"
+        );
+        let has_cold_indirect = disp.blocks.iter().any(|b| {
+            b.is_cold
+                && b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, CallTarget::Indirect(_))))
+        });
+        assert!(has_cold_indirect, "92% peeled site must keep cold indirect fallback block");
+
+        // Live Apple M5 MAP_JIT execution of BOTH peeled+inlined hot impl AND indirect cold impl!
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf0 = crate::emit_a64::compile_fn(fns[0].as_ref().unwrap()).expect("compile dispatch");
+            let nf1 = crate::emit_a64::compile_fn(fns[1].as_ref().unwrap()).expect("compile hot_impl");
+            let nf2 = crate::emit_a64::compile_fn(fns[2].as_ref().unwrap()).expect("compile cold_impl");
+            let jit = crate::emit_a64::tests::load_native_jit(vec![
+                ("_w131_dyn_dispatch", nf0),
+                ("_w131_hot_trait_impl", nf1),
+                ("_w131_cold_trait_impl", nf2),
+            ]);
+            let hot_addr = jit.fn_addr(sym_hash("_w131_hot_trait_impl")).unwrap() as usize;
+            let cold_addr = jit.fn_addr(sym_hash("_w131_cold_trait_impl")).unwrap() as usize;
+            let disp_exec: extern "C" fn(usize, i64) -> i64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w131_dyn_dispatch")).unwrap() as usize) };
+            for x in [-100i64, -1, 0, 1, 7, 42, 9999] {
+                let exp_hot = (x.wrapping_mul(5) ^ 0x1234).wrapping_add(1);
+                let exp_cold = x.wrapping_mul(11).wrapping_add(99).wrapping_add(1);
+                assert_eq!(disp_exec(hot_addr, x), exp_hot, "live M5 MAP_JIT hot peeled mismatch at x={x}");
+                assert_eq!(disp_exec(cold_addr, x), exp_cold, "live M5 MAP_JIT cold fallback mismatch at x={x}");
+            }
+        }
+
+        // Hostile negative (i): 50% / 50% polymorphic indirect call MUST NOT peel.
+        {
+            let mut fns_poly = vec![
+                Some(make_dispatch(0, "_w131_poly_dispatch")),
+                Some(make_hot_impl(1, "_w131_poly_a")),
+                Some(make_cold_impl(2, "_w131_poly_b")),
+            ];
+            let mut mp = empty_mod(3, 0);
+            mp.names = fns_poly.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            let mut pp = ProfileData::new();
+            pp.record_sample("_w131_poly_dispatch", 10_000);
+            pp.record_callsite_edge("_w131_poly_dispatch", 0, "_w131_poly_a", 5_000, true);
+            pp.record_callsite_edge("_w131_poly_dispatch", 0, "_w131_poly_b", 5_000, true);
+            pp.finalize();
+            assert_eq!(
+                run_with_profile(&mut fns_poly, &mp, &cfg, Some(&pp)),
+                0,
+                "50/50 polymorphic indirect site (< 70%) must NOT peel!"
+            );
+        }
+
+        // Hostile negative (ii): ABI-mismatched profiled target (2 params vs 1 arg) MUST NOT peel.
+        {
+            let (mut f_bad, b0) = FnB::new(1, "_w131_abi_bad_impl");
+            let ps = f_bad.gpr(b0, &[Ty::I64, Ty::I64]);
+            let s = f_bad.bin(b0, Ty::I64, IntBinOp::Add, ps[0], ps[1]);
+            f_bad.ret_i64(b0, s);
+            let mut fns_bad = vec![
+                Some(make_dispatch(0, "_w131_abi_dispatch")),
+                Some(f_bad.finish()),
+            ];
+            let mut mb = empty_mod(2, 0);
+            mb.names = fns_bad.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            let mut pb = ProfileData::new();
+            pb.record_sample("_w131_abi_dispatch", 10_000);
+            pb.record_callsite_edge("_w131_abi_dispatch", 0, "_w131_abi_bad_impl", 9_900, true);
+            pb.finalize();
+            assert_eq!(
+                run_with_profile(&mut fns_bad, &mb, &cfg, Some(&pb)),
+                0,
+                "ABI-mismatched indirect target must NEVER peel!"
+            );
+        }
+    }
+
+    #[test]
+    fn wave131_pgo_call_edge_budgets_boost_hot_and_throttle_cold() {
+        use crate::pgo_profile::ProfileData;
+
+        // 130-inst shared leaf (called by 12 callers -> outlined without PGO at depth 0),
+        // plus a 24-inst callee (`_w131_small_leaf`) and a 24-inst cold callee (`_w131_cold_leaf`).
+        let mut fns: Vec<Option<SsaFn>> = Vec::new();
+        // fid 0: hot caller calling med_shared (fid 1) AND cold_leaf (fid 3)
+        let (mut f_hot, bh) = FnB::new(0, "_w131_budget_hot_caller");
+        let p0 = f_hot.param(bh, AbiReg::Gpr(0), Ty::I64);
+        let r1 = f_hot.call1(bh, 1, p0);
+        let r2 = f_hot.call1(bh, 3, r1);
+        f_hot.ret_i64(bh, r2);
+        fns.push(Some(f_hot.finish()));
+        // fid 1: 130-inst shared leaf
+        fns.push(Some(make_chain_leaf_named(1, "_w131_med_shared", 130, IntBinOp::Xor)));
+        // fid 2: cold caller calling small_leaf (fid 4)
+        fns.push(Some(make_i64_caller(2, "_w131_budget_cold_caller", 4)));
+        // fid 3: 24-inst cold callee
+        fns.push(Some(make_chain_leaf_named(3, "_w131_cold_leaf", 24, IntBinOp::Add)));
+        // fid 4: 24-inst small leaf
+        fns.push(Some(make_chain_leaf_named(4, "_w131_small_leaf", 24, IntBinOp::Add)));
+        // fids 5..16: 11 extra callers of med_shared (fid 1) so call_cnt == 12
+        for fid in 5..16u32 {
+            fns.push(Some(make_i64_caller(fid, format!("_w131_peer_{fid}"), 1)));
+        }
+
+        let mut m = empty_mod(fns.len(), 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.exports = vec![
+            ("_w131_budget_hot_caller".into(), 0),
+            ("_w131_budget_cold_caller".into(), 2),
+        ];
+
+        // Baseline without profile: med_shared (130i, call_cnt=12) stays outlined in fid 0!
+        let cfg = OptConfig::for_mode(3);
+        let mut fns_base = fns.clone();
+        run_with_profile(&mut fns_base, &m, &cfg, None);
+        assert!(
+            has_direct_call(fns_base[0].as_ref().unwrap(), 1),
+            "without PGO, 130-inst 12-caller leaf must stay outlined at depth 0"
+        );
+
+        // With profile: boost hot edge (0 -> 1), throttle cold caller (2) & cold callee (3)!
+        let mut prof = ProfileData::new();
+        prof.record_sample("_w131_budget_hot_caller", 20_000);
+        prof.record_sample("_w131_med_shared", 20_000);
+        prof.record_call_edge("_w131_budget_hot_caller", "_w131_med_shared", 18_000, false);
+        prof.record_sample("_w131_budget_cold_caller", 1);
+        prof.record_sample("_w131_cold_leaf", 1);
+        prof.record_sample("_w131_small_leaf", 500);
+        prof.finalize();
+
+        run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+        let hot = fns[0].as_ref().unwrap();
+        let cold = fns[2].as_ref().unwrap();
+        hot.verify().unwrap();
+        cold.verify().unwrap();
+        assert!(!has_direct_call(hot, 1), "hot PGO call edge must inline 130-inst shared leaf!");
+        assert!(has_direct_call(hot, 3), "cold PGO callee must stay outlined in hot caller!");
+        assert!(has_direct_call(cold, 4), "cold PGO caller must throttle 24-inst callee!");
     }
 }

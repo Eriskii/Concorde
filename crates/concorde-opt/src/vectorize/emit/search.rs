@@ -51,11 +51,7 @@ pub(super) fn generate(
     let vf = 128 / narrowest(p, &seen);
     let (pre, outside) = preheader(f, p, preds)?;
     let is_lut = supports(target, VecOp::Tbl, VecElem::I8) && byte_set_mask(&p.graph, s.stop).is_some();
-    let ops = if is_lut {
-        5
-    } else {
-        p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count()
-    };
+    let ops = if is_lut { 5 } else { p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count() };
     let arm = !target.is_x86_64();
     let mut uf = force.unwrap_or(match ops {
         0..=4 if arm => 8,
@@ -113,7 +109,8 @@ pub(super) fn generate(
     let real = g.lin(&s.limit.rhs, ty);
     let early = s.limit.after(first_iters).ok_or("a limit of too many terms")?;
     let early = g.lin(&early, ty);
-    let more = g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::UGt, lhs: n, imm: first_iters + worth });
+    let more =
+        g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::UGt, lhs: n, imm: first_iters + worth });
     let limit = g.push(ty, |dst| Inst::Select { dst, ty, cond: more, tval: early, fval: real });
     let left = new_block(g.f);
 
@@ -139,11 +136,7 @@ pub(super) fn generate(
     let index = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: from, rhs: into });
 
     // ── The first block ──
-    let e = if is_lut {
-        VecElem::I8
-    } else {
-        p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int()
-    };
+    let e = if is_lut { VecElem::I8 } else { p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int() };
     let parts = g.parts_of(lanes, e);
     let whole = new_block(g.f);
     g.cur = whole;
@@ -360,34 +353,33 @@ fn generate_short_fixed(
             }
         });
     }
-    let direct_hit: Option<(BlockId, Vec<Val>)> = if !early_exits.is_empty()
-        && early_exits.iter().all(|&(_, dst)| dst == early_exits[0].1)
-    {
-        let hit_exit = early_exits[0].1;
-        let mut hvals = Vec::with_capacity(f.blocks[hit_exit.index()].phis.len());
-        let mut ok = true;
-        for phi in &f.blocks[hit_exit.index()].phis {
-            let mut chosen: Option<Val> = None;
-            for &(src, _) in &early_exits {
-                let Some(&(_, v)) = phi.args.iter().find(|&&(pr, _)| pr == src) else {
-                    ok = false;
-                    break;
-                };
-                if loop_defs[v.index()] || chosen.is_some_and(|c| c != v) {
-                    ok = false;
+    let direct_hit: Option<(BlockId, Vec<Val>)> =
+        if !early_exits.is_empty() && early_exits.iter().all(|&(_, dst)| dst == early_exits[0].1) {
+            let hit_exit = early_exits[0].1;
+            let mut hvals = Vec::with_capacity(f.blocks[hit_exit.index()].phis.len());
+            let mut ok = true;
+            for phi in &f.blocks[hit_exit.index()].phis {
+                let mut chosen: Option<Val> = None;
+                for &(src, _) in &early_exits {
+                    let Some(&(_, v)) = phi.args.iter().find(|&&(pr, _)| pr == src) else {
+                        ok = false;
+                        break;
+                    };
+                    if loop_defs[v.index()] || chosen.is_some_and(|c| c != v) {
+                        ok = false;
+                        break;
+                    }
+                    chosen = Some(v);
+                }
+                if !ok {
                     break;
                 }
-                chosen = Some(v);
+                hvals.push(chosen.unwrap());
             }
-            if !ok {
-                break;
-            }
-            hvals.push(chosen.unwrap());
-        }
-        ok.then_some((hit_exit, hvals))
-    } else {
-        None
-    };
+            ok.then_some((hit_exit, hvals))
+        } else {
+            None
+        };
 
     let orig_blocks = f.blocks.len();
     let orig_vals = f.val_ty.len();
@@ -417,17 +409,9 @@ fn generate_short_fixed(
         if !g.ivs.is_empty() {
             return Err("a search for something that depends on the counter");
         }
-        let base_i = if load.off == 0 {
-            start_ptr
-        } else {
-            g.int_imm(IntBinOp::Sub, start_ptr, load.off as u64)
-        };
+        let base_i = if load.off == 0 { start_ptr } else { g.int_imm(IntBinOp::Sub, start_ptr, load.off as u64) };
         let ptr = g.push(Ty::Ptr, |dst| Inst::Bitcast { dst, dst_ty: Ty::Ptr, src: base_i });
-        let e = if is_lut {
-            VecElem::I8
-        } else {
-            p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int()
-        };
+        let e = if is_lut { VecElem::I8 } else { p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int() };
         let hits = g.hits(s.stop, e, total_iters as u32, load.group, ptr);
         g.any(&hits, hit_bb.unwrap_or(to_scalar), miss_bb);
 
@@ -497,9 +481,11 @@ fn generate_multi(
     }
     let seen = p.needed();
     let vf = 128 / narrowest(p, &seen);
-    let bundle_id = s.loads.first().and_then(|&i| p.accesses[i].bundle).filter(|&bid| {
-        s.loads.iter().all(|&i| p.accesses[i].bundle == Some(bid))
-    });
+    let bundle_id = s
+        .loads
+        .first()
+        .and_then(|&i| p.accesses[i].bundle)
+        .filter(|&bid| s.loads.iter().all(|&i| p.accesses[i].bundle == Some(bid)));
     let max_size = match bundle_id {
         Some(bid) => {
             let b = &p.bundles[bid as usize];
@@ -523,11 +509,7 @@ fn generate_multi(
     };
     let (pre, outside) = preheader(f, p, preds)?;
     let is_lut = supports(target, VecOp::Tbl, VecElem::I8) && byte_set_mask(&p.graph, s.stop).is_some();
-    let ops = if is_lut {
-        5
-    } else {
-        p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count()
-    };
+    let ops = if is_lut { 5 } else { p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count() };
     let arm = !target.is_x86_64();
     let max_bytes = if bundle_id.is_some() {
         if target.is_x86_64() && max_size >= 32 { 64 } else { 128 }
@@ -579,13 +561,7 @@ fn generate_multi(
     let (n, _) = g.iterations();
     let ty = s.limit.ty;
     let real = g.lin(&s.limit.rhs, ty);
-    let mut go_vec = g.push(Ty::I8, |dst| Inst::ICmpImm {
-        dst,
-        ty: Ty::I64,
-        op: ICmpOp::UGe,
-        lhs: n,
-        imm: min_entry,
-    });
+    let mut go_vec = g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::UGe, lhs: n, imm: min_entry });
     for c in &p.checks {
         let ok = g.check(c, vf, lanes, n);
         let prev = go_vec;
@@ -600,15 +576,10 @@ fn generate_multi(
     if !g.ivs.is_empty() {
         return Err("a search for something that depends on the counter");
     }
-    let e = if is_lut {
-        VecElem::I8
-    } else {
-        p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int()
-    };
+    let e = if is_lut { VecElem::I8 } else { p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int() };
     let parts = g.parts_of(lanes, e);
-    let used_groups: Vec<usize> = (0..p.groups.len())
-        .filter(|&gi| s.loads.iter().any(|&li| p.accesses[li].group as usize == gi))
-        .collect();
+    let used_groups: Vec<usize> =
+        (0..p.groups.len()).filter(|&gi| s.loads.iter().any(|&li| p.accesses[li].group as usize == gi)).collect();
     let group_starts: Vec<Val> = used_groups.iter().map(|&gi| g.lin(&p.groups[gi].start, Ty::Ptr)).collect();
     let lim_start = g.lin(&s.limit.start, ty);
     let lim_rec = Rec { start: s.limit.start, step: s.limit.step, nuw: false, nsw: false };
@@ -627,7 +598,8 @@ fn generate_multi(
         new_block(g.f),
     );
     let has_tail_vec = uf > 1;
-    let tail_blks = has_tail_vec.then(|| (new_block(g.f), new_block(g.f), new_block(g.f), new_block(g.f), new_block(g.f)));
+    let tail_blks =
+        has_tail_vec.then(|| (new_block(g.f), new_block(g.f), new_block(g.f), new_block(g.f), new_block(g.f)));
     g.f.blocks[first.index()].term = Terminator::Jump(outer);
     g.cur = outer;
     let idx_o = g.phi(outer, first, zero_idx);
@@ -651,13 +623,8 @@ fn generate_multi(
             step_offs.push((step, v));
             v
         };
-        let ptr_g = g.push(Ty::Ptr, |dst| Inst::IntBin {
-            dst,
-            ty: Ty::I64,
-            op: IntBinOp::Add,
-            lhs: start_p,
-            rhs: byte_off,
-        });
+        let ptr_g =
+            g.push(Ty::Ptr, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: start_p, rhs: byte_off });
         ptrs_o.push(ptr_g);
     }
     // Group page-boundary checks by element-size shift: since `(PAGE - w) >> shift` is monotonically non-increasing
@@ -701,7 +668,8 @@ fn generate_multi(
     let page_c = g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: PAGE });
     let mut safe = rem;
     for (shift, max_within) in by_shift {
-        let bytes_left = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: page_c, rhs: max_within });
+        let bytes_left =
+            g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: page_c, rhs: max_within });
         let elems_left = if shift == 0 { bytes_left } else { g.int_imm(IntBinOp::LShr, bytes_left, shift) };
         let lt = g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::ULt, lhs: elems_left, rhs: safe });
         safe = g.push(Ty::I64, |dst| Inst::Select { dst, ty: Ty::I64, cond: lt, tval: elems_left, fval: safe });
@@ -754,14 +722,8 @@ fn generate_multi(
     }
 
     g.cur = vdone;
-    g.f.blocks[vdone.index()].term = Terminator::BrICmp {
-        ty: Ty::I64,
-        op: ICmpOp::ULt,
-        lhs: idx_v_next,
-        rhs: n,
-        then_bb: outer,
-        else_bb: back,
-    };
+    g.f.blocks[vdone.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx_v_next, rhs: n, then_bb: outer, else_bb: back };
 
     // ── `found`: locate exact first hitting lane in `vhead` ──
     g.cur = found;
@@ -777,7 +739,8 @@ fn generate_multi(
     if let Some((tcheck, thead, tstep, tdone, tfound)) = tail_blks {
         g.cur = tcheck;
         let tchunk = g.int_imm(IntBinOp::And, safe, !(vf as u64 - 1));
-        let tend_idx = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: idx_o, rhs: tchunk });
+        let tend_idx =
+            g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: idx_o, rhs: tchunk });
         g.f.blocks[tcheck.index()].term = br_imm(ICmpOp::Eq, tchunk, 0, cross, thead);
 
         let idx_t = g.phi(thead, tcheck, idx_o);
@@ -791,7 +754,13 @@ fn generate_multi(
         let mut ptrs_t_next = Vec::with_capacity(used_groups.len());
         for (&gi, &pt) in used_groups.iter().zip(&ptrs_t) {
             let imm = (p.groups[gi].step * vf as i64) as u64;
-            ptrs_t_next.push(g.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: pt, imm }));
+            ptrs_t_next.push(g.push(Ty::Ptr, |dst| Inst::IntBinImm {
+                dst,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: pt,
+                imm,
+            }));
         }
         g.f.blocks[tstep.index()].term = Terminator::BrICmp {
             ty: Ty::I64,
@@ -807,14 +776,8 @@ fn generate_multi(
         }
 
         g.cur = tdone;
-        g.f.blocks[tdone.index()].term = Terminator::BrICmp {
-            ty: Ty::I64,
-            op: ICmpOp::ULt,
-            lhs: idx_t_next,
-            rhs: n,
-            then_bb: outer,
-            else_bb: back,
-        };
+        g.f.blocks[tdone.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx_t_next, rhs: n, then_bb: outer, else_bb: back };
 
         g.cur = tfound;
         let tmasks = if is_raw_diff { g.diffs_to_masks(&thits, e) } else { thits };

@@ -415,7 +415,7 @@ fn decode_tcx(bytes: &[u8]) -> Result<Tcx, String> {
     Ok(Tcx::from_frozen_tables(&ents, &pool))
 }
 
-fn encode_world(w: &World) -> Vec<u8> {
+pub(crate) fn encode_world(w: &World) -> Vec<u8> {
     let mut e = Enc::new(w.defs.len() * 48 + w.preds.len() * 17 + w.impls.len() * 29 + 1024);
     e.buf.reserve(4 + w.defs.len() * 16);
     e.slice(&w.defs, |e, d| {
@@ -482,7 +482,7 @@ fn encode_world(w: &World) -> Vec<u8> {
     e.buf
 }
 
-fn decode_world(bytes: &[u8]) -> Result<World, String> {
+pub(crate) fn decode_world(bytes: &[u8]) -> Result<World, String> {
     let mut d = Dec::new(bytes);
     let mut w = World::default();
     let n_defs = d.u32()? as usize;
@@ -561,7 +561,7 @@ fn decode_world(bytes: &[u8]) -> Result<World, String> {
     Ok(w)
 }
 
-fn encode_facts(f: &Facts) -> Vec<u8> {
+pub(crate) fn encode_facts(f: &Facts) -> Vec<u8> {
     let (parent, seg, text, hash) = f.paths.raw_parts();
     let mut e = Enc::new(parent.len() * 40 + text.len() + f.syms.len() * 16 + 1024);
     e.pod_slice(parent);
@@ -666,7 +666,7 @@ fn decode_syms(d: &mut Dec<'_>) -> Result<Vec<String>, String> {
     Ok(syms)
 }
 
-fn decode_facts(bytes: &[u8]) -> Result<Facts, String> {
+pub(crate) fn decode_facts(bytes: &[u8]) -> Result<Facts, String> {
     let mut d = Dec::new(bytes);
     let facts = Facts {
         paths: DefPaths::from_raw_parts(d.pod_vec()?, d.u32_pair_vec()?, d.bytes()?, d.pod_vec()?),
@@ -951,6 +951,23 @@ fn decode_verdict(d: &mut Dec<'_>) -> Result<Verdict, String> {
         4 => Ok(Verdict::InferLeft(intern_kind_name(&d.str()?))),
         x => Err(format!("CheckedPack: invalid Verdict tag {x}")),
     }
+}
+
+pub(crate) fn encode_single_entry(ent: &CheckedEntry) -> Vec<u8> {
+    let mut e = Enc::new(512);
+    e.u32(ent.def);
+    encode_verdict(&mut e, &ent.verdict);
+    encode_typed_body(&mut e, &ent.typed);
+    e.buf
+}
+
+pub(crate) fn decode_single_entry(bytes: &[u8]) -> Result<CheckedEntry, String> {
+    let mut d = Dec::new(bytes);
+    let def = d.u32()?;
+    let verdict = decode_verdict(&mut d)?;
+    let typed = decode_typed_body(&mut d)?;
+    d.finish("entry")?;
+    Ok(CheckedEntry { def, verdict, typed })
 }
 
 fn encode_entries(entries: &[CheckedEntry]) -> Vec<u8> {

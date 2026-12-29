@@ -1217,6 +1217,17 @@ impl BranchProbInfo {
 /// 7. `!= const` vs `== const`: `75%` vs `25%` (flipped to `80%`/`20%` for `Result::Ok == 0` continuation vs `Ret`).
 /// 8. Continuing computation vs early `Ret`: `65%` vs `35%`.
 pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
+    let active = crate::pgo_profile::active_profile();
+    estimate_branch_probs_with_profile(f, active.as_deref())
+}
+
+/// Estimates per-branch edge probabilities (`permille`, `0..=1000`) and block frequencies,
+/// preferring real hardware-PMU PGO counts from `profile` whenever available and falling back
+/// cleanly to static Wu-Larus / LLVM BPI heuristics where unprofiled.
+pub fn estimate_branch_probs_with_profile(
+    f: &SsaFn,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) -> BranchProbInfo {
     let n = f.blocks.len();
     if n == 0 {
         return BranchProbInfo { cond_probs: Vec::new(), block_freq: Vec::new() };
@@ -1224,6 +1235,7 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
     if n == 1 {
         return BranchProbInfo { cond_probs: vec![None], block_freq: vec![1024] };
     }
+    let fn_prof = profile.and_then(|p| p.func(&f.name));
 
     // 1. Identify landing pads, cold/trap blocks, calls, atomic RMW/CAS,
     // and structural backedge targets in one O(B+I) pass.
@@ -1482,9 +1494,17 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
         let d = b.loop_depth;
         let t_cold = reaches_cold(ti);
         let e_cold = reaches_cold(ei);
+        let pgo_prob = if t_cold == e_cold && fn_prof.is_some() {
+            profile.and_then(|p| p.branch_prob_permille(&f.name, bi as u32, ti as u32, ei as u32))
+        } else {
+            None
+        };
         let then_prob: u16 = if t_cold != e_cold {
             // Rule 1: Cold / Trap / Unreachable / Lpad -> 1% vs 99%.
             if t_cold { 10 } else { 990 }
+        } else if let Some(p) = pgo_prob {
+            // P2-1 AutoFDO: Real measured branch probability overrides static Wu-Larus guesses!
+            p
         } else {
             let t_be = reaches_backedge(ti, d);
             let e_be = reaches_backedge(ei, d);
@@ -1677,6 +1697,30 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
         } else {
             let depth_shift = (f.blocks[bi].loop_depth.min(3) as u32) * 3;
             block_freq[bi] = base.saturating_mul(1u32 << depth_shift).min(1 << 24);
+        }
+    }
+
+    // P2-1 AutoFDO: When measured per-block sample counts exist for `f`, normalize them onto
+    // the same `entry = 1024` scale for every non-cold profiled block.
+    if let Some(fp) = fn_prof
+        && !fp.block_counts.is_empty()
+    {
+        let entry_raw = fp
+            .block_count(0)
+            .filter(|&c| c > 0)
+            .or_else(|| {
+                let e = fp.entry_count.max(fp.total_samples);
+                (e > 0).then_some(e)
+            });
+        if let Some(entry_c) = entry_raw {
+            for &(bb, cnt) in &fp.block_counts {
+                let bi = bb as usize;
+                if bi < n && (!is_cold[bi] || bi == 0) {
+                    let scaled = ((cnt as u128 * 1024) / entry_c as u128)
+                        .clamp(1, 1 << 24) as u32;
+                    block_freq[bi] = scaled;
+                }
+            }
         }
     }
 
@@ -4056,9 +4100,21 @@ pub fn emit_ssa_prefetches_for_fn(
     if report.plans.is_empty() {
         return SsaPrefetchPassStats { group: GroupRewriteStats::default(), tier1: report.stats };
     }
-    let group = rewrite_group_prefetch_loop_with_ctx(f, cfg, 4, &ctx, &report, &mut make_prefetch);
+    let is_arm64 = matches!(cfg.target, PrefetchTarget::Arm64Apple | PrefetchTarget::Arm64Generic);
+    let mut aligned_make = |ptr: Val, off: i32, access: PrefetchAccess, loc: PrefetchLocality| {
+        // On ARM64, align unencodable offsets (e.g. `0x58c` -> `0x580`) down to the same 64B
+        // cache line so `prfm` encodes as a single instruction with zero scratch-reg materialization.
+        let eff_off = if is_arm64 && encode_a64_prfm_imm(0, off, 0).is_none() {
+            let cl_off = off & !63;
+            if encode_a64_prfm_imm(0, cl_off, 0).is_some() { cl_off } else { off }
+        } else {
+            off
+        };
+        make_prefetch(ptr, eff_off, access, loc)
+    };
+    let group = rewrite_group_prefetch_loop_with_ctx(f, cfg, 4, &ctx, &report, &mut aligned_make);
     let tier1 = if group.loops_rewritten == 0 {
-        inject_prefetches_with_ctx(f, cfg, &ctx, report, &mut make_prefetch)
+        inject_prefetches_with_ctx(f, cfg, &ctx, report, &mut aligned_make)
     } else {
         PrefetchStats::default()
     };
@@ -12109,5 +12165,106 @@ mod tests {
             assert_eq!(jit(ctrl_ptr, 63, 999), u64::MAX, "3-probe miss (pos=24 -> empty)");
             unsafe { munmap(mem, sz) };
         }
+    }
+
+    #[test]
+    fn wave131_prefetch_arm64_cache_line_aligns_unaligned_offset_exr_regression() {
+        // Exact Cohort 48 `exr::meta::MetaData::validate` loop shape:
+        // pointer stride = 0x590 (1424B), byte load at unaligned offset 0x58c (1420B).
+        // `emit_ssa_prefetches_for_fn` must cache-line align 0x58c -> 0x580 so ARM64 emits
+        // a direct 1-insn `prfm` with zero `x16` scratch materialization!
+        let mut f = SsaFn::new(0, "exr_meta_validate_shape".into());
+        let p_base = f.new_val(Ty::Ptr);
+        let p_end = f.new_val(Ty::Ptr);
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, p_base),
+            (AbiReg::Gpr(1), Ty::Ptr, p_end),
+        ]);
+        let b_pre = f.new_block();
+        let b_hdr = f.new_block();
+        let b_next = f.new_block();
+        let b_err = f.new_block();
+        let b_ok = f.new_block();
+        f.blocks[b_hdr.index()].loop_depth = 1;
+        f.blocks[b_next.index()].loop_depth = 1;
+
+        let c0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        f.blocks[b_pre.index()].insts.extend([
+            Inst::Param { dst: p_base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_end, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+        ]);
+        f.blocks[b_pre.index()].term = Terminator::Jump(b_hdr);
+
+        let cur = f.new_val(Ty::Ptr);
+        let next_ptr = f.new_val(Ty::Ptr);
+        let deep_flag = f.new_val(Ty::I8);
+        f.blocks[b_hdr.index()].phis.push(Phi {
+            dst: cur,
+            ty: Ty::Ptr,
+            args: vec![(b_pre, p_base), (b_next, next_ptr)],
+        });
+        f.blocks[b_hdr.index()].insts.push(Inst::Load {
+            dst: deep_flag,
+            ty: Ty::I8,
+            ptr: cur,
+            off: 0x58c,
+        });
+        f.blocks[b_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I8,
+            op: ICmpOp::Ne,
+            lhs: deep_flag,
+            imm: 0,
+            then_bb: b_err,
+            else_bb: b_next,
+        };
+        f.blocks[b_next.index()].insts.push(Inst::IntBinImm {
+            dst: next_ptr,
+            ty: Ty::Ptr,
+            op: IntBinOp::Add,
+            lhs: cur,
+            imm: 0x590,
+        });
+        f.blocks[b_next.index()].term = Terminator::BrICmp {
+            ty: Ty::Ptr,
+            op: ICmpOp::Ne,
+            lhs: next_ptr,
+            rhs: p_end,
+            then_bb: b_hdr,
+            else_bb: b_ok,
+        };
+        f.blocks[b_err.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c1)]);
+        f.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        f.verify().unwrap();
+
+        let cfg = PrefetchConfig::for_target(PrefetchTarget::Arm64Apple);
+        let st = run_ssa_prefetch_pass(&mut f, &cfg, None);
+        assert!(st.tier1.injected_address_chains >= 1, "expected LargeStride prefetch on 0x590 stride");
+        f.verify().unwrap();
+
+        let pf_offs: Vec<i32> = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| match *i {
+                Inst::Prefetch { off, .. } => Some(off),
+                _ => None,
+            })
+            .collect();
+        assert!(!pf_offs.is_empty(), "must emit Inst::Prefetch");
+        for off in &pf_offs {
+            assert_eq!(*off & 63, 0, "ARM64 prefetch offset 0x{off:x} must be 64B cache-line aligned");
+            assert!(
+                encode_a64_prfm_imm(0, *off, 0).is_some(),
+                "aligned offset 0x{off:x} must encode in 1 direct ARM64 prfm instruction"
+            );
+        }
+
+        // Compile through real ARM64 backend and verify direct `prfm` encoding!
+        let nf = crate::emit_a64::compile_fn(&f).expect("emit_a64 must compile cleanly");
+        let has_direct_prfm = nf.words.iter().any(|&w| (w & 0xFFC0_0000) == 0xF980_0000);
+        assert!(has_direct_prfm, "ARM64 codegen must emit direct 1-insn PRFM: {:08x?}", nf.words);
     }
 }

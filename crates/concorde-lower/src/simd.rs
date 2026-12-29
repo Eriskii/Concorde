@@ -28,20 +28,16 @@ const fn swar_masks(esz: u32) -> Option<(u64, u64, u32)> {
 const fn is_bb_barrier(code: u8) -> bool {
     matches!(
         code,
-        OP_PROLOGUE
-            | OP_BR
-            | OP_JMPNZ
-            | OP_JMPZ
-            | OP_BR_OVF
-            | OP_JMP_EQ..=OP_JMP_SLE
-            | OP_RET
-            | OP_RETI
-            | OP_TRAP
-            | OP_CALL
-            | OP_CALLIND
-            | OP_CALLEXT
-            | OP_TAILCALL
-            | OP_TAILCALLIND
+        OP_PROLOGUE | OP_BR | OP_JMPNZ | OP_JMPZ | OP_BR_OVF | OP_JMP_EQ
+            ..=OP_JMP_SLE
+                | OP_RET
+                | OP_RETI
+                | OP_TRAP
+                | OP_CALL
+                | OP_CALLIND
+                | OP_CALLEXT
+                | OP_TAILCALL
+                | OP_TAILCALLIND
     )
 }
 
@@ -206,7 +202,8 @@ impl Fx<'_, '_, '_> {
                         }
                         _ => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
-                            let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                            let writes_d =
+                                !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
                             if writes_d {
                                 for k in 0..n {
                                     if let Some(t) = targets[k]
@@ -307,7 +304,8 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => {
                     let d_sz = 1u32 << TY_LOG2[op.ty as usize];
-                    if op_writes_d(op.code) && ptr_slot < op.d.saturating_add(d_sz) && ptr_slot.saturating_add(8) > op.d {
+                    if op_writes_d(op.code) && ptr_slot < op.d.saturating_add(d_sz) && ptr_slot.saturating_add(8) > op.d
+                    {
                         return None;
                     }
                 }
@@ -352,9 +350,11 @@ impl Fx<'_, '_, '_> {
                                 if dop.code == OP_FRAMEADDR && dop.d == dst_slot {
                                     dst_fr = (dop.a as u64).checked_add(dst_add).and_then(|v| u32::try_from(v).ok());
                                     break;
-                                } else if dop.code == OP_COPY && dop.d == dst_slot && matches!(dop.ty, TY_PTR | TY_I64) {
+                                } else if dop.code == OP_COPY && dop.d == dst_slot && matches!(dop.ty, TY_PTR | TY_I64)
+                                {
                                     dst_slot = dop.a;
-                                } else if dop.code == OP_ADDI && dop.d == dst_slot && matches!(dop.ty, TY_PTR | TY_I64) {
+                                } else if dop.code == OP_ADDI && dop.d == dst_slot && matches!(dop.ty, TY_PTR | TY_I64)
+                                {
                                     dst_add = dst_add.checked_add(dop.b as u64)?;
                                     dst_slot = dop.a;
                                 } else if op_writes_d(dop.code) {
@@ -384,7 +384,8 @@ impl Fx<'_, '_, '_> {
                                             && t.saturating_add(4) <= d_hi
                                         {
                                             let off = (t - dfr) as usize;
-                                            found[k] = Some(u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()));
+                                            found[k] =
+                                                Some(u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()));
                                             targets[k] = None;
                                             need -= 1;
                                         } else if let Some(t) = targets[k]
@@ -434,7 +435,8 @@ impl Fx<'_, '_, '_> {
                                 .any(|&t| t < op.d.saturating_add(d_sz) && t.saturating_add(4) > op.d);
                             if touches {
                                 let load_off = u64::try_from(op.b as i32).ok()?;
-                                let bytes = self.resolve_immut_global_ptr(op.a, load_off, d_sz as usize, lo, i, true)?;
+                                let bytes =
+                                    self.resolve_immut_global_ptr(op.a, load_off, d_sz as usize, lo, i, true)?;
                                 for k in 0..len {
                                     if let Some(t) = targets[k]
                                         && t >= op.d
@@ -485,7 +487,8 @@ impl Fx<'_, '_, '_> {
                         }
                         _ => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
-                            let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                            let writes_d =
+                                !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
                             if writes_d {
                                 for k in 0..len {
                                     if let Some(t) = targets[k]
@@ -499,11 +502,7 @@ impl Fx<'_, '_, '_> {
                         }
                     }
                 }
-                if need == 0 {
-                    Some(found.into_iter().map(Option::unwrap).collect())
-                } else {
-                    None
-                }
+                if need == 0 { Some(found.into_iter().map(Option::unwrap).collect()) } else { None }
             }
             crate::fx::Base::Ptr(ptr_slot) => {
                 let bytes = self.resolve_immut_global_ptr(ptr_slot, pl.off as u64, len * 4, lo, end, true)?;
@@ -546,15 +545,18 @@ impl Fx<'_, '_, '_> {
         }
         if esz == 8 {
             let d = self.tmp(TY_I64);
-            let code = if is_shl { OP_SHLI } else if signed { OP_ASHRI } else { OP_LSHRI };
+            let code = if is_shl {
+                OP_SHLI
+            } else if signed {
+                OP_ASHRI
+            } else {
+                OP_LSHRI
+            };
             self.b.imm(code, TY_I64, d, w, sh);
             return d;
         }
-        let lane_mask = if is_shl {
-            (((1u64 << bits) - 1) << sh) & ((1u64 << bits) - 1)
-        } else {
-            ((1u64 << bits) - 1) >> sh
-        };
+        let lane_mask =
+            if is_shl { (((1u64 << bits) - 1) << sh) & ((1u64 << bits) - 1) } else { ((1u64 << bits) - 1) >> sh };
         let mut mask = 0u64;
         for i in 0..(8 / esz) {
             mask |= lane_mask << (i * bits);
@@ -1045,11 +1047,16 @@ impl Fx<'_, '_, '_> {
                     let w = self.swar_splat64(x, etl.size);
                     return Ok(Some(self.vec_ret_2x64(w, w, &rtl)));
                 }
+                if rtl.size == 32 {
+                    let w = self.swar_splat64(x, etl.size);
+                    let out = self.obj(32, rtl.align);
+                    for q in 0..4u32 {
+                        self.st(out.at(q * 8), TY_I64, w);
+                    }
+                    return Ok(Some(self.load_v(out, &rtl)));
+                }
             }
-            if self.cx.target.arch == concorde_load::Arch::Aarch64
-                && rtl.size == 16
-                && matches!(ety, TY_F32 | TY_F64)
-            {
+            if self.cx.target.arch == concorde_load::Arch::Aarch64 && rtl.size == 16 && matches!(ety, TY_F32 | TY_F64) {
                 let xp = self.obj(etl.size, etl.align);
                 self.st(xp, ety, x);
                 let out = self.obj(16, rtl.align.max(16));
@@ -1113,6 +1120,17 @@ impl Fx<'_, '_, '_> {
                 let d_hi = self.b.bin_new(code, TY_I64, a_hi, b_hi);
                 return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
             }
+            if vtl.size == 32 {
+                let ap = self.v_place(vals[0].0, &vtl);
+                let bp = self.v_place(vals[1].0, &vtl);
+                let out = self.obj(32, rtl.align);
+                for q in 0..4u32 {
+                    let (x, y) = (self.ld(ap.at(q * 8), TY_I64), self.ld(bp.at(q * 8), TY_I64));
+                    let d = self.b.bin_new(code, TY_I64, x, y);
+                    self.st(out.at(q * 8), TY_I64, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
         }
         if !float && matches!(op, "add" | "sub") && vtl.size == rtl.size && matches!(esz, 1 | 2 | 4 | 8) {
             if vtl.size == 8 {
@@ -1139,6 +1157,17 @@ impl Fx<'_, '_, '_> {
                 };
                 return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
             }
+            if vtl.size == 32 {
+                let ap = self.v_place(vals[0].0, &vtl);
+                let bp = self.v_place(vals[1].0, &vtl);
+                let out = self.obj(32, rtl.align);
+                for q in 0..4u32 {
+                    let (x, y) = (self.ld(ap.at(q * 8), TY_I64), self.ld(bp.at(q * 8), TY_I64));
+                    let d = if op == "add" { self.swar_add64(x, y, esz) } else { self.swar_sub64(x, y, esz) };
+                    self.st(out.at(q * 8), TY_I64, d);
+                }
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
         }
         if !float && matches!(op, "shl" | "shr") && vtl.size == rtl.size && matches!(esz, 1 | 2 | 4 | 8) {
             let is_shl = op == "shl";
@@ -1152,7 +1181,13 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_u64(d, &rtl)));
                 }
                 if esz == 8 {
-                    let code = if is_shl { OP_SHL } else if signed { OP_ASHR } else { OP_LSHR };
+                    let code = if is_shl {
+                        OP_SHL
+                    } else if signed {
+                        OP_ASHR
+                    } else {
+                        OP_LSHR
+                    };
                     let d = self.b.bin_new(code, TY_I64, a64, b64);
                     return Ok(Some(self.vec_ret_u64(d, &rtl)));
                 }
@@ -1200,7 +1235,13 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
                 }
                 if esz == 8 {
-                    let code = if is_shl { OP_SHL } else if signed { OP_ASHR } else { OP_LSHR };
+                    let code = if is_shl {
+                        OP_SHL
+                    } else if signed {
+                        OP_ASHR
+                    } else {
+                        OP_LSHR
+                    };
                     let d_lo = self.b.bin_new(code, TY_I64, a_lo, b_lo);
                     let d_hi = self.b.bin_new(code, TY_I64, a_hi, b_hi);
                     return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
@@ -1254,6 +1295,17 @@ impl Fx<'_, '_, '_> {
                     let d_lo = self.swar_cmp64(cmp, signed, a_lo, b_lo, esz);
                     let d_hi = self.swar_cmp64(cmp, signed, a_hi, b_hi, esz);
                     return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
+                }
+                if vtl.size == 32 && rtl.size == 32 {
+                    let ap = self.v_place(vals[0].0, &vtl);
+                    let bp = self.v_place(vals[1].0, &vtl);
+                    let out = self.obj(32, rtl.align);
+                    for q in 0..4u32 {
+                        let (x, y) = (self.ld(ap.at(q * 8), TY_I64), self.ld(bp.at(q * 8), TY_I64));
+                        let d = self.swar_cmp64(cmp, signed, x, y, esz);
+                        self.st(out.at(q * 8), TY_I64, d);
+                    }
+                    return Ok(Some(self.load_v(out, &rtl)));
                 }
             }
             // Native 16B ARM64 NEON float comparisons (`fcmeq`/`fcmgt`/`fcmge`/`fcmeq+mvn` for `glam`!).
@@ -1447,6 +1499,12 @@ impl Fx<'_, '_, '_> {
                             let (lo, hi) = self.vec_load_2x64(vals[0].0, &vtl);
                             return Ok(Some(self.vec_ret_2x64(lo, hi, &rtl)));
                         }
+                        if vtl.size == 32 {
+                            let ap = self.v_place(vals[0].0, &vtl);
+                            let out = self.obj(32, rtl.align);
+                            self.copy(out, ap, 32);
+                            return Ok(Some(self.load_v(out, &rtl)));
+                        }
                     }
                     // `[u16/i16; 8] -> [u8/i8; 8]` (native ARM64 `xtn.8b` or 10-op SWAR pack for `vshrn_n_u16`!)
                     if esz == 2 && rsz == 1 && n == 8 && vtl.size == 16 && rtl.size == 8 {
@@ -1543,10 +1601,28 @@ impl Fx<'_, '_, '_> {
                 ("sub", true) => OP_FSUB,
                 ("mul", true) => OP_FMUL,
                 ("div", true) => OP_FDIV,
-                ("div", false) => if signed { OP_SDIV } else { OP_UDIV },
-                ("rem", false) => if signed { OP_SREM } else { OP_UREM },
+                ("div", false) => {
+                    if signed {
+                        OP_SDIV
+                    } else {
+                        OP_UDIV
+                    }
+                }
+                ("rem", false) => {
+                    if signed {
+                        OP_SREM
+                    } else {
+                        OP_UREM
+                    }
+                }
                 ("shl", false) => OP_SHL,
-                ("shr", false) => if signed { OP_ASHR } else { OP_LSHR },
+                ("shr", false) => {
+                    if signed {
+                        OP_ASHR
+                    } else {
+                        OP_LSHR
+                    }
+                }
                 _ => return None,
             })
         };
@@ -1565,7 +1641,10 @@ impl Fx<'_, '_, '_> {
                     if let Some(base) = base {
                         return Ok(Some(self.emit_neon_bin16(a, b, base | fsz, &rtl)));
                     }
-                } else if !float && op == "mul" && let Some(sz) = Self::neon_sz_bits(esz) {
+                } else if !float
+                    && op == "mul"
+                    && let Some(sz) = Self::neon_sz_bits(esz)
+                {
                     return Ok(Some(self.emit_neon_bin16(a, b, 0x4E21_9C00 | sz, &rtl))); // mul
                 }
             }
@@ -1624,7 +1703,7 @@ impl Fx<'_, '_, '_> {
                 let out = self.obj(rtl.size, rtl.align);
                 if ety != TY_I128 {
                     let (cmp, swap) = match (op == "imax", signed) {
-                        (true, true) => (OP_ICMP_SLT, true),   // x > y <=> y < x
+                        (true, true) => (OP_ICMP_SLT, true), // x > y <=> y < x
                         (true, false) => (OP_ICMP_ULT, true),
                         (false, true) => (OP_ICMP_SLT, false), // x < y
                         (false, false) => (OP_ICMP_ULT, false),
@@ -1778,9 +1857,9 @@ impl Fx<'_, '_, '_> {
                     // Native ARM64 16B NEON + 64-bit SWAR byte-reverse fast paths (`vrev64`, `vrev32`, `vrev16`!):
                     if !float && esz == 1 && (rn == 8 || rn == 16) && idxs.iter().all(|&ix| ix < n32) {
                         let is_rev = |chunk: usize| -> bool {
-                            idxs.chunks_exact(chunk)
-                                .enumerate()
-                                .all(|(c, ch)| ch.iter().enumerate().all(|(j, &ix)| ix == (c * chunk + chunk - 1 - j) as u32))
+                            idxs.chunks_exact(chunk).enumerate().all(|(c, ch)| {
+                                ch.iter().enumerate().all(|(j, &ix)| ix == (c * chunk + chunk - 1 - j) as u32)
+                            })
                         };
                         if self.cx.target.arch == concorde_load::Arch::Aarch64 && rn == 16 && vtl.size == 16 {
                             if is_rev(8) {
@@ -2031,8 +2110,20 @@ impl Fx<'_, '_, '_> {
                 match red {
                     "add" | "mul" | "and" | "or" | "xor" | "all" | "any" => {
                         let code = match red {
-                            "add" => if float { OP_FADD } else { OP_ADD },
-                            "mul" => if float { OP_FMUL } else { OP_MUL },
+                            "add" => {
+                                if float {
+                                    OP_FADD
+                                } else {
+                                    OP_ADD
+                                }
+                            }
+                            "mul" => {
+                                if float {
+                                    OP_FMUL
+                                } else {
+                                    OP_MUL
+                                }
+                            }
                             "and" | "all" => OP_AND,
                             "or" | "any" => OP_OR,
                             _ => OP_XOR,
@@ -2059,6 +2150,31 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(V::Sc(self.b.cmp_new(OP_ICMP_NE, ety, acc, z), TY_I8)));
             }
             return Ok(Some(V::Sc(acc, ety)));
+        }
+        // Native x86_64 128/256-bit SSE2 saturating byte ops (`_mm{,256}_subs_epu8`, `_mm{,256}_adds_epu8`,
+        // `_mm{,256}_subs_epi8` lower via `simd_saturating_{add,sub}` in Rust 1.99!).
+        if self.cx.target.arch == concorde_load::Arch::X86_64
+            && !self.cx.ceval.mode
+            && !float
+            && esz == 1
+            && vtl.size == rtl.size
+            && rtl.size.is_multiple_of(16)
+            && matches!(op, "saturating_add" | "saturating_sub")
+            && self.vec_shape(ret).is_ok_and(|(rt, rn)| rt == et && rn == n)
+        {
+            let sub = match (op == "saturating_sub", signed) {
+                (true, false) => Some(1u16),  // psubusb -> VecBinOp::SubSatU
+                (false, false) => Some(6u16), // paddusb -> VecBinOp::AddSatU
+                (true, true) => Some(7u16),   // psubsb  -> VecBinOp::SubSatS
+                (false, true) => None,
+            };
+            if let Some(sub) = sub {
+                let b = self.v_place(vals[1].0, &vtl);
+                let out = self.obj(rtl.size, rtl.align);
+                if let Some(v) = self.emit_x86_simd128_bin(sub, a, b, out, &rtl) {
+                    return Ok(Some(v));
+                }
+            }
         }
         if let Some(v) = self.simd_lanes(op, vals, ret)? {
             return Ok(Some(v));
@@ -2258,11 +2374,8 @@ mod tests {
             if sh == 0 {
                 return w;
             }
-            let lane_mask = if is_shl {
-                (((1u64 << bits) - 1) << sh) & ((1u64 << bits) - 1)
-            } else {
-                ((1u64 << bits) - 1) >> sh
-            };
+            let lane_mask =
+                if is_shl { (((1u64 << bits) - 1) << sh) & ((1u64 << bits) - 1) } else { ((1u64 << bits) - 1) >> sh };
             let mut mask = 0u64;
             for i in 0..(8 / esz) {
                 mask |= lane_mask << (i * bits);
@@ -2289,7 +2402,10 @@ mod tests {
                 let b = w.to_le_bytes();
                 assert_eq!(ref_shift(w, 1, sh, true, false).to_le_bytes(), b.map(|x| x.wrapping_shl(sh)));
                 assert_eq!(ref_shift(w, 1, sh, false, false).to_le_bytes(), b.map(|x| x.wrapping_shr(sh)));
-                assert_eq!(ref_shift(w, 1, sh, false, true).to_le_bytes(), b.map(|x| ((x as i8).wrapping_shr(sh)) as u8));
+                assert_eq!(
+                    ref_shift(w, 1, sh, false, true).to_le_bytes(),
+                    b.map(|x| ((x as i8).wrapping_shr(sh)) as u8)
+                );
             }
             // u16 / i16
             for sh in 0..16u32 {

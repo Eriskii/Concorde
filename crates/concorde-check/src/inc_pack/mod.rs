@@ -11,7 +11,7 @@
 //!    the resident frozen `Facts` + `World` + `Tcx` in `< 0.5 ms` with zero disk I/O (usable both by `--incremental`
 //!    and by pure in-memory `watch --in-memory` sessions).
 
-mod codec;
+pub(crate) mod codec;
 mod reparse;
 #[cfg(test)]
 mod tests;
@@ -172,6 +172,34 @@ impl CheckedPack {
         }
         CheckedPack {
             target: target.into(),
+            crates,
+            prefix_defs,
+            next_closure_def,
+            facts,
+            world,
+            tcx,
+            entries,
+            by_def,
+            lang: OnceLock::new(),
+            sym_by_name: OnceLock::new(),
+        }
+    }
+
+    /// Constructs a [`CheckedPack`] from already-decoded raw components (used by [`crate::world_store`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_raw_parts(
+        target: String,
+        crates: Vec<CrateStamp>,
+        prefix_defs: u32,
+        next_closure_def: u32,
+        facts: Facts,
+        world: World,
+        tcx: Tcx,
+        entries: Vec<CheckedEntry>,
+        by_def: FxMap<u32, usize>,
+    ) -> CheckedPack {
+        CheckedPack {
+            target,
             crates,
             prefix_defs,
             next_closure_def,

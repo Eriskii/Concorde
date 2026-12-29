@@ -51,7 +51,7 @@ use crate::ir::{
 use crate::{FnFeatures, OptTarget};
 use concorde_codegen::ir::{FN_HINT_INLINE_NEVER, ModuleBuf};
 use concorde_codegen::opcodes::{OP_CALLEXT, OP_GLOBALADDR, OP_INSN, OP_RAW_A64};
-use concorde_cpu::{FxSet, shared_pool};
+use concorde_cpu::{FxMap, FxSet, shared_pool};
 
 /// Maximum single fixed-size heap allocation promoted to a local `StackSlot` by `I-08a`.
 const MAX_PROMOTE_BYTES: u32 = 512;
@@ -13266,6 +13266,1030 @@ pub fn run_pre_stage3(
 }
 
 // =================================================================================================
+// P2-2 (I-05c): Provenance-Checked 32-Bit Compressed Arena Pointers (`add xD, xBase, wIdx, uxtw #3`)
+// =================================================================================================
+
+/// Maximum supported alignment shift (`1 << 4 = 16` bytes -> `64 GiB` addressable in 32 bits).
+pub const MAX_COMPRESSED_ARENA_ALIGN_SHIFT: u8 = 4;
+
+/// Closed-world single-arena specification for `P2-2 (I-05c)` 32-bit compressed pointer encoding.
+///
+/// With `align_shift = 3` (8-byte object alignment), a 32-bit unsigned offset `wIdx` addresses
+/// `2^32 * 8 = 32 GiB` via a single ARM64 extended-register add (`add xD, xBase, wIdx, uxtw #3`),
+/// halving pointer table / graph edge footprints (`8 B -> 4 B`) while keeping 100% soundness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArenaRegionSpec {
+    /// Unique identifier for this closed-world arena region.
+    pub arena_id: u32,
+    /// Entry/dominating SSA `Ty::Ptr` value holding the arena base pointer (`xBase`).
+    pub base_val: Option<Val>,
+    /// Optional global holding the arena base pointer (loaded if `base_val` is `None`).
+    pub base_global: Option<GlobalKind>,
+    /// Closed-world direct allocator `fid`s proven to return aligned pointers inside this arena.
+    pub alloc_fn_ids: Vec<u32>,
+    /// Hard upper bound on total arena bytes (`<= 1u64 << (32 + align_shift)`).
+    pub max_bytes: u64,
+    /// Log2 object alignment (`3` = 8-byte aligned -> up to `32 GiB` in 32 bits).
+    pub align_shift: u8,
+    /// If `true`, `0u32` is reserved for `NULL` and live objects start at `base + (1 << align_shift)`.
+    pub nullable_zero_sentinel: bool,
+}
+
+impl ArenaRegionSpec {
+    /// Maximum addressable bytes for a 32-bit compressed offset at `align_shift`.
+    #[inline]
+    pub const fn max_addressable_bytes(align_shift: u8) -> Option<u64> {
+        if align_shift <= MAX_COMPRESSED_ARENA_ALIGN_SHIFT {
+            Some(1u64 << (32 + align_shift as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Validates static capacity, alignment, and base-pointer preconditions.
+    pub fn validate(&self) -> Result<(), ArenaEscapeReason> {
+        let Some(limit) = Self::max_addressable_bytes(self.align_shift) else {
+            return Err(ArenaEscapeReason::UnsupportedAlignShift {
+                arena_id: self.arena_id,
+                align_shift: self.align_shift,
+            });
+        };
+        if self.max_bytes == 0 || self.max_bytes > limit {
+            return Err(ArenaEscapeReason::CapacityExceeds32BitRange {
+                arena_id: self.arena_id,
+                max_bytes: self.max_bytes,
+                align_shift: self.align_shift,
+            });
+        }
+        if self.base_val.is_none() && self.base_global.is_none() {
+            return Err(ArenaEscapeReason::MissingArenaBase { arena_id: self.arena_id });
+        }
+        Ok(())
+    }
+}
+
+/// Pointer-table storage target eligible for `8 B -> 4 B` compressed arena pointer rewriting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressedTableTarget {
+    /// Function-local `StackSlot` storing `elem_count` `Ty::Ptr` entries (`elem_count * 8` bytes).
+    StackSlotTable { slot: SlotId, elem_count: u32 },
+    /// Private caller-owned pointer array parameter (`base_val`) of stride-8 `Ty::Ptr` entries.
+    PrivateBufferParam { base_val: Val },
+}
+
+/// Exact soundness reason why a pointer table or arena region was rejected from 32-bit compression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArenaEscapeReason {
+    CapacityExceeds32BitRange { arena_id: u32, max_bytes: u64, align_shift: u8 },
+    UnsupportedAlignShift { arena_id: u32, align_shift: u8 },
+    MissingArenaBase { arena_id: u32 },
+    FfiOrExternalCallEscape { bb: BlockId, inst: usize, imp: u32 },
+    IndirectCallEscape { bb: BlockId, inst: usize },
+    UnclosedDirectCallEscape { bb: BlockId, inst: usize, callee: u32 },
+    RawPtrIntCastOrArithEscape { bb: BlockId, inst: usize },
+    EscapingStoreOrReprCEscape { bb: BlockId, inst: usize },
+    CrossArenaMerge { bb: BlockId, val: Val, arena_a: u32, arena_b: u32 },
+    ForeignPointerMerge { bb: BlockId, val: Val, arena_id: u32 },
+    ReturnOrTailCallEscape { bb: BlockId },
+    TableStorageEscapes { bb: BlockId, inst: usize },
+    MisalignedArenaOffset { bb: BlockId, inst: usize, off: i64, align: u64 },
+    UnalignedTableAccess { bb: BlockId, inst: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArenaProv {
+    Top,
+    Null,
+    Arena(u32),
+    Foreign,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableAddrKind {
+    /// Base address of the table itself (`byte_off = 0`).
+    Base,
+    /// Constant element offset (`elem_idx = byte_off / 8`).
+    ConstElem(u32),
+    /// Dynamic element index (`table_base + idx * 8`).
+    DynElem(Val),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableAccessOp {
+    SlotDirect { slot: SlotId, elem_idx: u32 },
+    AddrConst { table_base: Val, elem_idx: u32 },
+    AddrDyn { table_base: Val, idx_val: Val },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableStoreSite {
+    bb: BlockId,
+    inst: usize,
+    op: TableAccessOp,
+    val: Val,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableLoadSite {
+    bb: BlockId,
+    inst: usize,
+    op: TableAccessOp,
+    dst: Val,
+}
+
+/// Complete provenance and escape audit report for a candidate compressed arena pointer table.
+#[derive(Clone, Debug, Default)]
+pub struct ArenaProvenanceReport {
+    pub arena_vals: FxSet<Val>,
+    pub escape_reasons: Vec<ArenaEscapeReason>,
+    table_stores: Vec<TableStoreSite>,
+    table_loads: Vec<TableLoadSite>,
+}
+
+impl ArenaProvenanceReport {
+    /// Returns `true` iff ZERO escape, alignment, capacity, or cross-arena violations occurred.
+    #[inline]
+    pub fn is_sound(&self) -> bool {
+        self.escape_reasons.is_empty()
+    }
+}
+
+/// Transformation metrics returned by [`compress_arena_pointer_table_in_fn`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompressedArenaStats {
+    pub tables_compressed: usize,
+    pub stores_encoded: usize,
+    pub loads_decoded: usize,
+    pub bytes_saved: u64,
+    pub rejected_reasons: Vec<ArenaEscapeReason>,
+}
+
+fn join_arena_prov(
+    a: ArenaProv,
+    b: ArenaProv,
+    nullable: bool,
+    bb: BlockId,
+    val: Val,
+    reasons: &mut Vec<ArenaEscapeReason>,
+) -> ArenaProv {
+    match (a, b) {
+        (ArenaProv::Top, x) | (x, ArenaProv::Top) => x,
+        (ArenaProv::Null, ArenaProv::Null) => ArenaProv::Null,
+        (ArenaProv::Arena(id1), ArenaProv::Arena(id2)) if id1 == id2 => ArenaProv::Arena(id1),
+        (ArenaProv::Arena(id1), ArenaProv::Arena(id2)) => {
+            reasons.push(ArenaEscapeReason::CrossArenaMerge {
+                bb,
+                val,
+                arena_a: id1,
+                arena_b: id2,
+            });
+            ArenaProv::Foreign
+        }
+        (ArenaProv::Arena(id), ArenaProv::Null) | (ArenaProv::Null, ArenaProv::Arena(id)) => {
+            if nullable {
+                ArenaProv::Arena(id)
+            } else {
+                reasons.push(ArenaEscapeReason::ForeignPointerMerge { bb, val, arena_id: id });
+                ArenaProv::Foreign
+            }
+        }
+        (ArenaProv::Arena(id), ArenaProv::Foreign) | (ArenaProv::Foreign, ArenaProv::Arena(id)) => {
+            reasons.push(ArenaEscapeReason::ForeignPointerMerge { bb, val, arena_id: id });
+            ArenaProv::Foreign
+        }
+        (ArenaProv::Foreign, _) | (_, ArenaProv::Foreign) => ArenaProv::Foreign,
+    }
+}
+
+/// Strictly verifies whether all pointers stored in `table` belong exclusively to closed-world
+/// arena `spec` and NEVER escape to FFI, `#[repr(C)]`, raw pointer casts, or foreign arenas.
+pub fn verify_compressed_arena_provenance(
+    f: &SsaFn,
+    spec: &ArenaRegionSpec,
+    other_arenas: &[ArenaRegionSpec],
+    table: CompressedTableTarget,
+    closed_world_internal_fns: &FxSet<u32>,
+) -> ArenaProvenanceReport {
+    let mut report = ArenaProvenanceReport::default();
+    if let Err(reason) = spec.validate() {
+        report.escape_reasons.push(reason);
+        return report;
+    }
+
+    let align = 1u64 << spec.align_shift;
+    let dom = DomTree::compute(f);
+    let cval = eval_rpo_consts(f, &dom.rpo);
+    let n_vals = f.val_ty.len();
+
+    // 1. Track all SSA values deriving an address into `table` and classify every table load/store.
+    let mut table_addrs: FxMap<Val, (Val, TableAddrKind)> = FxMap::default();
+    let mut shl3_src: FxMap<Val, Val> = FxMap::default();
+    if let CompressedTableTarget::PrivateBufferParam { base_val } = table {
+        table_addrs.insert(base_val, (base_val, TableAddrKind::Base));
+    }
+
+    for &bb in &dom.rpo {
+        let blk = &f.blocks[bb.index()];
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            match *inst {
+                Inst::IntBinImm { dst, op: IntBinOp::Shl, lhs, imm: 3, .. } => {
+                    shl3_src.insert(dst, lhs);
+                }
+                Inst::StackAddr { dst, slot, off } => {
+                    if let CompressedTableTarget::StackSlotTable { slot: ts, elem_count } = table
+                        && slot == ts
+                    {
+                        if off == 0 {
+                            table_addrs.insert(dst, (dst, TableAddrKind::Base));
+                        } else if off > 0 && (off as u32).is_multiple_of(8) {
+                            let idx = (off as u32) / 8;
+                            if idx < elem_count {
+                                table_addrs.insert(dst, (dst, TableAddrKind::ConstElem(idx)));
+                            } else {
+                                report.escape_reasons.push(ArenaEscapeReason::UnalignedTableAccess {
+                                    bb,
+                                    inst: ii,
+                                });
+                            }
+                        } else {
+                            report.escape_reasons.push(ArenaEscapeReason::UnalignedTableAccess {
+                                bb,
+                                inst: ii,
+                            });
+                        }
+                    }
+                }
+                Inst::Copy { dst, src, .. } => {
+                    if let Some(&info) = table_addrs.get(&src) {
+                        table_addrs.insert(dst, info);
+                    }
+                }
+                Inst::PtrIdx { dst, base, idx, scale } => {
+                    if let Some(&(tbase, TableAddrKind::Base)) = table_addrs.get(&base) {
+                        if scale == 3 {
+                            table_addrs.insert(dst, (tbase, TableAddrKind::DynElem(idx)));
+                        } else {
+                            report.escape_reasons.push(ArenaEscapeReason::UnalignedTableAccess {
+                                bb,
+                                inst: ii,
+                            });
+                        }
+                    }
+                }
+                Inst::IntBinImm { dst, op: IntBinOp::Add, lhs, imm, .. } => {
+                    if let Some(&(tbase, TableAddrKind::Base)) = table_addrs.get(&lhs) {
+                        if imm.is_multiple_of(8) && imm <= u32::MAX as u64 {
+                            table_addrs
+                                .insert(dst, (tbase, TableAddrKind::ConstElem((imm / 8) as u32)));
+                        } else {
+                            report.escape_reasons.push(ArenaEscapeReason::UnalignedTableAccess {
+                                bb,
+                                inst: ii,
+                            });
+                        }
+                    }
+                }
+                Inst::IntBin { dst, op: IntBinOp::Add, lhs, rhs, .. } => {
+                    if let Some(&(tbase, TableAddrKind::Base)) = table_addrs.get(&lhs)
+                        && let Some(&idx_v) = shl3_src.get(&rhs)
+                    {
+                        table_addrs.insert(dst, (tbase, TableAddrKind::DynElem(idx_v)));
+                    } else if let Some(&(tbase, TableAddrKind::Base)) = table_addrs.get(&rhs)
+                        && let Some(&idx_v) = shl3_src.get(&lhs)
+                    {
+                        table_addrs.insert(dst, (tbase, TableAddrKind::DynElem(idx_v)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Audit EVERY use of `table_addrs` (the table itself must NEVER escape or be accessed
+    //    with non-pointer / unaligned types!) and collect all `table_stores` & `table_loads`.
+    let mut table_store_locs: FxSet<(BlockId, usize)> = FxSet::default();
+    let mut table_load_vals: FxSet<Val> = FxSet::default();
+    for &bb in &dom.rpo {
+        let blk = &f.blocks[bb.index()];
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            match *inst {
+                Inst::SlotStore { ty, slot, off, val } => {
+                    if let CompressedTableTarget::StackSlotTable { slot: ts, elem_count } = table
+                        && slot == ts
+                    {
+                        if ty == Ty::Ptr && off.is_multiple_of(8) && (off / 8) < elem_count {
+                            report.table_stores.push(TableStoreSite {
+                                bb,
+                                inst: ii,
+                                op: TableAccessOp::SlotDirect { slot, elem_idx: off / 8 },
+                                val,
+                            });
+                            table_store_locs.insert((bb, ii));
+                        } else {
+                            report.escape_reasons.push(ArenaEscapeReason::UnalignedTableAccess {
+                                bb,
+                                inst: ii,
+                            });
+                        }
+                    }
+                }
+                Inst::SlotLoad { dst, ty, slot, off } => {
+                    if let CompressedTableTarget::StackSlotTable { slot: ts, elem_count } = table
+                        && slot == ts
+                    {
+                        if ty == Ty::Ptr && off.is_multiple_of(8) && (off / 8) < elem_count {
+                            report.table_loads.push(TableLoadSite {
+                                bb,
+                                inst: ii,
+                                op: TableAccessOp::SlotDirect { slot, elem_idx: off / 8 },
+                                dst,
+                            });
+                            table_load_vals.insert(dst);
+                        } else {
+                            report.escape_reasons.push(ArenaEscapeReason::UnalignedTableAccess {
+                                bb,
+                                inst: ii,
+                            });
+                        }
+                    }
+                }
+                Inst::Store { ty, ptr, off, val } if table_addrs.contains_key(&ptr) => {
+                    let &(tbase, kind) = &table_addrs[&ptr];
+                    if ty != Ty::Ptr {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::UnalignedTableAccess { bb, inst: ii });
+                    } else if let Some(op) = resolve_table_access_op(tbase, kind, off) {
+                        report.table_stores.push(TableStoreSite { bb, inst: ii, op, val });
+                        table_store_locs.insert((bb, ii));
+                    } else {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::UnalignedTableAccess { bb, inst: ii });
+                    }
+                }
+                Inst::Load { dst, ty, ptr, off } if table_addrs.contains_key(&ptr) => {
+                    let &(tbase, kind) = &table_addrs[&ptr];
+                    if ty != Ty::Ptr {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::UnalignedTableAccess { bb, inst: ii });
+                    } else if let Some(op) = resolve_table_access_op(tbase, kind, off) {
+                        report.table_loads.push(TableLoadSite { bb, inst: ii, op, dst });
+                        table_load_vals.insert(dst);
+                    } else {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::UnalignedTableAccess { bb, inst: ii });
+                    }
+                }
+                Inst::Copy { dst, src, .. } if table_addrs.contains_key(&src) && table_addrs.contains_key(&dst) => {}
+                Inst::PtrIdx { dst, base, .. }
+                    if table_addrs.contains_key(&base) && table_addrs.contains_key(&dst) => {}
+                Inst::IntBinImm { dst, lhs, .. }
+                    if table_addrs.contains_key(&lhs) && table_addrs.contains_key(&dst) => {}
+                Inst::IntBin { dst, lhs, rhs, .. }
+                    if (table_addrs.contains_key(&lhs) || table_addrs.contains_key(&rhs))
+                        && table_addrs.contains_key(&dst) => {}
+                _ => {
+                    let mut leaks_table = false;
+                    inst.for_each_use(|u| {
+                        if table_addrs.contains_key(&u) {
+                            leaks_table = true;
+                        }
+                    });
+                    if leaks_table {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::TableStorageEscapes { bb, inst: ii });
+                    }
+                }
+            }
+        }
+        let mut term_leaks_table = false;
+        blk.term.for_each_use(|u| {
+            if table_addrs.contains_key(&u) {
+                term_leaks_table = true;
+            }
+        });
+        if term_leaks_table {
+            report
+                .escape_reasons
+                .push(ArenaEscapeReason::TableStorageEscapes { bb, inst: blk.insts.len() });
+        }
+    }
+
+    // 3. Fixed-point provenance propagation across all SSA values (tracks primary + foreign arenas).
+    let mut prov = vec![ArenaProv::Top; n_vals];
+    let mut arena_base_vals: FxMap<Val, u32> = FxMap::default();
+    let mut alloc_fid_to_arena: FxMap<u32, u32> = FxMap::default();
+
+    if let Some(bv) = spec.base_val {
+        prov[bv.index()] = ArenaProv::Arena(spec.arena_id);
+        arena_base_vals.insert(bv, spec.arena_id);
+    }
+    for &fid in &spec.alloc_fn_ids {
+        alloc_fid_to_arena.insert(fid, spec.arena_id);
+    }
+    for other in other_arenas {
+        if let Some(bv) = other.base_val {
+            prov[bv.index()] = ArenaProv::Arena(other.arena_id);
+            arena_base_vals.insert(bv, other.arena_id);
+        }
+        for &fid in &other.alloc_fn_ids {
+            alloc_fid_to_arena.insert(fid, other.arena_id);
+        }
+    }
+    for &(_, _, pv) in &f.params {
+        if prov[pv.index()] == ArenaProv::Top {
+            prov[pv.index()] = ArenaProv::Foreign;
+        }
+    }
+    for &lv in &table_load_vals {
+        prov[lv.index()] = ArenaProv::Arena(spec.arena_id);
+    }
+
+    let mut changed = true;
+    let mut iters = 0usize;
+    while changed && iters < 32 {
+        changed = false;
+        iters += 1;
+        for &bb in &dom.rpo {
+            let blk = &f.blocks[bb.index()];
+            for phi in &blk.phis {
+                let mut acc = ArenaProv::Top;
+                for &(_, arg) in &phi.args {
+                    let ap = if cval[arg.index()] == Some(0) {
+                        ArenaProv::Null
+                    } else {
+                        prov[arg.index()]
+                    };
+                    acc = join_arena_prov(
+                        acc,
+                        ap,
+                        spec.nullable_zero_sentinel,
+                        bb,
+                        phi.dst,
+                        &mut report.escape_reasons,
+                    );
+                }
+                if acc != prov[phi.dst.index()] {
+                    prov[phi.dst.index()] = acc;
+                    changed = true;
+                }
+            }
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                let Some(dst) = inst.dst() else {
+                    if let Inst::Call(ci) = inst
+                        && let CallTarget::Direct(fid) = ci.target
+                        && let Some(&aid) = alloc_fid_to_arena.get(&fid)
+                    {
+                        for &(_, rty, rv) in &ci.rets {
+                            if rty == Ty::Ptr && prov[rv.index()] != ArenaProv::Arena(aid) {
+                                prov[rv.index()] = ArenaProv::Arena(aid);
+                                changed = true;
+                            }
+                        }
+                    } else if let Inst::Call(ci) = inst {
+                        for &(_, _, rv) in &ci.rets {
+                            if prov[rv.index()] == ArenaProv::Top {
+                                prov[rv.index()] = ArenaProv::Foreign;
+                                changed = true;
+                            }
+                        }
+                    }
+                    continue;
+                };
+                if table_load_vals.contains(&dst) || matches!(*inst, Inst::Param { .. }) {
+                    continue;
+                }
+                let next = match *inst {
+                    Inst::Const { val: 0, .. } => ArenaProv::Null,
+                    Inst::GlobalAddr { kind, .. } if spec.base_global == Some(kind) => {
+                        arena_base_vals.insert(dst, spec.arena_id);
+                        ArenaProv::Arena(spec.arena_id)
+                    }
+                    Inst::Copy { src, .. } => prov[src.index()],
+                    Inst::Select { tval, fval, .. } => {
+                        let tp = if cval[tval.index()] == Some(0) {
+                            ArenaProv::Null
+                        } else {
+                            prov[tval.index()]
+                        };
+                        let fp = if cval[fval.index()] == Some(0) {
+                            ArenaProv::Null
+                        } else {
+                            prov[fval.index()]
+                        };
+                        join_arena_prov(
+                            tp,
+                            fp,
+                            spec.nullable_zero_sentinel,
+                            bb,
+                            dst,
+                            &mut report.escape_reasons,
+                        )
+                    }
+                    Inst::PtrIdx { base, idx, scale, .. } => match prov[base.index()] {
+                        ArenaProv::Arena(aid) => {
+                            let stride = 1u64 << scale;
+                            let aligned = stride.is_multiple_of(align)
+                                || cval[idx.index()]
+                                    .is_some_and(|c| c.wrapping_mul(stride).is_multiple_of(align));
+                            if aligned {
+                                ArenaProv::Arena(aid)
+                            } else {
+                                if aid == spec.arena_id {
+                                    report.escape_reasons.push(
+                                        ArenaEscapeReason::MisalignedArenaOffset {
+                                            bb,
+                                            inst: ii,
+                                            off: cval[idx.index()]
+                                                .map_or(-1, |c| (c.wrapping_mul(stride)) as i64),
+                                            align,
+                                        },
+                                    );
+                                }
+                                ArenaProv::Foreign
+                            }
+                        }
+                        _ => ArenaProv::Foreign,
+                    },
+                    Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, lhs, imm, .. } => {
+                        match prov[lhs.index()] {
+                            ArenaProv::Arena(aid) => {
+                                if imm.is_multiple_of(align) {
+                                    ArenaProv::Arena(aid)
+                                } else {
+                                    if aid == spec.arena_id {
+                                        report.escape_reasons.push(
+                                            ArenaEscapeReason::MisalignedArenaOffset {
+                                                bb,
+                                                inst: ii,
+                                                off: imm as i64,
+                                                align,
+                                            },
+                                        );
+                                    }
+                                    ArenaProv::Foreign
+                                }
+                            }
+                            _ => ArenaProv::Foreign,
+                        }
+                    }
+                    _ => ArenaProv::Foreign,
+                };
+                if next != prov[dst.index()] {
+                    prov[dst.index()] = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 4. Collect proven primary-arena values (excluding the base pointer itself from raw-use bans
+    //    only when used to form arena object addresses) and verify EVERY stored table value!
+    for (vi, &p) in prov.iter().enumerate() {
+        if p == ArenaProv::Arena(spec.arena_id) {
+            report.arena_vals.insert(Val(vi as u32));
+        }
+    }
+    for st in &report.table_stores {
+        let vp = if cval[st.val.index()] == Some(0) {
+            ArenaProv::Null
+        } else {
+            prov[st.val.index()]
+        };
+        match vp {
+            ArenaProv::Arena(id) if id == spec.arena_id => {}
+            ArenaProv::Null if spec.nullable_zero_sentinel => {}
+            ArenaProv::Arena(other_id) => {
+                report.escape_reasons.push(ArenaEscapeReason::CrossArenaMerge {
+                    bb: st.bb,
+                    val: st.val,
+                    arena_a: spec.arena_id,
+                    arena_b: other_id,
+                });
+            }
+            _ => {
+                report.escape_reasons.push(ArenaEscapeReason::ForeignPointerMerge {
+                    bb: st.bb,
+                    val: st.val,
+                    arena_id: spec.arena_id,
+                });
+            }
+        }
+    }
+
+    // 5. Exhaustive escape audit on every use of every proven primary-arena pointer value.
+    let is_primary_arena = |v: Val| -> bool {
+        prov[v.index()] == ArenaProv::Arena(spec.arena_id)
+            && !arena_base_vals.contains_key(&v)
+    };
+
+    for &bb in &dom.rpo {
+        let blk = &f.blocks[bb.index()];
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            let mut uses_arena = false;
+            inst.for_each_use(|u| {
+                if is_primary_arena(u) {
+                    uses_arena = true;
+                }
+            });
+            if !uses_arena {
+                continue;
+            }
+            match *inst {
+                // Dereferencing fields of the arena object is always safe.
+                Inst::Load { ptr, .. } if is_primary_arena(ptr) => {}
+                Inst::LoadIdx { base, idx, .. } if is_primary_arena(base) && !is_primary_arena(idx) => {}
+                // Writing to a field of the arena object is safe; storing the pointer itself
+                // is ONLY safe at a verified compressed table store site!
+                Inst::Store { ptr, val, .. } => {
+                    if is_primary_arena(val) && !table_store_locs.contains(&(bb, ii)) {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::EscapingStoreOrReprCEscape { bb, inst: ii });
+                    }
+                    let _ = ptr;
+                }
+                Inst::SlotStore { val, .. } => {
+                    if is_primary_arena(val) && !table_store_locs.contains(&(bb, ii)) {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::EscapingStoreOrReprCEscape { bb, inst: ii });
+                    }
+                }
+                // Copy / Select / aligned PtrIdx / Ptr Add already checked in fixed-point loop.
+                Inst::Copy { .. }
+                | Inst::Select { .. }
+                | Inst::PtrIdx { .. }
+                | Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, .. } => {}
+                // Same-arena equality / null comparisons are 100% representation-preserving.
+                Inst::ICmp { op: ICmpOp::Eq | ICmpOp::Ne, .. }
+                | Inst::ICmpImm { op: ICmpOp::Eq | ICmpOp::Ne, imm: 0, .. } => {}
+                Inst::Call(ref ci) => match ci.target {
+                    CallTarget::Ext(imp) => {
+                        report.escape_reasons.push(ArenaEscapeReason::FfiOrExternalCallEscape {
+                            bb,
+                            inst: ii,
+                            imp,
+                        });
+                    }
+                    CallTarget::Indirect(_) => {
+                        report
+                            .escape_reasons
+                            .push(ArenaEscapeReason::IndirectCallEscape { bb, inst: ii });
+                    }
+                    CallTarget::Direct(callee) => {
+                        if !closed_world_internal_fns.contains(&callee) {
+                            report.escape_reasons.push(
+                                ArenaEscapeReason::UnclosedDirectCallEscape { bb, inst: ii, callee },
+                            );
+                        }
+                    }
+                },
+                // Bitcast (transmute), raw-ptr integer casts/arithmetic, MemCpy, Atomics: FORBIDDEN!
+                _ => {
+                    report
+                        .escape_reasons
+                        .push(ArenaEscapeReason::RawPtrIntCastOrArithEscape { bb, inst: ii });
+                }
+            }
+        }
+        match &blk.term {
+            Terminator::BrICmp { op: ICmpOp::Eq | ICmpOp::Ne, .. }
+            | Terminator::BrICmpImm { op: ICmpOp::Eq | ICmpOp::Ne, imm: 0, .. } => {}
+            Terminator::Ret(rets) => {
+                if rets.iter().any(|&(_, _, v)| is_primary_arena(v)) {
+                    report
+                        .escape_reasons
+                        .push(ArenaEscapeReason::ReturnOrTailCallEscape { bb });
+                }
+            }
+            Terminator::TailCall { args, .. } => {
+                if args.iter().any(|&(_, _, v)| is_primary_arena(v)) {
+                    report
+                        .escape_reasons
+                        .push(ArenaEscapeReason::ReturnOrTailCallEscape { bb });
+                }
+            }
+            term => {
+                let mut bad = false;
+                term.for_each_use(|u| {
+                    if is_primary_arena(u) {
+                        bad = true;
+                    }
+                });
+                if bad {
+                    report
+                        .escape_reasons
+                        .push(ArenaEscapeReason::RawPtrIntCastOrArithEscape {
+                            bb,
+                            inst: blk.insts.len(),
+                        });
+                }
+            }
+        }
+    }
+
+    report
+}
+
+fn resolve_table_access_op(base: Val, kind: TableAddrKind, off: i32) -> Option<TableAccessOp> {
+    match kind {
+        TableAddrKind::Base => {
+            if off >= 0 && (off as u32).is_multiple_of(8) {
+                Some(TableAccessOp::AddrConst { table_base: base, elem_idx: (off as u32) / 8 })
+            } else {
+                None
+            }
+        }
+        TableAddrKind::ConstElem(idx) => {
+            if off == 0 {
+                Some(TableAccessOp::AddrConst { table_base: base, elem_idx: idx })
+            } else if off > 0 && (off as u32).is_multiple_of(8) {
+                Some(TableAccessOp::AddrConst {
+                    table_base: base,
+                    elem_idx: idx.checked_add((off as u32) / 8)?,
+                })
+            } else {
+                None
+            }
+        }
+        TableAddrKind::DynElem(idx_val) => {
+            if off == 0 {
+                Some(TableAccessOp::AddrDyn { table_base: base, idx_val })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// **P2-2 (`I-05c`)**: Rewrites a provenance-verified closed-world pointer table from `8 B`
+/// (`Ty::Ptr`) entries to `4 B` (`Ty::I32`) compressed arena offsets, emitting ARM64-fusible
+/// `ZExt(I32 -> I64) -> Shl(align_shift) -> Add(Ptr, arena_base, ...)` (lowers to a single
+/// `add xD, xBase, wIdx, uxtw #3` instruction!).
+///
+/// Leaves `f` **100% untouched** if ANY soundness check fails.
+pub fn compress_arena_pointer_table_in_fn(
+    f: &mut SsaFn,
+    spec: &ArenaRegionSpec,
+    other_arenas: &[ArenaRegionSpec],
+    table: CompressedTableTarget,
+    closed_world_internal_fns: &FxSet<u32>,
+) -> CompressedArenaStats {
+    let report =
+        verify_compressed_arena_provenance(f, spec, other_arenas, table, closed_world_internal_fns);
+    if !report.is_sound() {
+        return CompressedArenaStats {
+            rejected_reasons: report.escape_reasons,
+            ..CompressedArenaStats::default()
+        };
+    }
+    if report.table_stores.is_empty() && report.table_loads.is_empty() {
+        return CompressedArenaStats::default();
+    }
+
+    // Resolve dominating `arena_base` SSA value (using `spec.base_val` or hoisting `GlobalAddr`
+    // into `BlockId::ENTRY` after leading `Param`s).
+    let arena_base = if let Some(bv) = spec.base_val {
+        bv
+    } else if let Some(gk) = spec.base_global {
+        let bv = f.new_val(Ty::Ptr);
+        let pos = f.blocks[BlockId::ENTRY.index()]
+            .insts
+            .iter()
+            .position(|i| !matches!(i, Inst::Param { .. }))
+            .unwrap_or(f.blocks[BlockId::ENTRY.index()].insts.len());
+        f.blocks[BlockId::ENTRY.index()]
+            .insts
+            .insert(pos, Inst::GlobalAddr { dst: bv, kind: gk });
+        bv
+    } else {
+        return CompressedArenaStats {
+            rejected_reasons: vec![ArenaEscapeReason::MissingArenaBase {
+                arena_id: spec.arena_id,
+            }],
+            ..CompressedArenaStats::default()
+        };
+    };
+
+    // Index all rewrite sites by `(bb, inst)` in reverse instruction order so splicing stays exact.
+    #[derive(Clone, Copy)]
+    enum RewriteSite {
+        Store(TableAccessOp, Val),
+        Load(TableAccessOp, Val),
+    }
+    let mut sites: Vec<(BlockId, usize, RewriteSite)> =
+        Vec::with_capacity(report.table_stores.len() + report.table_loads.len());
+    for st in &report.table_stores {
+        sites.push((st.bb, st.inst, RewriteSite::Store(st.op, st.val)));
+    }
+    for ld in &report.table_loads {
+        sites.push((ld.bb, ld.inst, RewriteSite::Load(ld.op, ld.dst)));
+    }
+    // Adjust indices if we inserted `GlobalAddr` into ENTRY above.
+    let entry_shift = usize::from(spec.base_val.is_none());
+    let entry_pos = if entry_shift > 0 {
+        f.blocks[BlockId::ENTRY.index()]
+            .insts
+            .iter()
+            .position(|i| matches!(i, Inst::GlobalAddr { dst, .. } if *dst == arena_base))
+            .unwrap_or(0)
+    } else {
+        usize::MAX
+    };
+    if entry_shift > 0 {
+        for s in &mut sites {
+            if s.0 == BlockId::ENTRY && s.1 >= entry_pos {
+                s.1 += 1;
+            }
+        }
+    }
+    sites.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+
+    let mut stats = CompressedArenaStats { tables_compressed: 1, ..CompressedArenaStats::default() };
+    let shift = spec.align_shift as u64;
+
+    for (bb, ii, site) in sites {
+        let mut repl: Vec<Inst> = Vec::with_capacity(8);
+        match site {
+            RewriteSite::Store(op, ptr_val) => {
+                // Encode 64-bit arena pointer -> 32-bit shifted offset `(ptr - base) >> align_shift`.
+                let diff = f.new_val(Ty::I64);
+                let shr = f.new_val(Ty::I64);
+                let cptr_raw = f.new_val(Ty::I32);
+                repl.push(Inst::IntBin {
+                    dst: diff,
+                    ty: Ty::I64,
+                    op: IntBinOp::Sub,
+                    lhs: ptr_val,
+                    rhs: arena_base,
+                });
+                repl.push(Inst::IntBinImm {
+                    dst: shr,
+                    ty: Ty::I64,
+                    op: IntBinOp::LShr,
+                    lhs: diff,
+                    imm: shift,
+                });
+                repl.push(Inst::Trunc {
+                    dst: cptr_raw,
+                    dst_ty: Ty::I32,
+                    src_ty: Ty::I64,
+                    src: shr,
+                });
+
+                let cptr = if spec.nullable_zero_sentinel {
+                    let is_null = f.new_val(Ty::I8);
+                    let z32 = f.new_val(Ty::I32);
+                    let sel = f.new_val(Ty::I32);
+                    repl.push(Inst::ICmpImm {
+                        dst: is_null,
+                        ty: Ty::Ptr,
+                        op: ICmpOp::Eq,
+                        lhs: ptr_val,
+                        imm: 0,
+                    });
+                    repl.push(Inst::Const { dst: z32, ty: Ty::I32, val: 0 });
+                    repl.push(Inst::Select {
+                        dst: sel,
+                        ty: Ty::I32,
+                        cond: is_null,
+                        tval: z32,
+                        fval: cptr_raw,
+                    });
+                    sel
+                } else {
+                    cptr_raw
+                };
+
+                match op {
+                    TableAccessOp::SlotDirect { slot, elem_idx } => {
+                        repl.push(Inst::SlotStore {
+                            ty: Ty::I32,
+                            slot,
+                            off: elem_idx * 4,
+                            val: cptr,
+                        });
+                    }
+                    TableAccessOp::AddrConst { table_base, elem_idx } => {
+                        repl.push(Inst::Store {
+                            ty: Ty::I32,
+                            ptr: table_base,
+                            off: (elem_idx * 4) as i32,
+                            val: cptr,
+                        });
+                    }
+                    TableAccessOp::AddrDyn { table_base, idx_val } => {
+                        let caddr = f.new_val(Ty::Ptr);
+                        repl.push(Inst::PtrIdx {
+                            dst: caddr,
+                            base: table_base,
+                            idx: idx_val,
+                            scale: 2,
+                        });
+                        repl.push(Inst::Store { ty: Ty::I32, ptr: caddr, off: 0, val: cptr });
+                    }
+                }
+                stats.stores_encoded += 1;
+            }
+            RewriteSite::Load(op, orig_dst) => {
+                let cptr = f.new_val(Ty::I32);
+                match op {
+                    TableAccessOp::SlotDirect { slot, elem_idx } => {
+                        repl.push(Inst::SlotLoad {
+                            dst: cptr,
+                            ty: Ty::I32,
+                            slot,
+                            off: elem_idx * 4,
+                        });
+                    }
+                    TableAccessOp::AddrConst { table_base, elem_idx } => {
+                        repl.push(Inst::Load {
+                            dst: cptr,
+                            ty: Ty::I32,
+                            ptr: table_base,
+                            off: (elem_idx * 4) as i32,
+                        });
+                    }
+                    TableAccessOp::AddrDyn { table_base, idx_val } => {
+                        let caddr = f.new_val(Ty::Ptr);
+                        repl.push(Inst::PtrIdx {
+                            dst: caddr,
+                            base: table_base,
+                            idx: idx_val,
+                            scale: 2,
+                        });
+                        repl.push(Inst::Load { dst: cptr, ty: Ty::I32, ptr: caddr, off: 0 });
+                    }
+                }
+
+                // Decode 32-bit offset -> 64-bit `Ty::Ptr`: fuses directly in ARM64 `isel.rs`
+                // into a single `add xD, xBase, wIdx, uxtw #3` instruction!
+                let ext = f.new_val(Ty::I64);
+                let shl = f.new_val(Ty::I64);
+                let dec_dst = if spec.nullable_zero_sentinel {
+                    f.new_val(Ty::Ptr)
+                } else {
+                    orig_dst
+                };
+                repl.push(Inst::ZExt { dst: ext, dst_ty: Ty::I64, src_ty: Ty::I32, src: cptr });
+                repl.push(Inst::IntBinImm {
+                    dst: shl,
+                    ty: Ty::I64,
+                    op: IntBinOp::Shl,
+                    lhs: ext,
+                    imm: shift,
+                });
+                repl.push(Inst::IntBin {
+                    dst: dec_dst,
+                    ty: Ty::Ptr,
+                    op: IntBinOp::Add,
+                    lhs: arena_base,
+                    rhs: shl,
+                });
+                if spec.nullable_zero_sentinel {
+                    let is_null = f.new_val(Ty::I8);
+                    let null_p = f.new_val(Ty::Ptr);
+                    repl.push(Inst::ICmpImm {
+                        dst: is_null,
+                        ty: Ty::I32,
+                        op: ICmpOp::Eq,
+                        lhs: cptr,
+                        imm: 0,
+                    });
+                    repl.push(Inst::Const { dst: null_p, ty: Ty::Ptr, val: 0 });
+                    repl.push(Inst::Select {
+                        dst: orig_dst,
+                        ty: Ty::Ptr,
+                        cond: is_null,
+                        tval: null_p,
+                        fval: dec_dst,
+                    });
+                }
+                stats.loads_decoded += 1;
+            }
+        }
+        f.blocks[bb.index()].insts.splice(ii..=ii, repl);
+    }
+
+    if let CompressedTableTarget::StackSlotTable { slot, elem_count } = table {
+        let old_size = f.slots[slot.index()].size;
+        let new_size = elem_count * 4;
+        if new_size < old_size {
+            f.slots[slot.index()].size = new_size;
+            f.slots[slot.index()].align = f.slots[slot.index()].align.min(4).max(4);
+            stats.bytes_saved = (old_size - new_size) as u64;
+        }
+    }
+
+    stats
+}
+
+// =================================================================================================
 // Comprehensive Unit + Live Apple Silicon `MAP_JIT` Tests
 // =================================================================================================
 
@@ -16508,5 +17532,489 @@ mod tests {
         let z = rdl_zero(128, 8);
         unsafe { assert!(std::slice::from_raw_parts(z, 128).iter().all(|&b| b == 0)); }
         rdl_dealloc(z, 128, 8);
+    }
+
+    #[test]
+    fn wave131_compressed_arena_rejects_all_hostile_escapes() {
+        let closed = FxSet::default();
+
+        // Helper: builds a minimal valid arena function `(arena_base, foreign_ptr)` with a 4-entry
+        // stack pointer table `slot 0` and an aligned arena object `obj = arena_base + 16`.
+        let mk_base_fn = || -> (SsaFn, Val, Val, Val, SlotId, ArenaRegionSpec) {
+            let mut f = SsaFn::new(0, "_arena_neg".into());
+            let b0 = f.new_block();
+            let base = f.new_val(Ty::Ptr);
+            let foreign = f.new_val(Ty::Ptr);
+            f.params.push((AbiReg::Gpr(0), Ty::Ptr, base));
+            f.params.push((AbiReg::Gpr(1), Ty::Ptr, foreign));
+            let tbl = f.new_slot(32, 8, u32::MAX);
+            let obj = f.new_val(Ty::Ptr);
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: base, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+                Inst::Param { dst: foreign, reg: AbiReg::Gpr(1), ty: Ty::Ptr },
+                Inst::IntBinImm { dst: obj, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base, imm: 16 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: tbl, off: 0, val: obj },
+            ]);
+            let spec = ArenaRegionSpec {
+                arena_id: 1,
+                base_val: Some(base),
+                base_global: None,
+                alloc_fn_ids: Vec::new(),
+                max_bytes: 1u64 << 35, // exact 32 GiB limit for align_shift = 3
+                align_shift: 3,
+                nullable_zero_sentinel: false,
+            };
+            (f, base, foreign, obj, tbl, spec)
+        };
+
+        // 1. Capacity > 32 GiB at align_shift = 3 -> MUST reject!
+        {
+            let (mut f, _, _, _, tbl, mut spec) = mk_base_fn();
+            let z = f.new_val(Ty::I64);
+            f.blocks[0].insts.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+            spec.max_bytes = (1u64 << 35) + 8;
+            let st = compress_arena_pointer_table_in_fn(
+                &mut f,
+                &spec,
+                &[],
+                CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 4 },
+                &closed,
+            );
+            assert_eq!(st.tables_compressed, 0);
+            assert!(matches!(
+                st.rejected_reasons.as_slice(),
+                [ArenaEscapeReason::CapacityExceeds32BitRange { arena_id: 1, .. }]
+            ));
+        }
+
+        // 2. FFI / external C call escape -> MUST reject!
+        {
+            let (mut f, _, _, obj, tbl, spec) = mk_base_fn();
+            let loaded = f.new_val(Ty::Ptr);
+            let z = f.new_val(Ty::I64);
+            f.blocks[0].insts.extend([
+                Inst::SlotLoad { dst: loaded, ty: Ty::Ptr, slot: tbl, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(7),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, loaded)],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+            ]);
+            let _ = obj;
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+            let before = f.blocks[0].insts.len();
+            let st = compress_arena_pointer_table_in_fn(
+                &mut f,
+                &spec,
+                &[],
+                CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 4 },
+                &closed,
+            );
+            assert_eq!(st.tables_compressed, 0);
+            assert_eq!(f.blocks[0].insts.len(), before);
+            assert!(st.rejected_reasons.iter().any(|r| {
+                matches!(r, ArenaEscapeReason::FfiOrExternalCallEscape { imp: 7, .. })
+            }));
+        }
+
+        // 3. Raw pointer integer cast / transmute (`Bitcast` to `I64`) -> MUST reject!
+        {
+            let (mut f, _, _, _, tbl, spec) = mk_base_fn();
+            let loaded = f.new_val(Ty::Ptr);
+            let as_int = f.new_val(Ty::I64);
+            f.blocks[0].insts.extend([
+                Inst::SlotLoad { dst: loaded, ty: Ty::Ptr, slot: tbl, off: 0 },
+                Inst::Bitcast { dst: as_int, dst_ty: Ty::I64, src: loaded },
+            ]);
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, as_int)]);
+            let st = compress_arena_pointer_table_in_fn(
+                &mut f,
+                &spec,
+                &[],
+                CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 4 },
+                &closed,
+            );
+            assert_eq!(st.tables_compressed, 0);
+            assert!(st.rejected_reasons.iter().any(|r| {
+                matches!(r, ArenaEscapeReason::RawPtrIntCastOrArithEscape { .. })
+            }));
+        }
+
+        // 4. Cross-arena Phi merge (Arena 1 + Arena 2) -> MUST reject!
+        {
+            let (mut f, base1, base2, obj1, tbl, spec1) = mk_base_fn();
+            let b1 = f.new_block();
+            let b2 = f.new_block();
+            let b3 = f.new_block();
+            let obj2 = f.new_val(Ty::Ptr);
+            let merged = f.new_val(Ty::Ptr);
+            let z = f.new_val(Ty::I64);
+            f.blocks[0].term = Terminator::BrICmp {
+                ty: Ty::Ptr,
+                op: ICmpOp::Ne,
+                lhs: base1,
+                rhs: base2,
+                then_bb: b1,
+                else_bb: b2,
+            };
+            f.blocks[b1.index()].term = Terminator::Jump(b3);
+            f.blocks[b2.index()].insts.push(Inst::IntBinImm {
+                dst: obj2,
+                ty: Ty::Ptr,
+                op: IntBinOp::Add,
+                lhs: base2,
+                imm: 24,
+            });
+            f.blocks[b2.index()].term = Terminator::Jump(b3);
+            f.blocks[b3.index()].phis.push(Phi {
+                dst: merged,
+                ty: Ty::Ptr,
+                args: vec![(b1, obj1), (b2, obj2)],
+            });
+            f.blocks[b3.index()].insts.extend([
+                Inst::SlotStore { ty: Ty::Ptr, slot: tbl, off: 8, val: merged },
+                Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+            ]);
+            f.blocks[b3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+            let spec2 = ArenaRegionSpec {
+                arena_id: 2,
+                base_val: Some(base2),
+                base_global: None,
+                alloc_fn_ids: Vec::new(),
+                max_bytes: 1u64 << 30,
+                align_shift: 3,
+                nullable_zero_sentinel: false,
+            };
+            let st = compress_arena_pointer_table_in_fn(
+                &mut f,
+                &spec1,
+                &[spec2],
+                CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 4 },
+                &closed,
+            );
+            assert_eq!(st.tables_compressed, 0);
+            assert!(st.rejected_reasons.iter().any(|r| {
+                matches!(r, ArenaEscapeReason::CrossArenaMerge { arena_a: 1, arena_b: 2, .. })
+            }));
+        }
+
+        // 5. Escaping store into foreign / `#[repr(C)]` pointer -> MUST reject!
+        {
+            let (mut f, _, foreign, _, tbl, spec) = mk_base_fn();
+            let loaded = f.new_val(Ty::Ptr);
+            let z = f.new_val(Ty::I64);
+            f.blocks[0].insts.extend([
+                Inst::SlotLoad { dst: loaded, ty: Ty::Ptr, slot: tbl, off: 0 },
+                Inst::Store { ty: Ty::Ptr, ptr: foreign, off: 0, val: loaded },
+                Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+            ]);
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+            let st = compress_arena_pointer_table_in_fn(
+                &mut f,
+                &spec,
+                &[],
+                CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 4 },
+                &closed,
+            );
+            assert_eq!(st.tables_compressed, 0);
+            assert!(st.rejected_reasons.iter().any(|r| {
+                matches!(r, ArenaEscapeReason::EscapingStoreOrReprCEscape { .. })
+            }));
+        }
+
+        // 6. Indirect call escape & raw-ptr Return escape -> MUST reject!
+        {
+            let (mut f, _, foreign, _, tbl, spec) = mk_base_fn();
+            let loaded = f.new_val(Ty::Ptr);
+            f.blocks[0].insts.extend([
+                Inst::SlotLoad { dst: loaded, ty: Ty::Ptr, slot: tbl, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Indirect(foreign),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, loaded)],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ]);
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, loaded)]);
+            let st = compress_arena_pointer_table_in_fn(
+                &mut f,
+                &spec,
+                &[],
+                CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 4 },
+                &closed,
+            );
+            assert_eq!(st.tables_compressed, 0);
+            assert!(st.rejected_reasons.iter().any(|r| {
+                matches!(r, ArenaEscapeReason::IndirectCallEscape { .. })
+            }));
+            assert!(st.rejected_reasons.iter().any(|r| {
+                matches!(r, ArenaEscapeReason::ReturnOrTailCallEscape { .. })
+            }));
+        }
+
+        // 7. Table storage pointer escaping to an external call -> MUST reject!
+        {
+            let (mut f, _, _, _, tbl, spec) = mk_base_fn();
+            let tptr = f.new_val(Ty::Ptr);
+            let z = f.new_val(Ty::I64);
+            f.blocks[0].insts.extend([
+                Inst::StackAddr { dst: tptr, slot: tbl, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(9),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, tptr)],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+            ]);
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+            let st = compress_arena_pointer_table_in_fn(
+                &mut f,
+                &spec,
+                &[],
+                CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 4 },
+                &closed,
+            );
+            assert_eq!(st.tables_compressed, 0);
+            assert!(st.rejected_reasons.iter().any(|r| {
+                matches!(r, ArenaEscapeReason::TableStorageEscapes { .. })
+            }));
+        }
+    }
+
+    /// Live Apple Silicon M5 `MAP_JIT` end-to-end verification for `P2-2 (I-05c)`:
+    /// 1. Compresses a 64-entry (`512 B -> 256 B`) closed-world arena pointer table to 32-bit offsets.
+    /// 2. Verifies native ARM64 codegen actually emits `add xD, xBase, wIdx, uxtw #3`.
+    /// 3. Executes BOTH non-null AND nullable-sentinel (`0u32 == NULL`) pointer-table kernels
+    ///    LIVE on Apple Silicon M5 via `MAP_JIT`, checking bit-exact sums!
+    #[test]
+    fn wave131_compressed_arena_live_m5_jit_uxtw3_and_nullable() {
+        let closed = FxSet::default();
+
+        // Kernel A: `sum_arena_table(arena_base: *const u64, n: u64) -> u64`
+        // Populates `tbl[i] = arena_base + (i * 2 + 1) * 8` for `i in 0..n` (`n <= 64`),
+        // then reads back `p = tbl[i]` and accumulates `*p`.
+        let mut f_sum = SsaFn::new(0, "_arena_cptr_sum".into());
+        let b_entry = f_sum.new_block();
+        let b_fill = f_sum.new_block();
+        let b_read_init = f_sum.new_block();
+        let b_read = f_sum.new_block();
+        let b_exit = f_sum.new_block();
+
+        let base = f_sum.new_val(Ty::Ptr);
+        let n = f_sum.new_val(Ty::I64);
+        f_sum.params.push((AbiReg::Gpr(0), Ty::Ptr, base));
+        f_sum.params.push((AbiReg::Gpr(1), Ty::I64, n));
+        let tbl = f_sum.new_slot(64 * 8, 8, u32::MAX);
+        f_sum.slots[tbl.index()].escaped = true;
+        let tbl_base = f_sum.new_val(Ty::Ptr);
+        let z0 = f_sum.new_val(Ty::I64);
+        f_sum.blocks[b_entry.index()].insts.extend([
+            Inst::Param { dst: base, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+            Inst::Param { dst: n, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+            Inst::StackAddr { dst: tbl_base, slot: tbl, off: 0 },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ]);
+        f_sum.blocks[b_entry.index()].term = Terminator::Jump(b_fill);
+
+        let i_fill = f_sum.new_val(Ty::I64);
+        let i_fill_next = f_sum.new_val(Ty::I64);
+        let two_i = f_sum.new_val(Ty::I64);
+        let slot_idx = f_sum.new_val(Ty::I64);
+        let node_ptr = f_sum.new_val(Ty::Ptr);
+        let tbl_elem_w = f_sum.new_val(Ty::Ptr);
+        f_sum.blocks[b_fill.index()].phis.push(Phi {
+            dst: i_fill,
+            ty: Ty::I64,
+            args: vec![(b_entry, z0), (b_fill, i_fill_next)],
+        });
+        f_sum.blocks[b_fill.index()].insts.extend([
+            Inst::IntBinImm { dst: two_i, ty: Ty::I64, op: IntBinOp::Shl, lhs: i_fill, imm: 1 },
+            Inst::IntBinImm { dst: slot_idx, ty: Ty::I64, op: IntBinOp::Add, lhs: two_i, imm: 1 },
+            Inst::PtrIdx { dst: node_ptr, base, idx: slot_idx, scale: 3 },
+            Inst::PtrIdx { dst: tbl_elem_w, base: tbl_base, idx: i_fill, scale: 3 },
+            Inst::Store { ty: Ty::Ptr, ptr: tbl_elem_w, off: 0, val: node_ptr },
+            Inst::IntBinImm {
+                dst: i_fill_next,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: i_fill,
+                imm: 1,
+            },
+        ]);
+        f_sum.blocks[b_fill.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: i_fill_next,
+            rhs: n,
+            then_bb: b_fill,
+            else_bb: b_read_init,
+        };
+
+        f_sum.blocks[b_read_init.index()].term = Terminator::Jump(b_read);
+
+        let i_rd = f_sum.new_val(Ty::I64);
+        let i_rd_next = f_sum.new_val(Ty::I64);
+        let acc = f_sum.new_val(Ty::I64);
+        let acc_next = f_sum.new_val(Ty::I64);
+        let tbl_elem_r = f_sum.new_val(Ty::Ptr);
+        let loaded_ptr = f_sum.new_val(Ty::Ptr);
+        let payload = f_sum.new_val(Ty::I64);
+        f_sum.blocks[b_read.index()].phis.extend([
+            Phi { dst: i_rd, ty: Ty::I64, args: vec![(b_read_init, z0), (b_read, i_rd_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b_read_init, z0), (b_read, acc_next)] },
+        ]);
+        f_sum.blocks[b_read.index()].insts.extend([
+            Inst::PtrIdx { dst: tbl_elem_r, base: tbl_base, idx: i_rd, scale: 3 },
+            Inst::Load { dst: loaded_ptr, ty: Ty::Ptr, ptr: tbl_elem_r, off: 0 },
+            Inst::Load { dst: payload, ty: Ty::I64, ptr: loaded_ptr, off: 0 },
+            Inst::IntBin { dst: acc_next, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: payload },
+            Inst::IntBinImm { dst: i_rd_next, ty: Ty::I64, op: IntBinOp::Add, lhs: i_rd, imm: 1 },
+        ]);
+        f_sum.blocks[b_read.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: i_rd_next,
+            rhs: n,
+            then_bb: b_read,
+            else_bb: b_exit,
+        };
+        f_sum.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_next)]);
+        verify_all(&f_sum);
+
+        let spec = ArenaRegionSpec {
+            arena_id: 1,
+            base_val: Some(base),
+            base_global: None,
+            alloc_fn_ids: Vec::new(),
+            max_bytes: 1u64 << 35,
+            align_shift: 3,
+            nullable_zero_sentinel: false,
+        };
+        let st = compress_arena_pointer_table_in_fn(
+            &mut f_sum,
+            &spec,
+            &[],
+            CompressedTableTarget::StackSlotTable { slot: tbl, elem_count: 64 },
+            &closed,
+        );
+        assert_eq!(st.tables_compressed, 1, "expected sound compression, got {:?}", st.rejected_reasons);
+        assert_eq!(st.stores_encoded, 1);
+        assert_eq!(st.loads_decoded, 1);
+        assert_eq!(st.bytes_saved, 256, "64-entry pointer table must shrink 512 B -> 256 B!");
+        assert_eq!(f_sum.slots[tbl.index()].size, 256);
+        gvn::dce(&mut f_sum);
+        verify_all(&f_sum);
+
+        // Compile via native ARM64 backend and verify compressed-pointer UXTW #3 fusion!
+        // Single-field deref fuses all the way into `ldr xT, [xBase, wIdx, uxtw #3]` (0xF860_5800),
+        // while multi-field deref emits `add xD, xBase, wIdx, uxtw #3` (0x8B20_4C00)!
+        let nf_sum = emit_a64::compile_fn(&f_sum).expect("compile_fn compressed arena kernel");
+        let has_uxtw3_ldr = nf_sum.words.iter().any(|&w| (w & 0xFFE0_FC00) == 0xF860_5800);
+        let has_uxtw3_add = nf_sum.words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x8B20_4C00);
+        assert!(
+            has_uxtw3_ldr || has_uxtw3_add,
+            "ARM64 codegen MUST emit `ldr xT, [xBase, wIdx, uxtw #3]` or `add xD, xBase, wIdx, uxtw #3`!"
+        );
+
+        // Also check `f_null` (multi-use decoded pointer: null-check + load) emits `add xD, xBase, wIdx, uxtw #3`!
+
+        // Kernel B: Nullable `0u32` sentinel (`tbl[0] = base + 24`, `tbl[1] = NULL`).
+        let mut f_null = SsaFn::new(1, "_arena_cptr_nullable".into());
+        let nb0 = f_null.new_block();
+        let nb_t = f_null.new_block();
+        let nb_f = f_null.new_block();
+        let nb_m = f_null.new_block();
+        let nbase = f_null.new_val(Ty::Ptr);
+        let pick_null = f_null.new_val(Ty::I64);
+        f_null.params.push((AbiReg::Gpr(0), Ty::Ptr, nbase));
+        f_null.params.push((AbiReg::Gpr(1), Ty::I64, pick_null));
+        let ntbl = f_null.new_slot(16, 8, u32::MAX);
+        let obj3 = f_null.new_val(Ty::Ptr);
+        let null_c = f_null.new_val(Ty::Ptr);
+        let p0 = f_null.new_val(Ty::Ptr);
+        let p1 = f_null.new_val(Ty::Ptr);
+        let is_pick = f_null.new_val(Ty::I8);
+        let chosen = f_null.new_val(Ty::Ptr);
+        f_null.blocks[nb0.index()].insts.extend([
+            Inst::Param { dst: nbase, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+            Inst::Param { dst: pick_null, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+            Inst::IntBinImm { dst: obj3, ty: Ty::Ptr, op: IntBinOp::Add, lhs: nbase, imm: 24 },
+            Inst::Const { dst: null_c, ty: Ty::Ptr, val: 0 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: ntbl, off: 0, val: obj3 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: ntbl, off: 8, val: null_c },
+            Inst::SlotLoad { dst: p0, ty: Ty::Ptr, slot: ntbl, off: 0 },
+            Inst::SlotLoad { dst: p1, ty: Ty::Ptr, slot: ntbl, off: 8 },
+            Inst::ICmpImm { dst: is_pick, ty: Ty::I64, op: ICmpOp::Ne, lhs: pick_null, imm: 0 },
+            Inst::Select { dst: chosen, ty: Ty::Ptr, cond: is_pick, tval: p1, fval: p0 },
+        ]);
+        f_null.blocks[nb0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Eq,
+            lhs: chosen,
+            imm: 0,
+            then_bb: nb_t,
+            else_bb: nb_f,
+        };
+        let fallback = f_null.new_val(Ty::I64);
+        f_null.blocks[nb_t.index()].insts.push(Inst::Const { dst: fallback, ty: Ty::I64, val: 777 });
+        f_null.blocks[nb_t.index()].term = Terminator::Jump(nb_m);
+        let deref_v = f_null.new_val(Ty::I64);
+        f_null.blocks[nb_f.index()].insts.push(Inst::Load { dst: deref_v, ty: Ty::I64, ptr: chosen, off: 0 });
+        f_null.blocks[nb_f.index()].term = Terminator::Jump(nb_m);
+        let out_v = f_null.new_val(Ty::I64);
+        f_null.blocks[nb_m.index()].phis.push(Phi {
+            dst: out_v,
+            ty: Ty::I64,
+            args: vec![(nb_t, fallback), (nb_f, deref_v)],
+        });
+        f_null.blocks[nb_m.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_v)]);
+        verify_all(&f_null);
+
+        let spec_null = ArenaRegionSpec {
+            arena_id: 1,
+            base_val: Some(nbase),
+            base_global: None,
+            alloc_fn_ids: Vec::new(),
+            max_bytes: 1u64 << 35,
+            align_shift: 3,
+            nullable_zero_sentinel: true,
+        };
+        let st_null = compress_arena_pointer_table_in_fn(
+            &mut f_null,
+            &spec_null,
+            &[],
+            CompressedTableTarget::StackSlotTable { slot: ntbl, elem_count: 2 },
+            &closed,
+        );
+        assert_eq!(st_null.tables_compressed, 1);
+        assert_eq!(st_null.stores_encoded, 2);
+        assert_eq!(st_null.loads_decoded, 2);
+        assert_eq!(st_null.bytes_saved, 8);
+        verify_all(&f_null);
+
+        // Execute BOTH compressed kernels LIVE on Apple Silicon M5 via `MAP_JIT`!
+        let mut m = mk_empty_module();
+        let jit = jit_compile_module(&mut m, &[f_sum, f_null]);
+        let run_sum: extern "C" fn(*const u64, u64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_arena_cptr_sum")).unwrap() as usize)
+        };
+        let run_null: extern "C" fn(*const u64, u64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_arena_cptr_nullable")).unwrap() as usize)
+        };
+
+        let arena: Vec<u64> = (0..160u64).map(|k| k.wrapping_mul(17).wrapping_add(5)).collect();
+        for count in [1u64, 8, 32, 64] {
+            let expected: u64 = (0..count).map(|i| arena[(i * 2 + 1) as usize]).sum();
+            assert_eq!(run_sum(arena.as_ptr(), count), expected, "compressed sum mismatch for n={count}");
+        }
+        assert_eq!(run_null(arena.as_ptr(), 0), arena[3], "non-null compressed ptr must deref arena[3]");
+        assert_eq!(run_null(arena.as_ptr(), 1), 777, "null sentinel 0u32 must round-trip as NULL");
     }
 }

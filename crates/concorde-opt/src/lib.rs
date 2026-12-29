@@ -54,10 +54,15 @@ pub mod ranges;
 pub mod rotate;
 pub mod scev;
 pub mod check;
+pub mod data_transmute;
 pub mod emit_a64;
+pub mod emit_sme;
 #[cfg(test)]
 mod exec;
+pub mod gpu_batch;
 pub mod gvn;
+pub mod pgo_profile;
+pub mod trace_alloc;
 pub mod idiom;
 pub mod inline;
 pub mod ipra;

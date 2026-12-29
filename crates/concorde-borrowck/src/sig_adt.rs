@@ -381,6 +381,84 @@ pub fn assoc_impl_forward_step(
     AssocForward::AdtForward { proj_mask, bare_mask }
 }
 
+/// Whether `impl<'a, ...> Trait<...> for Adt<'a, Rest...>` drops its leading lifetime `'a` (`lts[0]`):
+/// `'a` is not `'static`, does not appear in (or outlive anything in) `Trait<...>`'s args, any other arg of `Adt`,
+/// or any RHS of `assoc_nodes`.
+pub fn adt_impl_drops_leading_lt(ar: Arena<'_>, impl_node: u32, assoc_nodes: &[u32]) -> bool {
+    if ar.kind(impl_node) != k::IMPL || ar.flags(impl_node) & k::F_TRAIT == 0 {
+        return false;
+    }
+    let mut ty_kids = ar.kids(impl_node).filter(|&c| is_ty(ar.kind(c)));
+    let (Some(trait_ty), Some(raw_st)) = (ty_kids.next(), ty_kids.next()) else {
+        return false;
+    };
+    let st = ar.strip_parens(raw_st);
+    let Some(seg) = ar.last_plain_seg(st) else {
+        return false;
+    };
+    let (lts, tys) = ar.seg_lts_tys(seg);
+    if lts.is_empty() || (lts.len() < 2 && tys.is_empty()) {
+        return false;
+    }
+    let mut sc = Scope::default();
+    gather_generics(ar, impl_node, &mut sc);
+    let mut wk = W::new(ar, &sc, 0, 2048);
+    let top_lt = wk.lifetime(Some(lts[0]));
+    if !(is_named(top_lt) || is_elided(top_lt)) {
+        return false;
+    }
+    let mentions = |atoms: &[u64]| {
+        if is_elided(top_lt) {
+            atoms.iter().any(|&a| is_elided(a))
+        } else {
+            atoms.iter().any(|&a| a == top_lt || reaches(&sc, top_lt, a))
+        }
+    };
+    let mut atoms = vec![];
+    wk.atoms(trait_ty, &mut atoms);
+    if mentions(&atoms) {
+        return false;
+    }
+    atoms.clear();
+    for &l in &lts.as_slice()[1..] {
+        atoms.push(wk.lifetime(Some(l)));
+    }
+    for &t in tys.as_slice() {
+        wk.atoms(t, &mut atoms);
+    }
+    if mentions(&atoms) {
+        return false;
+    }
+    for &an in assoc_nodes {
+        if ar.kind(an) != k::TYPE_ALIAS {
+            return false;
+        }
+        let Some(rhs) = ar.kids(an).filter(|&c| is_ty(ar.kind(c))).last() else {
+            return false;
+        };
+        atoms.clear();
+        wk.atoms(rhs, &mut atoms);
+        if mentions(&atoms) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `fn_node` (or its enclosing `parent_node` trait/impl) places any lifetime outlives bound (`P: 'a` or
+/// `P: 'static`) on type parameter `param_sym` (`SYM_SELF` for `Self`).
+pub fn fn_param_has_outlives_bound(ar: Arena<'_>, fn_node: u32, parent_node: u32, param_sym: u32) -> bool {
+    let mut sc = Scope::default();
+    if parent_node != u32::MAX && matches!(ar.kind(parent_node), k::IMPL | k::TRAIT) {
+        gather_generics(ar, parent_node, &mut sc);
+    }
+    if fn_node != u32::MAX && ar.kind(fn_node) == k::FN {
+        gather_generics(ar, fn_node, &mut sc);
+    }
+    let atom = if param_sym == ar.sym_self { A_SELF } else { A_PARAM | param_sym as u64 };
+    sc.outlives.iter().any(|&(a, _)| a == atom)
+}
+
 /// Whether `impl<'a, ...> Trait for &'a [mut] T` drops its outer reference lifetime `'a` from every associated type
 /// in `assoc_nodes` (and `'a` does not appear inside `T`).
 pub fn trait_ref_impl_drops_lt(ar: Arena<'_>, impl_node: u32, assoc_nodes: &[u32]) -> bool {

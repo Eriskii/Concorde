@@ -62,28 +62,34 @@ static STAT_PTR_TAG_SKIPPED_LOW_ROI: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns a snapshot of global Pillar 2 layout optimization statistics.
 pub fn layout_opt_stats() -> LayoutOptStats {
+    // Load `enums_ptr_tagged` (Acquire) BEFORE `ptr_tag_eligible_enums` (Acquire) so concurrent
+    // callers incrementing eligible -> tagged (Release) always observe `eligible >= tagged`.
+    let enums_ptr_tagged = STAT_ENUMS_PTR_TAGGED.load(Ordering::Acquire);
+    let enum_bytes_saved_ptr_tag = STAT_ENUM_BYTES_SAVED_PTR_TAG.load(Ordering::Relaxed);
+    let ptr_tag_skipped_low_roi = STAT_PTR_TAG_SKIPPED_LOW_ROI.load(Ordering::Acquire);
+    let ptr_tag_eligible_enums = STAT_PTR_TAG_ELIGIBLE.load(Ordering::Acquire);
     LayoutOptStats {
         structs_reordered: STAT_STRUCTS_REORDERED.load(Ordering::Relaxed),
         hot_bytes_promoted_cl0: STAT_HOT_PROMOTED.load(Ordering::Relaxed),
         cold_bytes_evicted_cl0: STAT_COLD_EVICTED.load(Ordering::Relaxed),
         enums_shrunk_multi_niche: STAT_ENUMS_SHRUNK.load(Ordering::Relaxed),
         enum_bytes_saved_multi_niche: STAT_ENUM_BYTES_SAVED.load(Ordering::Relaxed),
-        ptr_tag_eligible_enums: STAT_PTR_TAG_ELIGIBLE.load(Ordering::Relaxed),
-        enums_ptr_tagged: STAT_ENUMS_PTR_TAGGED.load(Ordering::Relaxed),
-        enum_bytes_saved_ptr_tag: STAT_ENUM_BYTES_SAVED_PTR_TAG.load(Ordering::Relaxed),
-        ptr_tag_skipped_low_roi: STAT_PTR_TAG_SKIPPED_LOW_ROI.load(Ordering::Relaxed),
+        ptr_tag_eligible_enums,
+        enums_ptr_tagged,
+        enum_bytes_saved_ptr_tag,
+        ptr_tag_skipped_low_roi,
     }
 }
 
 #[inline]
 pub(crate) fn record_enum_ptr_tagged(bytes_saved: u64) {
-    STAT_ENUMS_PTR_TAGGED.fetch_add(1, Ordering::Relaxed);
     STAT_ENUM_BYTES_SAVED_PTR_TAG.fetch_add(bytes_saved as usize, Ordering::Relaxed);
+    STAT_ENUMS_PTR_TAGGED.fetch_add(1, Ordering::Release);
 }
 
 #[inline]
 pub(crate) fn record_ptr_tag_skipped_low_roi() {
-    STAT_PTR_TAG_SKIPPED_LOW_ROI.fetch_add(1, Ordering::Relaxed);
+    STAT_PTR_TAG_SKIPPED_LOW_ROI.fetch_add(1, Ordering::Release);
 }
 
 #[inline]
@@ -96,7 +102,7 @@ pub(crate) fn record_enum_multi_niche_win(bytes_saved: u64) {
 
 #[inline]
 pub(crate) fn record_ptr_tag_eligible() {
-    STAT_PTR_TAG_ELIGIBLE.fetch_add(1, Ordering::Relaxed);
+    STAT_PTR_TAG_ELIGIBLE.fetch_add(1, Ordering::Release);
 }
 
 /// Target architecture profile for pointer-tagging soundness checks (`I-05b`).
@@ -160,6 +166,19 @@ impl PtrTagPolicy {
         Self::parse_env_value(&v)
     }
 
+    /// Resolves the effective `I-05b` policy for closed-world builds where `HighRoi` is promoted
+    /// to default-ON:
+    /// - `CONCORDE_PTR_TAG_ENUM=0|false|off` -> `None` (explicitly disabled)
+    /// - `CONCORDE_PTR_TAG_ENUM=high_roi|high-roi|roi|3|3+` -> `Some(HighRoi)`
+    /// - `CONCORDE_PTR_TAG_ENUM=1|true|all` -> `Some(All)`
+    /// - Unset -> `Some(HighRoi)` (safe default-ON policy).
+    pub fn resolve_closed_world_default() -> Option<Self> {
+        match std::env::var("CONCORDE_PTR_TAG_ENUM").ok() {
+            Some(v) => Self::parse_env_value(&v),
+            None => Some(PtrTagPolicy::HighRoi),
+        }
+    }
+
     /// Process-cached check for `CONCORDE_PTR_TAG_ENUM=high_roi` (zero per-ADT env overhead).
     #[inline]
     pub(crate) fn env_is_high_roi() -> bool {
@@ -206,6 +225,18 @@ impl Default for OptimizeConfig {
             low_bit_ptr_tagging: false,
             ptr_tag_policy: PtrTagPolicy::All,
             cache_line_bytes: 64,
+        }
+    }
+}
+
+impl OptimizeConfig {
+    /// Returns an [`OptimizeConfig`] with `I-05b` low-bit pointer tagging enabled under the
+    /// provenance-verified [`PtrTagPolicy::HighRoi`] policy (respecting `CONCORDE_PTR_TAG_ENUM`).
+    pub fn high_roi_ptr_tag() -> Self {
+        Self {
+            low_bit_ptr_tagging: true,
+            ptr_tag_policy: PtrTagPolicy::HighRoi,
+            ..Self::default()
         }
     }
 }
@@ -1731,22 +1762,63 @@ pub enum PtrVariantShape {
     Other,
 }
 
-/// Verifies whether a `repr(Rust)` enum can be soundly compressed to an 8-byte tagged pointer (`I-05b`).
+/// Explicit soundness rejection reason produced by [`audit_pointer_tagged_enum`] (`I-05b`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PtrTagRejectReason {
+    /// Enum carries `#[repr(C)]` or `#[repr(int)]`, inhibiting representation changes.
+    ReprInhibited,
+    /// Enum carries `#[repr(align(N))]` with `N > 8`, which an 8-byte `Scalar` cannot preserve.
+    OverAlignedRepr,
+    /// Enum already fits in a single machine word (`<= 8 B`).
+    AlreadySingleWord,
+    /// Fewer than 2 variants; nothing to tag.
+    TooFewVariants,
+    /// Closed-world visibility was not proven (`!cert.is_closed_world`).
+    NotClosedWorld,
+    /// A variant payload may be borrowed by reference (`&Payload` / `&mut Payload`).
+    PayloadRefBorrowed,
+    /// Enum may cross an FFI or external ABI boundary.
+    FfiEscape,
+    /// At least one variant carries a non-pointer, nullable/raw pointer, `UnsafeCell`, or multi-field payload.
+    UnsupportedPayload,
+    /// Fewer than 2 pointer variants (standard single-pointer null niche already packs to 8 B).
+    TooFewPointerVariants,
+    /// Pointee alignment does not provide enough low zero bits and TBI is unavailable or unsafe.
+    InsufficientAlignmentBits,
+}
+
+/// Formally audits whether a `repr(Rust)` enum can be soundly compressed to an 8-byte tagged pointer (`I-05b`),
+/// returning either the verified [`PtrTagPlan`] or the exact [`PtrTagRejectReason`].
 ///
 /// Prefers portable [`PtrTagScheme::LowAlignBits`] whenever pointee alignments supply enough zero low bits,
 /// and falls back to [`PtrTagScheme::Arm64Tbi`] ONLY on TBI-capable ARM64 targets with `no_raw_ptr_identity`.
-pub fn plan_pointer_tagged_enum(
+pub fn audit_pointer_tagged_enum(
     repr: &Repr,
     shapes: &[PtrVariantShape],
     original_size: u64,
     target: LayoutTarget,
     cert: ClosedWorldCert,
-) -> Option<PtrTagPlan> {
-    if repr.inhibit_enum_layout_opt() || original_size <= POINTER_SIZE || shapes.len() < 2 {
-        return None;
+) -> Result<PtrTagPlan, PtrTagRejectReason> {
+    if repr.inhibit_enum_layout_opt() {
+        return Err(PtrTagRejectReason::ReprInhibited);
     }
-    if !cert.is_closed_world || !cert.no_ref_borrow_of_payload || !cert.no_ffi_escape {
-        return None;
+    if repr.align.is_some_and(|a| a > POINTER_SIZE) {
+        return Err(PtrTagRejectReason::OverAlignedRepr);
+    }
+    if original_size <= POINTER_SIZE {
+        return Err(PtrTagRejectReason::AlreadySingleWord);
+    }
+    if shapes.len() < 2 {
+        return Err(PtrTagRejectReason::TooFewVariants);
+    }
+    if !cert.is_closed_world {
+        return Err(PtrTagRejectReason::NotClosedWorld);
+    }
+    if !cert.no_ref_borrow_of_payload {
+        return Err(PtrTagRejectReason::PayloadRefBorrowed);
+    }
+    if !cert.no_ffi_escape {
+        return Err(PtrTagRejectReason::FfiEscape);
     }
 
     let mut ptr_count = 0usize;
@@ -1756,18 +1828,18 @@ pub fn plan_pointer_tagged_enum(
         match s {
             PtrVariantShape::NonNullThinPtr { pointee_align } => {
                 if !pointee_align.is_power_of_two() {
-                    return None;
+                    return Err(PtrTagRejectReason::UnsupportedPayload);
                 }
                 ptr_count += 1;
                 min_ptr_align = min_ptr_align.min(pointee_align);
             }
             PtrVariantShape::Zst => zst_count += 1,
-            PtrVariantShape::Other => return None,
+            PtrVariantShape::Other => return Err(PtrTagRejectReason::UnsupportedPayload),
         }
     }
     // Single pointer + ZSTs is already 8B via standard null niche! Pointer tagging wins for >= 2 pointer variants.
     if ptr_count < 2 {
-        return None;
+        return Err(PtrTagRejectReason::TooFewPointerVariants);
     }
 
     let ptr_bits = (usize::BITS - (ptr_count - 1).leading_zeros()) as u8;
@@ -1797,7 +1869,7 @@ pub fn plan_pointer_tagged_enum(
                 PtrVariantShape::Other => unreachable!(),
             }
         }
-        return Some(PtrTagPlan {
+        return Ok(PtrTagPlan {
             scheme: PtrTagScheme::LowAlignBits { tag_bits: needed_bits, tag_mask },
             variants,
             packed_size: POINTER_SIZE,
@@ -1825,7 +1897,7 @@ pub fn plan_pointer_tagged_enum(
                 PtrVariantShape::Other => unreachable!(),
             }
         }
-        return Some(PtrTagPlan {
+        return Ok(PtrTagPlan {
             scheme: PtrTagScheme::Arm64Tbi { tag_bits: ptr_bits.max(1), shift: 56 },
             variants,
             packed_size: POINTER_SIZE,
@@ -1834,7 +1906,21 @@ pub fn plan_pointer_tagged_enum(
         });
     }
 
-    None
+    Err(PtrTagRejectReason::InsufficientAlignmentBits)
+}
+
+/// Verifies whether a `repr(Rust)` enum can be soundly compressed to an 8-byte tagged pointer (`I-05b`).
+///
+/// Prefers portable [`PtrTagScheme::LowAlignBits`] whenever pointee alignments supply enough zero low bits,
+/// and falls back to [`PtrTagScheme::Arm64Tbi`] ONLY on TBI-capable ARM64 targets with `no_raw_ptr_identity`.
+pub fn plan_pointer_tagged_enum(
+    repr: &Repr,
+    shapes: &[PtrVariantShape],
+    original_size: u64,
+    target: LayoutTarget,
+    cert: ClosedWorldCert,
+) -> Option<PtrTagPlan> {
+    audit_pointer_tagged_enum(repr, shapes, original_size, target, cert).ok()
 }
 
 /// Wave 119: Quantitative saved-bytes vs untag-mask-tax assessment for an `I-05b` [`PtrTagPlan`].
@@ -1922,6 +2008,9 @@ pub fn build_low_bit_ptr_layout(variants: &[Vec<L>], plan: &PtrTagPlan) -> Optio
     if variants.len() != plan.variants.len() || variants.len() > 32 {
         return None;
     }
+    if variants.iter().flatten().any(|f| f.align > POINTER_SIZE) {
+        return None;
+    }
     let mut ptr_variant_mask = 0u64;
     let mut vls = Vec::with_capacity(variants.len());
     let scalar_word = Scalar::unit(Primitive::Int(Integer::I64, false));
@@ -2004,6 +2093,9 @@ pub fn extract_ptr_variant_shapes<C: crate::tycx::TyCx>(
             if l.uninhabited {
                 is_uninhabited = true;
                 break;
+            }
+            if l.align > POINTER_SIZE {
+                return None;
             }
             if l.is_zst() {
                 continue;
@@ -3043,5 +3135,161 @@ mod tests {
         let Variants::Multiple { variants: ref vo, .. } = l_e_opt.variants else { panic!() };
         assert_eq!(vb[0].field_offsets[1], 32);
         assert_eq!(vo[0].field_offsets[1], 8, "40B enum variant hot scalar must pack at offset 8 behind tag!");
+    }
+
+    #[test]
+    fn wave131_i05b_hostile_negative_provenance_and_default_high_roi_audit() {
+        let cert_ok = ClosedWorldCert {
+            is_closed_world: true,
+            no_ref_borrow_of_payload: true,
+            no_ffi_escape: true,
+            no_raw_ptr_identity: false,
+        };
+        let ptr8 = PtrVariantShape::NonNullThinPtr { pointee_align: 8 };
+        let ptr1 = PtrVariantShape::NonNullThinPtr { pointee_align: 1 };
+
+        // 1. Direct auditor rejects every provenance & layout hazard with the exact reason.
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr { c: true, ..Repr::default() },
+                &[ptr8, ptr8, PtrVariantShape::Zst],
+                16,
+                LayoutTarget::X86_64,
+                cert_ok,
+            ),
+            Err(PtrTagRejectReason::ReprInhibited)
+        );
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr { int: Some(IntegerType::Fixed(Integer::I8, false)), ..Repr::default() },
+                &[ptr8, ptr8, PtrVariantShape::Zst],
+                16,
+                LayoutTarget::X86_64,
+                cert_ok,
+            ),
+            Err(PtrTagRejectReason::ReprInhibited)
+        );
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr { align: Some(16), ..Repr::default() },
+                &[ptr8, ptr8, PtrVariantShape::Zst],
+                32,
+                LayoutTarget::X86_64,
+                cert_ok,
+            ),
+            Err(PtrTagRejectReason::OverAlignedRepr)
+        );
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr::default(),
+                &[ptr8, ptr8, PtrVariantShape::Zst],
+                16,
+                LayoutTarget::X86_64,
+                ClosedWorldCert { is_closed_world: false, ..cert_ok },
+            ),
+            Err(PtrTagRejectReason::NotClosedWorld)
+        );
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr::default(),
+                &[ptr8, ptr8, PtrVariantShape::Zst],
+                16,
+                LayoutTarget::X86_64,
+                ClosedWorldCert { no_ref_borrow_of_payload: false, ..cert_ok },
+            ),
+            Err(PtrTagRejectReason::PayloadRefBorrowed)
+        );
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr::default(),
+                &[ptr8, ptr8, PtrVariantShape::Zst],
+                16,
+                LayoutTarget::X86_64,
+                ClosedWorldCert { no_ffi_escape: false, ..cert_ok },
+            ),
+            Err(PtrTagRejectReason::FfiEscape)
+        );
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr::default(),
+                &[ptr8, ptr8, PtrVariantShape::Other],
+                16,
+                LayoutTarget::X86_64,
+                cert_ok,
+            ),
+            Err(PtrTagRejectReason::UnsupportedPayload)
+        );
+        assert_eq!(
+            audit_pointer_tagged_enum(
+                &Repr::default(),
+                &[ptr1, ptr1, PtrVariantShape::Zst],
+                16,
+                LayoutTarget::Arm64Macos,
+                cert_ok,
+            ),
+            Err(PtrTagRejectReason::InsufficientAlignmentBits)
+        );
+
+        // 2. Full LayoutCx hostile checks: #[repr(align(16))], over-aligned ZST, raw ptr, standalone NonNull.
+        let mut t = OptToy::default();
+        let u64_ = t.int(Integer::I64);
+        let r64 = t.add(Kind::Ref(u64_));
+        let raw64 = t.add(Kind::RawPtr(u64_));
+        let nonnull_pat = t.add(Kind::Pat(raw64, WrappingRange { start: 1, end: u128::MAX }));
+        let standalone_nonnull = t.structure(Repr::default(), vec![nonnull_pat], None);
+        let box_linear = t.structure(
+            Repr { linear: true, ..Repr::default() },
+            vec![standalone_nonnull],
+            None,
+        );
+        let zst_align16 = t.structure(Repr { align: Some(16), ..Repr::default() }, vec![], None);
+
+        let e_over_aligned = t.enum_adt(
+            Repr { align: Some(16), ..Repr::default() },
+            vec![vec![r64], vec![r64], vec![]],
+        );
+        let e_zst_align16 = t.enum_adt(Repr::default(), vec![vec![r64, zst_align16], vec![r64], vec![]]);
+        let e_raw_ptr = t.enum_adt(Repr::default(), vec![vec![raw64], vec![r64], vec![]]);
+        let e_standalone_nn = t.enum_adt(Repr::default(), vec![vec![standalone_nonnull], vec![r64], vec![]]);
+        let e_box_valid = t.enum_adt(Repr::default(), vec![vec![box_linear], vec![r64], vec![]]);
+        let e_two_variant_16b = t.enum_adt(Repr::default(), vec![vec![r64], vec![r64]]);
+
+        let all_ids = vec![
+            e_over_aligned,
+            e_zst_align16,
+            e_raw_ptr,
+            e_standalone_nn,
+            e_box_valid,
+            e_two_variant_16b,
+        ];
+        let mut cx = LayoutCx::with_policy(
+            t.with_certified(all_ids),
+            LayoutPolicy::Optimized(OptimizeConfig::high_roi_ptr_tag()),
+        );
+
+        let l_over = cx.layout_of(e_over_aligned).unwrap();
+        assert_eq!(l_over.align, 16, "#[repr(align(16))] enum MUST preserve align=16!");
+        assert_eq!(l_over.size, 16, "#[repr(align(16))] enum MUST NOT shrink to 8B!");
+
+        let l_zst16 = cx.layout_of(e_zst_align16).unwrap();
+        assert_eq!(l_zst16.align, 16, "variant with align(16) ZST MUST preserve align=16!");
+        assert_eq!(l_zst16.size, 16);
+
+        assert_eq!(cx.layout_of(e_raw_ptr).unwrap().size, 16, "raw *const u64 MUST NOT be ptr-tagged!");
+        assert_eq!(
+            cx.layout_of(e_standalone_nn).unwrap().size,
+            16,
+            "standalone NonNull<u64> (not Box/Ref) MUST NOT be ptr-tagged!"
+        );
+        assert_eq!(
+            cx.layout_of(e_box_valid).unwrap().size,
+            8,
+            "3-variant certified Box<u64> | &u64 | Empty MUST pack 16B -> 8B under HighRoi!"
+        );
+        assert_eq!(
+            cx.layout_of(e_two_variant_16b).unwrap().size,
+            16,
+            "2-variant 16B ScalarPair MUST be skipped under HighRoi default!"
+        );
     }
 }

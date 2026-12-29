@@ -17,6 +17,7 @@ pub mod mir;
 pub mod peep;
 pub mod regalloc;
 pub mod target;
+pub mod tpde_x64;
 
 use concorde_codegen::ir::{NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
 
@@ -144,6 +145,10 @@ mod tests {
 
     fn new_blocks<const N: usize>(f: &mut SsaFn) -> [BlockId; N] {
         std::array::from_fn(|_| f.new_block())
+    }
+
+    pub(super) fn run_rosetta_code_pub(tag: &str, names: &[&str], native_fns: Vec<Option<NativeFn>>) -> Option<i32> {
+        run_rosetta_code(tag, names, native_fns)
     }
 
     fn run_rosetta_code(tag: &str, names: &[&str], native_fns: Vec<Option<NativeFn>>) -> Option<i32> {
@@ -6208,5 +6213,204 @@ mod tests {
         assert_eq!(check::undefined_read(&mfc), None, "unpaired lo64 tree must have zero undefined reads");
         peep::run(&mut mfc);
         assert_eq!(check::undefined_read(&mfc), None, "unpaired lo64 tree after peep must have zero undefined reads");
+    }
+
+    #[test]
+    fn w131_hashbrown_multi_use_vecsplat_and_glam_loop_sinking_and_f32x4_load() {
+        use crate::ir::{CallInfo, CallTarget, VecBinOp, VecElem};
+
+        let t = X64Target::MACOS;
+
+        // 1. P0 `#3820` `hashbrown` regression: cross-block multi-use `VecSplat(I64, LoadIdx)` used in
+        //    both `CmEq` and `CmLtS` SWAR movemasks MUST NOT strip `VecSplat` -> `LoadIdx` and produce undef GPR!
+        let mut fh = SsaFn::new(1, "_w131_hashbrown".into());
+        let [hb0, hb1] = new_blocks(&mut fh);
+        let [p_ctrl, p_idx, p_tag] = new_vals(&mut fh, Ty::I64);
+        fh.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_ctrl),
+            (AbiReg::Gpr(1), Ty::I64, p_idx),
+            (AbiReg::Gpr(2), Ty::I64, p_tag),
+        ];
+        fh.val_ty[p_ctrl.index()] = Ty::Ptr;
+        let [ld0, ld1, km, y0, y1, e0, e1, a0, m0, s0, a1, m1, s1, s1_8, mm0] = new_vals(&mut fh, Ty::I64);
+        let [ae0, me0, se0, ae1, me1, se1, se1_8, mm1, out_v] = new_vals(&mut fh, Ty::I64);
+        let [sp0, sp1, stag, vz, ce0, ce1, cl0, cl1] = new_vals(&mut fh, Ty::V128);
+        fh.blocks[hb0.index()].insts = vec![
+            Inst::Param { dst: p_ctrl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_idx, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_tag, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::LoadIdx { dst: ld0, ty: Ty::I64, base: p_ctrl, idx: p_idx, scale: 0 },
+            Inst::Load { dst: ld1, ty: Ty::I64, ptr: p_ctrl, off: 8 },
+            Inst::VecSplat { dst: sp0, elem: VecElem::I64, src: ld0 },
+            Inst::VecSplat { dst: sp1, elem: VecElem::I64, src: ld1 },
+            Inst::VecSplat { dst: stag, elem: VecElem::I64, src: p_tag },
+            Inst::VecBin { dst: ce0, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: sp0, rhs: stag },
+            Inst::VecBin { dst: ce1, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: sp1, rhs: stag },
+            Inst::VecExtract { dst: y0, dst_ty: Ty::I64, elem: VecElem::I64, vec: ce0, lane: 0 },
+            Inst::VecExtract { dst: y1, dst_ty: Ty::I64, elem: VecElem::I64, vec: ce1, lane: 0 },
+            Inst::Const { dst: km, ty: Ty::I64, val: 0x0002_0408_1020_4081 },
+            Inst::IntBinImm { dst: a0, ty: Ty::I64, op: IntBinOp::And, lhs: y0, imm: 0x8080_8080_8080_8080 },
+            Inst::IntBin { dst: m0, ty: Ty::I64, op: IntBinOp::Mul, lhs: a0, rhs: km },
+            Inst::IntBinImm { dst: s0, ty: Ty::I64, op: IntBinOp::LShr, lhs: m0, imm: 56 },
+            Inst::IntBinImm { dst: a1, ty: Ty::I64, op: IntBinOp::And, lhs: y1, imm: 0x8080_8080_8080_8080 },
+            Inst::IntBin { dst: m1, ty: Ty::I64, op: IntBinOp::Mul, lhs: a1, rhs: km },
+            Inst::IntBinImm { dst: s1, ty: Ty::I64, op: IntBinOp::LShr, lhs: m1, imm: 56 },
+            Inst::IntBinImm { dst: s1_8, ty: Ty::I64, op: IntBinOp::Shl, lhs: s1, imm: 8 },
+            Inst::IntBin { dst: mm0, ty: Ty::I64, op: IntBinOp::Or, lhs: s0, rhs: s1_8 },
+        ];
+        fh.blocks[hb0.index()].term = Terminator::Jump(hb1);
+        fh.blocks[hb1.index()].insts = vec![
+            Inst::VecConst { dst: vz, lo: 0, hi: 0 },
+            Inst::VecBin { dst: cl0, elem: VecElem::I8, op: VecBinOp::CmLtS, lhs: sp0, rhs: vz },
+            Inst::VecBin { dst: cl1, elem: VecElem::I8, op: VecBinOp::CmLtS, lhs: sp1, rhs: vz },
+            Inst::VecExtract { dst: e0, dst_ty: Ty::I64, elem: VecElem::I64, vec: cl0, lane: 0 },
+            Inst::VecExtract { dst: e1, dst_ty: Ty::I64, elem: VecElem::I64, vec: cl1, lane: 0 },
+            Inst::IntBinImm { dst: ae0, ty: Ty::I64, op: IntBinOp::And, lhs: e0, imm: 0x8080_8080_8080_8080 },
+            Inst::IntBin { dst: me0, ty: Ty::I64, op: IntBinOp::Mul, lhs: ae0, rhs: km },
+            Inst::IntBinImm { dst: se0, ty: Ty::I64, op: IntBinOp::LShr, lhs: me0, imm: 56 },
+            Inst::IntBinImm { dst: ae1, ty: Ty::I64, op: IntBinOp::And, lhs: e1, imm: 0x8080_8080_8080_8080 },
+            Inst::IntBin { dst: me1, ty: Ty::I64, op: IntBinOp::Mul, lhs: ae1, rhs: km },
+            Inst::IntBinImm { dst: se1, ty: Ty::I64, op: IntBinOp::LShr, lhs: me1, imm: 56 },
+            Inst::IntBinImm { dst: se1_8, ty: Ty::I64, op: IntBinOp::Shl, lhs: se1, imm: 8 },
+            Inst::IntBin { dst: mm1, ty: Ty::I64, op: IntBinOp::Or, lhs: se0, rhs: se1_8 },
+            Inst::IntBin { dst: out_v, ty: Ty::I64, op: IntBinOp::Xor, lhs: mm0, rhs: mm1 },
+        ];
+        fh.blocks[hb1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_v)]);
+        let mut mfh = isel::select_fn(&fh, &t).expect("isel hashbrown");
+        assert!(regalloc::allocate(&mut mfh));
+        assert_eq!(check::undefined_read(&mfh), None, "hashbrown multi-use VecSplat undef read after RA");
+        peep::run(&mut mfh);
+        assert_eq!(check::undefined_read(&mfh), None, "hashbrown multi-use VecSplat undef read after peep");
+
+        // 2. `glam` regressions: (a) 4× contiguous `Load(F32)` -> `Load(V128)` pack +
+        //    (b) loop-exit-only `VecExtract` + `Bitcast(I32)` sunk out of depth-1 loop into depth-0 exit!
+        let mut fg = SsaFn::new(2, "_w131_glam".into());
+        let [gb0, g_loop, g_exit, g_ret] = new_blocks(&mut fg);
+        fg.blocks[g_loop.index()].loop_depth = 1;
+        let ptr = fg.new_val(Ty::Ptr);
+        let n = fg.new_val(Ty::I64);
+        fg.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ptr), (AbiReg::Gpr(1), Ty::I64, n)];
+        let [f0, f1, f2, f3] = new_vals(&mut fg, Ty::F32);
+        let [v0, v1, v2, v3, v_zero, v_acc, v_next] = new_vals(&mut fg, Ty::V128);
+        let [c0, i_phi, i_next] = new_vals(&mut fg, Ty::I64);
+        let [ex0, ex1, ex2, ex3] = new_vals(&mut fg, Ty::F32);
+        let [b0, b1, b2, b3, p0, p1, p2, p3, s01, s23, sum] = new_vals(&mut fg, Ty::I32);
+        let sum64 = fg.new_val(Ty::I64);
+        fg.blocks[gb0.index()].insts = vec![
+            Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Load { dst: f0, ty: Ty::F32, ptr, off: 0 },
+            Inst::Load { dst: f1, ty: Ty::F32, ptr, off: 4 },
+            Inst::Load { dst: f2, ty: Ty::F32, ptr, off: 8 },
+            Inst::Load { dst: f3, ty: Ty::F32, ptr, off: 12 },
+            Inst::VecSplat { dst: v0, elem: VecElem::F32, src: f0 },
+            Inst::VecInsert { dst: v1, elem: VecElem::F32, vec: v0, lane: 1, val: f1 },
+            Inst::VecInsert { dst: v2, elem: VecElem::F32, vec: v1, lane: 2, val: f2 },
+            Inst::VecInsert { dst: v3, elem: VecElem::F32, vec: v2, lane: 3, val: f3 },
+            Inst::VecConst { dst: v_zero, lo: 0, hi: 0 },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+        ];
+        fg.blocks[gb0.index()].term = Terminator::Jump(g_loop);
+
+        fg.blocks[g_loop.index()].phis = vec![
+            Phi { dst: i_phi, ty: Ty::I64, args: vec![(gb0, c0), (g_loop, i_next)] },
+            Phi { dst: v_acc, ty: Ty::V128, args: vec![(gb0, v_zero), (g_loop, v_next)] },
+        ];
+        fg.blocks[g_loop.index()].insts = vec![
+            Inst::VecBin { dst: v_next, elem: VecElem::F32, op: VecBinOp::FAdd, lhs: v_acc, rhs: v3 },
+            Inst::VecExtract { dst: ex0, dst_ty: Ty::F32, elem: VecElem::F32, vec: v_next, lane: 0 },
+            Inst::VecExtract { dst: ex1, dst_ty: Ty::F32, elem: VecElem::F32, vec: v_next, lane: 1 },
+            Inst::VecExtract { dst: ex2, dst_ty: Ty::F32, elem: VecElem::F32, vec: v_next, lane: 2 },
+            Inst::VecExtract { dst: ex3, dst_ty: Ty::F32, elem: VecElem::F32, vec: v_next, lane: 3 },
+            Inst::Bitcast { dst: b0, dst_ty: Ty::I32, src: ex0 },
+            Inst::Bitcast { dst: b1, dst_ty: Ty::I32, src: ex1 },
+            Inst::Bitcast { dst: b2, dst_ty: Ty::I32, src: ex2 },
+            Inst::Bitcast { dst: b3, dst_ty: Ty::I32, src: ex3 },
+            Inst::IntBinImm { dst: i_next, ty: Ty::I64, op: IntBinOp::Add, lhs: i_phi, imm: 1 },
+        ];
+        fg.blocks[g_loop.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: i_next,
+            rhs: n,
+            then_bb: g_loop,
+            else_bb: g_exit,
+        };
+        fg.blocks[g_exit.index()].term = Terminator::Jump(g_ret);
+        fg.blocks[g_ret.index()].phis = vec![
+            Phi { dst: p0, ty: Ty::I32, args: vec![(g_exit, b0)] },
+            Phi { dst: p1, ty: Ty::I32, args: vec![(g_exit, b1)] },
+            Phi { dst: p2, ty: Ty::I32, args: vec![(g_exit, b2)] },
+            Phi { dst: p3, ty: Ty::I32, args: vec![(g_exit, b3)] },
+        ];
+        fg.blocks[g_ret.index()].insts = vec![
+            Inst::IntBin { dst: s01, ty: Ty::I32, op: IntBinOp::Xor, lhs: p0, rhs: p1 },
+            Inst::IntBin { dst: s23, ty: Ty::I32, op: IntBinOp::Xor, lhs: p2, rhs: p3 },
+            Inst::IntBin { dst: sum, ty: Ty::I32, op: IntBinOp::Xor, lhs: s01, rhs: s23 },
+            Inst::ZExt { dst: sum64, dst_ty: Ty::I64, src_ty: Ty::I32, src: sum },
+        ];
+        fg.blocks[g_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum64)]);
+
+        let mut mfg = isel::select_fn(&fg, &t).expect("isel glam");
+        let n_v128_loads = mfg.blocks[gb0.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, mir::X64Inst::Load { size: mir::X64MemSize::V128, .. }))
+            .count();
+        assert_eq!(n_v128_loads, 1, "4x contiguous Load(F32) pack must fold into 1 Load(V128)");
+        assert!(regalloc::allocate(&mut mfg));
+        let loop_extracts = mfg.blocks[g_loop.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, mir::X64Inst::VecExtract { .. } | mir::X64Inst::MovGprXmm { .. }))
+            .count();
+        assert_eq!(loop_extracts, 0, "loop-exit-only VecExtract/MovGprXmm must sink out of hot loop!");
+        peep::run(&mut mfg);
+        assert_eq!(check::undefined_read(&mfg), None);
+
+        // Execute `_w131_glam` live on Rosetta 2: `[1.0, 2.0, 3.0, 4.0] * 4 = [4.0, 8.0, 12.0, 16.0]`.
+        let want: u32 =
+            4.0f32.to_bits() ^ 8.0f32.to_bits() ^ 12.0f32.to_bits() ^ 16.0f32.to_bits();
+        let mut fm = SsaFn::new(0, "_main".into());
+        let bm = fm.new_block();
+        let sl = fm.new_slot(16, 16, 0);
+        let sp = fm.new_val(Ty::Ptr);
+        let [k0, k1, k2, k3] = new_vals(&mut fm, Ty::I32);
+        let [cn, res, exp, ok, c66, c1, ret] = new_vals(&mut fm, Ty::I64);
+        fm.blocks[bm.index()].insts = vec![
+            Inst::StackAddr { dst: sp, slot: sl, off: 0 },
+            Inst::Const { dst: k0, ty: Ty::I32, val: 1.0f32.to_bits() as u64 },
+            Inst::Const { dst: k1, ty: Ty::I32, val: 2.0f32.to_bits() as u64 },
+            Inst::Const { dst: k2, ty: Ty::I32, val: 3.0f32.to_bits() as u64 },
+            Inst::Const { dst: k3, ty: Ty::I32, val: 4.0f32.to_bits() as u64 },
+            Inst::Store { ty: Ty::I32, ptr: sp, off: 0, val: k0 },
+            Inst::Store { ty: Ty::I32, ptr: sp, off: 4, val: k1 },
+            Inst::Store { ty: Ty::I32, ptr: sp, off: 8, val: k2 },
+            Inst::Store { ty: Ty::I32, ptr: sp, off: 12, val: k3 },
+            Inst::Const { dst: cn, ty: Ty::I64, val: 4 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, sp), (AbiReg::Gpr(1), Ty::I64, cn)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, res)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Const { dst: exp, ty: Ty::I64, val: want as u64 },
+            Inst::ICmp { dst: ok, ty: Ty::I64, op: ICmpOp::Eq, lhs: res, rhs: exp },
+            Inst::Const { dst: c66, ty: Ty::I64, val: 66 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::Select { dst: ret, ty: Ty::I64, cond: ok, tval: c66, fval: c1 },
+        ];
+        fm.blocks[bm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        let nm = compile_fn(&fm, &t).expect("main");
+        let nh = into_native_fn(emit::emit_fn_with_cold_split(&mfh, false).expect("emit h"));
+        let ng = into_native_fn(emit::emit_fn_with_cold_split(&mfg, false).expect("emit g"));
+        if let Some(code) = run_rosetta_code(
+            "w131_glam",
+            &["_main", "_w131_hashbrown", "_w131_glam"],
+            vec![Some(nm), Some(nh), Some(ng)],
+        ) {
+            assert_eq!(code, 66, "Rosetta 2 Wave 131 glam test mismatch: {code}");
+        }
     }
 }

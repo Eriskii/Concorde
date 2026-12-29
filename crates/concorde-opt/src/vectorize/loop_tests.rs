@@ -2555,7 +2555,6 @@ fn wave114_pipelined_dot_f32_saxpy_and_struct32_eq_scan_and_search() {
             unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f5")).unwrap()) };
         for n in [0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 65, 129] {
             let a: Vec<f32> = (0..n)
-
                 .map(|i| match i % 7 {
                     0 => 1e7,
                     1 => 0.125,
@@ -2799,11 +2798,7 @@ fn wave116_branchless_count_if_and_tightened_alias_checks() {
             f.new_val(Ty::I64),
             f.new_val(Ty::I64),
         );
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, pa),
-            (AbiReg::Gpr(1), Ty::I64, len),
-            (AbiReg::Gpr(2), Ty::I8, key),
-        ];
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pa), (AbiReg::Gpr(1), Ty::I64, len), (AbiReg::Gpr(2), Ty::I8, key)];
         f.blocks[e0.index()].insts = vec![
             Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -2878,11 +2873,8 @@ fn wave116_branchless_count_if_and_tightened_alias_checks() {
         xf.new_val(Ty::I8),
         xf.new_val(Ty::I64),
     );
-    xf.params = vec![
-        (AbiReg::Gpr(0), Ty::Ptr, dst_p),
-        (AbiReg::Gpr(1), Ty::Ptr, src_p),
-        (AbiReg::Gpr(2), Ty::I64, len),
-    ];
+    xf.params =
+        vec![(AbiReg::Gpr(0), Ty::Ptr, dst_p), (AbiReg::Gpr(1), Ty::Ptr, src_p), (AbiReg::Gpr(2), Ty::I64, len)];
     xf.blocks[e0.index()].insts = vec![
         Inst::Param { dst: dst_p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
         Inst::Param { dst: src_p, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -2913,14 +2905,14 @@ fn wave116_branchless_count_if_and_tightened_alias_checks() {
             "xor_copy must emit tightened vf/vl Select alias check on {target:?}"
         );
         for (src_off, dst_off, n) in [
-            (64usize, 96usize, 24usize),   // adjacent 32B apart, n=24 < vl=128 -> vectorizes safely!
-            (64, 64, 140),                 // exact in-place dst == src
-            (64, 60, 140),                 // backward overlap dst = src - 4
-            (64, 65, 48),                  // forward overlap +1 (must bail to scalar!)
-            (64, 68, 140),                 // forward overlap +4 (must bail to scalar!)
-            (64, 79, 48),                  // forward overlap +15 (must bail to scalar!)
-            (64, 80, 24),                  // dst = src + 16, n = 24 -> safe at vf=16!
-            (64, 192, 200),                // dst = src + 128, n = 200 -> full main vl=128 loop!
+            (64usize, 96usize, 24usize), // adjacent 32B apart, n=24 < vl=128 -> vectorizes safely!
+            (64, 64, 140),               // exact in-place dst == src
+            (64, 60, 140),               // backward overlap dst = src - 4
+            (64, 65, 48),                // forward overlap +1 (must bail to scalar!)
+            (64, 68, 140),               // forward overlap +4 (must bail to scalar!)
+            (64, 79, 48),                // forward overlap +15 (must bail to scalar!)
+            (64, 80, 24),                // dst = src + 16, n = 24 -> safe at vf=16!
+            (64, 192, 200),              // dst = src + 128, n = 200 -> full main vl=128 loop!
         ] {
             let init: Vec<u8> = (0..512).map(|i| (i * 31 + 7) as u8).collect();
             let args = [(0x10_0000 + dst_off) as u128, (0x10_0000 + src_off) as u128, n as u128];
@@ -2986,10 +2978,14 @@ fn wave116_branchless_count_if_and_tightened_alias_checks() {
             crate::emit_a64::compile_fn(&cnt_ne).expect("cnt_ne"),
             crate::emit_a64::compile_fn(&ne_v).expect("ne_v"),
         ]);
-        let f_eq_s: extern "C" fn(*const u8, usize, u8) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
-        let f_eq_v: extern "C" fn(*const u8, usize, u8) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
-        let f_ne_s: extern "C" fn(*const u8, usize, u8) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
-        let f_ne_v: extern "C" fn(*const u8, usize, u8) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+        let f_eq_s: extern "C" fn(*const u8, usize, u8) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f_eq_v: extern "C" fn(*const u8, usize, u8) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+        let f_ne_s: extern "C" fn(*const u8, usize, u8) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+        let f_ne_v: extern "C" fn(*const u8, usize, u8) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
         for n in [0usize, 1, 7, 15, 16, 17, 63, 64, 65, 127, 128, 129, 257] {
             let data: Vec<u8> = (0..n).map(|i| if i % 5 == 0 { b'A' } else { (i * 23) as u8 }).collect();
             assert_eq!(f_eq_s(data.as_ptr(), n, b'A'), f_eq_v(data.as_ptr(), n, b'A'), "live JIT count_eq n={n}");
@@ -3080,12 +3076,10 @@ fn wave117_fold_eq_chains_struct32_bundle_eq_and_slice_iter_pred_loops() {
         Inst::IntBin { dst: hits_hit, ty: Ty::I64, op: IntBinOp::Add, lhs: hits, rhs: ip1 },
     ];
     sc.blocks[hit_bb.index()].term = Terminator::Jump(latch);
-    sc.blocks[latch.index()].phis = vec![Phi {
-        dst: hits_m,
-        ty: Ty::I64,
-        args: vec![(c0, hits), (c1, hits), (hit_bb, hits_hit)],
-    }];
-    sc.blocks[latch.index()].insts = vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+    sc.blocks[latch.index()].phis =
+        vec![Phi { dst: hits_m, ty: Ty::I64, args: vec![(c0, hits), (c1, hits), (hit_bb, hits_hit)] }];
+    sc.blocks[latch.index()].insts =
+        vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
     sc.blocks[latch.index()].term = Terminator::Jump(head);
     sc.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, hits)]);
     sc.verify().unwrap();
@@ -3109,7 +3103,10 @@ fn wave117_fold_eq_chains_struct32_bundle_eq_and_slice_iter_pred_loops() {
         let xors = main.insts.iter().filter(|i| matches!(i, Inst::VecBin { op: VecBinOp::Xor, .. })).count();
         let nots = main.insts.iter().filter(|i| matches!(i, Inst::VecUn { op: VecUnOp::Not, .. })).count();
         assert!(xors >= vloads, "folded struct32 {target:?} must use bundle_eq_mask Xor: {}", crate::dump::text(&scv));
-        assert!(unzips * 2 <= vloads, "folded struct32 {target:?} must NOT emit 8x unweave Unzips (vloads={vloads}, unzips={unzips})");
+        assert!(
+            unzips * 2 <= vloads,
+            "folded struct32 {target:?} must NOT emit 8x unweave Unzips (vloads={vloads}, unzips={unzips})"
+        );
         assert_eq!(nots, 0, "folded struct32 {target:?} must emit ZERO VecUn(Not) double-negations!");
         for n in [0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 40] {
             let target_rec = [0x1111_2222u64, 0x3333_4444, 0x5555_6666, 0x7777_8888];
@@ -3156,11 +3153,7 @@ fn wave117_fold_eq_chains_struct32_bundle_eq_and_slice_iter_pred_loops() {
         sp.new_val(Ty::I64),
         sp.new_val(Ty::I64),
     );
-    sp.params = vec![
-        (AbiReg::Gpr(0), Ty::Ptr, ptr),
-        (AbiReg::Gpr(1), Ty::I64, len),
-        (AbiReg::Gpr(2), Ty::I8, key),
-    ];
+    sp.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ptr), (AbiReg::Gpr(1), Ty::I64, len), (AbiReg::Gpr(2), Ty::I8, key)];
     sp.blocks[e0.index()].insts = vec![
         Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
         Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -3181,7 +3174,8 @@ fn wave117_fold_eq_chains_struct32_bundle_eq_and_slice_iter_pred_loops() {
     ];
     sp.blocks[body.index()].term =
         Terminator::BrICmp { ty: Ty::I8, op: ICmpOp::Eq, lhs: b8, rhs: key, then_bb: exit, else_bb: step };
-    sp.blocks[step.index()].insts = vec![Inst::IntBinImm { dst: pos_n, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, imm: 1 }];
+    sp.blocks[step.index()].insts =
+        vec![Inst::IntBinImm { dst: pos_n, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, imm: 1 }];
     sp.blocks[step.index()].term = Terminator::Jump(head);
     sp.blocks[exit.index()].phis = vec![Phi { dst: out, ty: Ty::I64, args: vec![(head, len), (body, pos)] }];
     sp.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
@@ -3307,7 +3301,12 @@ fn wave118_bundle_eq_zero_fields_and_slice_iter_fold_rev_zip() {
             .unwrap();
         let vloads = main.insts.iter().filter(|i| matches!(i, Inst::VecLoad { .. })).count();
         let xors = main.insts.iter().filter(|i| matches!(i, Inst::VecBin { op: VecBinOp::Xor, .. })).count();
-        assert_eq!(xors * 2, vloads, "all-zero upper half must skip half the Xors on {target:?}: {}", crate::dump::text(&scv));
+        assert_eq!(
+            xors * 2,
+            vloads,
+            "all-zero upper half must skip half the Xors on {target:?}: {}",
+            crate::dump::text(&scv)
+        );
         for n in [0usize, 1, 2, 3, 7, 8, 17] {
             let mut data = Vec::with_capacity(n * 32);
             for i in 0..n {
@@ -3384,11 +3383,7 @@ fn wave118_bundle_eq_zero_fields_and_slice_iter_fold_rev_zip() {
         zp.new_val(Ty::I32),
         zp.new_val(Ty::I32),
     );
-    zp.params = vec![
-        (AbiReg::Gpr(0), Ty::Ptr, pa),
-        (AbiReg::Gpr(1), Ty::Ptr, pb),
-        (AbiReg::Gpr(2), Ty::I64, len),
-    ];
+    zp.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pa), (AbiReg::Gpr(1), Ty::Ptr, pb), (AbiReg::Gpr(2), Ty::I64, len)];
     zp.blocks[e0.index()].insts = vec![
         Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
         Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -3431,8 +3426,10 @@ fn wave118_bundle_eq_zero_fields_and_slice_iter_fold_rev_zip() {
         assert_eq!(vectorize_loops(&mut zp_v, target, None, &mut |_, _, _| ()), 1, "zip().fold() {target:?}");
         zp_v.verify().unwrap();
         for n in [0usize, 1, 3, 4, 7, 8, 15, 16, 33] {
-            let da: Vec<u8> = (0..n).flat_map(|i| ((i as i32).wrapping_mul(17).wrapping_sub(5)).to_le_bytes()).collect();
-            let db: Vec<u8> = (0..n).flat_map(|i| ((i as i32).wrapping_mul(31).wrapping_add(9)).to_le_bytes()).collect();
+            let da: Vec<u8> =
+                (0..n).flat_map(|i| ((i as i32).wrapping_mul(17).wrapping_sub(5)).to_le_bytes()).collect();
+            let db: Vec<u8> =
+                (0..n).flat_map(|i| ((i as i32).wrapping_mul(31).wrapping_add(9)).to_le_bytes()).collect();
             let [r0, r1] = [&rev, &rev_v].map(|func| {
                 let mut mem = Mem::new(vec![Region { base: 0x10_0000, data: da.clone(), writable: false }]);
                 run(func, &[0x10_0000, n as u128], &mut mem, 200_000).unwrap().end
@@ -3623,7 +3620,9 @@ fn wave119_clamp_f32_f64_i32_u8_and_3input_fma_loops() {
 
     for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
         let want_uf = if target.is_x86_64() { 4usize } else { 8 };
-        for (name, orig, is_flt) in [("f32", &cf32, true), ("f64", &cf64, true), ("i32", &ci32, false), ("u8", &cu8, false)] {
+        for (name, orig, is_flt) in
+            [("f32", &cf32, true), ("f64", &cf64, true), ("i32", &ci32, false), ("u8", &cu8, false)]
+        {
             let mut fv = orig.clone();
             assert_eq!(vectorize_loops(&mut fv, target, None, &mut |_, _, _| ()), 1, "clamp_{name} {target:?}");
             fv.verify().unwrap();
@@ -3646,21 +3645,13 @@ fn wave119_clamp_f32_f64_i32_u8_and_3input_fma_loops() {
         // Differential bit-exact IEEE-754 check on `clamp_f32` (including `-0.0`, `+0.0`, `NaN`, `-Inf`, `+Inf`!).
         let mut cf32_v = cf32.clone();
         assert_eq!(vectorize_loops(&mut cf32_v, target, None, &mut |_, _, _| ()), 1);
-        let special = [
-            -0.0f32, 0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -10.0, -1.0, 0.5, 1.0, 10.0,
-        ];
+        let special = [-0.0f32, 0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -10.0, -1.0, 0.5, 1.0, 10.0];
         for n in [0usize, 1, 3, 4, 7, 15, 16, 33, 41] {
             let mut src_bytes = Vec::with_capacity(n * 4);
             for i in 0..n {
                 src_bytes.extend_from_slice(&special[i % special.len()].to_le_bytes());
             }
-            let args = [
-                0x20_0000u128,
-                0x10_0000u128,
-                n as u128,
-                0.0f32.to_bits() as u128,
-                1.0f32.to_bits() as u128,
-            ];
+            let args = [0x20_0000u128, 0x10_0000u128, n as u128, 0.0f32.to_bits() as u128, 1.0f32.to_bits() as u128];
             let run_one = |func: &SsaFn| {
                 let mut mem = Mem::new(vec![
                     Region { base: 0x10_0000, data: src_bytes.clone(), writable: false },
@@ -3743,13 +3734,7 @@ fn wave119_clamp_f32_f64_i32_u8_and_3input_fma_loops() {
             for i in 0..2048usize {
                 buf.extend_from_slice(&(((i as f32) * 0.25) - 7.5).to_le_bytes());
             }
-            let args = [
-                (0x10_0000 + alias_off) as u128,
-                0x10_0000u128,
-                0x20_0000u128,
-                0x30_0000u128,
-                n as u128,
-            ];
+            let args = [(0x10_0000 + alias_off) as u128, 0x10_0000u128, 0x20_0000u128, 0x30_0000u128, n as u128];
             let run_one = |func: &SsaFn| {
                 let mut mem = Mem::new(vec![
                     Region { base: 0x10_0000, data: buf.clone(), writable: true },
@@ -3781,9 +3766,39 @@ fn wave119_clamp_f32_f64_i32_u8_and_3input_fma_loops() {
         let g_v: extern "C" fn(*mut f32, *const f32, usize, f32, f32) =
             unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
         let inp = [
-            -0.0f32, 0.0, f32::NAN, -5.0, 0.25, 2.5, f32::NEG_INFINITY, f32::INFINITY,
-            -1.0, 0.0, 1.0, 0.5, -0.0, 0.75, 1.5, -0.25, 0.125, -0.0, 3.0, 0.9,
-            -2.0, 0.0, 0.4, 0.6, 0.8, 1.0, 1.2, -0.1, 0.3, 0.7, 0.2, 0.99, 1.01,
+            -0.0f32,
+            0.0,
+            f32::NAN,
+            -5.0,
+            0.25,
+            2.5,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -1.0,
+            0.0,
+            1.0,
+            0.5,
+            -0.0,
+            0.75,
+            1.5,
+            -0.25,
+            0.125,
+            -0.0,
+            3.0,
+            0.9,
+            -2.0,
+            0.0,
+            0.4,
+            0.6,
+            0.8,
+            1.0,
+            1.2,
+            -0.1,
+            0.3,
+            0.7,
+            0.2,
+            0.99,
+            1.01,
         ];
         let (mut o0, mut o1) = ([0f32; 33], [0f32; 33]);
         g_s(o0.as_mut_ptr(), inp.as_ptr(), inp.len(), 0.0, 1.0);
@@ -3826,11 +3841,7 @@ fn wave119_clamp_f32_f64_i32_u8_and_3input_fma_loops() {
             eqf.new_val(Ty::I64),
             eqf.new_val(Ty::I8),
         );
-        eqf.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, pa),
-            (AbiReg::Gpr(1), Ty::Ptr, pb),
-            (AbiReg::Gpr(2), Ty::I64, len),
-        ];
+        eqf.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pa), (AbiReg::Gpr(1), Ty::Ptr, pb), (AbiReg::Gpr(2), Ty::I64, len)];
         eqf.blocks[e0.index()].insts = vec![
             Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -3906,76 +3917,78 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
         Int(ICmpOp),
         Flt(FCmpOp),
     }
-    let build_argext = |name: &str, ty: Ty, scale: u8, cmp: CmpSpec, diamond: bool, init_bits: u64, init_idx: u64, start_i: u64| {
-        let mut f = SsaFn::new(0, name.into());
-        let (e0, head, body, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
-        let (pa, n, out_v, out_i) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::Ptr), f.new_val(Ty::Ptr));
-        let (c_start, c_iv, c_ii) = (f.new_val(Ty::I64), f.new_val(ty), f.new_val(Ty::I64));
-        let (iv, best, bi) = (f.new_val(Ty::I64), f.new_val(ty), f.new_val(Ty::I64));
-        let (x, cond, best_n, bi_n, iv_n) =
-            (f.new_val(ty), f.new_val(Ty::I8), f.new_val(ty), f.new_val(Ty::I64), f.new_val(Ty::I64));
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, pa),
-            (AbiReg::Gpr(1), Ty::I64, n),
-            (AbiReg::Gpr(2), Ty::Ptr, out_v),
-            (AbiReg::Gpr(3), Ty::Ptr, out_i),
-        ];
-        f.blocks[e0.index()].insts = vec![
-            Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
-            Inst::Param { dst: out_v, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
-            Inst::Param { dst: out_i, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
-            Inst::Const { dst: c_start, ty: Ty::I64, val: start_i },
-            Inst::Const { dst: c_iv, ty, val: init_bits },
-            Inst::Const { dst: c_ii, ty: Ty::I64, val: init_idx },
-        ];
-        f.blocks[e0.index()].term = Terminator::Jump(head);
-        f.blocks[head.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
-        let cmp_inst = match cmp {
-            CmpSpec::Int(op) => Inst::ICmp { dst: cond, ty, op, lhs: x, rhs: best },
-            CmpSpec::Flt(op) => Inst::FCmp { dst: cond, ty, op, lhs: x, rhs: best },
+    let build_argext =
+        |name: &str, ty: Ty, scale: u8, cmp: CmpSpec, diamond: bool, init_bits: u64, init_idx: u64, start_i: u64| {
+            let mut f = SsaFn::new(0, name.into());
+            let (e0, head, body, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+            let (pa, n, out_v, out_i) =
+                (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::Ptr), f.new_val(Ty::Ptr));
+            let (c_start, c_iv, c_ii) = (f.new_val(Ty::I64), f.new_val(ty), f.new_val(Ty::I64));
+            let (iv, best, bi) = (f.new_val(Ty::I64), f.new_val(ty), f.new_val(Ty::I64));
+            let (x, cond, best_n, bi_n, iv_n) =
+                (f.new_val(ty), f.new_val(Ty::I8), f.new_val(ty), f.new_val(Ty::I64), f.new_val(Ty::I64));
+            f.params = vec![
+                (AbiReg::Gpr(0), Ty::Ptr, pa),
+                (AbiReg::Gpr(1), Ty::I64, n),
+                (AbiReg::Gpr(2), Ty::Ptr, out_v),
+                (AbiReg::Gpr(3), Ty::Ptr, out_i),
+            ];
+            f.blocks[e0.index()].insts = vec![
+                Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: out_v, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+                Inst::Param { dst: out_i, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
+                Inst::Const { dst: c_start, ty: Ty::I64, val: start_i },
+                Inst::Const { dst: c_iv, ty, val: init_bits },
+                Inst::Const { dst: c_ii, ty: Ty::I64, val: init_idx },
+            ];
+            f.blocks[e0.index()].term = Terminator::Jump(head);
+            f.blocks[head.index()].term =
+                Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
+            let cmp_inst = match cmp {
+                CmpSpec::Int(op) => Inst::ICmp { dst: cond, ty, op, lhs: x, rhs: best },
+                CmpSpec::Flt(op) => Inst::FCmp { dst: cond, ty, op, lhs: x, rhs: best },
+            };
+            if diamond {
+                let (take, latch) = (f.new_block(), f.new_block());
+                f.blocks[head.index()].phis = vec![
+                    Phi { dst: iv, ty: Ty::I64, args: vec![(e0, c_start), (latch, iv_n)] },
+                    Phi { dst: best, ty, args: vec![(e0, c_iv), (latch, best_n)] },
+                    Phi { dst: bi, ty: Ty::I64, args: vec![(e0, c_ii), (latch, bi_n)] },
+                ];
+                f.blocks[body.index()].insts = vec![Inst::LoadIdx { dst: x, ty, base: pa, idx: iv, scale }, cmp_inst];
+                f.blocks[body.index()].term = Terminator::BrIf { cond, then_bb: take, else_bb: latch };
+                f.blocks[take.index()].term = Terminator::Jump(latch);
+                f.blocks[latch.index()].phis = vec![
+                    Phi { dst: best_n, ty, args: vec![(body, best), (take, x)] },
+                    Phi { dst: bi_n, ty: Ty::I64, args: vec![(body, bi), (take, iv)] },
+                ];
+                f.blocks[latch.index()].insts =
+                    vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+                f.blocks[latch.index()].term = Terminator::Jump(head);
+            } else {
+                f.blocks[head.index()].phis = vec![
+                    Phi { dst: iv, ty: Ty::I64, args: vec![(e0, c_start), (body, iv_n)] },
+                    Phi { dst: best, ty, args: vec![(e0, c_iv), (body, best_n)] },
+                    Phi { dst: bi, ty: Ty::I64, args: vec![(e0, c_ii), (body, bi_n)] },
+                ];
+                f.blocks[body.index()].insts = vec![
+                    Inst::LoadIdx { dst: x, ty, base: pa, idx: iv, scale },
+                    cmp_inst,
+                    Inst::Select { dst: best_n, ty, cond, tval: x, fval: best },
+                    Inst::Select { dst: bi_n, ty: Ty::I64, cond, tval: iv, fval: bi },
+                    Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+                ];
+                f.blocks[body.index()].term = Terminator::Jump(head);
+            }
+            f.blocks[exit.index()].insts = vec![
+                Inst::Store { ty, ptr: out_v, off: 0, val: best },
+                Inst::Store { ty: Ty::I64, ptr: out_i, off: 0, val: bi },
+            ];
+            f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, bi)]);
+            f.verify().unwrap();
+            f
         };
-        if diamond {
-            let (take, latch) = (f.new_block(), f.new_block());
-            f.blocks[head.index()].phis = vec![
-                Phi { dst: iv, ty: Ty::I64, args: vec![(e0, c_start), (latch, iv_n)] },
-                Phi { dst: best, ty, args: vec![(e0, c_iv), (latch, best_n)] },
-                Phi { dst: bi, ty: Ty::I64, args: vec![(e0, c_ii), (latch, bi_n)] },
-            ];
-            f.blocks[body.index()].insts = vec![Inst::LoadIdx { dst: x, ty, base: pa, idx: iv, scale }, cmp_inst];
-            f.blocks[body.index()].term = Terminator::BrIf { cond, then_bb: take, else_bb: latch };
-            f.blocks[take.index()].term = Terminator::Jump(latch);
-            f.blocks[latch.index()].phis = vec![
-                Phi { dst: best_n, ty, args: vec![(body, best), (take, x)] },
-                Phi { dst: bi_n, ty: Ty::I64, args: vec![(body, bi), (take, iv)] },
-            ];
-            f.blocks[latch.index()].insts =
-                vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
-            f.blocks[latch.index()].term = Terminator::Jump(head);
-        } else {
-            f.blocks[head.index()].phis = vec![
-                Phi { dst: iv, ty: Ty::I64, args: vec![(e0, c_start), (body, iv_n)] },
-                Phi { dst: best, ty, args: vec![(e0, c_iv), (body, best_n)] },
-                Phi { dst: bi, ty: Ty::I64, args: vec![(e0, c_ii), (body, bi_n)] },
-            ];
-            f.blocks[body.index()].insts = vec![
-                Inst::LoadIdx { dst: x, ty, base: pa, idx: iv, scale },
-                cmp_inst,
-                Inst::Select { dst: best_n, ty, cond, tval: x, fval: best },
-                Inst::Select { dst: bi_n, ty: Ty::I64, cond, tval: iv, fval: bi },
-                Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
-            ];
-            f.blocks[body.index()].term = Terminator::Jump(head);
-        }
-        f.blocks[exit.index()].insts = vec![
-            Inst::Store { ty, ptr: out_v, off: 0, val: best },
-            Inst::Store { ty: Ty::I64, ptr: out_i, off: 0, val: bi },
-        ];
-        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, bi)]);
-        f.verify().unwrap();
-        f
-    };
 
     let all3 = [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux];
     let arm_and_mac = [OptTarget::Arm64Macos, OptTarget::X86_64Macos];
@@ -4047,7 +4060,10 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
                 let args = [0x10000u128, n as u128, 0x20000u128, 0x30000u128];
                 let mut m0 = Mem::new(regs.clone());
                 let mut m1 = Mem::new(regs);
-                assert_eq!(run(&f, &args, &mut m0, 200_000).unwrap().end, run(&v, &args, &mut m1, 200_000).unwrap().end);
+                assert_eq!(
+                    run(&f, &args, &mut m0, 200_000).unwrap().end,
+                    run(&v, &args, &mut m1, 200_000).unwrap().end
+                );
                 assert_eq!(m0.0[1].data, m1.0[1].data, "{name} {target:?} n={n} best_val");
                 assert_eq!(m0.0[2].data, m1.0[2].data, "{name} {target:?} n={n} best_idx");
             }
@@ -4087,7 +4103,10 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
                 let args = [0x10000u128, n as u128, 0x20000u128, 0x30000u128];
                 let mut m0 = Mem::new(regs.clone());
                 let mut m1 = Mem::new(regs);
-                assert_eq!(run(&f, &args, &mut m0, 200_000).unwrap().end, run(&v, &args, &mut m1, 200_000).unwrap().end);
+                assert_eq!(
+                    run(&f, &args, &mut m0, 200_000).unwrap().end,
+                    run(&v, &args, &mut m1, 200_000).unwrap().end
+                );
                 assert_eq!(m0.0[1].data, m1.0[1].data, "{name} {target:?} n={n} best_val bits");
                 assert_eq!(m0.0[2].data, m1.0[2].data, "{name} {target:?} n={n} best_idx");
             }
@@ -4095,7 +4114,8 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
     }
 
     // 4. f64 & i64 (64-bit `k_elem = I64`) and u8 (narrow `I8 -> I32` widening + masked tail!)
-    let f_f64 = build_argext("argmax_f64_gt", Ty::F64, 3, CmpSpec::Flt(FCmpOp::Gt), false, f64::NEG_INFINITY.to_bits(), 88, 0);
+    let f_f64 =
+        build_argext("argmax_f64_gt", Ty::F64, 3, CmpSpec::Flt(FCmpOp::Gt), false, f64::NEG_INFINITY.to_bits(), 88, 0);
     let f_i64 = build_argext("argmin_i64_lt", Ty::I64, 3, CmpSpec::Int(ICmpOp::SLt), false, i64::MAX as u64, 77, 0);
     let f_u8 = build_argext("argmax_u8_ge", Ty::I8, 0, CmpSpec::Int(ICmpOp::UGe), false, 0, 66, 0);
     for target in all3 {
@@ -4106,10 +4126,12 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
         assert_eq!(vectorize_loops(&mut vi64, target, None, &mut |_, _, _| ()), 1, "i64 {target:?}");
         vi64.verify().unwrap();
         for &n in &[0usize, 1, 2, 3, 7, 16, 33, 65] {
-            let df64: Vec<u8> = (0..n).flat_map(|i| {
-                let x = if i % 9 == 4 { f64::NAN } else { ((i as i64 * 17) % 31 - 15) as f64 };
-                x.to_bits().to_le_bytes()
-            }).collect();
+            let df64: Vec<u8> = (0..n)
+                .flat_map(|i| {
+                    let x = if i % 9 == 4 { f64::NAN } else { ((i as i64 * 17) % 31 - 15) as f64 };
+                    x.to_bits().to_le_bytes()
+                })
+                .collect();
             let regs = vec![
                 Region { base: 0x10000, data: df64, writable: false },
                 Region { base: 0x20000, data: vec![0; 8], writable: true },
@@ -4117,7 +4139,10 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
             ];
             let args = [0x10000u128, n as u128, 0x20000u128, 0x30000u128];
             let (mut m0, mut m1) = (Mem::new(regs.clone()), Mem::new(regs));
-            assert_eq!(run(&f_f64, &args, &mut m0, 200_000).unwrap().end, run(&vf64, &args, &mut m1, 200_000).unwrap().end);
+            assert_eq!(
+                run(&f_f64, &args, &mut m0, 200_000).unwrap().end,
+                run(&vf64, &args, &mut m1, 200_000).unwrap().end
+            );
             assert_eq!(m0.0[1].data, m1.0[1].data, "f64 {target:?} n={n} best");
             assert_eq!(m0.0[2].data, m1.0[2].data, "f64 {target:?} n={n} idx");
 
@@ -4128,7 +4153,10 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
                 Region { base: 0x30000, data: vec![0; 8], writable: true },
             ];
             let (mut m0, mut m1) = (Mem::new(regs.clone()), Mem::new(regs));
-            assert_eq!(run(&f_i64, &args, &mut m0, 200_000).unwrap().end, run(&vi64, &args, &mut m1, 200_000).unwrap().end);
+            assert_eq!(
+                run(&f_i64, &args, &mut m0, 200_000).unwrap().end,
+                run(&vi64, &args, &mut m1, 200_000).unwrap().end
+            );
             assert_eq!(m0.0[1].data, m1.0[1].data, "i64 {target:?} n={n} best");
             assert_eq!(m0.0[2].data, m1.0[2].data, "i64 {target:?} n={n} idx");
         }
@@ -4146,7 +4174,10 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
             ];
             let args = [0x10000u128, n as u128, 0x20000u128, 0x30000u128];
             let (mut m0, mut m1) = (Mem::new(regs.clone()), Mem::new(regs));
-            assert_eq!(run(&f_u8, &args, &mut m0, 200_000).unwrap().end, run(&vu8, &args, &mut m1, 200_000).unwrap().end);
+            assert_eq!(
+                run(&f_u8, &args, &mut m0, 200_000).unwrap().end,
+                run(&vu8, &args, &mut m1, 200_000).unwrap().end
+            );
             assert_eq!(m0.0[1].data, m1.0[1].data, "u8 {target:?} n={n} best");
             assert_eq!(m0.0[2].data, m1.0[2].data, "u8 {target:?} n={n} idx");
         }
@@ -4156,7 +4187,16 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     {
         use concorde_codegen::patch::sym_hash;
-        let f_f32 = build_argext("argmax_f32_jit", Ty::F32, 2, CmpSpec::Flt(FCmpOp::Gt), false, f32::NEG_INFINITY.to_bits() as u64, 42, 0);
+        let f_f32 = build_argext(
+            "argmax_f32_jit",
+            Ty::F32,
+            2,
+            CmpSpec::Flt(FCmpOp::Gt),
+            false,
+            f32::NEG_INFINITY.to_bits() as u64,
+            42,
+            0,
+        );
         let mut vf32 = f_f32.clone();
         assert_eq!(vectorize_loops(&mut vf32, OptTarget::Arm64Macos, None, &mut |_, _, _| ()), 1);
         let mut vu8 = f_u8.clone();
@@ -4172,7 +4212,14 @@ fn wave121_argmax_argmin_all_types_ties_nans_and_live_jit() {
         let fn1: extern "C" fn(*const f32, u64, *mut f32, *mut u64) -> u64 =
             unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
         for &n in &lens {
-            let a: Vec<f32> = (0..n).map(|i| match i % 10 { 0 => f32::NAN, 3 => 77.5, 8 => 77.5, _ => (i as f32 * 0.37).sin() * 50.0 }).collect();
+            let a: Vec<f32> = (0..n)
+                .map(|i| match i % 10 {
+                    0 => f32::NAN,
+                    3 => 77.5,
+                    8 => 77.5,
+                    _ => (i as f32 * 0.37).sin() * 50.0,
+                })
+                .collect();
             let (mut bv0, mut bi0, mut bv1, mut bi1) = (0.0f32, 0u64, 0.0f32, 0u64);
             let r0 = fn0(a.as_ptr(), n as u64, &mut bv0, &mut bi0);
             let r1 = fn1(a.as_ptr(), n as u64, &mut bv1, &mut bi1);
@@ -4216,11 +4263,7 @@ fn wave121_slice_eq_memcmp_64b_uf4_and_16b_tail_page_safe_live_jit() {
             f.new_val(Ty::I64),
             f.new_val(Ty::I8),
         );
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, pa),
-            (AbiReg::Gpr(1), Ty::Ptr, pb),
-            (AbiReg::Gpr(2), Ty::I64, len),
-        ];
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pa), (AbiReg::Gpr(1), Ty::Ptr, pb), (AbiReg::Gpr(2), Ty::I64, len)];
         f.blocks[e0.index()].insts = vec![
             Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -4256,17 +4299,24 @@ fn wave121_slice_eq_memcmp_64b_uf4_and_16b_tail_page_safe_live_jit() {
             let has_wide = v.blocks.iter().any(|b| {
                 b.insts.iter().filter(|i| matches!(i, Inst::VecBin { op: VecBinOp::Xor, .. })).count() == want_xors
             });
-            let has_tail16 = v.blocks.iter().any(|b| {
-                b.insts.iter().filter(|i| matches!(i, Inst::VecBin { op: VecBinOp::Xor, .. })).count() == 1
-            });
-            assert!(has_wide, "slice_eq_{name} {target:?} must emit {}B/iter (uf={want_xors}) Xor loop", want_xors * 16);
+            let has_tail16 = v
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().filter(|i| matches!(i, Inst::VecBin { op: VecBinOp::Xor, .. })).count() == 1);
+            assert!(
+                has_wide,
+                "slice_eq_{name} {target:?} must emit {}B/iter (uf={want_xors}) Xor loop",
+                want_xors * 16
+            );
             assert!(has_tail16, "slice_eq_{name} {target:?} must emit 16B/iter (vf) Xor tail loop");
             // Entry enters SIMD directly at `n >= vf` (`16B`) for `u8`/`u16`/`u32`, and `n >= 8` (`64B`) for
             // 8B `u64` slices (skipping 4 KiB page-math on short `len < 8` `GenericArgs` comparisons!).
             let want_entry = if vf <= 2 { (vf * 4) as u64 } else { vf as u64 };
-            let has_direct_vf = v.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i, Inst::ICmpImm { op: ICmpOp::UGe, imm, .. } if *imm == want_entry)
-            });
+            let has_direct_vf = v
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i, Inst::ICmpImm { op: ICmpOp::UGe, imm, .. } if *imm == want_entry));
             assert!(has_direct_vf, "slice_eq_{name} {target:?} must enter SIMD at n >= {want_entry}");
             // Same-shift 4 KiB page-boundary checks must coalesce to a single `4096 - max(within_a, within_b)`!
             let n_page_subs = v
@@ -4275,10 +4325,15 @@ fn wave121_slice_eq_memcmp_64b_uf4_and_16b_tail_page_safe_live_jit() {
                 .flat_map(|b| &b.insts)
                 .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Sub, .. }))
                 .count();
-            assert!(n_page_subs <= 2, "slice_eq_{name} {target:?} should coalesce same-shift page-math (got {n_page_subs} Subs)");
+            assert!(
+                n_page_subs <= 2,
+                "slice_eq_{name} {target:?} should coalesce same-shift page-math (got {n_page_subs} Subs)"
+            );
 
             for n in [0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 72, 100, 128, 129] {
-                for diff_at in [None, Some(0), Some(1), Some(vf.saturating_sub(1)), Some(vf), Some(n / 2), n.checked_sub(1)] {
+                for diff_at in
+                    [None, Some(0), Some(1), Some(vf.saturating_sub(1)), Some(vf), Some(n / 2), n.checked_sub(1)]
+                {
                     if diff_at.is_some_and(|d| d >= n) {
                         continue;
                     }
@@ -4370,11 +4425,7 @@ fn wave122_widening_i8_u8_mixed_dot_products_and_live_jit() {
             f.new_val(out_ty),
             f.new_val(Ty::I64),
         );
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, pa),
-            (AbiReg::Gpr(1), Ty::Ptr, pb),
-            (AbiReg::Gpr(2), Ty::I64, n),
-        ];
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pa), (AbiReg::Gpr(1), Ty::Ptr, pb), (AbiReg::Gpr(2), Ty::I64, n)];
         f.blocks[e0.index()].insts = vec![
             Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -4433,13 +4484,19 @@ fn wave122_widening_i8_u8_mixed_dot_products_and_live_jit() {
                     matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::MulWideLoU | VecBinOp::MulWideLoS, .. })
                 });
                 let has_apw = v.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                    matches!(i, Inst::VecUn { elem: VecElem::I16, op: VecUnOp::AddPairsWideU | VecUnOp::AddPairsWideS, .. })
+                    matches!(
+                        i,
+                        Inst::VecUn { elem: VecElem::I16, op: VecUnOp::AddPairsWideU | VecUnOp::AddPairsWideS, .. }
+                    )
                 });
                 assert!(has_mw && has_apw, "{name} on ARM64 must emit MulWide(I8) + AddPairsWide(I16)");
             }
             for &n in &lens {
-                let da: Vec<u8> = (0..n).map(|i| if i < 16 { extreme_a[i % 8] } else { ((i * 53 + 17) & 0xFF) as u8 }).collect();
-                let db: Vec<u8> = (0..n).map(|i| if i < 16 { extreme_b[(i / 2) % 8] } else { ((i * 97 + 131) & 0xFF) as u8 }).collect();
+                let da: Vec<u8> =
+                    (0..n).map(|i| if i < 16 { extreme_a[i % 8] } else { ((i * 53 + 17) & 0xFF) as u8 }).collect();
+                let db: Vec<u8> = (0..n)
+                    .map(|i| if i < 16 { extreme_b[(i / 2) % 8] } else { ((i * 97 + 131) & 0xFF) as u8 })
+                    .collect();
                 let regs = vec![
                     Region { base: 0x10000, data: da, writable: false },
                     Region { base: 0x20000, data: db, writable: false },
@@ -4467,15 +4524,27 @@ fn wave122_widening_i8_u8_mixed_dot_products_and_live_jit() {
             crate::emit_a64::compile_fn(&f_ui).expect("f_ui"),
             crate::emit_a64::compile_fn(&v_ui).expect("v_ui"),
         ]);
-        let uu0: extern "C" fn(*const u8, *const u8, u64) -> u32 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
-        let uu1: extern "C" fn(*const u8, *const u8, u64) -> u32 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
-        let ui0: extern "C" fn(*const u8, *const i8, u64) -> i32 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
-        let ui1: extern "C" fn(*const u8, *const i8, u64) -> i32 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+        let uu0: extern "C" fn(*const u8, *const u8, u64) -> u32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let uu1: extern "C" fn(*const u8, *const u8, u64) -> u32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+        let ui0: extern "C" fn(*const u8, *const i8, u64) -> i32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+        let ui1: extern "C" fn(*const u8, *const i8, u64) -> i32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
         for &n in &lens {
             let da: Vec<u8> = (0..n).map(|i| ((i * 73 + 255) & 0xFF) as u8).collect();
             let db: Vec<u8> = (0..n).map(|i| ((i * 101 + 128) & 0xFF) as u8).collect();
-            assert_eq!(uu0(da.as_ptr(), db.as_ptr(), n as u64), uu1(da.as_ptr(), db.as_ptr(), n as u64), "JIT u8*u8 n={n}");
-            assert_eq!(ui0(da.as_ptr(), db.as_ptr() as *const i8, n as u64), ui1(da.as_ptr(), db.as_ptr() as *const i8, n as u64), "JIT u8*i8 n={n}");
+            assert_eq!(
+                uu0(da.as_ptr(), db.as_ptr(), n as u64),
+                uu1(da.as_ptr(), db.as_ptr(), n as u64),
+                "JIT u8*u8 n={n}"
+            );
+            assert_eq!(
+                ui0(da.as_ptr(), db.as_ptr() as *const i8, n as u64),
+                ui1(da.as_ptr(), db.as_ptr() as *const i8, n as u64),
+                "JIT u8*i8 n={n}"
+            );
         }
     }
 }
@@ -4665,7 +4734,8 @@ fn wave122_strided_row_column_gather_scatter_and_live_jit() {
             let stride_bytes = (stride_elems * 4) as i64;
             let buf_elems = 512usize;
             let start_elem = if stride_elems < 0 { buf_elems - 1 } else { 0 };
-            let data: Vec<u8> = (0..buf_elems).flat_map(|i| ((i as f32 * 0.25) - 3.0).to_bits().to_le_bytes()).collect();
+            let data: Vec<u8> =
+                (0..buf_elems).flat_map(|i| ((i as f32 * 0.25) - 3.0).to_bits().to_le_bytes()).collect();
             let regs = vec![Region { base: 0x10000, data, writable: true }];
             let args = [
                 (0x10000 + start_elem * 4) as u128,
@@ -4681,7 +4751,9 @@ fn wave122_strided_row_column_gather_scatter_and_live_jit() {
         }
 
         // Differential check `col_gather`: disjoint + overlapping (fallback!) + negative stride
-        for &(rows, stride_elems, alias) in &[(0usize, 5isize, false), (7, 5, false), (17, 9, false), (12, -5, false), (12, 2, true)] {
+        for &(rows, stride_elems, alias) in
+            &[(0usize, 5isize, false), (7, 5, false), (17, 9, false), (12, -5, false), (12, 2, true)]
+        {
             let stride_bytes = (stride_elems * 8) as i64;
             let buf_elems = 256usize;
             let start_elem = if stride_elems < 0 { buf_elems - 1 } else { 0 };
@@ -4698,11 +4770,21 @@ fn wave122_strided_row_column_gather_scatter_and_live_jit() {
                     0x10000u64 + (start_elem * 8) as u64,
                 )
             };
-            let args = [dst_addr as u128, mat_addr as u128, rows as u128, stride_bytes as u64 as u128, 3.25f64.to_bits() as u128];
+            let args = [
+                dst_addr as u128,
+                mat_addr as u128,
+                rows as u128,
+                stride_bytes as u64 as u128,
+                3.25f64.to_bits() as u128,
+            ];
             let (mut m0, mut m1) = (Mem::new(regs.clone()), Mem::new(regs));
             run(&f_gather, &args, &mut m0, 200_000).unwrap();
             run(&v_gather, &args, &mut m1, 200_000).unwrap();
-            assert_eq!(m0.0[m0.0.len() - 1].data, m1.0[m1.0.len() - 1].data, "col_gather {target:?} rows={rows} alias={alias}");
+            assert_eq!(
+                m0.0[m0.0.len() - 1].data,
+                m1.0[m1.0.len() - 1].data,
+                "col_gather {target:?} rows={rows} alias={alias}"
+            );
         }
 
         // Differential check `aos48`
@@ -4731,10 +4813,14 @@ fn wave122_strided_row_column_gather_scatter_and_live_jit() {
             crate::emit_a64::compile_fn(&f_aos48).expect("f_aos48"),
             crate::emit_a64::compile_fn(&v_aos).expect("v_aos"),
         ]);
-        let ax0: extern "C" fn(*mut f32, u64, i64, f32, f32) = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
-        let ax1: extern "C" fn(*mut f32, u64, i64, f32, f32) = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
-        let ao0: extern "C" fn(*const u8, u64) -> i32 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
-        let ao1: extern "C" fn(*const u8, u64) -> i32 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+        let ax0: extern "C" fn(*mut f32, u64, i64, f32, f32) =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let ax1: extern "C" fn(*mut f32, u64, i64, f32, f32) =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+        let ao0: extern "C" fn(*const u8, u64) -> i32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+        let ao1: extern "C" fn(*const u8, u64) -> i32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
         for &(rows, stride_elems) in &[(17usize, 9isize), (32, 8), (10, 0)] {
             let mut b0: Vec<f32> = (0..400).map(|i| i as f32 * 0.5 - 4.0).collect();
             let mut b1 = b0.clone();
@@ -4825,11 +4911,8 @@ fn wave123_nushell_filter_sum_srem_pow2_and_128b_contains_live_jit() {
             f_inv.new_val(Ty::I64),
             f_inv.new_val(Ty::I64),
         );
-        f_inv.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, base),
-            (AbiReg::Gpr(1), Ty::I64, len),
-            (AbiReg::Gpr(2), Ty::I64, k_val),
-        ];
+        f_inv.params =
+            vec![(AbiReg::Gpr(0), Ty::Ptr, base), (AbiReg::Gpr(1), Ty::I64, len), (AbiReg::Gpr(2), Ty::I64, k_val)];
         f_inv.blocks[e0.index()].insts = vec![
             Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -4860,9 +4943,11 @@ fn wave123_nushell_filter_sum_srem_pow2_and_128b_contains_live_jit() {
         let mut v_nu = f_nu.clone();
         assert_eq!(vectorize_loops(&mut v_nu, target, None, &mut |_, _, _| ()), 1, "nu_filter_sum {target:?}");
         v_nu.verify().unwrap();
-        let has_shift = v_nu.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            matches!(i, Inst::VecUn { op: VecUnOp::SShrImm(_) | VecUnOp::UShrImm(_), .. })
-        });
+        let has_shift = v_nu
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, Inst::VecUn { op: VecUnOp::SShrImm(_) | VecUnOp::UShrImm(_), .. }));
         assert!(!has_shift, "SRem(x, 2) == 0 must collapse to And(x, 1) without shifts on {target:?}");
         let max_loads = v_nu
             .blocks
@@ -4871,12 +4956,18 @@ fn wave123_nushell_filter_sum_srem_pow2_and_128b_contains_live_jit() {
             .max()
             .unwrap_or(0);
         let want_loads = 4;
-        assert_eq!(max_loads, want_loads, "nu_filter_sum {target:?} must hit spill-free uf={want_loads} ({}B/iter)", want_loads * 16);
+        assert_eq!(
+            max_loads,
+            want_loads,
+            "nu_filter_sum {target:?} must hit spill-free uf={want_loads} ({}B/iter)",
+            want_loads * 16
+        );
 
         let mut v_inv = f_inv.clone();
         assert_eq!(vectorize_loops(&mut v_inv, target, None, &mut |_, _, _| ()), 1, "inv_filter_sum {target:?}");
         v_inv.verify().unwrap();
-        let has_not = v_inv.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::VecUn { op: VecUnOp::Not, .. }));
+        let has_not =
+            v_inv.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::VecUn { op: VecUnOp::Not, .. }));
         assert!(!has_not, "inv_filter_sum {target:?} must invert CmGeS -> CmGtS with ZERO VecUn(Not)");
 
         for &n in &[0usize, 1, 2, 3, 7, 8, 15, 16, 17, 33, 65] {
@@ -4928,11 +5019,7 @@ fn wave123_nushell_filter_sum_srem_pow2_and_128b_contains_live_jit() {
             fc.new_val(Ty::I8),
             fc.new_val(Ty::I8),
         );
-        fc.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, base),
-            (AbiReg::Gpr(1), Ty::I64, len),
-            (AbiReg::Gpr(2), ty, needle),
-        ];
+        fc.params = vec![(AbiReg::Gpr(0), Ty::Ptr, base), (AbiReg::Gpr(1), Ty::I64, len), (AbiReg::Gpr(2), ty, needle)];
         fc.blocks[e0.index()].insts = vec![
             Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -5008,8 +5095,10 @@ fn wave123_nushell_filter_sum_srem_pow2_and_128b_contains_live_jit() {
             crate::emit_a64::compile_fn(&f_nu).expect("f_nu"),
             crate::emit_a64::compile_fn(&v_nu).expect("v_nu"),
         ]);
-        let g0: extern "C" fn(*const i64, u64) -> i64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
-        let g1: extern "C" fn(*const i64, u64) -> i64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+        let g0: extern "C" fn(*const i64, u64) -> i64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let g1: extern "C" fn(*const i64, u64) -> i64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
         for &n in &[0usize, 1, 7, 16, 17, 64, 129, 1000] {
             let a: Vec<i64> = (0..n).map(|i| if i % 11 == 0 { i64::MIN } else { (i as i64 * 37) - 500 }).collect();
             assert_eq!(g0(a.as_ptr(), n as u64), g1(a.as_ptr(), n as u64), "JIT nu_filter_sum n={n}");
@@ -5048,11 +5137,7 @@ fn wave126_gvn_v128_struct32_eq_scan_keeps_unroll4x_fast_path_live_jit() {
         f32.new_val(Ty::I64),
         f32.new_val(Ty::I64),
     );
-    f32.params = vec![
-        (AbiReg::Gpr(0), Ty::Ptr, items),
-        (AbiReg::Gpr(1), Ty::I64, len),
-        (AbiReg::Gpr(2), Ty::Ptr, tgt),
-    ];
+    f32.params = vec![(AbiReg::Gpr(0), Ty::Ptr, items), (AbiReg::Gpr(1), Ty::I64, len), (AbiReg::Gpr(2), Ty::Ptr, tgt)];
     f32.blocks[e0.index()].insts = vec![
         Inst::Param { dst: items, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
         Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -5107,7 +5192,8 @@ fn wave126_gvn_v128_struct32_eq_scan_keeps_unroll4x_fast_path_live_jit() {
             unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
         let u32_fn: extern "C" fn(*const u64, u64, *const u64) -> u64 =
             unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
-        let target_rec = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0001];
+        let target_rec =
+            [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0001];
         for &n in &[0usize, 1, 2, 3, 4, 7, 16, 17, 65, 257, 2048] {
             let mut recs = vec![[0u64; 4]; n];
             for i in 0..n {
@@ -5144,16 +5230,18 @@ fn wave124_strided_single_load_bundle_search_and_non_pow2_page_safety_live_jit()
         let (span, end) = (f.new_val(Ty::I64), f.new_val(Ty::Ptr));
         let (cur, cur_n, k) = (f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(key_ty));
         let miss_val = f.new_val(Ty::Ptr);
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, ptr),
-            (AbiReg::Gpr(1), Ty::I64, len),
-            (AbiReg::Gpr(2), key_ty, key),
-        ];
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ptr), (AbiReg::Gpr(1), Ty::I64, len), (AbiReg::Gpr(2), key_ty, key)];
         f.blocks[e0.index()].insts = vec![
             Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: key, ty: key_ty, reg: AbiReg::Gpr(2) },
-            Inst::IntBinImm { dst: span, ty: Ty::I64, op: IntBinOp::Shl, lhs: len, imm: stride.trailing_zeros() as u64 },
+            Inst::IntBinImm {
+                dst: span,
+                ty: Ty::I64,
+                op: IntBinOp::Shl,
+                lhs: len,
+                imm: stride.trailing_zeros() as u64,
+            },
             Inst::IntBin { dst: end, ty: Ty::Ptr, op: IntBinOp::Add, lhs: ptr, rhs: span },
             Inst::Const { dst: miss_val, ty: Ty::Ptr, val: 0 },
         ];
@@ -5181,7 +5269,10 @@ fn wave124_strided_single_load_bundle_search_and_non_pow2_page_safety_live_jit()
                 let mut why = None;
                 let hits = vectorize_loops(&mut fv, target, force, &mut |_, _, w| why = Some(w));
                 if force.is_some() {
-                    assert_eq!(hits, 1, "forced strided search stride={stride} {key_ty:?} failed on {target:?}: {why:?}");
+                    assert_eq!(
+                        hits, 1,
+                        "forced strided search stride={stride} {key_ty:?} failed on {target:?}: {why:?}"
+                    );
                 }
                 fv.verify().unwrap();
                 for &n in &[0usize, 1, 3, 4, 7, 8, 15, 16, 24, 33, 64] {
@@ -5237,14 +5328,22 @@ fn wave124_strided_single_load_bundle_search_and_non_pow2_page_safety_live_jit()
         let p32 = buf32.as_ptr() as *const u8;
         for len in [0usize, 1, 5, 8, 16, 24, 33, 64] {
             for key in [0u32, 5, 7, 8, 23, 31, 63, 999] {
-                assert_eq!(s32(p32, len as u64, key), v32(p32, len as u64, key), "JIT SmallMap stride=16 u32 len={len} key={key}");
+                assert_eq!(
+                    s32(p32, len as u64, key),
+                    v32(p32, len as u64, key),
+                    "JIT SmallMap stride=16 u32 len={len} key={key}"
+                );
             }
         }
         let buf64: Vec<(u64, u64)> = (0..64u64).map(|i| (i, i * 10)).collect();
         let p64 = buf64.as_ptr() as *const u8;
         for len in [0usize, 1, 5, 8, 16, 24, 33, 64] {
             for key in [0u64, 5, 7, 8, 23, 31, 63, 999] {
-                assert_eq!(s64(p64, len as u64, key), v64(p64, len as u64, key), "JIT stride=16 u64 len={len} key={key}");
+                assert_eq!(
+                    s64(p64, len as u64, key),
+                    v64(p64, len as u64, key),
+                    "JIT stride=16 u64 len={len} key={key}"
+                );
             }
         }
     }
@@ -5277,7 +5376,8 @@ fn wave127_p0_bottom_tested_5_elem_contains_never_skips_last_elem_live_jit() {
     f.blocks[hdr.index()].insts = vec![Inst::LoadIdx { dst: v, ty: Ty::I32, base: p, idx: iv, scale: 2 }];
     f.blocks[hdr.index()].term =
         Terminator::BrICmp { ty: Ty::I32, op: ICmpOp::Eq, lhs: v, rhs: needle, then_bb: ret_true, else_bb: latch };
-    f.blocks[latch.index()].insts = vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+    f.blocks[latch.index()].insts =
+        vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
     f.blocks[latch.index()].term =
         Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, imm: 5, then_bb: hdr, else_bb: ret_false };
     f.blocks[ret_true.index()].insts = vec![Inst::Const { dst: t1, ty: Ty::I8, val: 1 }];
@@ -5294,7 +5394,8 @@ fn wave127_p0_bottom_tested_5_elem_contains_never_skips_last_elem_live_jit() {
     {
         use concorde_codegen::patch::sym_hash;
         let jit = crate::vectorize::neon_tests::jit(vec![crate::emit_a64::compile_fn(&fv).unwrap()]);
-        let j: extern "C" fn(*const u32, u32) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let j: extern "C" fn(*const u32, u32) -> u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
         let arr: [u32; 5] = [101, 202, 303, 404, 505];
         for k in [101u32, 202, 303, 404, 505, 0, 999] {
             let expected = u8::from(arr.contains(&k));
@@ -5321,10 +5422,8 @@ fn wave128_bottom_tested_is_ascii_16b_and_basic_latin_32b_direct_hit_live_jit() 
         let t1 = f.new_val(Ty::I8);
         let t0 = f.new_val(Ty::I8);
         f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
-        f.blocks[b0.index()].insts = vec![
-            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-            Inst::Const { dst: z, ty: Ty::I64, val: 0 },
-        ];
+        f.blocks[b0.index()].insts =
+            vec![Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, Inst::Const { dst: z, ty: Ty::I64, val: 0 }];
         f.blocks[b0.index()].term = Terminator::Jump(hdr);
         f.blocks[hdr.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z), (latch, iv_n)] }];
         f.blocks[hdr.index()].insts = vec![Inst::LoadIdx { dst: v, ty, base: p, idx: iv, scale }];
@@ -5365,8 +5464,10 @@ fn wave128_bottom_tested_is_ascii_16b_and_basic_latin_32b_direct_hit_live_jit() 
         ]);
         let s8: extern "C" fn(*const u8) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
         let j8: extern "C" fn(*const u8) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
-        let s16: extern "C" fn(*const u16) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
-        let j16: extern "C" fn(*const u16) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+        let s16: extern "C" fn(*const u16) -> u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+        let j16: extern "C" fn(*const u16) -> u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
         let mut b8 = [b'a'; 16];
         assert_eq!(s8(b8.as_ptr()), 1);
         assert_eq!(j8(b8.as_ptr()), 1);

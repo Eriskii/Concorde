@@ -108,7 +108,42 @@ pub(super) fn symbols(
     if policy.compact_eh {
         m.compact_eh = true;
     }
-    if do_nounwind || do_peephole {
+    let use_tpde = cx.target.arch == concorde_load::Arch::Aarch64
+        && !policy.mid_opt.any()
+        && !matches!(keep_mode, KeepMode::HostShare | KeepMode::IncPatch)
+        && cx.prior.is_none()
+        && crate::tpde_a64::tpde_enabled();
+    if use_tpde {
+        if do_nounwind {
+            let _s = concorde_cpu::trace::span("lower: prune LSDAs (pre-TPDE)");
+            crate::peephole::optimize_and_prune_reachable_ex(
+                m,
+                &mut plan,
+                true,
+                false,
+                policy.peephole_unlimited,
+                false,
+                policy.mid_opt,
+                false,
+            );
+        }
+        let _s = concorde_cpu::trace::span("lower: TPDE 2-pass ARM64 baseline codegen");
+        let is_darwin = cx.target.os == concorde_load::Os::MacOs;
+        let _stats = crate::tpde_a64::compile_module_tpde_a64(m, &plan, is_darwin);
+        if do_peephole {
+            let _s = concorde_cpu::trace::span("lower: peephole (TPDE fallback fns)");
+            crate::peephole::optimize_and_prune_reachable_ex(
+                m,
+                &mut plan,
+                false,
+                true,
+                policy.peephole_unlimited,
+                false,
+                policy.mid_opt,
+                false,
+            );
+        }
+    } else if do_nounwind || do_peephole {
         let _s = concorde_cpu::trace::span("lower: prune LSDAs + peephole (reachable)");
         let skip_stencil_regalloc =
             policy.mid_opt.any() && std::env::var_os("CONCORDE_NO_SSA_OPT").is_none();
@@ -123,7 +158,7 @@ pub(super) fn symbols(
             skip_stencil_regalloc,
         );
     }
-    if do_icf {
+    if do_icf && !use_tpde {
         let full_icf = policy.mid_opt.any() || policy.compact_eh;
         let _s = concorde_cpu::trace::span("lower: fold identical functions (ICF) + compact data");
         if full_icf {

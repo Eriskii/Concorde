@@ -862,6 +862,172 @@ fn sink_pure_defs_to_first_use(mf: &mut X64Func) {
     }
 }
 
+/// Sinks pure, flag-preserving loop-exit-only definitions (such as `VecExtract`, `MovGprXmm`, `Mov`, `Extend`,
+/// `Lea`) out of hot loop blocks into the single colder block that exclusively consumes them (e.g. a depth-0
+/// loop-exit `ParCopy` trampoline). Eliminates dead-in-loop lane extractions and GPR spills on every iteration.
+fn sink_loop_exit_pure_defs(mf: &mut X64Func) {
+    let n_blocks = mf.blocks.len();
+    let n_vregs = mf.vreg_class.len();
+    if n_blocks <= 1 || n_vregs == 0 || n_vregs > 16_384 || n_blocks > 2048 {
+        return;
+    }
+    if !mf.blocks.iter().any(|b| b.loop_depth > 0) {
+        return;
+    }
+
+    let mut is_lpad = vec![false; n_blocks];
+    let mut def_cnt = vec![0u32; n_vregs];
+    let mut def_blk = vec![u32::MAX; n_vregs];
+    let mut def_pos = vec![0u32; n_vregs];
+    let mut use_blks: Vec<Vec<u32>> = vec![Vec::new(); n_vregs];
+
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            if let X64Inst::Call { lpad: Some(lp), .. } = *inst
+                && (lp as usize) < n_blocks
+            {
+                is_lpad[lp as usize] = true;
+            }
+            for_each_vreg_def(inst, |v| {
+                let idx = v.index();
+                if idx < n_vregs {
+                    def_cnt[idx] = def_cnt[idx].saturating_add(1);
+                    def_blk[idx] = bi as u32;
+                    def_pos[idx] = ii as u32;
+                }
+            });
+            for_each_vreg_use(inst, |v| {
+                let idx = v.index();
+                if idx < n_vregs {
+                    use_blks[idx].push(bi as u32);
+                }
+            });
+        }
+    }
+
+    let mut sunk: Vec<Vec<X64Inst>> = vec![Vec::new(); n_blocks];
+    let mut any_sunk = false;
+
+    for bi in (0..n_blocks).rev() {
+        let depth = mf.blocks[bi].loop_depth;
+        if depth == 0 {
+            continue;
+        }
+        let n_insts = mf.blocks[bi].insts.len();
+        let last_call = mf.blocks[bi].insts.iter().rposition(|inst| inst.is_call_like());
+        let mut removed = false;
+
+        for ii in (0..n_insts).rev() {
+            let inst = &mf.blocks[bi].insts[ii];
+            let is_pure_sinkable = matches!(
+                inst,
+                X64Inst::VecExtract { .. }
+                    | X64Inst::MovGprXmm { .. }
+                    | X64Inst::Mov { .. }
+                    | X64Inst::Extend { .. }
+                    | X64Inst::Lea { mem: X64Mem::BaseDisp { .. } | X64Mem::Sib { .. }, .. }
+            );
+            if !is_pure_sinkable {
+                continue;
+            }
+            // Never extend an operand's live range across a call later in the same block.
+            if let Some(lc) = last_call
+                && lc > ii
+            {
+                continue;
+            }
+
+            let mut dst = X64Reg::INVALID;
+            let mut n_defs = 0usize;
+            let mut any_phys = false;
+            inst.for_each_def(|d| {
+                if d.is_phys() {
+                    any_phys = true;
+                } else {
+                    dst = d;
+                    n_defs += 1;
+                }
+            });
+            if any_phys || n_defs != 1 || !dst.is_valid() || dst.index() >= n_vregs {
+                continue;
+            }
+            if def_cnt[dst.index()] != 1 {
+                continue;
+            }
+            let ublks = &use_blks[dst.index()];
+            if ublks.is_empty() {
+                continue;
+            }
+            let exit_bi = ublks[0] as usize;
+            if exit_bi == bi
+                || exit_bi == 0
+                || exit_bi >= n_blocks
+                || is_lpad[exit_bi]
+                || mf.blocks[exit_bi].loop_depth >= depth
+                || !ublks.iter().all(|&b| b as usize == exit_bi)
+            {
+                continue;
+            }
+
+            let mut srcs = [X64Reg::INVALID; 4];
+            let mut n_srcs = 0usize;
+            inst.for_each_use(|u| {
+                if u.is_phys() {
+                    any_phys = true;
+                } else if u.is_valid() {
+                    if n_srcs < 4 {
+                        srcs[n_srcs] = u;
+                    }
+                    n_srcs += 1;
+                }
+            });
+            if any_phys || n_srcs > 4 {
+                continue;
+            }
+            let srcs_safe = srcs[..n_srcs].iter().all(|&s| {
+                let si = s.index();
+                if si >= n_vregs || def_cnt[si] != 1 {
+                    return false;
+                }
+                let db = def_blk[si] as usize;
+                if db == bi {
+                    (def_pos[si] as usize) < ii
+                        && last_call.is_none_or(|lc| lc < def_pos[si] as usize)
+                } else {
+                    db < n_blocks && mf.blocks[db].loop_depth == 0
+                }
+            });
+            if !srcs_safe {
+                continue;
+            }
+
+            let moved = std::mem::replace(&mut mf.blocks[bi].insts[ii], X64Inst::Nop);
+            sunk[exit_bi].push(moved);
+            for &s in &srcs[..n_srcs] {
+                let ub = &mut use_blks[s.index()];
+                if let Some(pos) = ub.iter().position(|&b| b as usize == bi) {
+                    ub[pos] = exit_bi as u32;
+                }
+            }
+            removed = true;
+            any_sunk = true;
+        }
+        if removed {
+            mf.blocks[bi].insts.retain(|i| !matches!(i, X64Inst::Nop));
+        }
+    }
+
+    if any_sunk {
+        for (bi, mut moved) in sunk.into_iter().enumerate() {
+            if !moved.is_empty() {
+                moved.reverse();
+                moved.append(&mut mf.blocks[bi].insts);
+                mf.blocks[bi].insts = moved;
+            }
+        }
+    }
+}
+
 /// RFLAGS-safe sinking of pure loop-backedge Phi-update instructions past the last intra-block use of `phi_v`
 /// so `coalesce_parcopies` can coalesce `next_v` directly onto `phi_v` with zero backedge `mov`s!
 fn sink_backedge_phi_defs(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_out: &[u64]) {
@@ -1392,8 +1558,10 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
         }
     }
 
-    // 2. Pre-regalloc pressure-reducing sink + exact backward liveness + backedge Phi sinking + `ParCopy` coalescing!
+    // 2. Pre-regalloc pressure-reducing sink + loop-exit pure-def sink + exact backward liveness + backedge Phi
+    //    sinking + `ParCopy` coalescing!
     sink_pure_defs_to_first_use(mf);
+    sink_loop_exit_pure_defs(mf);
     let mut ra_guard = RegallocScratchGuard::take();
     let n_words = n_vregs.div_ceil(64).max(1);
     compute_liveness_into(mf, n_vregs, n_words, &mut ra_guard.0);

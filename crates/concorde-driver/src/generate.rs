@@ -853,7 +853,45 @@ pub(crate) fn codegen(
                 let mut ocfg = concorde_opt::OptConfig::for_mode_target(mode, opt_target);
                 ocfg.x64_features = x64_features(cfg, ocfg.x64_features);
                 ocfg.elf_lib = cfg.target.is_elf() && cfg.output_kind != crate::pipeline::OutputKind::Bin;
-                let st = if run_superopt {
+                // P2-1: Install `--pgo-profile <path>` (if provided) for the duration of optimization,
+                // automatically clearing it on drop so downstream builds/tests never observe stale profiles.
+                let (_pgo_guard, _pgo_prof) = crate::pgo::ActiveProfileGuard::install_from_path(
+                    cfg.pgo_profile.as_deref(),
+                )?;
+                // P1-1B: Stateless per-function / per-SCC incremental `-O3` optimization cache (`--inc-opt`).
+                // Takes precedence over `-O3` auto-superopt; explicit `--superopt`/`-O4` still runs superopt.
+                let st = if let Some(ref raw_dir) = cfg.inc_opt
+                    && !(run_superopt && cfg.superopt_explicit)
+                    && !cfg.pm_host
+                    && !cfg.build_script
+                {
+                    let dir = if raw_dir.as_os_str().is_empty() {
+                        crate::inc_opt::IncOptStore::default_for_output(&cfg.out, cfg.out_dir.as_deref())
+                    } else {
+                        raw_dir.clone()
+                    };
+                    let store = crate::inc_opt::IncOptStore::at(dir);
+                    let rep = crate::inc_opt::optimize_incremental_sccs(m, ocfg, &store);
+                    if cfg.timings || ocfg.stats {
+                        eprintln!(
+                            "[inc-opt] O{mode} sccs={}/{} fns={}/{} hit ({:.1}% skip) native={} ({:.1} ms)",
+                            rep.scc_hits,
+                            rep.scc_total,
+                            rep.fn_hits,
+                            rep.fn_hits + rep.fn_misses,
+                            rep.skip_rate() * 100.0,
+                            rep.native_fns,
+                            rep.opt_ms
+                        );
+                    }
+                    concorde_opt::OptStats {
+                        total_fns: rep.total_fns,
+                        lifted_fns: rep.lifted_fns,
+                        native_fns: rep.native_fns,
+                        fallback_fns: rep.total_fns.saturating_sub(rep.native_fns),
+                        ..Default::default()
+                    }
+                } else if run_superopt {
                     let budget = cfg
                         .superopt_budget
                         .unwrap_or_else(|| paced_superopt_budget(cfg.opt_mode, m.n_funcs));

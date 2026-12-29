@@ -191,9 +191,14 @@ fn generate(
     g.unordered_rev = p.search.is_none()
         && g.ivs.is_empty()
         && !p.reds.is_empty()
-        && p.reds.iter().all(|r| !matches!(r.kind, RedKind::Ordered(_) | RedKind::ArgExt { .. } | RedKind::ArgIdx { .. }))
+        && p.reds
+            .iter()
+            .all(|r| !matches!(r.kind, RedKind::Ordered(_) | RedKind::ArgExt { .. } | RedKind::ArgIdx { .. }))
         && p.accesses.iter().any(|a| a.used && a.stride == Stride::Next(true))
-        && p.accesses.iter().filter(|a| a.used).all(|a| !a.store && matches!(a.stride, Stride::Next(true) | Stride::Same));
+        && p.accesses
+            .iter()
+            .filter(|a| a.used)
+            .all(|a| !a.store && matches!(a.stride, Stride::Next(true) | Stride::Same));
 
     // ── The loops ──
     let start = g.start();
@@ -313,34 +318,30 @@ fn generate(
     g.cur = entry;
     let mut next = first;
     // Guard 1-based `k` counter in `ArgExt` against overflow (`u32::MAX` for 8/16/32-bit, `u64::MAX` for 64-bit).
-    let max_argext_n = p.reds.iter().filter_map(|r| match r.kind {
-        RedKind::ArgExt { .. } => Some(if argext_work_elem(r.elem).bits() == 32 { u32::MAX as u64 } else { u64::MAX }),
-        _ => None,
-    }).min();
+    let max_argext_n = p
+        .reds
+        .iter()
+        .filter_map(|r| match r.kind {
+            RedKind::ArgExt { .. } => {
+                Some(if argext_work_elem(r.elem).bits() == 32 { u32::MAX as u64 } else { u64::MAX })
+            }
+            _ => None,
+        })
+        .min();
     if !p.checks.is_empty() || max_argext_n.is_some() {
         next = new_block(g.f);
         g.cur = next;
         let mut all_ok: Option<Val> = None;
         if let Some(lim) = max_argext_n {
-            all_ok = Some(g.push(Ty::I8, |dst| Inst::ICmpImm {
-                dst,
-                ty: Ty::I64,
-                op: ICmpOp::ULt,
-                lhs: n,
-                imm: lim,
-            }));
+            all_ok = Some(g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::ULt, lhs: n, imm: lim }));
         }
         for c in &p.checks {
             let ok = g.check(c, vf, vl, n);
             all_ok = Some(match all_ok {
                 None => ok,
-                Some(prev) => g.push(Ty::I8, |dst| Inst::IntBin {
-                    dst,
-                    ty: Ty::I8,
-                    op: IntBinOp::And,
-                    lhs: prev,
-                    rhs: ok,
-                }),
+                Some(prev) => {
+                    g.push(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: prev, rhs: ok })
+                }
             });
         }
         bail.push(next);
@@ -420,7 +421,8 @@ fn can_idempotent_tail(p: &Plan) -> bool {
 }
 
 fn can_tail(p: &Plan, seen: &[bool], target: OptTarget, e: VecElem) -> bool {
-    let mut widest = p.graph.nodes.iter().zip(seen).filter(|n| *n.1).filter_map(|n| elem_of(*n.0)).map(|e| e.bits()).max();
+    let mut widest =
+        p.graph.nodes.iter().zip(seen).filter(|n| *n.1).filter_map(|n| elem_of(*n.0)).map(|e| e.bits()).max();
     if p.reds.iter().any(|r| matches!(r.kind, RedKind::ArgExt { .. })) {
         widest = widest.max(Some(32));
     }
@@ -429,8 +431,8 @@ fn can_tail(p: &Plan, seen: &[bool], target: OptTarget, e: VecElem) -> bool {
     let mut ok = has_const && has(VecOp::Bin(VecBinOp::CmGtS), e) && has(VecOp::Un(VecUnOp::Not), e);
     let mut e = e;
     while Some(e.bits()) < widest {
-        ok &= (has(VecOp::Un(VecUnOp::ExtLoS), e) && has(VecOp::Un(VecUnOp::ExtHiS), e))
-            || has(VecOp::Tbl, VecElem::I8);
+        ok &=
+            (has(VecOp::Un(VecUnOp::ExtLoS), e) && has(VecOp::Un(VecUnOp::ExtHiS), e)) || has(VecOp::Tbl, VecElem::I8);
         e = e.widen().expect("a wider type exists");
     }
     ok && !p.reds.iter().any(|r| matches!(r.kind, RedKind::Ordered(_)))
@@ -552,9 +554,7 @@ fn decide(
     };
     // Registers: every vector of a round is live at once in the worst case.
     let regs = if arm { 30 } else { 14 };
-    while uf > 1
-        && (uf * vf > p.max_lanes || pressure * uf > regs || known.is_some_and(|n| n < (uf * vf) as u64 * 2))
-    {
+    while uf > 1 && (uf * vf > p.max_lanes || pressure * uf > regs || known.is_some_and(|n| n < (uf * vf) as u64 * 2)) {
         uf /= 2;
     }
     Ok(uf)
@@ -727,7 +727,8 @@ impl<'a> Gen<'a> {
                         lhs: n,
                         imm: lanes as u64,
                     });
-                    let span_vf = self.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: (hi_vf - lo_vf) as u64 });
+                    let span_vf =
+                        self.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: (hi_vf - lo_vf) as u64 });
                     let span_vl = self.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: (hi - lo) as u64 });
                     let lim = self.push(Ty::I64, |dst| Inst::Select {
                         dst,
@@ -964,11 +965,8 @@ impl<'a> Gen<'a> {
             .collect();
         let ivs = self.ivs.clone().iter().map(|&(iv, e)| self.iv_start(iv, e)).collect();
         let has_argext = p.reds.iter().any(|r| matches!(r.kind, RedKind::ArgExt { .. }));
-        let iter_k = if has_argext {
-            self.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: 1 })
-        } else {
-            Val::INVALID
-        };
+        let iter_k =
+            if has_argext { self.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: 1 }) } else { Val::INVALID };
         let accs = p
             .reds
             .iter()
@@ -1045,7 +1043,13 @@ impl<'a> Gen<'a> {
     }
 
     fn add_state_args(&mut self, b: BlockId, from: BlockId, s: &State) {
-        let vals = s.ptrs.iter().chain(&s.ivs).chain(&s.accs).chain(std::iter::once(&s.iter_k)).filter(|&&v| v != Val::INVALID);
+        let vals = s
+            .ptrs
+            .iter()
+            .chain(&s.ivs)
+            .chain(&s.accs)
+            .chain(std::iter::once(&s.iter_k))
+            .filter(|&&v| v != Val::INVALID);
         for (phi, &v) in self.f.blocks[b.index()].phis.iter_mut().zip(vals) {
             phi.args.push((from, v));
         }
@@ -1060,8 +1064,16 @@ impl<'a> Gen<'a> {
         self.memo.clear();
         self.raw.clear();
         self.mixed.clear();
-        let need_k32 = self.p.reds.iter().any(|r| matches!(r.kind, RedKind::ArgExt { .. }) && argext_work_elem(r.elem).bits() == 32);
-        let need_k64 = self.p.reds.iter().any(|r| matches!(r.kind, RedKind::ArgExt { .. }) && argext_work_elem(r.elem).bits() == 64);
+        let need_k32 = self
+            .p
+            .reds
+            .iter()
+            .any(|r| matches!(r.kind, RedKind::ArgExt { .. }) && argext_work_elem(r.elem).bits() == 32);
+        let need_k64 = self
+            .p
+            .reds
+            .iter()
+            .any(|r| matches!(r.kind, RedKind::ArgExt { .. }) && argext_work_elem(r.elem).bits() == 64);
         self.cur = from;
         let k32_init = need_k32.then(|| self.init_k_vec(s.iter_k, VecElem::I32));
         let k64_init = need_k64.then(|| self.init_k_vec(s.iter_k, VecElem::I64));
@@ -1548,17 +1560,35 @@ impl<'a> Gen<'a> {
                 base_ptr
             } else {
                 let off_v = self.early(|g| g.int_imm(IntBinOp::Mul, step_v, (k as u64) * (nl as u64)));
-                self.push(Ty::Ptr, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: base_ptr, rhs: off_v })
+                self.push(Ty::Ptr, |dst| Inst::IntBin {
+                    dst,
+                    ty: Ty::I64,
+                    op: IntBinOp::Add,
+                    lhs: base_ptr,
+                    rhs: off_v,
+                })
             };
             let imm_off = i32::try_from(a.off).ok();
             for lane in 0..nl {
                 if lane > 0 {
-                    ptr = self.push(Ty::Ptr, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: ptr, rhs: step_v });
+                    ptr = self.push(Ty::Ptr, |dst| Inst::IntBin {
+                        dst,
+                        ty: Ty::I64,
+                        op: IntBinOp::Add,
+                        lhs: ptr,
+                        rhs: step_v,
+                    });
                 }
                 let val = match imm_off {
                     Some(off) => self.push(ty, |dst| Inst::Load { dst, ty, ptr, off }),
                     None => {
-                        let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: ptr, imm: a.off as u64 });
+                        let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm {
+                            dst,
+                            ty: Ty::I64,
+                            op: IntBinOp::Add,
+                            lhs: ptr,
+                            imm: a.off as u64,
+                        });
                         self.push(ty, |dst| Inst::Load { dst, ty, ptr: p, off: 0 })
                     }
                 };
@@ -1576,7 +1606,13 @@ impl<'a> Gen<'a> {
                 let val = match i32::try_from(byte_off) {
                     Ok(off) => self.push(ty, |dst| Inst::Load { dst, ty, ptr: base_ptr, off }),
                     Err(_) => {
-                        let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: base_ptr, imm: byte_off as u64 });
+                        let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm {
+                            dst,
+                            ty: Ty::I64,
+                            op: IntBinOp::Add,
+                            lhs: base_ptr,
+                            imm: byte_off as u64,
+                        });
                         self.push(ty, |dst| Inst::Load { dst, ty, ptr: p, off: 0 })
                     }
                 };
@@ -1606,13 +1642,25 @@ impl<'a> Gen<'a> {
             for (k, &vec) in vals.iter().enumerate() {
                 for lane in 0..nl {
                     if k > 0 || lane > 0 {
-                        ptr = self.push(Ty::Ptr, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: ptr, rhs: step_v });
+                        ptr = self.push(Ty::Ptr, |dst| Inst::IntBin {
+                            dst,
+                            ty: Ty::I64,
+                            op: IntBinOp::Add,
+                            lhs: ptr,
+                            rhs: step_v,
+                        });
                     }
                     let val = self.push(ty, |dst| Inst::VecExtract { dst, dst_ty: ty, elem, vec, lane: lane as u8 });
                     match imm_off {
                         Some(off) => self.out(Inst::Store { ty, ptr, off, val }),
                         None => {
-                            let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: ptr, imm: a.off as u64 });
+                            let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm {
+                                dst,
+                                ty: Ty::I64,
+                                op: IntBinOp::Add,
+                                lhs: ptr,
+                                imm: a.off as u64,
+                            });
                             self.out(Inst::Store { ty, ptr: p, off: 0, val });
                         }
                     }
@@ -1627,7 +1675,13 @@ impl<'a> Gen<'a> {
                     match i32::try_from(byte_off) {
                         Ok(off) => self.out(Inst::Store { ty, ptr: base_ptr, off, val }),
                         Err(_) => {
-                            let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: base_ptr, imm: byte_off as u64 });
+                            let p = self.push(Ty::Ptr, |dst| Inst::IntBinImm {
+                                dst,
+                                ty: Ty::I64,
+                                op: IntBinOp::Add,
+                                lhs: base_ptr,
+                                imm: byte_off as u64,
+                            });
                             self.out(Inst::Store { ty, ptr: p, off: 0, val });
                         }
                     }
@@ -1942,9 +1996,8 @@ impl<'a> Gen<'a> {
                     let idx = self.lanes_const(VecElem::I8, |b| (2 * ((b % 8) / sz) + odd) * sz + (b % sz));
                     return self.push(Ty::V128, |dst| Inst::VecTbl { dst, table: lhs, idx });
                 }
-                let idx_a = self.lanes_const(VecElem::I8, |b| {
-                    if b < 8 { (2 * (b / sz) + odd) * sz + (b % sz) } else { 0xFF }
-                });
+                let idx_a =
+                    self.lanes_const(VecElem::I8, |b| if b < 8 { (2 * (b / sz) + odd) * sz + (b % sz) } else { 0xFF });
                 let idx_b = self.lanes_const(VecElem::I8, |b| {
                     if b >= 8 { (2 * ((b - 8) / sz) + odd) * sz + ((b - 8) % sz) } else { 0xFF }
                 });
@@ -2501,10 +2554,7 @@ impl<'a> Gen<'a> {
         if bundle.store || bundle.elem.is_float() {
             return None;
         }
-        let ok_shape = matches!(
-            (bundle.n, bundle.elem),
-            (2, VecElem::I64) | (4, VecElem::I64) | (4, VecElem::I32)
-        );
+        let ok_shape = matches!((bundle.n, bundle.elem), (2, VecElem::I64) | (4, VecElem::I64) | (4, VecElem::I32));
         if !ok_shape || seen != (1u8 << bundle.n) - 1 {
             return None;
         }
@@ -2929,10 +2979,7 @@ impl<'a> Gen<'a> {
                     (e, neg, s, false, v)
                 }
             };
-            match pools
-                .iter_mut()
-                .find(|p| (p.elem, p.signed, p.minus, p.nonpos) == (elem, signed, minus, nonpos))
-            {
+            match pools.iter_mut().find(|p| (p.elem, p.signed, p.minus, p.nonpos) == (elem, signed, minus, nonpos)) {
                 Some(p) => p.v.extend(vals),
                 None => pools.push(Pool { elem, signed, minus, nonpos, v: vals }),
             }
@@ -3123,10 +3170,18 @@ impl<'a> Gen<'a> {
         let k_ty = k_elem.scalar_ty();
         self.need(VecOp::Lane, work_elem);
         self.need(VecOp::Lane, k_elem);
-        let mut best_v = self.push(work_ty, |dst| Inst::VecExtract { dst, dst_ty: work_ty, elem: work_elem, vec: win_val, lane: 0 });
-        let mut best_k = self.push(k_ty, |dst| Inst::VecExtract { dst, dst_ty: k_ty, elem: k_elem, vec: win_k, lane: 0 });
+        let mut best_v =
+            self.push(work_ty, |dst| Inst::VecExtract { dst, dst_ty: work_ty, elem: work_elem, vec: win_val, lane: 0 });
+        let mut best_k =
+            self.push(k_ty, |dst| Inst::VecExtract { dst, dst_ty: k_ty, elem: k_elem, vec: win_k, lane: 0 });
         for lane in 1..work_elem.lanes() {
-            let v = self.push(work_ty, |dst| Inst::VecExtract { dst, dst_ty: work_ty, elem: work_elem, vec: win_val, lane });
+            let v = self.push(work_ty, |dst| Inst::VecExtract {
+                dst,
+                dst_ty: work_ty,
+                elem: work_elem,
+                vec: win_val,
+                lane,
+            });
             let k = self.push(k_ty, |dst| Inst::VecExtract { dst, dst_ty: k_ty, elem: k_elem, vec: win_k, lane });
             let (strict_better, eq) = if work_elem.is_float() {
                 let cmp = if is_max { FCmpOp::Gt } else { FCmpOp::Lt };
@@ -3147,7 +3202,13 @@ impl<'a> Gen<'a> {
             let tie_op = if strict { ICmpOp::ULt } else { ICmpOp::UGt };
             let tie_k = self.push(Ty::I8, |dst| Inst::ICmp { dst, ty: k_ty, op: tie_op, lhs: k, rhs: best_k });
             let tie = self.push(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: eq, rhs: tie_k });
-            let pick = self.push(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::Or, lhs: strict_better, rhs: tie });
+            let pick = self.push(Ty::I8, |dst| Inst::IntBin {
+                dst,
+                ty: Ty::I8,
+                op: IntBinOp::Or,
+                lhs: strict_better,
+                rhs: tie,
+            });
             best_v = self.push(work_ty, |dst| Inst::Select { dst, ty: work_ty, cond: pick, tval: v, fval: best_v });
             best_k = self.push(k_ty, |dst| Inst::Select { dst, ty: k_ty, cond: pick, tval: k, fval: best_k });
         }
@@ -3157,7 +3218,9 @@ impl<'a> Gen<'a> {
         } else {
             best_v
         };
-        let RedKind::ArgIdx { iv, conv, iv_elem, .. } = idx_r.kind else { unreachable!("ArgExt partner must be ArgIdx") };
+        let RedKind::ArgIdx { iv, conv, iv_elem, .. } = idx_r.kind else {
+            unreachable!("ArgExt partner must be ArgIdx")
+        };
         let k64 = if k_ty == Ty::I64 {
             best_k
         } else {
@@ -3174,13 +3237,16 @@ impl<'a> Gen<'a> {
             None => raw_iv,
             Some(Conv::ZExt) => self.push(idx_ty, |dst| Inst::ZExt { dst, dst_ty: idx_ty, src_ty: iv_ty, src: raw_iv }),
             Some(Conv::SExt) => self.push(idx_ty, |dst| Inst::SExt { dst, dst_ty: idx_ty, src_ty: iv_ty, src: raw_iv }),
-            Some(Conv::Trunc) => self.push(idx_ty, |dst| Inst::Trunc { dst, dst_ty: idx_ty, src_ty: iv_ty, src: raw_iv }),
+            Some(Conv::Trunc) => {
+                self.push(idx_ty, |dst| Inst::Trunc { dst, dst_ty: idx_ty, src_ty: iv_ty, src: raw_iv })
+            }
             Some(_) => {
                 self.bad = true;
                 init_idx
             }
         };
-        let final_idx = self.push(idx_ty, |dst| Inst::Select { dst, ty: idx_ty, cond: is_zero, tval: init_idx, fval: cand_idx });
+        let final_idx =
+            self.push(idx_ty, |dst| Inst::Select { dst, ty: idx_ty, cond: is_zero, tval: init_idx, fval: cand_idx });
         (final_val, final_idx)
     }
 

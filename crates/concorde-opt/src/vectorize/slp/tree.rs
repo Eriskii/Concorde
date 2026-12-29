@@ -55,7 +55,11 @@ pub enum Shape {
     /// Horizontal boolean equality/inequality reduction (`#[derive(PartialEq)]` / struct & array `==`/`!=` chains):
     /// `is_and` (`true` = `And` chain, `false` = `Or` chain), `is_eq` (`true` = `Eq` leaves, `false` = `Ne` leaves),
     /// across `lanes` (`1x` or `2x V128`) comparisons of `elem` into one `Ty::I8` (`0`/`1`) result (`members[0]`).
-    BoolCmpReduce { is_and: bool, is_eq: bool, lanes: u8 },
+    BoolCmpReduce {
+        is_and: bool,
+        is_eq: bool,
+        lanes: u8,
+    },
     /// Virtual zero-store root for multi-register `Ret` or sibling `Phi` backedge tuples (`1x` or `2x V128`):
     /// its child bundles stay externally visible in `wanted()`, automatically emitting `VecExtract` into the original `Val`s.
     TupleOut,
@@ -358,9 +362,8 @@ fn abs_select(t: &Tree, ty: crate::ir::Ty, cond: Val, tval: Val, fval: Val) -> O
     let is_neg_of = |cand: Val, x: Val| -> bool {
         matches!(t.w.defs.inst(t.w.f, cand), Some(&Inst::IntUn { ty: nt, op: IntUnOp::Neg, src, .. }) if nt == ty && src == x)
     };
-    let is_zero = |v: Val| -> bool {
-        matches!(t.w.defs.inst(t.w.f, v), Some(&Inst::Const { ty: kt, val: 0, .. }) if kt == ty)
-    };
+    let is_zero =
+        |v: Val| -> bool { matches!(t.w.defs.inst(t.w.f, v), Some(&Inst::Const { ty: kt, val: 0, .. }) if kt == ty) };
     let (op, x) = match *t.w.defs.inst(t.w.f, cond)? {
         Inst::ICmpImm { ty: cty, op, lhs, imm: 0, .. } if cty == ty => (op, lhs),
         Inst::ICmp { ty: cty, op, lhs, rhs, .. } if cty == ty && is_zero(rhs) => (op, lhs),
@@ -444,8 +447,9 @@ fn commutes(s: Shape) -> bool {
     use VecBinOp as B;
     matches!(
         s,
-        Shape::Bin(B::Add | B::Mul | B::And | B::Or | B::Xor | B::FAdd | B::FMul | B::MinS | B::MaxS | B::MinU | B::MaxU)
-            | Shape::Cmp(B::CmEq, _)
+        Shape::Bin(
+            B::Add | B::Mul | B::And | B::Or | B::Xor | B::FAdd | B::FMul | B::MinS | B::MaxS | B::MinU | B::MaxU
+        ) | Shape::Cmp(B::CmEq, _)
             | Shape::MulAdd(_)
     )
 }
@@ -498,16 +502,7 @@ impl<'a> Tree<'a> {
         target: OptTarget,
         pre: Option<(BlockId, &'a DomTree)>,
     ) -> Tree<'a> {
-        Tree {
-            w,
-            seg,
-            uses,
-            target,
-            nodes: Vec::new(),
-            owner: vec![NONE; seg.len()],
-            ord_steps: Vec::new(),
-            pre,
-        }
+        Tree { w, seg, uses, target, nodes: Vec::new(), owner: vec![NONE; seg.len()], ord_steps: Vec::new(), pre }
     }
 
     /// Whether `v` is there before the loop.
@@ -668,18 +663,18 @@ impl<'a> Tree<'a> {
                 has(VecOp::Bin(B::CmGtU), VecElem::I64) || has(VecOp::Bin(B::CmGtS), VecElem::I64)
             }
             Shape::Cmp(B::CmGeS, _) if elem.is_float() => {
-                has(VecOp::Bin(B::CmGeS), elem)
-                    || (has(VecOp::Bin(B::CmGtS), elem) && has(VecOp::Bin(B::CmEq), elem))
+                has(VecOp::Bin(B::CmGeS), elem) || (has(VecOp::Bin(B::CmGtS), elem) && has(VecOp::Bin(B::CmEq), elem))
             }
             Shape::Cmp(op, _) => has(VecOp::Bin(op), elem),
             Shape::MaskBin(op) => matches!(op, B::And | B::Or | B::Xor) && has(VecOp::Bin(op), VecElem::I8),
             Shape::MaskNot => has(VecOp::Un(VecUnOp::Not), VecElem::I8),
             Shape::MaskWiden(from) => {
-                from.bits() < elem.bits()
-                    && (widen(from, true, elem.bits()) || has(VecOp::Tbl, VecElem::I8))
+                from.bits() < elem.bits() && (widen(from, true, elem.bits()) || has(VecOp::Tbl, VecElem::I8))
             }
             Shape::MaskNonZero => {
-                elem == VecElem::I8 && has(VecOp::Bin(B::CmEq), VecElem::I8) && has(VecOp::Un(VecUnOp::Not), VecElem::I8)
+                elem == VecElem::I8
+                    && has(VecOp::Bin(B::CmEq), VecElem::I8)
+                    && has(VecOp::Un(VecUnOp::Not), VecElem::I8)
             }
             Shape::Select => true,
             Shape::Widen(from, signed) => widen(from, signed, elem.bits()),
@@ -782,12 +777,8 @@ impl<'a> Tree<'a> {
         if members.len() != 4 * one {
             return None;
         }
-        let mut ch = [
-            Vec::with_capacity(one),
-            Vec::with_capacity(one),
-            Vec::with_capacity(one),
-            Vec::with_capacity(one),
-        ];
+        let mut ch =
+            [Vec::with_capacity(one), Vec::with_capacity(one), Vec::with_capacity(one), Vec::with_capacity(one)];
         for (k, &m) in members.iter().enumerate() {
             ch[k & 3].push(self.split(m)?.2[0].1);
         }
@@ -976,9 +967,7 @@ impl<'a> Tree<'a> {
             _ if !lanes.is_empty() => lanes.len(),
             _ => members.len(),
         };
-        if n == MAX_NODES
-            || !self.can(shape, elem, lane_cnt)
-            || members.iter().any(|&m| self.owner[m as usize] != NONE)
+        if n == MAX_NODES || !self.can(shape, elem, lane_cnt) || members.iter().any(|&m| self.owner[m as usize] != NONE)
         {
             return None;
         }
@@ -1054,7 +1043,8 @@ impl<'a> Tree<'a> {
         }
         let plain = |kind| Node { kind, elem, lanes: lanes.clone(), members: Vec::new(), args: Vec::new() };
         let same = lanes.iter().all(|&a| self.konst(a) == self.konst(lanes[0]));
-        let can_const = same || supports(self.target, VecOp::Const, elem) || supports(self.target, VecOp::Lane, VecElem::I64);
+        let can_const =
+            same || supports(self.target, VecOp::Const, elem) || supports(self.target, VecOp::Lane, VecElem::I64);
         if lanes.iter().all(|&a| self.konst(a).is_some()) && can_const {
             self.nodes.push(plain(Kind::Const));
             return self.nodes.len() - 1;
@@ -1248,9 +1238,12 @@ impl<'a> Tree<'a> {
         }
         if single_use {
             // Compound boolean `And` / `Or` / `Xor` over condition sub-trees.
-            if let Inst::IntBin { ty: crate::ir::Ty::I8, op: op0 @ (IntBinOp::And | IntBinOp::Or | IntBinOp::Xor), .. } =
-                *self.inst(members[0])
-                && members.iter().all(|&m| matches!(*self.inst(m), Inst::IntBin { ty: crate::ir::Ty::I8, op, .. } if op == op0))
+            if let Inst::IntBin {
+                ty: crate::ir::Ty::I8, op: op0 @ (IntBinOp::And | IntBinOp::Or | IntBinOp::Xor), ..
+            } = *self.inst(members[0])
+                && members
+                    .iter()
+                    .all(|&m| matches!(*self.inst(m), Inst::IntBin { ty: crate::ir::Ty::I8, op, .. } if op == op0))
             {
                 let vop = match op0 {
                     IntBinOp::And => VecBinOp::And,
@@ -1391,9 +1384,8 @@ impl<'a> Tree<'a> {
         let shape = if at.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(size)) {
             Shape::Load
         } else if lanes.len() as i64 * size == 16
-            && let Some(stride) = [2u8, 4].into_iter().find(|&s| {
-                at.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(s as i64 * size))
-            })
+            && let Some(stride) =
+                [2u8, 4].into_iter().find(|&s| at.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(s as i64 * size)))
         {
             // Stride-2 or stride-4 AoS deinterleave: only legal when the full `stride * 16`-byte window is provably
             // in-bounds (either inside the stack slot or bracketed by existing accesses to the same base in `seg`).
@@ -1436,12 +1428,10 @@ impl<'a> Tree<'a> {
             // Prefer the `field` aligning `base_lo` to `cov_lo` (modulo `stride * size`) so sibling `.x/.y/.z/.w`
             // bundles share identical `VecLoad` offsets for GVN CSE!
             let pref = ((at[0].0 - cov_lo).rem_euclid(stride as i64 * size) / size) as u8;
-            let field = std::iter::once(pref)
-                .chain((0..stride).filter(|&f| f != pref))
-                .find(|&f| {
-                    let lo = at[0].0 - f as i64 * size;
-                    in_bounds(lo, lo + span) && off_ok(f)
-                })?;
+            let field = std::iter::once(pref).chain((0..stride).filter(|&f| f != pref)).find(|&f| {
+                let lo = at[0].0 - f as i64 * size;
+                in_bounds(lo, lo + span) && off_ok(f)
+            })?;
             Shape::LoadStride(stride, field)
         } else {
             return None;
@@ -1491,7 +1481,9 @@ impl<'a> Tree<'a> {
             let score = |x: Simd64Operand, y: Simd64Operand| -> i32 {
                 match (x, y) {
                     (Simd64Operand::DupVec(u), Simd64Operand::DupVec(v)) if u == v => 20,
-                    (Simd64Operand::Splat64(_, u), Simd64Operand::Splat64(_, v)) => self.alike(Arg::Val(u), Arg::Val(v), 2),
+                    (Simd64Operand::Splat64(_, u), Simd64Operand::Splat64(_, v)) => {
+                        self.alike(Arg::Val(u), Arg::Val(v), 2)
+                    }
                     (Simd64Operand::Const64(_), Simd64Operand::Const64(_)) => 4,
                     _ => -10,
                 }
@@ -1801,10 +1793,7 @@ impl<'a> Tree<'a> {
             for &m in extras {
                 if matches!(
                     self.inst(m),
-                    Inst::ICmp { .. }
-                        | Inst::ICmpImm { .. }
-                        | Inst::FCmp { .. }
-                        | Inst::IntUn { op: IntUnOp::Neg, .. }
+                    Inst::ICmp { .. } | Inst::ICmpImm { .. } | Inst::FCmp { .. } | Inst::IntUn { op: IntUnOp::Neg, .. }
                 ) {
                     self.inst(m).for_each_use(|v| inside.push((v, 1)));
                 }
@@ -1848,7 +1837,8 @@ impl<'a> Tree<'a> {
                             && n.elem.bits() == 64
                             && self.address_cost(n) == 0
                             && n.args.first().is_some_and(|&a| {
-                                self.nodes[a].kind == Kind::Bundle(Shape::Load) && self.address_cost(&self.nodes[a]) == 0
+                                self.nodes[a].kind == Kind::Bundle(Shape::Load)
+                                    && self.address_cost(&self.nodes[a]) == 0
                             });
                         memory - 2 + i32::from(copy128)
                     }
@@ -1978,8 +1968,7 @@ impl<'a> Tree<'a> {
                         2 * count - 6
                     }
                     Shape::Cmp(VecBinOp::CmGeS, _)
-                        if n.elem.is_float()
-                            && !supports(self.target, VecOp::Bin(VecBinOp::CmGeS), n.elem) =>
+                        if n.elem.is_float() && !supports(self.target, VecOp::Bin(VecBinOp::CmGeS), n.elem) =>
                     {
                         2 * count - 6
                     }
@@ -1987,16 +1976,15 @@ impl<'a> Tree<'a> {
                     // The two values of the select change places.
                     Shape::Cmp(_, true) => 2 * count - 2,
                     Shape::MaskBin(_) => {
-                        let inv_cost: i32 = n
-                            .args
-                            .iter()
-                            .filter(|&&a| self.is_inverted_mask(a))
-                            .count() as i32
-                            * 2;
+                        let inv_cost: i32 = n.args.iter().filter(|&&a| self.is_inverted_mask(a)).count() as i32 * 2;
                         2 * count - 2 - inv_cost
                     }
                     Shape::MaskNot => {
-                        if self.is_inverted_mask(n.args[0]) { 2 * count } else { 2 * count - 2 }
+                        if self.is_inverted_mask(n.args[0]) {
+                            2 * count
+                        } else {
+                            2 * count - 2
+                        }
                     }
                     Shape::MaskWiden(from) => {
                         if supports(self.target, VecOp::Un(VecUnOp::ExtLoS), from) {
@@ -2049,8 +2037,7 @@ impl<'a> Tree<'a> {
                             .iter()
                             .enumerate()
                             .filter(|&(k, a)| {
-                                matches!(*a, Arg::Val(v) if self.uses[v.index()] == 1)
-                                    && !(n.elem.is_float() && k == 0)
+                                matches!(*a, Arg::Val(v) if self.uses[v.index()] == 1) && !(n.elem.is_float() && k == 0)
                             })
                             .count() as i32;
                         each * dead

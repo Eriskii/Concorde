@@ -88,20 +88,10 @@ pub enum RedKind {
     AndBit,
     /// Extremum value (`best`) of a paired `argmax`/`argmin` reduction (`if cmp(cand, best) { best = cand; idx = iv; }`).
     /// `terms = [(cand, false)]`, `partner` is the index in `Plan::reds` of the companion [`RedKind::ArgIdx`].
-    ArgExt {
-        is_max: bool,
-        signed: bool,
-        strict: bool,
-        partner: u16,
-    },
+    ArgExt { is_max: bool, signed: bool, strict: bool, partner: u16 },
     /// Companion index/position reduction (`best_idx`) paired with [`RedKind::ArgExt`] at `partner`.
     /// `terms` is empty; `iv` indexes `Plan::ivs` (`iv_elem` optionally converted by `conv`).
-    ArgIdx {
-        partner: u16,
-        iv: u32,
-        conv: Option<Conv>,
-        iv_elem: VecElem,
-    },
+    ArgIdx { partner: u16, iv: u32, conv: Option<Conv>, iv_elem: VecElem },
 }
 
 /// A header phi that only collects: `phi = phi op term op term ..`.
@@ -449,7 +439,12 @@ impl<'a> Build<'a> {
             Inst::StoreIdx { ty, base, idx, scale, val } => (Some(val), ty, base, Some(idx), scale, 0),
             Inst::Call(_) => return Err("a call"),
             Inst::Copy { .. } | Inst::Const { .. } | Inst::Bitcast { .. } => return Ok(0),
-            Inst::IntBin { ty, op: op @ (IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem), rhs, .. } => {
+            Inst::IntBin {
+                ty,
+                op: op @ (IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem),
+                rhs,
+                ..
+            } => {
                 let d = self.defs.konst(self.f, rhs).map(|k| k & ty.mask_u64());
                 let signed = matches!(op, IntBinOp::SDiv | IntBinOp::SRem);
                 if d.is_some_and(|d| d != 0 && (!signed || d != ty.mask_u64())) {
@@ -492,7 +487,9 @@ impl<'a> Build<'a> {
         let (step, step_lin, stride) = match const_step {
             Some(0) => (0, None, Some(Stride::Same)),
             Some(s) if s.abs() == size => (s, None, Some(Stride::Next(s < 0))),
-            Some(s) if (2..=4).contains(&(s / size)) && s % size == 0 => (s, None, Some(Stride::Every((s / size) as u32))),
+            Some(s) if (2..=4).contains(&(s / size)) && s % size == 0 => {
+                (s, None, Some(Stride::Every((s / size) as u32)))
+            }
             Some(s) if s.abs() > size && elem.bits() >= 32 => (s, None, Some(Stride::Gather)),
             None if elem.bits() >= 32 && (store.is_none() || self.g.at(mask) == Node::True) => {
                 (0, Some(full_step), Some(Stride::Gather))
@@ -1087,7 +1084,9 @@ impl<'a> Build<'a> {
                     } else {
                         continue;
                     };
-                    if let Some((is_max, signed, strict)) = self.extract_ext_cmp(mask, elem, cand, i as u32, update_on_true) {
+                    if let Some((is_max, signed, strict)) =
+                        self.extract_ext_cmp(mask, elem, cand, i as u32, update_on_true)
+                    {
                         ext_cands[i] = Some(ExtCand { cand, is_max, signed, strict: Some(strict) });
                     }
                 }
@@ -1103,7 +1102,8 @@ impl<'a> Build<'a> {
             if se != idx_elem {
                 continue;
             }
-            let is_idx_acc = |id: Id| matches!(self.g.at(id), Node::Acc { elem: e, phi } if e == idx_elem && phi == j as u32);
+            let is_idx_acc =
+                |id: Id| matches!(self.g.at(id), Node::Acc { elem: e, phi } if e == idx_elem && phi == j as u32);
             let (payload, update_on_true) = if is_idx_acc(f) && !self.g.has_acc(t) {
                 (t, true)
             } else if is_idx_acc(t) && !self.g.has_acc(f) {
@@ -1135,10 +1135,8 @@ impl<'a> Build<'a> {
                     continue;
                 };
                 if is_max == ec.is_max && signed == ec.signed && ec.strict.is_none_or(|s| s == strict) {
-                    paired[i] = Some((
-                        RedKind::ArgExt { is_max, signed, strict, partner: j as u16 },
-                        vec![(ec.cand, false)],
-                    ));
+                    paired[i] =
+                        Some((RedKind::ArgExt { is_max, signed, strict, partner: j as u16 }, vec![(ec.cand, false)]));
                     paired[j] = Some((RedKind::ArgIdx { partner: i as u16, iv, conv, iv_elem }, Vec::new()));
                     break;
                 }
@@ -1361,10 +1359,9 @@ impl<'a> Build<'a> {
         for max_depth in [0u8, 7] {
             let mut k = *kind;
             let mut leaves = 0;
-            if let (Some(lt), Some(lf)) = (
-                collect(self, t, &mut k, max_depth, &mut leaves),
-                collect(self, f, &mut k, max_depth, &mut leaves),
-            ) {
+            if let (Some(lt), Some(lf)) =
+                (collect(self, t, &mut k, max_depth, &mut leaves), collect(self, f, &mut k, max_depth, &mut leaves))
+            {
                 let tree = ChoiceArm::Split(mask, Box::new(lt), Box::new(lf));
                 if let Some(base) = first_leaf(&tree).iter().find(|p| all_have(&tree, p.0)).map(|p| p.0)
                     && let Some(rk) = k
@@ -1517,7 +1514,8 @@ impl Plan {
             } else {
                 bundle_only = false;
             }
-            if a.bundle.is_none() && (!a.certain || a.stride != Stride::Next(false) || self.graph.at(a.mask) != Node::True)
+            if a.bundle.is_none()
+                && (!a.certain || a.stride != Stride::Next(false) || self.graph.at(a.mask) != Node::True)
             {
                 return Err("a search in something else than an array");
             }
@@ -1532,9 +1530,7 @@ impl Plan {
         if loads.is_empty() {
             return Err("a search in something else than an array");
         }
-        if bundle_only
-            && let Some(bid) = bundle_id
-        {
+        if bundle_only && let Some(bid) = bundle_id {
             let b = &self.bundles[bid as usize];
             let rec_bytes = b.n as i64 * (b.elem.bits() as i64 / 8);
             let ok_shape = matches!((b.n, b.elem), (2, VecElem::I64) | (4, VecElem::I64) | (4, VecElem::I32));

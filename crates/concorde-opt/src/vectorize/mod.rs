@@ -7,6 +7,7 @@ pub mod expr;
 mod halves;
 pub mod legal;
 mod slp;
+pub mod sme;
 pub mod target;
 
 pub use slp::{run as run_straight, run_with_features as run_straight_with_features};
@@ -28,6 +29,9 @@ pub fn run_with_features(f: &mut SsaFn, cfg: &OptConfig, feats: FnFeatures) -> u
     }
     if !feats.has(FnFeatures::HAS_CYCLE) {
         return 0;
+    }
+    if cfg.target == OptTarget::Arm64Macos && feats.has(FnFeatures::HAS_FLOAT) {
+        let _ = sme::record_pre_neon_kernel(f);
     }
     crate::check::pass(f, "loop_opt.vectorize", |f| {
         vectorize_loops(f, cfg.target, None, &mut |f, header, why| {

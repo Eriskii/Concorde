@@ -70,6 +70,7 @@ pub(crate) mod simd;
 pub(crate) mod simd_lanes;
 pub(crate) mod stmt;
 pub(crate) mod sve;
+pub mod tpde_a64;
 pub(crate) mod ty;
 pub(crate) mod unwind;
 pub(crate) mod wide;

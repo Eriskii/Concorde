@@ -26,7 +26,7 @@ const WITH_VALUE: &[&str] = &[
     "--color", "--target", "--remap-path-prefix", "--remap-path-scope", "--env-set", "--diagnostic-width", "--sysroot",
     "--std-pack", "--explain", "--codegen", "--allow", "--warn", "--deny", "--forbid", "--force-warn",
     "--extern-location", "--crate-attr", "--unpretty", "--units", "--threads",
-    "--superopt-budget", "--superopt-cache",
+    "--superopt-budget", "--superopt-cache", "--pgo-profile",
 ];
 
 /// Valid `--crate-type` values accepted by rustc and Concorde.
@@ -77,8 +77,8 @@ const KNOWN_CODEGEN_OPTS: &[&str] = &[
     "jump-tables", "link-arg", "link-args", "link-dead-code", "link-self-contained", "linker", "linker-features",
     "linker-flavor", "linker-plugin-lto", "llvm-args", "lto", "metadata", "no-prepopulate-passes", "no-redzone",
     "no-stack-check", "no-vectorize-loops", "no-vectorize-slp", "opt-level", "overflow-checks", "panic", "passes",
-    "prefer-dynamic", "profile-generate", "profile-use", "relocation-model", "relro-level", "remark", "rpath",
-    "save-temps", "soft-float", "split-debuginfo", "strip", "superopt-budget", "symbol-mangling-version",
+    "prefer-dynamic", "pgo-profile", "profile-generate", "profile-use", "relocation-model", "relro-level", "remark",
+    "rpath", "save-temps", "soft-float", "split-debuginfo", "strip", "superopt-budget", "symbol-mangling-version",
     "target-cpu", "target-feature", "unsafe-allow-abi-mismatch", "use-sync-unwind",
 ];
 
@@ -119,8 +119,9 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
             a,
             "-v" | "-V" | "-vV" | "-Vv" | "-h" | "-g" | "-O" | "--version" | "--verbose" | "--help" | "--test"
                 | "--fast" | "--timings" | "--dump-ir" | "--no-borrowck" | "--precompiled-std" | "--incremental"
-                | "--no-incremental" | "--superopt" | "--no-superopt" | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle"
-                | "--superopt-progress" | "--merge-rodata" | "--compact-eh" | "--in-memory" | "--mem"
+                | "--no-incremental" | "--inc-opt" | "--no-inc-opt" | "--superopt" | "--no-superopt"
+                | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle" | "--superopt-progress"
+                | "--merge-rodata" | "--compact-eh" | "--in-memory" | "--mem"
         ) {
             i += 1;
             continue;
@@ -148,7 +149,7 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
         }
         if let Some((flag, val)) = a.split_once('=')
             && flag.starts_with("--")
-            && (WITH_VALUE.contains(&flag) || flag == "--incremental")
+            && (WITH_VALUE.contains(&flag) || matches!(flag, "--incremental" | "--inc-opt"))
         {
             if flag == "--codegen" {
                 check_kv("codegen", KNOWN_CODEGEN_OPTS, val)?;
@@ -179,7 +180,18 @@ pub fn wanted(args: &[String]) -> bool {
     !crate::chip_test::is_requested(args)
         && !matches!(
             args.get(1).map(String::as_str),
-            None | Some("build" | "check" | "cargo" | "scoreboard" | "precompile-std" | "precompile" | "run" | "watch")
+            None | Some(
+                "build"
+                    | "check"
+                    | "cargo"
+                    | "scoreboard"
+                    | "precompile-std"
+                    | "precompile"
+                    | "run"
+                    | "watch"
+                    | "store"
+                    | "pgo-sample"
+            )
         )
 }
 

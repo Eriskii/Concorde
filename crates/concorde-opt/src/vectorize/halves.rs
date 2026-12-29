@@ -63,7 +63,9 @@ pub fn run(f: &mut SsaFn) -> usize {
                 Inst::Load { dst, off, .. } if can_load && off.checked_add(4).is_some() => {
                     parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi))
                 }
-                Inst::LoadIdx { dst, .. } if can_load => parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi)),
+                Inst::LoadIdx { dst, .. } if can_load => {
+                    parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi))
+                }
                 _ => None,
             };
             splits.extend(split.map(|s| (b, i, s)));

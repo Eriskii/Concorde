@@ -84,6 +84,10 @@ pub struct Cfg {
     /// True when incremental mode was explicitly requested via `--incremental[=<dir>]` CLI flag (vs automatic
     /// `concorde cargo` dev incremental via `CONCORDE_INCREMENTAL=1` + `-C incremental=<dir>`).
     pub incremental_explicit: bool,
+    /// Stateless function/SCC-level incremental `-O3` optimization cache directory (`--inc-opt[=<dir>]`, `P1-1B`).
+    pub inc_opt: Option<std::path::PathBuf>,
+    /// Portable hardware-PMU AutoFDO `.ccprof` profile path (`--pgo-profile <path>`, `P2-1`).
+    pub pgo_profile: Option<std::path::PathBuf>,
     pub in_memory: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
@@ -515,6 +519,7 @@ fn stages(
     } else {
         None
     };
+    crate::store::debug_log_crate_keys(cfg, &graph);
     let libs: Vec<(&crate::libs::Manifest, Vec<(String, usize)>)> =
         graph.libs.iter().zip(&graph.deps).map(|(m, d)| (m, d.clone())).collect();
     let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect(), host_only_libs: vec![] };

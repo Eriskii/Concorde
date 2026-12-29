@@ -53,5 +53,6 @@ pub mod typed;
 mod typed_run;
 pub use typed_run::warm_pool;
 mod unsize;
+pub mod world_store;
 #[cfg(test)]
 pub(crate) mod test_util;

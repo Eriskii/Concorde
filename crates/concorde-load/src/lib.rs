@@ -7,6 +7,7 @@ pub mod cfgeval;
 pub mod cfgset;
 mod columns;
 mod driver;
+pub mod elastic_hash;
 pub mod found;
 pub mod graph;
 mod known;

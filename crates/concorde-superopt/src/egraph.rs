@@ -986,6 +986,8 @@ pub struct SaturationCfg {
     pub enable_reassoc: bool,
     /// Enable top-down demanded-bits dead-bit elimination.
     pub enable_demanded_bits: bool,
+    /// Enable R-1 destructive dominance pruning (`Const` / `Input` dominance + self-cycle elimination).
+    pub destructive_pruning: bool,
 }
 
 impl Default for SaturationCfg {
@@ -998,6 +1000,7 @@ impl Default for SaturationCfg {
             rule_match_limit: 512,
             enable_reassoc: true,
             enable_demanded_bits: true,
+            destructive_pruning: true,
         }
     }
 }
@@ -1013,6 +1016,7 @@ impl SaturationCfg {
             rule_match_limit: 256,
             enable_reassoc: true,
             enable_demanded_bits: true,
+            destructive_pruning: true,
         }
     }
 
@@ -1026,11 +1030,12 @@ impl SaturationCfg {
             rule_match_limit: 2_048,
             enable_reassoc: true,
             enable_demanded_bits: true,
+            destructive_pruning: true,
         }
     }
 }
 
-/// Telemetry returned by [`EGraph::saturate`] / [`optimize_prog`].
+/// Telemetry returned by [`EGraph::saturate`] / [`EGraph::saturate_incremental`] / [`optimize_prog`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SaturationStats {
     pub iterations: usize,
@@ -1038,6 +1043,10 @@ pub struct SaturationStats {
     pub learned_lemmas_fired: usize,
     pub final_classes: usize,
     pub final_nodes: usize,
+    /// E-nodes destructively pruned via R-1 dominance pruning (`Const`/`Input`/self-cycle).
+    pub nodes_pruned: usize,
+    /// Total e-classes scanned across all saturation iterations (tracks incremental dirty-class savings).
+    pub classes_scanned: usize,
     pub saturated: bool,
     pub timed_out: bool,
     pub node_limit_hit: bool,
@@ -1054,6 +1063,8 @@ pub struct EGraph {
     classes: Vec<Option<EClass>>,
     hashcons: HashMap<ENode, EClassId>,
     worklist: Vec<EClassId>,
+    /// R-1 incremental saturation frontier: classes created, merged, or abstractly tightened since last pass.
+    dirty_classes: HashSet<EClassId>,
     total_nodes: usize,
     live_classes: usize,
     learned: Vec<CompiledLemma>,
@@ -1071,6 +1082,7 @@ impl EGraph {
             classes: Vec::new(),
             hashcons: HashMap::new(),
             worklist: Vec::new(),
+            dirty_classes: HashSet::new(),
             total_nodes: 0,
             live_classes: 0,
             learned: Vec::new(),
@@ -1096,6 +1108,10 @@ impl EGraph {
         self.worklist.clear();
         if self.worklist.capacity() > 16_384 {
             self.worklist.shrink_to(4_096);
+        }
+        self.dirty_classes.clear();
+        if self.dirty_classes.capacity() > 16_384 {
+            self.dirty_classes.shrink_to(4_096);
         }
         self.total_nodes = 0;
         self.live_classes = 0;
@@ -1140,7 +1156,23 @@ impl EGraph {
         let Some(lhs) = compile_prog_to_pat(&lemma.lhs) else { return false };
         let Some(rhs) = compile_prog_to_pat(&lemma.rhs) else { return false };
         self.learned.push(CompiledLemma { lhs, rhs });
+        self.mark_all_dirty();
         true
+    }
+
+    /// Marks every currently live e-class dirty for incremental saturation.
+    pub fn mark_all_dirty(&mut self) {
+        for (i, slot) in self.classes.iter().enumerate() {
+            if slot.is_some() {
+                self.dirty_classes.insert(EClassId(i as u32));
+            }
+        }
+    }
+
+    /// Number of currently queued dirty e-classes waiting for incremental saturation.
+    #[inline]
+    pub fn dirty_class_count(&self) -> usize {
+        self.dirty_classes.len()
     }
 
     /// Registers a slice of learned lemmas matching `self.ty`.
@@ -1175,6 +1207,7 @@ impl EGraph {
         let id = self.uf.make_set();
         self.classes.push(Some(EClass { nodes: vec![node], parents: Vec::new(), data }));
         self.hashcons.insert(node, id);
+        self.dirty_classes.insert(id);
         self.total_nodes += 1;
         self.live_classes += 1;
 
@@ -1222,6 +1255,7 @@ impl EGraph {
         root_cls.nodes.extend(child_cls.nodes);
         root_cls.parents.extend(child_cls.parents);
         self.worklist.push(root);
+        self.dirty_classes.insert(root);
 
         // If lattice meet newly discovered an exact constant, insert & union the constant node!
         if old_const.is_none()
@@ -1321,6 +1355,7 @@ impl EGraph {
                 let had_const = ec.data.const_val.is_some();
                 if ec.data.meet_with(&nd, ty) {
                     self.worklist.push(cr);
+                    self.dirty_classes.insert(cr);
                     if !had_const
                         && let Some(cv) = ec.data.const_val
                     {
@@ -1401,6 +1436,11 @@ impl EGraph {
         }
         let mask = self.ty.scalar_mask();
         let root = self.find(root);
+        let prev_dem: Vec<u64> = self
+            .classes
+            .iter()
+            .map(|slot| slot.as_ref().map_or(0, |ec| ec.data.demanded_bits))
+            .collect();
         for slot in self.classes.iter_mut().flatten() {
             slot.data.demanded_bits = 0;
         }
@@ -1508,6 +1548,108 @@ impl EGraph {
                 }
             }
         }
+        for (idx, &old_dem) in prev_dem.iter().enumerate() {
+            if let Some(ec) = self.classes[idx].as_ref()
+                && ec.data.demanded_bits != old_dem
+            {
+                self.dirty_classes.insert(EClassId(idx as u32));
+            }
+        }
+    }
+
+    /// R-1: Destructively prunes strictly dominated e-nodes in place while preserving `hashcons`
+    /// memoization (so re-deriving a pruned term hits `hashcons` in O(1) without re-allocating):
+    /// - **Const dominance**: if `data.const_val == Some(cv)` and the canonical `Const`/`ConstVec`
+    ///   node is present, drop all non-constant nodes in the class.
+    /// - **Input dominance**: if any zero-cost `ENode::Input(_)` is present, drop all `Op` nodes.
+    /// - **Self-cycle & trivial `Copy`/`Nop` elimination**: drop direct self-cycles (`child == cid`)
+    ///   and redundant `Copy`/`Nop` nodes whenever at least one acyclic non-trivial node survives.
+    pub fn prune_dominated_classes(&mut self) -> usize {
+        let ty = self.ty;
+        let mask = ty.scalar_mask();
+        let mut pruned = 0usize;
+        for idx in 0..self.classes.len() {
+            let cid = EClassId(idx as u32);
+            let Some(cls) = self.classes[idx].as_mut() else {
+                continue;
+            };
+            let old_len = cls.nodes.len();
+            if old_len <= 1 {
+                continue;
+            }
+            // Rule A: Constant dominance.
+            if let Some(cv) = cls.data.const_val {
+                let cnode = if ty.is_vec() {
+                    ENode::konst_vec(cv.lo, cv.hi)
+                } else {
+                    ENode::konst(cv.lo & mask)
+                };
+                if cls.nodes.contains(&cnode) {
+                    cls.nodes.clear();
+                    cls.nodes.push(cnode);
+                    pruned += old_len - 1;
+                    continue;
+                }
+            }
+            // Rule B: Input register dominance (zero-cost live-in beats every computed Op).
+            if cls.nodes.iter().any(|n| matches!(n, ENode::Input(_))) {
+                cls.nodes.retain(|n| matches!(n, ENode::Input(_)));
+                pruned += old_len - cls.nodes.len();
+                continue;
+            }
+            // Rule C: Eliminate direct self-cycles (`child == cid`) and redundant `Copy`/`Nop`
+            // provided at least one real acyclic node survives in the class.
+            let is_dominated = |n: &ENode| -> bool {
+                match *n {
+                    ENode::Input(_) => false,
+                    ENode::Op { op: SuperOp::Copy | SuperOp::Nop, .. } => true,
+                    ENode::Op { args, arity, .. } => {
+                        let ar = (arity as usize).min(3);
+                        args[..ar].iter().any(|&c| self.uf.find_const(c) == cid)
+                    }
+                }
+            };
+            if cls.nodes.iter().any(|n| !is_dominated(n)) {
+                cls.nodes.retain(|n| !is_dominated(n));
+                pruned += old_len - cls.nodes.len();
+            }
+        }
+        self.total_nodes = self.total_nodes.saturating_sub(pruned);
+        pruned
+    }
+
+    /// Expands `self.dirty_classes` upward through `parent_hops` levels of parent edges and
+    /// clears `self.dirty_classes`, returning a sorted, deduplicated list of live canonical IDs.
+    fn take_dirty_frontier(&mut self, parent_hops: usize) -> Vec<EClassId> {
+        let mut active: HashSet<EClassId> = HashSet::with_capacity(self.dirty_classes.len() * 2);
+        let mut wave: Vec<EClassId> = Vec::with_capacity(self.dirty_classes.len());
+        for raw in self.dirty_classes.drain() {
+            let root = self.uf.find(raw);
+            if self.classes[root.0 as usize].is_some() && active.insert(root) {
+                wave.push(root);
+            }
+        }
+        for _ in 0..parent_hops {
+            let mut next_wave = Vec::new();
+            for cid in wave {
+                let Some(ec) = self.classes[cid.0 as usize].as_ref() else {
+                    continue;
+                };
+                for &(_pnode, pclass) in &ec.parents {
+                    let pr = self.uf.find_const(pclass);
+                    if self.classes[pr.0 as usize].is_some() && active.insert(pr) {
+                        next_wave.push(pr);
+                    }
+                }
+            }
+            if next_wave.is_empty() {
+                break;
+            }
+            wave = next_wave;
+        }
+        let mut out: Vec<EClassId> = active.into_iter().collect();
+        out.sort_unstable();
+        out
     }
 
     // ========================================================================
@@ -1516,6 +1658,22 @@ impl EGraph {
 
     /// Runs multi-phase guided equality saturation from `root` under `cfg`.
     pub fn saturate(&mut self, root: EClassId, cfg: &SaturationCfg) -> SaturationStats {
+        self.saturate_core(root, cfg, false)
+    }
+
+    /// R-1: Incremental dirty-class equality saturation. Scans only newly added, merged, or
+    /// abstractly tightened classes (plus their 2-hop parent frontier), skipping already-saturated
+    /// disjoint subgraphs in persistent multi-expression E-Graphs!
+    pub fn saturate_incremental(&mut self, root: EClassId, cfg: &SaturationCfg) -> SaturationStats {
+        self.saturate_core(root, cfg, true)
+    }
+
+    fn saturate_core(
+        &mut self,
+        root: EClassId,
+        cfg: &SaturationCfg,
+        incremental: bool,
+    ) -> SaturationStats {
         let t0 = Instant::now();
         let deadline = if cfg.time_budget_ms > 0 {
             Some(t0 + Duration::from_millis(cfg.time_budget_ms))
@@ -1525,6 +1683,11 @@ impl EGraph {
         let mut stats = SaturationStats::default();
         self.rule_backoff.clear();
 
+        if cfg.destructive_pruning {
+            stats.nodes_pruned += self.prune_dominated_classes();
+        }
+
+        let mut prev_any_banned = false;
         for iter in 0..cfg.max_iters {
             if let Some(dl) = deadline
                 && Instant::now() >= dl
@@ -1536,21 +1699,43 @@ impl EGraph {
                 stats.node_limit_hit = true;
                 break;
             }
-            stats.iterations += 1;
 
             if cfg.enable_demanded_bits && !self.ty.is_vec() {
                 let r = self.find(root);
                 self.propagate_demanded_bits(r);
             }
 
+            let active = if incremental {
+                if self.dirty_classes.is_empty() && !prev_any_banned {
+                    stats.saturated = true;
+                    break;
+                }
+                if self.dirty_classes.is_empty() {
+                    self.live_class_ids()
+                } else {
+                    self.take_dirty_frontier(2)
+                }
+            } else if iter == 0 || prev_any_banned {
+                self.dirty_classes.clear();
+                self.live_class_ids()
+            } else {
+                self.take_dirty_frontier(2)
+            };
+
+            if active.is_empty() {
+                stats.saturated = true;
+                break;
+            }
+            stats.iterations += 1;
+            stats.classes_scanned += active.len();
+
             // Collect proposed actions `(rule_id, target_class, new_node_or_existing_class)` per phase.
             let mut actions: Vec<(u32, EClassId, Action)> = Vec::new();
             let mut rule_hits: HashMap<u32, usize> = HashMap::new();
-            let live = self.live_class_ids();
 
             // Phase 0..5 built-in rules (200+ algebraic, bitwise, Hacker's Delight, GM fastdiv,
             // branchless, ARM64 fusion, and Minotaur NEON SIMD rules).
-            for &cid in &live {
+            for &cid in &active {
                 if actions.len() >= cfg.max_nodes.saturating_sub(self.total_nodes).max(256) {
                     break;
                 }
@@ -1570,7 +1755,7 @@ impl EGraph {
                     if self.is_rule_banned(rid, iter) {
                         continue;
                     }
-                    for &cid in &live {
+                    for &cid in &active {
                         let mut env = [None; MAX_SUPER_INPUTS];
                         let mut matches = Vec::new();
                         self.match_pat(&lem.lhs, cid, &mut env, &mut matches, 16);
@@ -1623,14 +1808,14 @@ impl EGraph {
             stats.learned_lemmas_fired += applied_learned;
 
             self.rebuild();
+            if cfg.destructive_pruning {
+                stats.nodes_pruned += self.prune_dominated_classes();
+            }
 
-            if !changed {
-                // Only declare saturated if no rule is currently banned in backoff.
-                let any_banned = self.rule_backoff.values().any(|&(_, until)| until > iter);
-                if !any_banned {
-                    stats.saturated = true;
-                    break;
-                }
+            prev_any_banned = self.rule_backoff.values().any(|&(_, until)| until > iter);
+            if !changed && !prev_any_banned {
+                stats.saturated = true;
+                break;
             }
         }
 
@@ -10035,6 +10220,7 @@ fn with_scratch_egraph<R>(ty: SuperType, n_inputs: u8, f: impl FnOnce(&mut EGrap
             eg.classes.clear();
             eg.hashcons.clear();
             eg.worklist.clear();
+            eg.dirty_classes.clear();
             eg.learned.clear();
             eg.rule_backoff.clear();
             eg.uf.clear();
@@ -14096,6 +14282,158 @@ mod tests {
         assert_eq!(
             crate::synth::prove_super_equiv_tiered(&disjoint_pack, &best_dp, crate::DEFAULT_CONFLICT_BUDGET),
             crate::synth::SuperProveResult::Proven
+        );
+    }
+
+    #[test]
+    fn r1_destructive_pruning_cuts_nodes_and_preserves_exact_equivalence() {
+        // Complex algebraic/bitwise DAG with constant collapse, input identity, and self-cycle candidates:
+        // ((x0 ^ x1) ^ x1) + ((x2 | 0xFF) & 0x0F) - (x2 ^ x2) + (x0 & !x0)
+        // Simplifies to `x0 + 0x0F`!
+        let prog = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![
+                SuperInst::binary(SuperOp::Xor, 0, 1),          // r3 = x0 ^ x1
+                SuperInst::binary(SuperOp::Xor, 3, 1),          // r4 = (x0 ^ x1) ^ x1 == x0
+                SuperInst::reg_imm(SuperOp::OrImm, 2, 0xFF),    // r5 = x2 | 0xFF
+                SuperInst::reg_imm(SuperOp::AndImm, 5, 0x0F),   // r6 = 0x0F (const!)
+                SuperInst::binary(SuperOp::Xor, 2, 2),          // r7 = 0 (const!)
+                SuperInst::unary(SuperOp::Not, 0),              // r8 = !x0
+                SuperInst::binary(SuperOp::And, 0, 8),          // r9 = 0 (const!)
+                SuperInst::binary(SuperOp::Add, 4, 6),          // r10 = x0 + 0x0F
+                SuperInst::binary(SuperOp::Sub, 10, 7),         // r11 = r10 - 0
+                SuperInst::binary(SuperOp::Add, 11, 9),         // r12 = r11 + 0
+            ],
+            12,
+        );
+        let cfg_additive = SaturationCfg { destructive_pruning: false, ..SaturationCfg::default() };
+        let cfg_pruned = SaturationCfg { destructive_pruning: true, ..SaturationCfg::default() };
+
+        let (best_add, st_add) = optimize_prog(&prog, AppleCostModel::SPEED, &cfg_additive, &[]);
+        let (best_prn, st_prn) = optimize_prog(&prog, AppleCostModel::SPEED, &cfg_pruned, &[]);
+
+        assert_eq!(best_prn.insts.len(), 1, "expected 1-op AddImm(x0, 15), got {:?}", best_prn.insts);
+        assert_eq!(best_prn.insts, best_add.insts, "pruned & additive must extract identical optimal DAG");
+        assert!(st_prn.nodes_pruned > 0, "R-1 destructive pruning must prune dominated nodes");
+        assert!(
+            st_prn.final_nodes < st_add.final_nodes,
+            "pruned final_nodes ({}) must be strictly smaller than additive ({})",
+            st_prn.final_nodes,
+            st_add.final_nodes
+        );
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&prog, &best_prn, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+        eprintln!(
+            "[R-1 destructive pruning] additive={} nodes ({}us) -> pruned={} nodes ({} pruned, {}us)",
+            st_add.final_nodes, st_add.elapsed_us, st_prn.final_nodes, st_prn.nodes_pruned, st_prn.elapsed_us
+        );
+    }
+
+    #[test]
+    fn r1_incremental_dirty_saturation_matches_full_and_skips_cold_classes() {
+        // Persistent EGraph holding 6 distinct sibling expressions: incremental saturation after adding
+        // each expression must produce the exact same optimal result while scanning far fewer classes!
+        let progs = vec![
+            SuperProg::new(
+                SuperType::I64,
+                4,
+                vec![
+                    SuperInst::binary(SuperOp::Xor, 0, 1),
+                    SuperInst::binary(SuperOp::Xor, 4, 1),
+                ],
+                5,
+            ),
+            SuperProg::new(
+                SuperType::I64,
+                4,
+                vec![
+                    SuperInst::reg_imm(SuperOp::ShlImm, 1, 2),
+                    SuperInst::binary(SuperOp::Add, 4, 1),
+                ],
+                5,
+            ),
+            SuperProg::new(
+                SuperType::I64,
+                4,
+                vec![
+                    SuperInst::reg_imm(SuperOp::ShlImm, 2, 13),
+                    SuperInst::reg_imm(SuperOp::LShrImm, 2, 51),
+                    SuperInst::binary(SuperOp::Or, 4, 5),
+                ],
+                6,
+            ),
+            SuperProg::new(
+                SuperType::I64,
+                4,
+                vec![
+                    SuperInst::unary(SuperOp::Not, 3),
+                    SuperInst::binary(SuperOp::And, 2, 4),
+                ],
+                5,
+            ),
+            SuperProg::new(
+                SuperType::I64,
+                4,
+                vec![
+                    SuperInst::binary(SuperOp::Mul, 0, 1),
+                    SuperInst::binary(SuperOp::Add, 4, 2),
+                ],
+                5,
+            ),
+            SuperProg::new(
+                SuperType::I64,
+                4,
+                vec![
+                    SuperInst::reg_imm(SuperOp::OrImm, 3, 0xFF),
+                    SuperInst::reg_imm(SuperOp::AndImm, 4, 0x3F),
+                ],
+                5,
+            ),
+        ];
+
+        let cfg = SaturationCfg::default();
+        let mut eg_inc = EGraph::new(SuperType::I64, 4);
+        let mut eg_full = EGraph::new(SuperType::I64, 4);
+        let mut inc_scanned = 0usize;
+        let mut full_scanned = 0usize;
+
+        for p in &progs {
+            let r_inc = eg_inc.insert_prog(p);
+            let s_inc = eg_inc.saturate_incremental(r_inc, &cfg);
+            inc_scanned += s_inc.classes_scanned;
+            let (best_inc, cost_inc) = eg_inc.extract_best(r_inc, AppleCostModel::SPEED).expect("inc extract");
+
+            let r_full = eg_full.insert_prog(p);
+            let s_full = eg_full.saturate(r_full, &cfg);
+            full_scanned += s_full.classes_scanned;
+            let (best_full, cost_full) = eg_full.extract_best(r_full, AppleCostModel::SPEED).expect("full extract");
+
+            assert_eq!(cost_inc, cost_full, "incremental cost must match full saturation cost");
+            assert_eq!(
+                crate::synth::prove_super_equiv_tiered(p, &best_inc, crate::DEFAULT_CONFLICT_BUDGET),
+                crate::synth::SuperProveResult::Proven
+            );
+            assert_eq!(
+                crate::synth::prove_super_equiv_tiered(&best_inc, &best_full, crate::DEFAULT_CONFLICT_BUDGET),
+                crate::synth::SuperProveResult::Proven
+            );
+        }
+
+        // Re-saturating with no new changes must scan 0 classes!
+        let r_last = eg_inc.insert_prog(&progs[5]);
+        let s_noop = eg_inc.saturate_incremental(r_last, &cfg);
+        assert_eq!(s_noop.classes_scanned, 0, "already-saturated DAG must scan 0 classes on re-entry");
+        assert!(s_noop.saturated);
+        assert!(
+            inc_scanned < full_scanned,
+            "incremental scanned ({inc_scanned}) must beat full ({full_scanned})"
+        );
+        eprintln!(
+            "[R-1 incremental] scanned {inc_scanned} classes vs {full_scanned} full ({:.2}x reduction, 0-class noop)",
+            full_scanned as f64 / inc_scanned.max(1) as f64
         );
     }
 }

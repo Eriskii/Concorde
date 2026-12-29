@@ -339,13 +339,12 @@ pub fn arg_places_for(is_x86: bool, tys: &[u8]) -> (Vec<Place>, u32) {
 }
 
 /// Emits internal-convention argument moves (`OP_ARG` `0..=5` + `OP_ARGSTK`) on `x86_64`.
-fn emit_args_x86(b: &mut FuncBuilder<'_>, args: &[(u8, Slot)]) {
+fn emit_args_x86(b: &mut FuncBuilder<'_>, args: &[(u8, Slot)], out_args: u32) {
     let tys: Vec<u8> = args.iter().map(|a| a.0).collect();
     let (places, stack) = arg_places_for(true, &tys);
     assert!(
-        stack <= crate::fx::OUT_ARGS_X86,
-        "call needs {stack} B of outgoing stack arguments, {} reserved",
-        crate::fx::OUT_ARGS_X86
+        stack <= out_args,
+        "call needs {stack} B of outgoing stack arguments, {out_args} reserved"
     );
     for (&(ty, s), pl) in args.iter().zip(places) {
         match pl {
@@ -414,20 +413,51 @@ pub fn emit_params_for(b: &mut FuncBuilder<'_>, is_x86: bool, tys: &[u8]) -> Vec
 
 /// Emits a direct internal-convention call (`0..=7` regs on AArch64, `0..=5` regs on x86_64).
 pub fn emit_call_for(b: &mut FuncBuilder<'_>, is_x86: bool, f: FuncId, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
+    emit_call_for_limit(b, is_x86, crate::fx::out_args_for(is_x86), f, args, ret)
+}
+
+/// Like [`emit_call_for`], checking x86_64 outgoing stack arguments against `out_args` (dynamic retry limit).
+pub fn emit_call_for_limit(
+    b: &mut FuncBuilder<'_>,
+    is_x86: bool,
+    out_args: u32,
+    f: FuncId,
+    args: &[(u8, Slot)],
+    ret: Option<u8>,
+) -> Option<Slot> {
     if !is_x86 {
         return b.call(f, args, ret);
     }
-    emit_args_x86(b, args);
+    emit_args_x86(b, args, out_args);
     b.op(OP_CALL, TY_I64, 0, 0, f.0, b.unwind);
     result_slot_x86(b, ret)
 }
 
 /// Emits an indirect internal-convention call (`0..=7` regs on AArch64, `0..=5` regs on x86_64).
-pub fn emit_call_ind_for(b: &mut FuncBuilder<'_>, is_x86: bool, ptr: Slot, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
+#[cfg(test)]
+pub fn emit_call_ind_for(
+    b: &mut FuncBuilder<'_>,
+    is_x86: bool,
+    ptr: Slot,
+    args: &[(u8, Slot)],
+    ret: Option<u8>,
+) -> Option<Slot> {
+    emit_call_ind_for_limit(b, is_x86, crate::fx::out_args_for(is_x86), ptr, args, ret)
+}
+
+/// Emits an indirect internal-convention call, checking x86_64 outgoing stack arguments against `out_args`.
+pub fn emit_call_ind_for_limit(
+    b: &mut FuncBuilder<'_>,
+    is_x86: bool,
+    out_args: u32,
+    ptr: Slot,
+    args: &[(u8, Slot)],
+    ret: Option<u8>,
+) -> Option<Slot> {
     if !is_x86 {
         return b.call_ind(ptr, args, ret);
     }
-    emit_args_x86(b, args);
+    emit_args_x86(b, args, out_args);
     b.op(OP_CALLIND, TY_I64, 0, 0, ptr, b.unwind);
     result_slot_x86(b, ret)
 }
@@ -438,7 +468,7 @@ pub fn emit_tail_call_for(b: &mut FuncBuilder<'_>, is_x86: bool, f: FuncId, args
         b.tail_call(f, args);
         return;
     }
-    emit_args_x86(b, args);
+    emit_args_x86(b, args, crate::fx::OUT_ARGS_X86);
     b.op(OP_TAILCALL, TY_I64, 0, 0, f.0, 0);
 }
 
@@ -448,7 +478,7 @@ pub fn emit_tail_call_ind_for(b: &mut FuncBuilder<'_>, is_x86: bool, ptr: Slot, 
         b.tail_call_ind(ptr, args);
         return;
     }
-    emit_args_x86(b, args);
+    emit_args_x86(b, args, crate::fx::OUT_ARGS_X86);
     b.op(OP_TAILCALLIND, TY_I64, 0, 0, ptr, 0);
 }
 

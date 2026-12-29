@@ -39,14 +39,33 @@ pub fn order_blocks(f: &mut SsaFn) {
     order_blocks_with_cold(f, &[], &[]);
 }
 
+/// Like [`order_blocks`], additionally using hardware-PMU PGO branch probabilities from `profile`
+/// when present (overriding static Wu-Larus heuristics).
+pub fn order_blocks_with_profile(
+    f: &mut SsaFn,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) {
+    crate::check::pass(f, "layout", |f| {
+        order_blocks_with_cold_and_profile(f, &[], &[], profile)
+    })
+}
+
 /// Like [`order_blocks`], additionally sinking non-entry blocks that call known-cold slow-path functions
 /// (`grow_amortized`, `lock_contended`, `unlock_slow`, `reserve_rehash`, `panic_*`, `abort`, `__Unwind_Resume`)
 /// out of hot loops and straight-line fast paths.
 pub(crate) fn order_blocks_with_cold(f: &mut SsaFn, cold_fns: &[bool], imports: &[String]) {
-    crate::check::pass(f, "layout", |f| order_blocks_with_cold_pass(f, cold_fns, imports))
+    let active = crate::pgo_profile::active_profile();
+    crate::check::pass(f, "layout", |f| {
+        order_blocks_with_cold_and_profile(f, cold_fns, imports, active.as_deref())
+    })
 }
 
-fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[String]) {
+fn order_blocks_with_cold_and_profile(
+    f: &mut SsaFn,
+    cold_fns: &[bool],
+    imports: &[String],
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) {
     let n = f.blocks.len();
     if n <= 1 {
         return;
@@ -207,7 +226,8 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
     //    - Uses static Wu-Larus / LLVM BPI branch probabilities (`prefetch::estimate_branch_probs`) to keep hot
     //      continuations (non-null pointers, `>=s 0`, loop-continue arms, non-early-return paths) as fallthrough!
     //    - Defers all cold/trap/landing-pad blocks strictly to Phase 2 at the tail.
-    let bpi = (n > 2).then(|| crate::prefetch::estimate_branch_probs(f));
+    let bpi = (n > 2).then(|| crate::prefetch::estimate_branch_probs_with_profile(f, profile));
+    let has_fn_profile = profile.is_some_and(|p| p.func(&f.name).is_some());
     let mut visited = vec![false; n];
     let mut hot_order: Vec<BlockId> = Vec::with_capacity(n);
     let mut deferred_cold: Vec<BlockId> = Vec::new();
@@ -306,9 +326,11 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                 let sb = &f.blocks[s.index()];
                 let sd = sb.loop_depth;
                 let edge_prob = bpi.as_ref().map_or(500, |b| b.edge_prob_permille(cur, s));
-                let strong_bpi: u8 = if edge_prob >= 850 {
+                let strong_hi = if has_fn_profile { 650 } else { 850 };
+                let strong_lo = if has_fn_profile { 350 } else { 150 };
+                let strong_bpi: u8 = if edge_prob >= strong_hi {
                     0
-                } else if edge_prob <= 150 {
+                } else if edge_prob <= strong_lo {
                     2
                 } else {
                     1
@@ -796,10 +818,32 @@ pub fn compute_func_order(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<u32> {
     compute_func_order_with_ranges(fns, m, None)
 }
 
+/// Computes whole-program `__TEXT.__text` function order using hardware-PMU PGO `profile`
+/// when present (C³ / ExtTSP True Hot-Ribbon Packing into the first `2 MiB` superpage),
+/// gracefully falling back to static C³ + module-locality ordering when `profile` is `None`
+/// or has zero symbol overlap with `m`.
+pub fn compute_func_order_with_profile(
+    fns: &[Option<SsaFn>],
+    m: &ModuleBuf,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) -> Vec<u32> {
+    compute_func_order_with_ranges_and_profile(fns, m, None, profile)
+}
+
 pub(crate) fn compute_func_order_with_ranges(
     fns: &[Option<SsaFn>],
     m: &ModuleBuf,
     fn_ranges_hint: Option<&[(u32, u32)]>,
+) -> Vec<u32> {
+    let active = crate::pgo_profile::active_profile();
+    compute_func_order_with_ranges_and_profile(fns, m, fn_ranges_hint, active.as_deref())
+}
+
+fn compute_func_order_with_ranges_and_profile(
+    fns: &[Option<SsaFn>],
+    m: &ModuleBuf,
+    fn_ranges_hint: Option<&[(u32, u32)]>,
+    profile: Option<&crate::pgo_profile::ProfileData>,
 ) -> Vec<u32> {
     // Greedy hottest-edge C³ clusters up to 32 KiB (2 Apple Silicon 16 KiB iTLB pages, maximizing 192 KiB L1i
     // pure-hot density!) with 3-hop PageRank call-graph heat propagation so hot caller↔callee chains (`intern_ty <->
@@ -888,7 +932,8 @@ pub(crate) fn compute_func_order_with_ranges(
             }
             // Discount direct calls inside statically unlikely in-loop slow paths (`< 20%` of entry freq) so rare
             // fallback callees don't receive loop-amplified `w = 8..32` and hijack hot-loop I-cache adjacency!
-            let bpi_opt = (max_loop_d > 0 && f.blocks.len() > 2).then(|| crate::prefetch::estimate_branch_probs(f));
+            let bpi_opt = (max_loop_d > 0 && f.blocks.len() > 2)
+                .then(|| crate::prefetch::estimate_branch_probs_with_profile(f, profile));
             let entry_freq = bpi_opt.as_ref().map_or(0, |bpi| bpi.block_freq(BlockId::ENTRY));
             for (bi, b) in f.blocks.iter().enumerate() {
                 if b.is_cold {
@@ -968,6 +1013,16 @@ pub(crate) fn compute_func_order_with_ranges(
             *sw_raw.get_mut(fid) = sw;
         }
     });
+
+    // P2-1 AutoFDO: True Hot-Ribbon Function Packing (C³ + ExtTSP call-chain affinity into the
+    // first `2 MiB` superpage of `__TEXT.__text`) whenever `profile` matches functions in `m`.
+    if let Some(prof) = profile
+        && !prof.is_empty()
+        && let Some(pgo_order) =
+            compute_pgo_hot_ribbon_order(m, prof, &adj, &est_bytes, &is_cold, &is_warm_cold)
+    {
+        return pgo_order;
+    }
 
     // 3. Separate incoming fan-in demand (`in_callers`, `in_loop_callers`, `in_weight`) from outgoing call weight
     //    so once-called giant functions can NEVER outscore high-fan-in hot kernels or drag them into 32 KiB clusters!
@@ -1311,6 +1366,355 @@ pub(crate) fn compute_func_order_with_ranges(
 
     debug_assert_eq!(order.len(), n);
     order
+}
+
+/// Evaluates the ExtTSP (Extended Traveling Salesman Problem) call-proximity score for a
+/// candidate function order over directed call edges `(caller, callee, weight)`.
+///
+/// Higher is better: forward caller->callee adjacency within `64 KiB` scores `w * (1 - d/64K)^2`
+/// (maximum `w` at distance `0`), while backward calls within `32 KiB` score `0.5 * w * (1 - |d|/32K)^2`.
+pub fn ext_tsp_call_score(order: &[u32], est_bytes: &[u64], edges: &[(u32, u32, u64)]) -> f64 {
+    const MAX_FWD: f64 = 65_536.0;
+    const MAX_BWD: f64 = 32_768.0;
+    let n = est_bytes.len();
+    let mut start_off = vec![0u64; n];
+    let mut cur_off = 0u64;
+    for &fid in order {
+        let fi = fid as usize;
+        if fi < n {
+            start_off[fi] = cur_off;
+            cur_off = cur_off.saturating_add(est_bytes[fi]);
+        }
+    }
+    let mut score = 0.0f64;
+    for &(u, v, w) in edges {
+        let ui = u as usize;
+        let vi = v as usize;
+        if ui >= n || vi >= n || ui == vi || w == 0 {
+            continue;
+        }
+        let u_end = start_off[ui].saturating_add(est_bytes[ui]) as i128;
+        let v_start = start_off[vi] as i128;
+        let dist = v_start - u_end;
+        if dist >= 0 && (dist as f64) < MAX_FWD {
+            let r = 1.0 - (dist as f64) / MAX_FWD;
+            score += (w as f64) * r * r;
+        } else if dist < 0 && ((-dist) as f64) < MAX_BWD {
+            let r = 1.0 - ((-dist) as f64) / MAX_BWD;
+            score += 0.5 * (w as f64) * r * r;
+        }
+    }
+    score
+}
+
+/// P2-1 True Hot-Ribbon Function Packing (C³ + ExtTSP call-chain affinity ordering):
+///
+/// Packs the real profiled top-90% hot working set contiguously at the very front of
+/// `__TEXT.__text` (targeting the first `2 MiB` superpage for minimal L1I / ITLB misses),
+/// merges hot caller↔callee chains using exact ExtTSP orientation scoring (`A+B` vs `B+A`),
+/// places warm profiled functions directly behind the hot ribbon, and evicts unprofiled and
+/// cold functions cleanly to the tail. Returns `None` if `profile` has zero symbol overlap.
+fn compute_pgo_hot_ribbon_order(
+    m: &ModuleBuf,
+    prof: &crate::pgo_profile::ProfileData,
+    adj: &[Vec<(u32, u64)>],
+    est_bytes: &[u64],
+    is_cold: &[bool],
+    is_warm_cold: &[bool],
+) -> Option<Vec<u32>> {
+    const MAX_PGO_CLUSTER_BYTES: u64 = 64 * 1024;
+    const MAX_PGO_CLUSTER_FUNCS: usize = 128;
+    const SUPERPAGE_BYTES: u64 = 2 * 1024 * 1024;
+
+    let n = m.n_funcs;
+    let entry_u32 = m.entry_func;
+    let mut name_to_fid: FxMap<u64, Vec<u32>> = FxMap::default();
+    name_to_fid.reserve(n);
+    for (fid, name) in m.names.iter().enumerate().take(n) {
+        if !name.is_empty() {
+            let h = crate::pgo_profile::fn_name_hash(name);
+            name_to_fid.entry(h).or_default().push(fid as u32);
+        }
+    }
+
+    let mut pgo_samples = vec![0u64; n];
+    let mut pgo_heat = vec![0u64; n];
+    let mut matched = 0usize;
+    for fid in 0..n {
+        let name = m.names.get(fid).map(|s| s.as_ref()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(fp) = prof.func(name) {
+            let s = fp.entry_count.max(fp.total_samples);
+            if s > 0 {
+                pgo_samples[fid] = s;
+                pgo_heat[fid] = s.saturating_add(fp.miss_samples.saturating_mul(2));
+                matched += 1;
+            }
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+
+    // 1. Classify into 4 strict PGO tiers:
+    //    Tier 0 = hot ribbon (`>= hot_threshold_samples`, never demoted by static heuristics),
+    //    Tier 1 = warm profiled (`0 < samples < hot_threshold_samples`),
+    //    Tier 2 = unprofiled non-cold,
+    //    Tier 3 = structurally cold (`is_cold[fid]`).
+    let hot_cut = prof.hot_threshold_samples.max(1);
+    let mut tier = vec![2u8; n];
+    for fid in 0..n {
+        if is_cold[fid] && pgo_samples[fid] < hot_cut {
+            tier[fid] = 3;
+        } else if pgo_samples[fid] >= hot_cut {
+            tier[fid] = 0;
+        } else if pgo_samples[fid] > 0 {
+            tier[fid] = 1;
+        } else if is_warm_cold[fid] {
+            tier[fid] = 2;
+        }
+    }
+
+    // 2. Build real directed PGO call-edge list (both direct + profiled indirect `dyn Trait` edges!).
+    let mut edge_map: FxMap<(u32, u32), u64> = FxMap::default();
+    for fid in 0..n {
+        if tier[fid] > 1 {
+            continue;
+        }
+        let name = m.names.get(fid).map(|s| s.as_ref()).unwrap_or("");
+        if let Some(fp) = prof.func(name) {
+            for ce in &fp.call_edges {
+                if ce.count == 0 {
+                    continue;
+                }
+                if let Some(cands) = name_to_fid.get(&ce.callee_hash) {
+                    for &callee_fid in cands {
+                        let ci = callee_fid as usize;
+                        if ci != fid
+                            && tier[ci] <= 1
+                            && m.names
+                                .get(ci)
+                                .is_some_and(|cn| {
+                                    crate::pgo_profile::canonical_symbol_name(cn) == ce.callee_name
+                                })
+                        {
+                            *edge_map.entry((fid as u32, callee_fid)).or_insert(0) += ce.count;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Backfill static direct call edges between profiled functions that lack explicit stack edges.
+        for &(v, sw) in &adj[fid] {
+            let vi = v as usize;
+            if sw >= 2 && vi != fid && tier[vi] <= 1 {
+                let fallback_w = pgo_samples[fid].min(pgo_samples[vi]) / 16;
+                if fallback_w > 0 {
+                    edge_map.entry((fid as u32, v)).or_insert(fallback_w);
+                }
+            }
+        }
+    }
+
+    let mut pgo_edges: Vec<(u32, u32, u64)> = edge_map
+        .into_iter()
+        .map(|((u, v), w)| (u, v, w))
+        .collect();
+    pgo_edges.sort_unstable_by(|&(u1, v1, w1), &(u2, v2, w2)| {
+        w2.cmp(&w1)
+            .then_with(|| {
+                pgo_heat[u2 as usize]
+                    .saturating_add(pgo_heat[v2 as usize])
+                    .cmp(&pgo_heat[u1 as usize].saturating_add(pgo_heat[v1 as usize]))
+            })
+            .then_with(|| u1.cmp(&u2))
+            .then_with(|| v1.cmp(&v2))
+    });
+
+    // Build per-function outgoing & incoming adjacency lists for O(deg) ExtTSP orientation checks.
+    let mut out_adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n];
+    for &(u, v, w) in &pgo_edges {
+        out_adj[u as usize].push((v, w));
+    }
+
+    // 3. ExtTSP-scored C³ call-chain clustering over profiled functions (Tier 0 & Tier 1).
+    struct PgoCluster {
+        members: Vec<u32>,
+        bytes: u64,
+        heat: u64,
+        peak_heat: u64,
+        tier: u8,
+        has_entry: bool,
+    }
+    let mut clusters: Vec<PgoCluster> = (0..n as u32)
+        .map(|u| {
+            let ui = u as usize;
+            if tier[ui] <= 1 {
+                PgoCluster {
+                    members: vec![u],
+                    bytes: est_bytes[ui],
+                    heat: pgo_heat[ui],
+                    peak_heat: pgo_heat[ui],
+                    tier: tier[ui],
+                    has_entry: u == entry_u32,
+                }
+            } else {
+                PgoCluster {
+                    members: Vec::new(),
+                    bytes: 0,
+                    heat: 0,
+                    peak_heat: 0,
+                    tier: tier[ui],
+                    has_entry: false,
+                }
+            }
+        })
+        .collect();
+    let mut cluster_of: Vec<u32> = (0..n as u32).collect();
+
+    let pair_ext_tsp = |first: &[u32], second: &[u32]| -> f64 {
+        let mut combined = Vec::with_capacity(first.len() + second.len());
+        combined.extend_from_slice(first);
+        combined.extend_from_slice(second);
+        let mut pos_map: FxMap<u32, u64> = FxMap::default();
+        let mut off = 0u64;
+        for &fid in &combined {
+            pos_map.insert(fid, off);
+            off = off.saturating_add(est_bytes[fid as usize]);
+        }
+        let mut score = 0.0f64;
+        for &u in &combined {
+            let u_end = pos_map[&u].saturating_add(est_bytes[u as usize]) as i128;
+            for &(v, w) in &out_adj[u as usize] {
+                if let Some(&v_start) = pos_map.get(&v) {
+                    let dist = (v_start as i128) - u_end;
+                    if dist >= 0 && (dist as f64) < 65_536.0 {
+                        let r = 1.0 - (dist as f64) / 65_536.0;
+                        score += (w as f64) * r * r;
+                    } else if dist < 0 && ((-dist) as f64) < 32_768.0 {
+                        let r = 1.0 - ((-dist) as f64) / 32_768.0;
+                        score += 0.5 * (w as f64) * r * r;
+                    }
+                }
+            }
+        }
+        score
+    };
+
+    for (u, v, w) in pgo_edges {
+        let cu = cluster_of[u as usize] as usize;
+        let cv = cluster_of[v as usize] as usize;
+        if cu == cv {
+            continue;
+        }
+        // Only merge Tier-1 into Tier-0 when edge weight is strong (`>= hot_cut / 4`).
+        if clusters[cu].tier != clusters[cv].tier && w < (hot_cut / 4).max(1) {
+            continue;
+        }
+        let merged_bytes = clusters[cu].bytes.saturating_add(clusters[cv].bytes);
+        let merged_len = clusters[cu].members.len() + clusters[cv].members.len();
+        if merged_bytes > MAX_PGO_CLUSTER_BYTES || merged_len > MAX_PGO_CLUSTER_FUNCS {
+            continue;
+        }
+
+        // Choose optimal ExtTSP orientation (`cu + cv` vs `cv + cu`), keeping `entry_func` first.
+        let put_cv_first = if clusters[cu].has_entry {
+            false
+        } else if clusters[cv].has_entry {
+            true
+        } else {
+            let s_uv = pair_ext_tsp(&clusters[cu].members, &clusters[cv].members);
+            let s_vu = pair_ext_tsp(&clusters[cv].members, &clusters[cu].members);
+            s_vu > s_uv
+        };
+
+        let (dst_c, src_c) = if put_cv_first { (cv, cu) } else { (cu, cv) };
+        let mut moved = std::mem::take(&mut clusters[src_c].members);
+        let moved_bytes = clusters[src_c].bytes;
+        let moved_heat = clusters[src_c].heat;
+        let moved_peak = clusters[src_c].peak_heat;
+        let moved_tier = clusters[src_c].tier;
+        clusters[src_c].bytes = 0;
+        clusters[src_c].heat = 0;
+        clusters[src_c].peak_heat = 0;
+        for &mf in &moved {
+            cluster_of[mf as usize] = dst_c as u32;
+        }
+        clusters[dst_c].members.append(&mut moved);
+        clusters[dst_c].bytes = clusters[dst_c].bytes.saturating_add(moved_bytes);
+        clusters[dst_c].heat = clusters[dst_c].heat.saturating_add(moved_heat);
+        clusters[dst_c].peak_heat = clusters[dst_c].peak_heat.max(moved_peak);
+        clusters[dst_c].tier = clusters[dst_c].tier.min(moved_tier);
+    }
+
+    // 4. Rank profiled clusters: Tier-0 Hot Ribbon first (descending PGO sample density so the
+    //    entire hot working set packs contiguously into the first `2 MiB` superpage!), then Tier-1.
+    let mut profiled_clusters: Vec<usize> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, c)| (!c.members.is_empty()).then_some(ci))
+        .collect();
+    let pgo_density = |c: &PgoCluster| -> (u128, u128) {
+        let denom = c.bytes.saturating_add(512).isqrt().max(1);
+        (c.heat as u128, denom as u128)
+    };
+    profiled_clusters.sort_unstable_by(|&a, &b| {
+        let ca = &clusters[a];
+        let cb = &clusters[b];
+        ca.tier
+            .cmp(&cb.tier)
+            .then_with(|| {
+                let (ha, da) = pgo_density(ca);
+                let (hb, db) = pgo_density(cb);
+                hb.saturating_mul(da).cmp(&ha.saturating_mul(db))
+            })
+            .then_with(|| cb.heat.cmp(&ca.heat))
+            .then_with(|| cb.peak_heat.cmp(&ca.peak_heat))
+            .then_with(|| ca.members[0].cmp(&cb.members[0]))
+    });
+
+    // Pack the `2 MiB` superpage ribbon strictly contiguously, preferring high-density hot clusters.
+    let mut order = Vec::with_capacity(n);
+    let mut ribbon_bytes = 0u64;
+    let mut overflow_warm: Vec<usize> = Vec::new();
+    for ci in profiled_clusters {
+        let c = &clusters[ci];
+        if c.tier == 0 && ribbon_bytes.saturating_add(c.bytes) <= SUPERPAGE_BYTES {
+            order.extend_from_slice(&c.members);
+            ribbon_bytes = ribbon_bytes.saturating_add(c.bytes);
+        } else {
+            overflow_warm.push(ci);
+        }
+    }
+    for ci in overflow_warm {
+        order.extend_from_slice(&clusters[ci].members);
+    }
+
+    // 5. Tier 2: Unprofiled non-cold functions grouped by defining Rust module for clean locality.
+    let mut tier2: Vec<(u32, (&str, &str, &str, &str))> = (0..n as u32)
+        .filter(|&fid| tier[fid as usize] == 2)
+        .map(|fid| {
+            let name = m.names.get(fid as usize).map(|s| s.as_ref()).unwrap_or("");
+            (fid, parse_module_locality_key(name))
+        })
+        .collect();
+    tier2.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for (fid, _) in tier2 {
+        order.push(fid);
+    }
+
+    // 6. Tier 3: Cold panic/trap/abort slow paths strictly at the tail of `__TEXT.__text`.
+    for fid in 0..n as u32 {
+        if tier[fid as usize] == 3 {
+            order.push(fid);
+        }
+    }
+
+    debug_assert_eq!(order.len(), n);
+    Some(order)
 }
 
 /// Zero-allocation parser extracting `(crate, mod1, mod2, mod3)` from Rust v0 (`_RN...C[s<hash>_]<len><crate>...`)
@@ -2439,5 +2843,177 @@ mod tests {
             uncond_b <= 1,
             "loop backedge must not emit a tail unconditional `b` trampoline (found {uncond_b} `b` insns)"
         );
+    }
+
+    #[test]
+    fn wave131_pgo_branch_probs_override_wu_larus_and_flip_arm64_fallthrough() {
+        use crate::ir::{AbiReg, CallInfo, CallTarget, ICmpOp, Ty};
+        use crate::pgo_profile::ProfileData;
+
+        // Function where static Wu-Larus predicts `else_bb` (`x != 0`, call-free = 82%) over
+        // `then_bb` (`x == 0`, contains a Call = 18%), whereas PGO proves `then_bb` runs 96%!
+        let build_fn = || {
+            let mut f = SsaFn::new(0, "pgo_skewed_branch".into());
+            let x = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::I64, x));
+            let b0 = f.new_block();
+            let b_then = f.new_block();
+            let b_else = f.new_block();
+            let c1 = f.new_val(Ty::I64);
+            let r_call = f.new_val(Ty::I64);
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            ]);
+            f.blocks[b0.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: x,
+                imm: 0,
+                then_bb: b_then,
+                else_bb: b_else,
+            };
+            f.blocks[b_then.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(9),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r_call)],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            f.blocks[b_then.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_call)]);
+            f.blocks[b_else.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c1)]);
+            f.verify().unwrap();
+            f
+        };
+
+        // 1. Static baseline: `b_else` (call-free) wins fallthrough (`bb1`).
+        let mut f_static = build_fn();
+        let bpi_static = crate::prefetch::estimate_branch_probs_with_profile(&f_static, None);
+        assert!(bpi_static.edge_prob_permille(BlockId(0), BlockId(1)) <= 250);
+        order_blocks_with_profile(&mut f_static, None);
+        assert!(
+            f_static.blocks[1].insts.is_empty(),
+            "static layout must place call-free else arm at bb1:\n{f_static:?}"
+        );
+
+        // 2. PGO profile: `b_then` (bb1) executes 960/1000 -> overrides Wu-Larus + call_pen!
+        let mut prof = ProfileData::new();
+        prof.record_sample("_pgo_skewed_branch", 10_000);
+        prof.record_branch_edge("_pgo_skewed_branch", 0, 1, 960);
+        prof.record_branch_edge("_pgo_skewed_branch", 0, 2, 40);
+        prof.finalize();
+
+        let mut f_pgo = build_fn();
+        let bpi_pgo = crate::prefetch::estimate_branch_probs_with_profile(&f_pgo, Some(&prof));
+        assert_eq!(bpi_pgo.edge_prob_permille(BlockId(0), BlockId(1)), 960);
+        assert_eq!(bpi_pgo.edge_prob_permille(BlockId(0), BlockId(2)), 40);
+
+        order_blocks_with_profile(&mut f_pgo, Some(&prof));
+        f_pgo.verify().unwrap();
+        assert!(
+            f_pgo.blocks[1].insts.iter().any(|i| matches!(i, Inst::Call(_))),
+            "PGO layout must flip 96%-hot call arm to immediate fallthrough bb1:\n{f_pgo:?}"
+        );
+        match f_pgo.blocks[0].term {
+            Terminator::BrICmpImm { op, then_bb, else_bb, .. } => {
+                assert_eq!(op, ICmpOp::Ne, "branch must invert so 96% arm falls through");
+                assert_eq!(else_bb, BlockId(1));
+                assert_eq!(then_bb, BlockId(2));
+            }
+            ref other => panic!("expected inverted BrICmpImm, got {other:?}"),
+        }
+        let _nf = crate::emit_a64::compile_fn(&f_pgo).expect("emit_a64 must compile PGO-ordered fn");
+    }
+
+    #[test]
+    fn wave131_pgo_hot_ribbon_superpage_packing_and_exttsp_chain_affinity() {
+        use crate::ir::Ty;
+        use crate::pgo_profile::ProfileData;
+
+        // 120-function module: functions `1..100` look statically busy (dummy calls/loops),
+        // while the REAL runtime hot working set is a 5-function call chain buried at `105..119`
+        // including an indirect `dyn Trait` edge `117 -> 119`!
+        let n = 120usize;
+        let mut m = empty_mod(n, 0);
+        m.names = (0..n).map(|i| format!("sym_fn_{i}").into_boxed_str()).collect();
+        let mut fns: Vec<Option<SsaFn>> = (0..n)
+            .map(|i| {
+                let mut f = SsaFn::new(i as u32, format!("sym_fn_{i}"));
+                let b0 = f.new_block();
+                // Give every function ~4 KiB estimated code size so distant calls cross 64 KiB!
+                for k in 0..1024u64 {
+                    let v = f.new_val(Ty::I64);
+                    f.blocks[b0.index()].insts.push(Inst::Const { dst: v, ty: Ty::I64, val: k });
+                }
+                f.blocks[b0.index()].term = Terminator::Ret(Vec::new());
+                Some(f)
+            })
+            .collect();
+        // Add decoy static call chains among cold functions `1..40` so static C³ puts them first.
+        for i in 1..40u32 {
+            if let Some(f) = fns[i as usize].as_mut() {
+                f.blocks[0].insts.push(Inst::Call(Box::new(crate::ir::CallInfo {
+                    target: CallTarget::Direct(i + 1),
+                    args: Vec::new(),
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+            }
+        }
+
+        // Build real PGO profile for the hot chain `105 -> 112 -> 108 -> 117 ->(indirect) 119`.
+        let hot_chain = [105u32, 112, 108, 117, 119];
+        let mut prof = ProfileData::new();
+        for &fid in &hot_chain {
+            prof.record_sample(&format!("_sym_fn_{fid}"), 50_000);
+            prof.record_miss_sample(&format!("_sym_fn_{fid}"), 2_000);
+        }
+        prof.record_call_edge("sym_fn_105", "sym_fn_112", 48_000, false);
+        prof.record_call_edge("sym_fn_112", "sym_fn_108", 46_000, false);
+        prof.record_call_edge("sym_fn_108", "sym_fn_117", 44_000, false);
+        prof.record_call_edge("sym_fn_117", "sym_fn_119", 42_000, true);
+        // Add one lukewarm function `50` (Tier 1) that must land behind the hot ribbon.
+        prof.record_sample("sym_fn_50", 200);
+        prof.finalize();
+
+        let static_order = compute_func_order_with_profile(&fns, &m, None);
+        let pgo_order = compute_func_order_with_profile(&fns, &m, Some(&prof));
+        assert_eq!(pgo_order.len(), n);
+
+        // 1. ALL 5 hot-ribbon functions must pack contiguously at the very front `0..5`!
+        let ribbon_prefix = &pgo_order[..hot_chain.len()];
+        for &fid in &hot_chain {
+            assert!(
+                ribbon_prefix.contains(&fid),
+                "hot function {fid} must pack into front Hot Ribbon (got prefix={ribbon_prefix:?})"
+            );
+        }
+        // 2. Exact caller -> callee ExtTSP chain order preserved!
+        assert_eq!(ribbon_prefix, &hot_chain, "ExtTSP must orient hot chain caller->callee");
+        // 3. Warm profiled `50` immediately follows the hot ribbon ahead of unprofiled fns.
+        assert_eq!(pgo_order[hot_chain.len()], 50);
+
+        // 4. Quantitative ExtTSP proximity score beats static order by a huge margin!
+        let est_bytes = vec![4096u64; n];
+        let hot_edges = [
+            (105u32, 112u32, 48_000u64),
+            (112, 108, 46_000),
+            (108, 117, 44_000),
+            (117, 119, 42_000),
+        ];
+        let s_static = ext_tsp_call_score(&static_order, &est_bytes, &hot_edges);
+        let s_pgo = ext_tsp_call_score(&pgo_order, &est_bytes, &hot_edges);
+        assert!(
+            s_pgo > s_static * 2.0 && s_pgo > 170_000.0,
+            "PGO Hot-Ribbon ExtTSP score ({s_pgo:.1}) must crush static ({s_static:.1})"
+        );
+
+        // 5. Hostile zero-overlap profile must fall back cleanly to identical static order!
+        let mut unrelated = ProfileData::new();
+        unrelated.record_sample("totally_unrelated_symbol", 99_999);
+        unrelated.finalize();
+        let fallback_order = compute_func_order_with_profile(&fns, &m, Some(&unrelated));
+        assert_eq!(fallback_order, static_order, "zero-overlap profile must fall back cleanly");
     }
 }

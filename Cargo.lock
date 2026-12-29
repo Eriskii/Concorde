@@ -231,6 +231,7 @@ dependencies = [
  "concorde-cpu",
  "concorde-gpu",
  "concorde-lex",
+ "concorde-load",
  "concorde-resolve",
  "concorde-syntax",
 ]

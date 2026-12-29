@@ -1610,6 +1610,189 @@ mod m_jiff_strtime {
         }
     }
 }
+mod m_postcard_core {
+    pub trait Flavor<'de> {
+        type Err: core::fmt::Debug;
+        fn take_n(&mut self) -> Result<&'de [u8], Self::Err>;
+        fn pop(&mut self) -> u8;
+        fn finalize(self) -> &'de [u8];
+    }
+    pub struct DecodeErr<E>(pub E);
+    pub struct Slice<'de>(pub &'de [u8]);
+    impl<'de> Flavor<'de> for Slice<'de> {
+        type Err = ();
+        fn take_n(&mut self) -> Result<&'de [u8], ()> { Ok(self.0) }
+        fn pop(&mut self) -> u8 { self.0[0] }
+        fn finalize(self) -> &'de [u8] { self.0 }
+    }
+    pub struct ByRef<'a, F>(pub &'a mut F);
+    impl<'de, F: Flavor<'de>> Flavor<'de> for ByRef<'_, F> {
+        type Err = F::Err;
+        fn take_n(&mut self) -> Result<&'de [u8], F::Err> { self.0.take_n() }
+        fn pop(&mut self) -> u8 { self.0.pop() }
+        fn finalize(self) -> &'de [u8] { b"" }
+    }
+    pub struct BadErr<'a, F>(pub &'a mut F);
+    impl<'a, 'de, F: Flavor<'de>> Flavor<'de> for BadErr<'a, F> {
+        type Err = &'a u8;
+        fn take_n(&mut self) -> Result<&'de [u8], &'a u8> { Ok(b"") }
+        fn pop(&mut self) -> u8 { 0 }
+        fn finalize(self) -> &'de [u8] { b"" }
+    }
+    pub struct BadTied<'a, F>(pub &'a mut F);
+    impl<'de, F: Flavor<'de>> Flavor<'de> for BadTied<'de, F> {
+        type Err = ();
+        fn take_n(&mut self) -> Result<&'de [u8], ()> { Ok(b"") }
+        fn pop(&mut self) -> u8 { 0 }
+        fn finalize(self) -> &'de [u8] { b"" }
+    }
+    pub fn take_str<'de, F: Flavor<'de>>(f: &mut F) -> Result<&'de [u8], DecodeErr<F::Err>> {
+        f.take_n().map_err(DecodeErr)
+    }
+    pub fn take_bare<'a, 'de, F: Flavor<'de>>(f: &'a mut F) -> Result<&'a mut F, DecodeErr<F::Err>> {
+        Ok(f)
+    }
+    pub fn de_wrapper_borrowing_inner() {
+        let data = *b"hi";
+        let mut inner = Slice(&data);
+        let s = {
+            let mut w = ByRef(&mut inner);
+            take_str(&mut w).ok().unwrap()
+        };
+        let _ = inner.pop();
+        let _ = inner.finalize();
+        let x = s[0];
+        drop(x);
+    }
+    pub fn mutate_data_while_slice_live_must_reject() {
+        let mut data = *b"hi";
+        let mut inner = Slice(&data);
+        let s = {
+            let mut w = ByRef(&mut inner);
+            take_str(&mut w).ok().unwrap()
+        };
+        data[0] = b'X';
+        let x = s[0];
+        drop(x);
+    }
+    pub fn bad_err_leaking_outer_lt_must_reject() {
+        let data = *b"hi";
+        let mut inner = Slice(&data);
+        let r = {
+            let mut w = BadErr(&mut inner);
+            take_str(&mut w)
+        };
+        let _ = inner.pop();
+        let x = r.is_ok();
+        drop(x);
+    }
+    pub fn bad_tied_trait_lt_must_reject() {
+        let data = *b"hi";
+        let mut inner = Slice(&data);
+        let s = {
+            let mut w = BadTied(&mut inner);
+            take_str(&mut w).ok().unwrap()
+        };
+        let _ = inner.pop();
+        let x = s[0];
+        drop(x);
+    }
+    pub fn take_bare_param_must_reject() {
+        let data = *b"hi";
+        let mut inner = Slice(&data);
+        let mut w = ByRef(&mut inner);
+        let r = take_bare(&mut w).ok().unwrap();
+        let _ = inner.pop();
+        let _ = r.pop();
+    }
+}
+
+// 29. serde-saphyr-2.2.0 (`#[serde(untagged)]` + `#[serde(borrow)]`): by-value multi-region ADT
+// `ContentRefDe<'a, 'de, E>` passed to `Deserialize::deserialize<D: Deserializer<'de>>(d: D)` returning
+// `Result<&'de str, D::Error>` drops `'a` (`&__content`) while preserving `'de` (+ 4 hostile negatives).
+mod m_serde_untagged {
+    use core::marker::PhantomData;
+    pub enum Content<'de> {
+        Str(&'de str),
+    }
+    pub struct ContentRefDe<'a, 'de, E>(&'a Content<'de>, PhantomData<E>);
+    pub struct BadErrRefDe<'a, 'de>(&'a Content<'de>, PhantomData<&'de str>);
+    pub struct TiedRefDe<'a, 'de, E>(&'a Content<'de>, PhantomData<E>);
+    pub trait Deserializer<'de>: Sized {
+        type Error;
+        fn get_str(self) -> Result<&'de str, Self::Error>;
+    }
+    impl<'a, 'de, E> Deserializer<'de> for ContentRefDe<'a, 'de, E> {
+        type Error = E;
+        fn get_str(self) -> Result<&'de str, E> {
+            match *self.0 {
+                Content::Str(s) => Ok(s),
+            }
+        }
+    }
+    impl<'a, 'de> Deserializer<'de> for BadErrRefDe<'a, 'de> {
+        type Error = &'a str;
+        fn get_str(self) -> Result<&'de str, &'a str> {
+            match *self.0 {
+                Content::Str(s) => Ok(s),
+            }
+        }
+    }
+    impl<'a, E> Deserializer<'a> for TiedRefDe<'a, 'a, E> {
+        type Error = E;
+        fn get_str(self) -> Result<&'a str, E> {
+            match *self.0 {
+                Content::Str(s) => Ok(s),
+            }
+        }
+    }
+    pub trait Deserialize<'de>: Sized {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error>;
+    }
+    impl<'de> Deserialize<'de> for &'de str {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.get_str()
+        }
+    }
+    fn deserialize_outlives<'de, D: Deserializer<'de> + 'de>(d: D) -> Result<&'de str, D::Error> {
+        d.get_str()
+    }
+    pub enum Untagged<'a> {
+        Borrowed(&'a str),
+    }
+    pub fn de_untagged<'de, E>(c: Content<'de>) -> Result<Untagged<'de>, E> {
+        let __content = c;
+        if let Ok(__ok) = Result::map(
+            <&'de str as Deserialize<'de>>::deserialize(ContentRefDe::<E>(&__content, PhantomData)),
+            Untagged::Borrowed,
+        ) {
+            return Ok(__ok);
+        }
+        unreachable!()
+    }
+    pub fn mutate_backing_while_untagged_live_must_reject() {
+        let mut backing = String::from("hello");
+        let c = Content::Str(backing.as_str());
+        let u: Untagged<'_> = de_untagged::<()>(c).ok().unwrap();
+        backing.push('!');
+        let n = match u {
+            Untagged::Borrowed(s) => s.len(),
+        };
+        drop(n);
+    }
+    pub fn bad_err_leaking_local_must_reject<'de>(c: Content<'de>) -> Result<&'de str, &'de str> {
+        let __content = c;
+        <&'de str as Deserialize<'de>>::deserialize(BadErrRefDe(&__content, PhantomData))
+    }
+    pub fn bad_tied_trait_lt_must_reject<'de, E>(c: Content<'de>) -> Result<&'de str, E> {
+        let __content = c;
+        <&'de str as Deserialize<'de>>::deserialize(TiedRefDe::<E>(&__content, PhantomData))
+    }
+    pub fn bad_outlives_bound_must_reject<'de, E>(c: Content<'de>) -> Result<&'de str, E> {
+        let __content = c;
+        deserialize_outlives(ContentRefDe::<E>(&__content, PhantomData))
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -1694,6 +1877,16 @@ mod m_jiff_strtime {
             "w122_bck::m_jiff_strtime::{impl#0}::parse_store_local_must_reject",
             "w122_bck::m_jiff_strtime::{impl#1}::parse_unified_must_reject",
             "w122_bck::m_jiff_strtime::{impl#2}::parse_outlives_must_reject",
+            "w122_bck::m_postcard_core::de_wrapper_borrowing_inner",
+            "w122_bck::m_postcard_core::mutate_data_while_slice_live_must_reject",
+            "w122_bck::m_postcard_core::bad_err_leaking_outer_lt_must_reject",
+            "w122_bck::m_postcard_core::bad_tied_trait_lt_must_reject",
+            "w122_bck::m_postcard_core::take_bare_param_must_reject",
+            "w122_bck::m_serde_untagged::de_untagged",
+            "w122_bck::m_serde_untagged::mutate_backing_while_untagged_live_must_reject",
+            "w122_bck::m_serde_untagged::bad_err_leaking_local_must_reject",
+            "w122_bck::m_serde_untagged::bad_tied_trait_lt_must_reject",
+            "w122_bck::m_serde_untagged::bad_outlives_bound_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -1766,6 +1959,14 @@ mod m_jiff_strtime {
             "w122_bck::m_jiff_strtime::{impl#0}::parse_store_local_must_reject",
             "w122_bck::m_jiff_strtime::{impl#1}::parse_unified_must_reject",
             "w122_bck::m_jiff_strtime::{impl#2}::parse_outlives_must_reject",
+            "w122_bck::m_postcard_core::mutate_data_while_slice_live_must_reject",
+            "w122_bck::m_postcard_core::bad_err_leaking_outer_lt_must_reject",
+            "w122_bck::m_postcard_core::bad_tied_trait_lt_must_reject",
+            "w122_bck::m_postcard_core::take_bare_param_must_reject",
+            "w122_bck::m_serde_untagged::mutate_backing_while_untagged_live_must_reject",
+            "w122_bck::m_serde_untagged::bad_err_leaking_local_must_reject",
+            "w122_bck::m_serde_untagged::bad_tied_trait_lt_must_reject",
+            "w122_bck::m_serde_untagged::bad_outlives_bound_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

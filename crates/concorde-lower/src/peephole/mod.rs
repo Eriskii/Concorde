@@ -647,6 +647,22 @@ pub(crate) fn optimize_and_prune_reachable_ex(
         };
     let has_may_unwind = !may_unwind.is_empty();
 
+    // Skip stencil peephole for regions already compiled directly to native machine code (e.g. TPDE).
+    let native_region: Vec<bool> = if m.has_native_fns() {
+        let mut nr = vec![false; nf];
+        for (fid, slot) in m.native_fns.iter().enumerate().take(m.n_funcs) {
+            if slot.is_some()
+                && let Some(&r) = plan.of_id.get(fid)
+                && (r as usize) < nf
+            {
+                nr[r as usize] = true;
+            }
+        }
+        nr
+    } else {
+        Vec::new()
+    };
+
     // Discover `(r, strip_pads, run_peep)` in parallel across `0..nf`, pre-splitting heavy (`>= 256` ops) vs light
     // functions so we avoid 400k+ serial cold `ops[s]` cache misses and a serial partition pass.
     let (mut heavy, light_chunks) = {
@@ -654,6 +670,7 @@ pub(crate) fn optimize_and_prune_reachable_ex(
         let starts = &plan.starts;
         let live = &plan.live;
         let pads = &plan.pads;
+        let native_r = native_region.as_slice();
         par_chunks(
             nf,
             2048,
@@ -662,7 +679,7 @@ pub(crate) fn optimize_and_prune_reachable_ex(
             || (Vec::new(), Vec::new()),
             |l, lo, hi| {
                 for r in lo..hi {
-                    if !live[r] {
+                    if !live[r] || (!native_r.is_empty() && native_r[r]) {
                         continue;
                     }
                     let s = starts[r] as usize;

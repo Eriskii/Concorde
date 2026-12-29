@@ -12,6 +12,8 @@
 pub mod bench_oracle;
 pub mod bound;
 pub mod egraph;
+pub mod epath;
+pub mod evolve_mine;
 pub mod exotic_isa;
 pub mod gpu_eval;
 pub mod gpu_run;

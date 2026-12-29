@@ -8,7 +8,5 @@ publish.workspace = true
 [dependencies]
 concorde-codegen = { path = "../concorde-codegen" }
 concorde-cpu = { path = "../concorde-cpu" }
-concorde-load = { path = "../concorde-load" }
-
-[dev-dependencies]
 concorde-gpu = { workspace = true }
+concorde-load = { path = "../concorde-load" }

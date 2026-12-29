@@ -512,9 +512,24 @@ impl B<'_, '_> {
                                 .is_some_and(|node| cx.tys.kind(tb.ty.get(node as usize).copied().unwrap_or(0)) == tk::CLOSURE);
                             sb = if borrowed_closure { INNER } else { TOP };
                         }
+                        let val_adt_inner_only = dst == OUT
+                            && matches!(sb, ALL | TOP)
+                            && (i as usize) < 32
+                            && (sig.static_inputs & (1u32 << i)) == 0
+                            && !sig.flows.iter().any(|&[src, _, dst2, _]| src == i && dst2 != OUT)
+                            && arg_node(i).is_some_and(|an| {
+                                let aty = tb.ty.get(an as usize).copied().unwrap_or(0);
+                                cx.tys.ok(aty)
+                                    && cx.tys.kind(aty) == tk::ADT
+                                    && shared.is_multi_region_adt_cached(cx, aty, self.carry_memo)
+                                    && generic_param_arg_adt_inner_only(cx, d, i as usize, aty, false)
+                            });
+                        if val_adt_inner_only && sb == TOP {
+                            continue;
+                        }
                         let flow_sb = if val_consumer_split && i == 0 && dst == OUT {
                             TOP
-                        } else if val_consumer_inner && i == 0 && dst == OUT {
+                        } else if (val_consumer_inner && i == 0 && dst == OUT) || val_adt_inner_only {
                             INNER
                         } else if dst != OUT
                             && sb == ALL
@@ -852,12 +867,22 @@ impl B<'_, '_> {
             }
             return BorrowRead::WriteOnly;
         }
-        let (self_adt_inner, self_adt_top, ret_self_assoc_sym, self_assoc_only_in_out, self_assoc_only_everywhere) = (
+        let (
+            self_adt_inner,
+            self_adt_top,
+            ret_self_assoc_sym,
+            self_assoc_only_in_out,
+            self_assoc_only_everywhere,
+            self_only_to_out,
+        ) = (
             sig.self_adt_inner_only,
             sig.self_adt_top_only,
             sig.ret_self_assoc_sym,
             sig.self_assoc_only_in_out,
             sig.self_assoc_only_everywhere,
+            sig.known
+                && (sig.static_inputs & 1) == 0
+                && !sig.flows.iter().any(|&[src, _, dst, _]| src == 0 && dst != OUT),
         );
         let wk = self.shared.well_known(self.cx);
         if WellKnown::has(&wk.pin_as_ref, d)
@@ -911,6 +936,12 @@ impl B<'_, '_> {
         }
         if (self_adt_inner || self_adt_top) && (self.is_multi_region_adt(recv_ty) || self.is_single_ref_wrapper_ty(recv_ty)) {
             return if self_adt_inner { BorrowRead::InnerOnly } else { BorrowRead::TopOnly };
+        }
+        if self_only_to_out
+            && self.is_multi_region_adt(recv_ty)
+            && generic_param_arg_adt_inner_only(self.cx, d, 0, recv_ty, true)
+        {
+            return BorrowRead::InnerOnly;
         }
         BorrowRead::All
     }
@@ -980,6 +1011,9 @@ impl B<'_, '_> {
             }
         }
         let inner_only = arg_idx < 32 && (sig.arg_adt_inner_only & (1u32 << arg_idx)) != 0;
+        let arg_only_to_out = arg_idx < 32
+            && (sig.static_inputs & (1u32 << arg_idx)) == 0
+            && !sig.flows.iter().any(|&[src, _, dst, _]| src as usize == arg_idx && dst != OUT);
         // Coercing `&mut Filter<...>` to `&mut dyn Iterator<Item = T>` exposes only `Item` (`TOP`) when the outer
         // `&mut` never escapes and there is no explicit `+ 'a` bound on the `dyn Iterator` trait object.
         if let Some(&to) = self.tb.coerce_to.get(&n)
@@ -992,6 +1026,12 @@ impl B<'_, '_> {
             return BorrowRead::TopOnly;
         }
         if inner_only && (is_ref_seq || self.is_multi_region_adt(pointee_ty)) {
+            return BorrowRead::InnerOnly;
+        }
+        if arg_only_to_out
+            && self.is_multi_region_adt(pointee_ty)
+            && generic_param_arg_adt_inner_only(self.cx, d, arg_idx, pointee_ty, true)
+        {
             return BorrowRead::InnerOnly;
         }
         BorrowRead::All
@@ -1087,6 +1127,211 @@ fn param_carries_with(
     param_arg_of(cx, d, sym, args).is_none_or(|(_, t)| shared.carries_fast(cx, t, carry_memo))
 }
 
+/// Collects all `<Param(p_idx) as Trait>::Assoc` projections appearing in `t`, returning `false` if `Param(p_idx)`
+/// appears bare (unprojected) anywhere in `t` or inside an unsupported type form.
+fn collect_ret_projs(cx: &crate::Cx<'_>, t: u32, p_idx: u32, assocs: &mut SmallU32, depth: u32) -> bool {
+    if depth >= 10 || !cx.tys.ok(t) {
+        return false;
+    }
+    let e = cx.tys.ent(t);
+    match e[0] {
+        tk::PARAM => e[1] != p_idx,
+        tk::ALIAS_PROJ => {
+            let pargs = cx.tys.list(e[2]);
+            let Some(&self_arg) = pargs.first() else { return false };
+            if self_arg & concorde_ty::consts::CONST_TAG == 0
+                && cx.tys.ok(self_arg)
+                && cx.tys.ent(self_arg)[0] == tk::PARAM
+                && cx.tys.ent(self_arg)[1] == p_idx
+            {
+                if !assocs.as_slice().contains(&e[1]) {
+                    assocs.push(e[1]);
+                }
+                pargs[1..].iter().all(|&a| {
+                    a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
+                })
+            } else {
+                pargs.iter().all(|&a| {
+                    a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
+                })
+            }
+        }
+        tk::ADT => cx.tys.list(e[2]).iter().all(|&a| {
+            a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
+        }),
+        tk::TUPLE => cx.tys.list(e[1]).iter().all(|&a| collect_ret_projs(cx, a, p_idx, assocs, depth + 1)),
+        tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ARRAY | tk::SLICE => {
+            collect_ret_projs(cx, e[1], p_idx, assocs, depth + 1)
+        }
+        tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => true,
+        _ => false,
+    }
+}
+
+/// Whether passing `w` (or `&[mut] w` when `by_ref` is true), where `w: Adt<'a, Rest...>` is a multi-region ADT,
+/// to generic parameter `arg_idx` of `d` (`f: F` / `f: &[mut] F`) can only flow `w.INNER` (never `w.TOP = 'a`) into
+/// `d`'s return value: every mention of `F` in `d`'s return type is projected through `F::Assoc`, `F` carries no
+/// lifetime outlives bound (`F: 'x`), and every `impl Tr<...> for Adt<'a, ...>` for the relevant trait
+/// bounds/projections drops `'a` from both the trait args and those associated types (e.g. `postcard-core`'s
+/// `try_take_str(&mut ByRef<'_, Slice<'de>>)` and `serde(untagged)` `deserialize(ContentRefDe<'_, 'de, E>)`).
+fn generic_param_arg_adt_inner_only(
+    cx: &crate::Cx<'_>,
+    d: u32,
+    arg_idx: usize,
+    adt_ty: u32,
+    by_ref: bool,
+) -> bool {
+    if !cx.tys.ok(adt_ty) || cx.tys.ent(adt_ty)[0] != tk::ADT {
+        return false;
+    }
+    let adt = cx.tys.ent(adt_ty)[1];
+    let fn_ty = cx.w.ty_of.get(d as usize).copied().unwrap_or(0);
+    if !cx.tys.ok(fn_ty) || cx.tys.ent(fn_ty)[0] != tk::FN_PTR {
+        return false;
+    }
+    let sig_list = cx.tys.list(cx.tys.ent(fn_ty)[1]);
+    if sig_list.len() < 2 + arg_idx {
+        return false;
+    }
+    let param_ty = sig_list[1 + arg_idx];
+    let ret_ty = *sig_list.last().unwrap();
+    let inner_param = if by_ref {
+        if !cx.tys.ok(param_ty) || !matches!(cx.tys.ent(param_ty)[0], tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        cx.tys.ent(param_ty)[1]
+    } else {
+        param_ty
+    };
+    if !cx.tys.ok(inner_param) || cx.tys.ent(inner_param)[0] != tk::PARAM {
+        return false;
+    }
+    let p_idx = cx.tys.ent(inner_param)[1];
+    let parent = cx.w.parent(d);
+    let param_sym = if p_idx == 0
+        && parent != concorde_check::ast::NONE
+        && cx.w.kind(parent) == concorde_resolve::consts::dk::TRAIT
+    {
+        Some(cx.ar.sym_self)
+    } else {
+        [d, parent].into_iter().find_map(|owner| {
+            let pds = cx.f.param_defs.get(&owner)?;
+            pds.iter().find_map(|&pd| {
+                (cx.f.param_index.get(&pd).copied() == Some(p_idx))
+                    .then(|| cx.w.defs.get(pd as usize).map(|x| x.name))
+                    .flatten()
+            })
+        })
+    };
+    let Some(param_sym) = param_sym else {
+        return false;
+    };
+    let fn_node = cx.w.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+    let parent_node = if parent != concorde_check::ast::NONE {
+        cx.w.defs.get(parent as usize).map_or(u32::MAX, |x| x.node)
+    } else {
+        u32::MAX
+    };
+    if crate::sig_adt::fn_param_has_outlives_bound(cx.ar, fn_node, parent_node, param_sym) {
+        return false;
+    }
+    let mut assocs = SmallU32::default();
+    if !collect_ret_projs(cx, ret_ty, p_idx, &mut assocs, 0) {
+        return false;
+    }
+    let mut traits = SmallU32::default();
+    for &ai in assocs.as_slice() {
+        let tr = cx.w.parent(ai);
+        if tr != concorde_check::ast::NONE && !traits.as_slice().contains(&tr) {
+            traits.push(tr);
+        }
+    }
+    let trait_has_lt = |tr: u32| -> bool {
+        if cx.tys.lifetimes.contains_key(&tr) {
+            return true;
+        }
+        let tn = cx.w.defs.get(tr as usize).map_or(u32::MAX, |x| x.node);
+        cx.ar.kind(tn) == k::TRAIT
+            && cx.ar.kids(tn).any(|c| {
+                cx.ar.kind(c) == k::GENERICS && cx.ar.kids(c).any(|g| cx.ar.kind(g) == k::LIFETIME_PARAM)
+            })
+    };
+    if parent != concorde_check::ast::NONE
+        && cx.w.kind(parent) == concorde_resolve::consts::dk::TRAIT
+        && p_idx == 0
+        && trait_has_lt(parent)
+        && !traits.as_slice().contains(&parent)
+    {
+        traits.push(parent);
+    }
+    for owner in [d, parent] {
+        if owner == concorde_check::ast::NONE {
+            continue;
+        }
+        for pr in cx.w.preds_of(owner) {
+            if pr.kind != concorde_ty::consts::pk::TRAIT || pr.a == 0 {
+                continue;
+            }
+            let pargs = cx.tys.list(pr.a);
+            let Some(&sarg) = pargs.first() else { continue };
+            if sarg & concorde_ty::consts::CONST_TAG == 0
+                && cx.tys.ok(sarg)
+                && cx.tys.ent(sarg)[0] == tk::PARAM
+                && cx.tys.ent(sarg)[1] == p_idx
+                && (pargs.len() > 1 || trait_has_lt(pr.b))
+                && !traits.as_slice().contains(&pr.b)
+            {
+                traits.push(pr.b);
+            }
+        }
+    }
+    if traits.is_empty() {
+        return false;
+    }
+    for &tr in traits.as_slice() {
+        let Some(&seg) = cx.w.tseg.get(tr as usize) else { return false };
+        if seg[0] >= seg[2] || (seg[2] as usize) > cx.w.tent.len() {
+            return false;
+        }
+        let entries = &cx.w.tent[seg[0] as usize..seg[2] as usize];
+        if entries.iter().any(|en| {
+            let st = cx.w.impls[en[2] as usize].self_ty;
+            cx.tys.ok(st) && cx.tys.kind(st) == tk::PARAM
+        }) {
+            return false;
+        }
+        let mut saw = false;
+        for en in entries {
+            let imp = &cx.w.impls[en[2] as usize];
+            if cx.tys.ok(imp.self_ty) {
+                let ie = cx.tys.ent(imp.self_ty);
+                if ie[0] == tk::ADT && ie[1] == adt {
+                    saw = true;
+                    let imp_node = cx.w.defs.get(imp.def as usize).map_or(u32::MAX, |x| x.node);
+                    let mut an = SmallU32::default();
+                    for &ai in assocs.as_slice() {
+                        if cx.w.parent(ai) == tr {
+                            let Some(ad) = cx.w.assoc_like(imp.def, ai) else { return false };
+                            let anode = cx.w.defs.get(ad as usize).map_or(u32::MAX, |x| x.node);
+                            if anode == u32::MAX {
+                                return false;
+                            }
+                            an.push(anode);
+                        }
+                    }
+                    if !crate::sig_adt::adt_impl_drops_leading_lt(cx.ar, imp_node, an.as_slice()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if !saw {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether every mention of type parameter `sym` in fn `d`'s lowered return type is inside `<Param as Trait>::Assoc`
 /// projections whose concrete impls for `args[param_idx]` drop all regions of `args[param_idx]` (e.g.
 /// `BinaryReader::visit_operator(&mut SingleFrameAdapter { visitor: &mut OperatorFactory }) -> Result<T::Output>`).
@@ -1105,44 +1350,6 @@ fn proj_out_drops_param_regions(
     }
     let Some(&ret_ty) = cx.tys.list(cx.tys.ent(fn_ty)[1]).last() else { return false };
     let mut assocs = SmallU32::default();
-    fn collect_ret_projs(cx: &crate::Cx<'_>, t: u32, p_idx: u32, assocs: &mut SmallU32, depth: u32) -> bool {
-        if depth >= 10 || !cx.tys.ok(t) {
-            return false;
-        }
-        let e = cx.tys.ent(t);
-        match e[0] {
-            tk::PARAM => e[1] != p_idx,
-            tk::ALIAS_PROJ => {
-                let pargs = cx.tys.list(e[2]);
-                let Some(&self_arg) = pargs.first() else { return false };
-                if self_arg & concorde_ty::consts::CONST_TAG == 0
-                    && cx.tys.ok(self_arg)
-                    && cx.tys.ent(self_arg)[0] == tk::PARAM
-                    && cx.tys.ent(self_arg)[1] == p_idx
-                {
-                    if !assocs.as_slice().contains(&e[1]) {
-                        assocs.push(e[1]);
-                    }
-                    pargs[1..].iter().all(|&a| {
-                        a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
-                    })
-                } else {
-                    pargs.iter().all(|&a| {
-                        a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
-                    })
-                }
-            }
-            tk::ADT => cx.tys.list(e[2]).iter().all(|&a| {
-                a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
-            }),
-            tk::TUPLE => cx.tys.list(e[1]).iter().all(|&a| collect_ret_projs(cx, a, p_idx, assocs, depth + 1)),
-            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ARRAY | tk::SLICE => {
-                collect_ret_projs(cx, e[1], p_idx, assocs, depth + 1)
-            }
-            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => true,
-            _ => false,
-        }
-    }
     if !collect_ret_projs(cx, ret_ty, p_idx as u32, &mut assocs, 0) || assocs.is_empty() {
         return false;
     }

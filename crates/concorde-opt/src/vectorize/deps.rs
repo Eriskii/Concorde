@@ -145,9 +145,9 @@ fn conditional(p: &mut Plan) -> Result<(), &'static str> {
         // check verifies the whole `<= 64`-byte span lies on one 4 KiB page.
         let same_inv = a.step == 0
             && a.step_lin.is_none()
-            && p.accesses.iter().any(|b| {
-                p.graph.at(b.mask) == Node::True && b.group == a.group && b.step == 0 && b.step_lin.is_none()
-            });
+            && p.accesses
+                .iter()
+                .any(|b| p.graph.at(b.mask) == Node::True && b.group == a.group && b.step == 0 && b.step_lin.is_none());
         if same_inv {
             if !same_page.contains(&a.group) {
                 same_page.push(a.group);

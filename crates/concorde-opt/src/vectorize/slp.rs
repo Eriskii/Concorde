@@ -15,7 +15,9 @@ mod segment;
 mod tree;
 
 use crate::OptTarget;
-use crate::ir::{BlockId, DomTree, FCmpOp, FltBinOp, ICmpOp, Inst, IntBinOp, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem};
+use crate::ir::{
+    BlockId, DomTree, FCmpOp, FltBinOp, ICmpOp, Inst, IntBinOp, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem,
+};
 use crate::loops::{LoopForest, NONE};
 use crate::scev::{Atom, Defs, Lin};
 use segment::{Segment, Values, View};
@@ -295,12 +297,14 @@ fn match_i64_dup32(f: &SsaFn, defs: &Defs, v: Val) -> Option<(Val, bool)> {
             // Also handle `Or(z, Shl(z, 32))` where `z = ZExt(I32 -> I64, Trunc(I32, base))`!
             if base == q
                 && let Some(&Inst::ZExt { src_ty: Ty::I32, dst_ty: Ty::I64, src, .. }) = defs.inst(f, q)
-                && let Some(&Inst::Trunc { dst_ty: Ty::I32, src: tsrc, .. }) = defs.inst(f, strip_copy_val(f, defs, src))
+                && let Some(&Inst::Trunc { dst_ty: Ty::I32, src: tsrc, .. }) =
+                    defs.inst(f, strip_copy_val(f, defs, src))
             {
                 return Some((strip_copy_val(f, defs, tsrc), false));
             }
         }
-        if let Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs: base_raw, imm: 32, .. }) = defs.inst(f, p) {
+        if let Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs: base_raw, imm: 32, .. }) = defs.inst(f, p)
+        {
             let base = strip_copy_val(f, defs, base_raw);
             if is_hi32_mask_of(q, base) {
                 return Some((base, true));
@@ -540,10 +544,12 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                             let ts = strip_copy_val(f, &defs, tsrc);
                             let hit = if let Some((rv, half)) = extract_half(f, &defs, ts) {
                                 Some((rv, half * 2))
-                            } else if let Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm: 32, .. }) =
-                                defs.inst(f, ts)
+                            } else if let Some(&Inst::IntBinImm {
+                                ty: Ty::I64, op: IntBinOp::LShr, lhs, imm: 32, ..
+                            }) = defs.inst(f, ts)
                             {
-                                extract_half(f, &defs, strip_copy_val(f, &defs, lhs)).map(|(rv, half)| (rv, half * 2 + 1))
+                                extract_half(f, &defs, strip_copy_val(f, &defs, lhs))
+                                    .map(|(rv, half)| (rv, half * 2 + 1))
                             } else {
                                 None
                             };
@@ -561,9 +567,7 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                             f.blocks[bi].insts[ii] = Inst::VecConst { dst, lo: val, hi: val };
                             round_done += 1;
                             rewrote = true;
-                        } else if allow_dup32
-                            && let Some((base, hi_half)) = match_i64_dup32(f, &defs, s)
-                        {
+                        } else if allow_dup32 && let Some((base, hi_half)) = match_i64_dup32(f, &defs, s) {
                             if let Some((rv, half)) = extract_half(f, &defs, base) {
                                 let lane = half * 2 + u8::from(hi_half);
                                 let sc = f.new_val(Ty::F32);
@@ -583,7 +587,11 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 && no_mem_write(&f.blocks[bi].insts[i0 + 1..ii])
                             {
                                 let sc = f.new_val(Ty::F32);
-                                insert_before.push((bi, ii, Inst::Load { dst: sc, ty: Ty::F32, ptr: p0, off: load_off }));
+                                insert_before.push((
+                                    bi,
+                                    ii,
+                                    Inst::Load { dst: sc, ty: Ty::F32, ptr: p0, off: load_off },
+                                ));
                                 f.blocks[bi].insts[ii] = Inst::VecSplat { dst, elem: VecElem::F32, src: sc };
                                 replaced_loads.insert(base);
                                 round_done += 1;
@@ -591,9 +599,13 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                             }
                         }
                     }
-                    Inst::VecBin { dst, elem, op: op @ (VecBinOp::Shl | VecBinOp::LShr | VecBinOp::AShr), lhs, rhs }
-                        if !elem.is_float() =>
-                    {
+                    Inst::VecBin {
+                        dst,
+                        elem,
+                        op: op @ (VecBinOp::Shl | VecBinOp::LShr | VecBinOp::AShr),
+                        lhs,
+                        rhs,
+                    } if !elem.is_float() => {
                         let r = strip_copy_val(f, &defs, rhs);
                         let lane_k = match defs.inst(f, r).cloned() {
                             Some(Inst::VecConst { lo, hi, .. }) if lo == hi => uniform_vec_lane(lo, elem),
@@ -729,7 +741,13 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 insert_before.push((
                                     bi,
                                     ii,
-                                    Inst::VecExtract { dst: sc, dst_ty: Ty::F32, elem: VecElem::F32, vec: rv, lane: src_lane },
+                                    Inst::VecExtract {
+                                        dst: sc,
+                                        dst_ty: Ty::F32,
+                                        elem: VecElem::F32,
+                                        vec: rv,
+                                        lane: src_lane,
+                                    },
                                 ));
                                 f.blocks[bi].insts[ii] =
                                     Inst::VecInsert { dst, elem: VecElem::F32, vec: rv, lane: dst_lane, val: sc };
@@ -800,9 +818,7 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 let l1 = forest.of_block[bi];
                                 l0 != NONE && l0 == l1 && !loop_has_call[l0 as usize]
                             };
-                            !fn_has_call
-                                || same_cf_loop
-                                || (preds[bi].len() == 1 && preds[bi][0].index() == def_bb)
+                            !fn_has_call || same_cf_loop || (preds[bi].len() == 1 && preds[bi][0].index() == def_bb)
                         }
                     });
                     if let Some((prev, _, _)) = hit {
@@ -1160,11 +1176,13 @@ fn straight_with(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said, 
                         if dead_any {
                             defs.again(f, BlockId(b as u32), from);
                         }
-                        debug_assert!(f.val_ty.len() > 4096 || {
-                            let mut check = Vec::new();
-                            fill_uses(f, &mut check);
-                            *uses == check
-                        });
+                        debug_assert!(
+                            f.val_ty.len() > 4096 || {
+                                let mut check = Vec::new();
+                                fill_uses(f, &mut check);
+                                *uses == check
+                            }
+                        );
                         work += len;
                         if work > WORK {
                             return done + 1;
@@ -1243,8 +1261,8 @@ fn pick(
                 let gain = t.grow_wide2(at.iter().map(|x| x.1).collect()).map(|()| t.gain());
                 said(w.f, seg.block, two, gain);
                 if let Some(g) = gain.filter(|&g| g >= least) {
-                    let messy = one > 2
-                        && t.nodes.iter().any(|n| matches!(n.kind, tree::Kind::Gather | tree::Kind::Perm(_)));
+                    let messy =
+                        one > 2 && t.nodes.iter().any(|n| matches!(n.kind, tree::Kind::Gather | tree::Kind::Perm(_)));
                     if messy {
                         let mut ti = Tree::new(w, seg, uses, target, pre);
                         if let Some(gi) = ti.grow_interleave2(at.iter().map(|x| x.1).collect()).map(|()| ti.gain())
@@ -1573,11 +1591,8 @@ fn bool_cmp_reduce_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<BoolCmpRe
             pairs = order.into_iter().map(|i| pairs[i]).collect();
         }
         let (lhs_v, rhs_v): (Vec<Arg>, Vec<Arg>) = pairs.into_iter().unzip();
-        let in_seg_cnt = lhs_v
-            .iter()
-            .chain(&rhs_v)
-            .filter(|a| matches!(**a, Arg::Val(v) if seg.find(w.defs, v).is_some()))
-            .count();
+        let in_seg_cnt =
+            lhs_v.iter().chain(&rhs_v).filter(|a| matches!(**a, Arg::Val(v) if seg.find(w.defs, v).is_some())).count();
         if in_seg_cnt < 2 {
             continue;
         }
@@ -1715,10 +1730,8 @@ fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<Tu
                 if phis.len() < 2 {
                     continue;
                 }
-                let vals: Vec<Val> = phis
-                    .iter()
-                    .filter_map(|p| p.args.iter().find(|&&(bb, _)| bb == from).map(|&(_, v)| v))
-                    .collect();
+                let vals: Vec<Val> =
+                    phis.iter().filter_map(|p| p.args.iter().find(|&&(bb, _)| bb == from).map(|&(_, v)| v)).collect();
                 push_groups(&vals, false, &mut out);
             }
             // Split-body loop: a block in a loop (e.g. `glam_loop` header before `if rcp > 0.0`) computes
@@ -1730,9 +1743,7 @@ fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<Tu
                 if phis.len() >= 2 {
                     let vals: Vec<Val> = phis
                         .iter()
-                        .filter_map(|p| {
-                            p.args.iter().find_map(|&(_, v)| seg.find(w.defs, v).map(|_| v))
-                        })
+                        .filter_map(|p| p.args.iter().find_map(|&(_, v)| seg.find(w.defs, v).map(|_| v)))
                         .collect();
                     push_groups(&vals, false, &mut out);
                 }
@@ -1750,7 +1761,13 @@ struct ReduceSeed {
 }
 
 /// Extracts a horizontal-reduction node (`IntBin` or `Select(ICmp)` `Min`/`Max`) at segment index `idx`.
-fn red_node(w: &View, seg: &Segment, insts: &[Inst], uses: &[u32], idx: usize) -> Option<(Ty, VecBinOp, Val, Val, Option<u32>)> {
+fn red_node(
+    w: &View,
+    seg: &Segment,
+    insts: &[Inst],
+    uses: &[u32],
+    idx: usize,
+) -> Option<(Ty, VecBinOp, Val, Val, Option<u32>)> {
     match insts[idx] {
         Inst::IntBin { ty, op, lhs, rhs, .. } if ty != Ty::Ptr => Some((ty, is_red_op(op)?, lhs, rhs, None)),
         Inst::Select { ty, cond, tval, fval, .. } if ty != Ty::Ptr && ty != Ty::I64 && uses[cond.index()] == 1 => {
@@ -1893,12 +1910,7 @@ fn reduce_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<ReduceSeed> {
             order.sort_by_key(|x| x.1);
             leaves = order.into_iter().map(|(i, _)| leaves[i]).collect();
         }
-        out.push(ReduceSeed {
-            op: vop,
-            elem,
-            members,
-            leaves: leaves.into_iter().map(Arg::Val).collect(),
-        });
+        out.push(ReduceSeed { op: vop, elem, members, leaves: leaves.into_iter().map(Arg::Val).collect() });
     }
     out
 }
@@ -1920,17 +1932,13 @@ fn flt_reduce_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<FltReduceSeed>
     }
     let flt_node = |idx: usize| -> Option<(Ty, OrdOp, Val, Val, Option<u32>)> {
         match insts[idx] {
-            Inst::FltBin { ty: ty @ (Ty::F32 | Ty::F64), op: op @ (FltBinOp::FAdd | FltBinOp::FMul), lhs, rhs, .. } => {
-                Some((ty, OrdOp::Flt(op), lhs, rhs, None))
-            }
+            Inst::FltBin {
+                ty: ty @ (Ty::F32 | Ty::F64), op: op @ (FltBinOp::FAdd | FltBinOp::FMul), lhs, rhs, ..
+            } => Some((ty, OrdOp::Flt(op), lhs, rhs, None)),
             Inst::Select { ty: ty @ (Ty::F32 | Ty::F64), cond, tval, fval, .. } if uses[cond.index()] == 1 => {
                 let cj = seg.find(w.defs, cond)?;
                 let Inst::FCmp {
-                    ty: cty,
-                    op: cmp @ (FCmpOp::Lt | FCmpOp::Le | FCmpOp::Gt | FCmpOp::Ge),
-                    lhs,
-                    rhs,
-                    ..
+                    ty: cty, op: cmp @ (FCmpOp::Lt | FCmpOp::Le | FCmpOp::Gt | FCmpOp::Ge), lhs, rhs, ..
                 } = insts[cj as usize]
                 else {
                     return None;
@@ -2125,13 +2133,7 @@ fn flt_reduce_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<FltReduceSeed>
             RawArg::Step(s) => OrdArg::Step(s),
         };
         let steps = raw_steps.into_iter().map(|(a, b)| (map_arg(a), map_arg(b))).collect();
-        out.push(FltReduceSeed {
-            op,
-            elem,
-            members,
-            leaves: leaves.into_iter().map(Arg::Val).collect(),
-            steps,
-        });
+        out.push(FltReduceSeed { op, elem, members, leaves: leaves.into_iter().map(Arg::Val).collect(), steps });
     }
     out
 }

@@ -686,7 +686,9 @@ impl<'a> SelCx<'a> {
                 {
                     cur = rhs;
                 }
-                Inst::VecSplat { elem: crate::ir::VecElem::I64, src, .. } => {
+                Inst::VecSplat { elem: crate::ir::VecElem::I64, src, .. }
+                    if self.use_cnt[cur.index()] == 1 =>
+                {
                     return Err(self.strip_copies(src));
                 }
                 _ => break,
@@ -1533,6 +1535,85 @@ impl<'a> SelCx<'a> {
         } else {
             None
         }
+    }
+
+    /// Matches 4 contiguous intra-block 32-bit loads packed into a `V128`:
+    /// `VecSplat(F32|I32, Load(p, off)) -> VecInsert(1, Load(p, off+4)) -> VecInsert(2, Load(p, off+8)) -> VecInsert(3, Load(p, off+12))`
+    /// -> 1 single `Load(V128, [p + off])` (`movdqu`), killing 16+ scalar loads and 60+ emergency spills in `glam`!
+    #[allow(clippy::too_many_arguments)]
+    fn match_vec_pack_4x32_load(
+        &self,
+        bi: usize,
+        ii: usize,
+        elem: crate::ir::VecElem,
+        vec: Val,
+        lane: u8,
+        val3: Val,
+        expect_fused: bool,
+    ) -> Option<(Val, i32, [usize; 7])> {
+        let want_ty = match elem {
+            crate::ir::VecElem::F32 => Ty::F32,
+            crate::ir::VecElem::I32 => Ty::I32,
+            _ => return None,
+        };
+        if lane != 3 {
+            return None;
+        }
+        let check_inst = |v: Val| -> Option<usize> {
+            let (db, di) = self.def_loc.get(v.index()).copied().flatten()?;
+            if db != bi || self.fused[bi][di] != expect_fused {
+                return None;
+            }
+            if !expect_fused && self.rem_uses[v.index()] != 1 {
+                return None;
+            }
+            Some(di)
+        };
+        let check_load = |v: Val| -> Option<(usize, Val, i32)> {
+            let li = check_inst(v)?;
+            let Inst::Load { ty, ptr, off, .. } = self.f.blocks[bi].insts[li] else {
+                return None;
+            };
+            if ty != want_ty || !self.can_fold_load_at(bi, li, ii) {
+                return None;
+            }
+            Some((li, ptr, off))
+        };
+
+        let (li3, ptr, o3) = check_load(val3)?;
+        let i2 = check_inst(vec)?;
+        let Inst::VecInsert { elem: e2, vec: v1, lane: 2, val: val2, .. } = self.f.blocks[bi].insts[i2] else {
+            return None;
+        };
+        if e2 != elem {
+            return None;
+        }
+        let (li2, p2, o2) = check_load(val2)?;
+        let i1 = check_inst(v1)?;
+        let Inst::VecInsert { elem: e1, vec: v0, lane: 1, val: val1, .. } = self.f.blocks[bi].insts[i1] else {
+            return None;
+        };
+        if e1 != elem {
+            return None;
+        }
+        let (li1, p1, o1) = check_load(val1)?;
+        let i0 = check_inst(v0)?;
+        let val0 = match self.f.blocks[bi].insts[i0] {
+            Inst::VecSplat { elem: e0, src, .. } if e0 == elem => src,
+            Inst::VecInsert { elem: e0, lane: 0, val, .. } if e0 == elem => val,
+            _ => return None,
+        };
+        let (li0, p0, o0) = check_load(val0)?;
+        if p0 != ptr || p1 != ptr || p2 != ptr {
+            return None;
+        }
+        if o0.checked_add(4) != Some(o1)
+            || o0.checked_add(8) != Some(o2)
+            || o0.checked_add(12) != Some(o3)
+        {
+            return None;
+        }
+        Some((ptr, o0, [i2, i1, i0, li3, li2, li1, li0]))
     }
 
     /// True if the x86_64 instruction defining `val` unconditionally zeroes upper bits `>= bits`.
@@ -2997,7 +3078,14 @@ impl<'a> SelCx<'a> {
                     }
                 }
                 Inst::VecInsert { elem, vec, lane, val, .. } => {
-                    if let Some((w0, w1)) = self.match_vec_pack_from_u64_pair(elem, vec, lane, val) {
+                    if let Some((ptr, off0, fused_idxs)) =
+                        self.match_vec_pack_4x32_load(bi, ii, elem, vec, lane, val, false)
+                    {
+                        for fi in fused_idxs {
+                            self.mark_fused(bi, fi);
+                        }
+                        self.premark_mem_addr(bi, ptr, off0);
+                    } else if let Some((w0, w1)) = self.match_vec_pack_from_u64_pair(elem, vec, lane, val) {
                         self.replace_pure_operands(bi, &[w0, w1], &[vec, val]);
                     }
                 }
@@ -3010,6 +3098,7 @@ impl<'a> SelCx<'a> {
                     if let Some(PairedVec::Load16 { ptr, off, .. }) = self.paired_vec[dst.index()] {
                         self.premark_mem_addr(bi, ptr, off);
                     } else if self.vec_lo64_only[dst.index()]
+                        && self.rem_uses[src.index()] == 1
                         && let Some(li) = self.fusible_any_mem_load(bi, src, Ty::I64, ii)
                     {
                         self.mark_fused(bi, li);
@@ -5385,6 +5474,11 @@ impl<'a> SelCx<'a> {
                 }
             }
             Inst::VecInsert { dst, elem, vec, lane, val } => {
+                if let Some((ptr, off0, _)) = self.match_vec_pack_4x32_load(bi, ii, elem, vec, lane, val, true) {
+                    let mem = self.resolve_mem_addr(bi, ptr, off0);
+                    out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::V128, mem });
+                    return Some(());
+                }
                 if let Some((w0, w1)) = self.match_vec_pack_from_u64_pair(elem, vec, lane, val) {
                     let d = self.vreg(dst);
                     let x0 = self.mf.new_vreg(X64RegClass::Xmm);

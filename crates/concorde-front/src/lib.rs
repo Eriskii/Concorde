@@ -27,6 +27,7 @@ pub mod snapshot;
 pub mod splice;
 mod upload;
 pub mod world;
+pub mod world_store;
 
 pub use cfgattr::CfgAttrStats;
 pub use concorde_load::{StdTier, TargetSpec, detect_crate_std_tier};
@@ -40,6 +41,10 @@ pub use snapshot::{
     run_from_snapshot_with,
 };
 pub use world::{World, WorldRest};
+pub use world_store::{
+    CratePrefixBuilder, CratePrefixImage, ENV_NO_STORE, ENV_STORE_DIR, MappedWorldImage, StoreKey, StoreKeyInputs,
+    WORLD_STORE_ABI_VERSION, WORLD_STORE_MAGIC, WORLD_STORE_VERSION, WorldStore, hash_def_path, hash_symbol_name,
+};
 
 /// Every library the front half runs, for `concorde_gpu::boot_at_start!(concorde_front::specs)`: with it the shaders are
 /// compiled and the pipelines created on boot threads while the loader reads files (without it the first use of each

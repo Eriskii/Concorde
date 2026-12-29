@@ -205,6 +205,13 @@ pub fn compile_fn_for_target_with_context_pin(
     }
     let _t = scope("a64.emit");
     let nf = emit_mfunc_for_target(&mf, target)?;
+    if target == A64Target::Macos
+        && pin.is_none()
+        && crate::emit_sme::sme_enabled()
+        && let Some(sme_nf) = crate::vectorize::sme::try_wrap_sme_fn(f, &nf)
+    {
+        return Some(sme_nf);
+    }
     if let Some(c) = clobbers {
         c.publish(f.func_id, overwritten_a64(&mf, f.func_id, c));
     }
@@ -1298,7 +1305,11 @@ impl Emitter {
                     _ => crate::prefetch::PrefetchLocality::L3Keep,
                 };
                 let prfop = loc.arm64_prfop(access);
-                if let Some(w) = crate::prefetch::encode_a64_prfm_imm(p as u8, off, prfop) {
+                // Align unaligned offsets down to their 64-byte cache line so every offset in
+                // `-256..=32767` (e.g. `0x58c -> 0x580`) emits 1-insn `prfm`/`prfum` with ZERO `T0` clobber.
+                let prfm_word = crate::prefetch::encode_a64_prfm_imm(p as u8, off, prfop)
+                    .or_else(|| crate::prefetch::encode_a64_prfm_imm(p as u8, off & !63, prfop));
+                if let Some(w) = prfm_word {
                     self.push(w);
                 } else {
                     self.emit_addr_offset(T0, p, off);
@@ -10739,5 +10750,55 @@ pub(crate) mod tests {
         u[8..].copy_from_slice(&lo_u.to_le_bytes());
         let want: [u8; 16] = std::array::from_fn(|i| a[i].wrapping_add(u[i]) ^ a[i]);
         assert_eq!(got, want, "ldr q literal pool must execute bit-exact on Apple Silicon!");
+    }
+
+    #[test]
+    fn prefetch_unaligned_offset_aligns_without_clobbering_t0() {
+        use crate::isel::MBlock;
+        let (x0, x1, x16) = (VReg::phys(0), VReg::phys(1), VReg::phys(16));
+        let mf = MFunc::test_new(vec![MBlock::test_new(
+            vec![
+                MInst::Mov { dst: x16, src: x1, class: RegClass::Gpr },
+                MInst::Prefetch { base: x0, off: 0x58c, write: false, locality: 1 },
+                MInst::Mov { dst: x0, src: x16, class: RegClass::Gpr },
+                MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+            ],
+            vec![],
+        )]);
+        let nf = emit_mfunc_for_target(&mf, A64Target::Macos).expect("emit unaligned prefetch");
+        let want_prfm = crate::prefetch::encode_a64_prfm_imm(0, 0x580, 0).unwrap();
+        assert_eq!(nf.words.len(), 4, "0x58c prefetch must emit 1-insn prfm without T0 add: {:#x?}", nf.words);
+        assert_eq!(nf.words[1], want_prfm, "expected prfm [x0, #0x580]");
+
+        let mut defs_small = 0u32;
+        crate::peep_a64::for_each_phys_def(
+            &MInst::Prefetch { base: x0, off: 0x58c, write: false, locality: 1 },
+            |r, is_gpr| {
+                if is_gpr && r < 31 {
+                    defs_small |= 1u32 << r;
+                }
+            },
+        );
+        assert_eq!(defs_small, 0, "in-range prefetch must not mark scratch defs");
+
+        let mut defs_large = 0u32;
+        crate::peep_a64::for_each_phys_def(
+            &MInst::Prefetch { base: x0, off: 65536, write: false, locality: 1 },
+            |r, is_gpr| {
+                if is_gpr && r < 31 {
+                    defs_large |= 1u32 << r;
+                }
+            },
+        );
+        assert_ne!(defs_large & (1u32 << 16), 0, "huge-offset prefetch must report T0 (x16) clobber");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let jit = load_native_jit(vec![("_w131_pf_t0", nf)]);
+            let func: extern "C" fn(u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w131_pf_t0")).unwrap() as usize) };
+            let sentinel = 0xDEAD_BEEF_CAFE_BABEu64;
+            assert_eq!(func(0, sentinel), sentinel, "live x16 must survive unaligned prefetch");
+        }
     }
 }

@@ -14,11 +14,13 @@ mod devaids;
 mod errors;
 mod generate;
 mod inc;
+mod inc_opt;
 mod inc_patch;
 mod libs;
 mod mem_run;
 mod modwalk;
 mod native;
+mod pgo;
 mod pipeline;
 mod pm;
 mod rss;
@@ -26,6 +28,7 @@ mod rustc;
 mod sched;
 mod score;
 mod sig;
+mod store;
 mod superopt_ssa;
 mod sysroot;
 mod tables;
@@ -46,7 +49,7 @@ fn cached_args() -> &'static Result<Vec<String>, String> {
     ARGS.get_or_init(|| {
         let raw: Vec<String> = std::env::args().collect();
         if raw.len() <= 1
-            || raw.get(1).is_some_and(|a| a == "cargo")
+            || raw.get(1).is_some_and(|a| matches!(a.as_str(), "cargo" | "store" | "pgo-sample"))
             || chip_test::is_requested(&raw)
             || cli::is_help_request(&raw)
         {
@@ -64,7 +67,7 @@ fn wants_gpu() -> bool {
         return false;
     };
     if args.len() <= 1
-        || args.get(1).is_some_and(|a| a == "cargo")
+        || args.get(1).is_some_and(|a| matches!(a.as_str(), "cargo" | "store" | "pgo-sample"))
         || chip_test::is_requested(args)
         || cli::is_help_request(args)
         || cli::is_rustdoc_test(args)
@@ -333,9 +336,35 @@ fn main() {
     }
     if cli::is_help_request(args) {
         let sub = args.get(1).map(String::as_str).filter(|s| {
-            matches!(*s, "build" | "check" | "scoreboard" | "rustc" | "precompile-std" | "precompile" | "run" | "watch")
+            matches!(
+                *s,
+                "build"
+                    | "check"
+                    | "scoreboard"
+                    | "rustc"
+                    | "precompile-std"
+                    | "precompile"
+                    | "run"
+                    | "watch"
+                    | "store"
+                    | "pgo-sample"
+            )
         });
         println!("{}", cli::usage_for(sub));
+        std::process::exit(0);
+    }
+    if args.get(1).is_some_and(|a| a == "store") {
+        if let Err(e) = store::run_store_cli(&args[2..]) {
+            eprintln!("concorde: error: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    if args.get(1).is_some_and(|a| a == "pgo-sample") {
+        if let Err(e) = pgo::run_pgo_sample_cli(&args[2..]) {
+            eprintln!("concorde: error: {e}");
+            std::process::exit(1);
+        }
         std::process::exit(0);
     }
     if args.len() <= 1 {

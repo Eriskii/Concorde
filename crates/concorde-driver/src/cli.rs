@@ -299,7 +299,18 @@ pub(crate) fn build_script_threads(cpu_threads: usize) -> usize {
 pub(crate) fn is_help_request(args: &[String]) -> bool {
     match args.get(1).map(String::as_str) {
         Some("-h" | "--help" | "help") => true,
-        Some("build" | "check" | "scoreboard" | "rustc" | "precompile-std" | "precompile" | "run" | "watch") => {
+        Some(
+            "build"
+                | "check"
+                | "scoreboard"
+                | "rustc"
+                | "precompile-std"
+                | "precompile"
+                | "run"
+                | "watch"
+                | "store"
+                | "pgo-sample",
+        ) => {
             args[2..].iter().take_while(|a| a.as_str() != "--").any(|a| a == "-h" || a == "--help")
         }
         _ => false,
@@ -603,6 +614,60 @@ fn parse_incremental_dir(args: &[String], cg: &CodegenOpts, under_cargo: bool) -
     None
 }
 
+/// Resolves stateless function/SCC-level incremental `-O3` optimization cache directory
+/// (`--inc-opt`, `--inc-opt=<dir>`, `--no-inc-opt`, or `CONCORDE_INC_OPT=1|<dir>`).
+fn parse_inc_opt_dir(args: &[String]) -> Option<std::path::PathBuf> {
+    let mut cli_choice: Option<Option<std::path::PathBuf>> = None;
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "--no-inc-opt" {
+            cli_choice = Some(None);
+        } else if a == "--inc-opt" {
+            cli_choice = Some(Some(std::path::PathBuf::new()));
+        } else if let Some(dir) = a.strip_prefix("--inc-opt=") {
+            cli_choice = Some(Some(std::path::PathBuf::from(dir)));
+        }
+    }
+    if let Some(choice) = cli_choice {
+        return choice;
+    }
+    let env = std::env::var("CONCORDE_INC_OPT").ok()?;
+    let trimmed = env.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return None;
+    }
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on") {
+        Some(std::path::PathBuf::new())
+    } else {
+        Some(std::path::PathBuf::from(trimmed))
+    }
+}
+
+/// Resolves `--pgo-profile <path>`, `-C pgo-profile=<path>`, `-C profile-use=<path>`, or `CONCORDE_PGO_PROFILE`.
+fn parse_pgo_profile(args: &[String], cg: &CodegenOpts) -> Option<std::path::PathBuf> {
+    if let Some(p) = long_values(args, "--pgo-profile").pop().filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(p));
+    }
+    if let Some(p) = cg
+        .last("pgo-profile")
+        .flatten()
+        .or_else(|| cg.last("profile-use").flatten())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(std::path::PathBuf::from(p));
+    }
+    std::env::var_os("CONCORDE_PGO_PROFILE")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Resolves `--target TRIPLE` (last wins), defaulting to `TargetSpec::HOST` when omitted.
 pub(crate) fn parse_target(args: &[String]) -> Result<concorde_load::TargetSpec, String> {
     let Some(t) = long_values(args, "--target").pop() else {
@@ -853,6 +918,8 @@ pub(crate) fn cfg_of_with_mode(
         check_inc_out: incremental.as_ref().map(|_| std::sync::Arc::new(std::sync::Mutex::new(None))),
         incremental,
         incremental_explicit,
+        inc_opt: if for_compile { parse_inc_opt_dir(args) } else { None },
+        pgo_profile: if for_compile { parse_pgo_profile(args, &cg) } else { None },
         in_memory: args.iter().any(|a| a == "--in-memory" || a == "--mem"),
         edition,
         cfgs,
@@ -899,6 +966,8 @@ Usage:
   concorde watch --in-memory <file.rs> [OPTIONS] [-- <args...>]
   concorde precompile-std [--target <triple>] [--out <path>] [--sysroot <dir>]
   concorde precompile <lib.rs> [--crate-type lib] [-o <path.cpack>] [OPTIONS]
+  concorde store [status | clear]
+  concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--filter <bin>] -- <cmd> [args...]
   concorde cargo [--fast] [--incremental | --no-incremental] <cargo-args...>
   concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
   concorde scoreboard [file.rs] [-o out]
@@ -1004,6 +1073,22 @@ usage:
 
 Compiles and runs `<file.rs>`. With `--in-memory`, holds compiled code & compiler state in RAM with 0 bytes written to disk.";
 
+const USAGE_STORE: &str = "\
+usage:
+  concorde store [status | clear]
+
+Inspects or clears the global content-addressed store (`$CONCORDE_STORE_DIR` or `~/.concorde/store`).
+Set `CONCORDE_NO_STORE=1` to bypass the global store completely.";
+
+const USAGE_PGO_SAMPLE: &str = "\
+usage:
+  concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--filter <bin>] -- <cmd> [args...]
+  concorde pgo-sample --out <file.ccprof> --from-sample <sample.txt> [--filter <bin>]
+  concorde pgo-sample --out <file.ccprof> --from-pcs <pcs.txt> --binary <macho> [--slide <hex>]
+  concorde pgo-sample --inspect <file.ccprof>
+
+Collects or imports hardware/sampling profiles into portable `.ccprof` format for `--pgo-profile`.";
+
 pub(crate) fn usage_for(subcmd: Option<&str>) -> &'static str {
     match subcmd {
         Some("build") => USAGE_BUILD,
@@ -1012,6 +1097,8 @@ pub(crate) fn usage_for(subcmd: Option<&str>) -> &'static str {
         Some("rustc") => USAGE_RUSTC,
         Some("precompile-std" | "precompile") => USAGE_PRECOMPILE,
         Some("run" | "watch") => USAGE_RUN_WATCH,
+        Some("store") => USAGE_STORE,
+        Some("pgo-sample") => USAGE_PGO_SAMPLE,
         _ => USAGE,
     }
 }
@@ -1925,5 +2012,47 @@ mod tests {
         assert_eq!(prep.args, args(&["build", "--release"]));
         assert_eq!(prep.rustflags_env, Some(("RUSTFLAGS", "--no-superopt".into())));
         assert!(crate::rustc::validate_args(&args(&["-O3", "--no-superopt", "main.rs"])).is_ok());
+    }
+
+    #[test]
+    fn wave131_inc_opt_and_pgo_profile_cli_and_build_key() {
+        assert!(
+            crate::rustc::validate_args(&args(&[
+                "-O3",
+                "--inc-opt=/tmp/my-inc-opt",
+                "--pgo-profile",
+                "/tmp/app.ccprof",
+                "main.rs",
+            ]))
+            .is_ok()
+        );
+        assert!(
+            crate::rustc::validate_args(&args(&["-O3", "--inc-opt", "-C", "pgo-profile=/tmp/a.ccprof", "main.rs"]))
+                .is_ok()
+        );
+        assert!(!crate::rustc::wanted(&args(&["concorde", "store", "status"])));
+        assert!(!crate::rustc::wanted(&args(&["concorde", "pgo-sample", "--inspect", "/tmp/a.ccprof"])));
+
+        let c_base = cfg_of(&args(&["-O3", "main.rs"]), 2021, concorde_load::TargetSpec::HOST);
+        let c_inc = cfg_of(
+            &args(&["-O3", "--inc-opt=/tmp/my-inc-opt", "main.rs"]),
+            2021,
+            concorde_load::TargetSpec::HOST,
+        );
+        let c_off = cfg_of(
+            &args(&["-O3", "--inc-opt", "--no-inc-opt", "main.rs"]),
+            2021,
+            concorde_load::TargetSpec::HOST,
+        );
+        let c_pgo = cfg_of(
+            &args(&["-O3", "--pgo-profile", "/tmp/app.ccprof", "main.rs"]),
+            2021,
+            concorde_load::TargetSpec::HOST,
+        );
+        assert_eq!(c_inc.inc_opt, Some(std::path::PathBuf::from("/tmp/my-inc-opt")));
+        assert_eq!(c_off.inc_opt, None);
+        assert_eq!(c_pgo.pgo_profile, Some(std::path::PathBuf::from("/tmp/app.ccprof")));
+        assert_ne!(crate::inc::build_key(&c_base), crate::inc::build_key(&c_pgo));
+        assert_ne!(crate::inc::build_key(&c_base), crate::inc::build_key(&c_inc));
     }
 }

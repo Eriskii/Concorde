@@ -315,8 +315,70 @@ impl FrontSnapshot {
         Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes)), false)
     }
 
+    /// Builds a minimal valid [`FrontSnapshot`] in memory for unit tests (zero disk/GPU I/O).
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test(tier: StdTier) -> FrontSnapshot {
+        let header = SnapshotHeader {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            target: TargetSpec::HOST,
+            library: PathBuf::from("/tmp/lib"),
+            has_std: true,
+            std_tier: tier,
+            bodies: false,
+            lazy_std_bodies: true,
+            test: false,
+            proc_macro: false,
+            lazy: false,
+            prefix_lib_count: 0,
+            rounds: 2,
+            prefix_arena_len: 128,
+            prefix_ex_crates: 1,
+            crates: vec![CrateFingerprint {
+                name: "core".into(),
+                disambiguator: 0x1234_5678,
+                edition: 2024,
+                cfgs: vec!["unix".into()],
+                source_files_content_hash: 0xABCD_EF01,
+                files: vec![(PathBuf::from("core/src/lib.rs"), 0x55AA_1234)],
+            }],
+        };
+        let payload = b"synthetic-front-snapshot-payload-bytes".to_vec();
+        let mut hbuf = BinWriter::with_capacity(256);
+        encode_header(&mut hbuf, &header);
+        let checksum = compute_snapshot_checksum(&hbuf.buf, &payload);
+        let plen = payload.len();
+        FrontSnapshot {
+            header,
+            backing: Backing::Owned(std::sync::Arc::new(payload)),
+            payload_range: 0..plen,
+            checksum,
+        }
+    }
+
+    /// Zero-copy decode from a sub-range of an already memory-mapped container (`.ccw` World Store image).
+    pub(crate) fn from_mmap_slice(
+        mapped: std::sync::Arc<concorde_load::MappedFile>,
+        range: std::ops::Range<usize>,
+        verify_checksum: bool,
+    ) -> Result<FrontSnapshot, String> {
+        Self::from_backing_slice(Backing::Mmap(mapped), range, verify_checksum)
+    }
+
     fn from_backing(backing: Backing, verify_checksum: bool) -> Result<FrontSnapshot, String> {
-        let bytes = backing.as_slice();
+        let len = backing.as_slice().len();
+        Self::from_backing_slice(backing, 0..len, verify_checksum)
+    }
+
+    fn from_backing_slice(
+        backing: Backing,
+        slice_range: std::ops::Range<usize>,
+        verify_checksum: bool,
+    ) -> Result<FrontSnapshot, String> {
+        let full = backing.as_slice();
+        if slice_range.start > slice_range.end || slice_range.end > full.len() {
+            return Err("FrontSnapshot slice range out of bounds".into());
+        }
+        let bytes = &full[slice_range.clone()];
         if bytes.len() < 6 + 8 + 8 + 8 || bytes[..6] != SNAPSHOT_MAGIC {
             return Err("invalid FrontSnapshot magic (expected CCPK\\x00\\x01)".into());
         }
@@ -350,7 +412,8 @@ impl FrontSnapshot {
                 header.schema_version, SNAPSHOT_SCHEMA_VERSION
             ));
         }
-        Ok(FrontSnapshot { header, backing, payload_range: payload_start..payload_end, checksum: stored_csum })
+        let abs_payload = (slice_range.start + payload_start)..(slice_range.start + payload_end);
+        Ok(FrontSnapshot { header, backing, payload_range: abs_payload, checksum: stored_csum })
     }
 
     /// Saves this snapshot atomically (`<path>.tmp.<pid>` + `rename`) to `path` without copying the payload buffer.

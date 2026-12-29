@@ -350,6 +350,31 @@ pub const fn out_args_for(is_x86: bool) -> u32 {
     if is_x86 { OUT_ARGS_X86 } else { OUT_ARGS }
 }
 
+/// Active outgoing stack-argument reservation for the function currently being lowered, honoring any dynamic
+/// `cx.out_args_override` established by [`Fx::with_far_retry`].
+#[inline]
+pub fn effective_out_args(cx: &Cx<'_>) -> u32 {
+    out_args_for(cx.target.arch == concorde_load::Arch::X86_64).max(cx.out_args_override)
+}
+
+/// Maximum dynamic outgoing stack-argument reservation permitted on retry (`3072 B` = 384 stack args, keeping at
+/// least `~768 B` of direct byte-reach space below `4096` for `far::SCRATCH` and small scalars).
+pub const MAX_OUT_ARGS: u32 = 3072;
+
+fn parse_needed_out_args(msg: &str) -> Option<u32> {
+    if let Some(rest) = msg.strip_prefix("call needs ")
+        && let Some((num, _)) = rest.split_once(" B of outgoing stack arguments")
+    {
+        return num.trim().parse::<u32>().ok();
+    }
+    if let Some(rest) = msg.strip_prefix("variadic call needs more than the ")
+        && let Some((num, _)) = rest.split_once(" B reserved")
+    {
+        return num.trim().parse::<u32>().ok().map(|cur| cur.saturating_mul(2));
+    }
+    None
+}
+
 impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     pub fn new(
         cx: &'c mut Cx<'a>,
@@ -358,7 +383,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         tb: std::sync::Arc<TypedBody>,
         args: Vec<u32>,
     ) -> Self {
-        let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
+        let out_args = effective_out_args(cx);
         let mut b = FuncBuilder::new(m, fid, out_args);
         let nonnull = !cx.ceval.mode && cx.opt_policy().mid_opt.any();
         if nonnull {
@@ -527,43 +552,69 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
-    /// Runs `f`, retrying once with `small_reserve` + `allow_far` if a function overflows direct slot reach.
+    /// Runs `f`, retrying cleanly when a function overflows direct slot reach (`small_reserve` + `allow_far`)
+    /// or needs more than the default outgoing stack-argument reservation (`out_args_override`, up to `MAX_OUT_ARGS`).
     pub fn with_far_retry(
         cx: &mut Cx<'a>,
         m: &mut ModuleBuf,
         mut f: impl FnMut(&mut Cx<'a>, &mut ModuleBuf) -> R<()>,
     ) -> R<()> {
         let saved = (m.n_ops, m.n_blocks, m.bound_words, m.frame_objs.len());
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m))) {
-            Ok(r) => r,
-            Err(p) => {
-                let out_of_reach = p
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| p.downcast_ref::<&str>().copied())
-                    .is_some_and(|s| s.contains("out of direct reach"));
-                if !out_of_reach || cx.small_reserve > 0 {
+        let (prev_reserve, prev_out_args) = (cx.small_reserve, cx.out_args_override);
+        for _attempt in 0..4 {
+            cx.did_far_frame_objs = None;
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m))) {
+                Ok(res) => {
+                    let stashed = cx.did_far_frame_objs.take();
+                    cx.small_reserve = prev_reserve;
+                    cx.out_args_override = prev_out_args;
+                    if res.is_ok()
+                        && let Some((fid, fn_start, objs)) = stashed
+                    {
+                        commit_did_far_frame_objs(m, fid, fn_start, &objs);
+                    }
+                    return res;
+                }
+                Err(p) => {
+                    let msg = p
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| p.downcast_ref::<&str>().copied());
+                    let is_out_of_reach = msg.is_some_and(|s| s.contains("out of direct reach"));
+                    let needed_out = msg.and_then(parse_needed_out_args);
+                    let cur_out = effective_out_args(cx);
+                    if let Some(need) = needed_out
+                        && need > cur_out
+                        && need <= MAX_OUT_ARGS
+                    {
+                        Self::rollback_mod(m, saved, None);
+                        let grown = need.next_multiple_of(64).min(MAX_OUT_ARGS);
+                        cx.out_args_override = grown;
+                        if cx.small_reserve > 0 {
+                            cx.small_reserve = (4096u32.saturating_sub(grown))
+                                .saturating_sub(concorde_codegen::far::SCRATCH);
+                        }
+                        continue;
+                    }
+                    if is_out_of_reach && cx.small_reserve == 0 {
+                        Self::rollback_mod(m, saved, None);
+                        // Size `small_reserve` right up to the 4 KiB byte-reach ceiling for the active target ABI
+                        // (`3648 B` on ARM64 with `OUT_ARGS = 192`, `3584 B` on x86_64 with `OUT_ARGS_X86 = 256`).
+                        cx.small_reserve = (4096u32.saturating_sub(cur_out))
+                            .saturating_sub(concorde_codegen::far::SCRATCH);
+                        continue;
+                    }
+                    cx.small_reserve = prev_reserve;
+                    cx.out_args_override = prev_out_args;
+                    cx.did_far_frame_objs = None;
                     std::panic::resume_unwind(p);
                 }
-                Self::rollback_mod(m, saved, None);
-                // Size `small_reserve` right up to the 4 KiB byte-reach ceiling for the active target ABI
-                // (`3648 B` on ARM64 with `OUT_ARGS = 192`, `3584 B` on x86_64 with `OUT_ARGS_X86 = 256`).
-                // Must not outlive the retry even on panic.
-                let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
-                cx.small_reserve = (4096 - out_args).saturating_sub(concorde_codegen::far::SCRATCH);
-                cx.did_far_frame_objs = None;
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m)));
-                cx.small_reserve = 0;
-                let stashed = cx.did_far_frame_objs.take();
-                let res = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
-                if res.is_ok()
-                    && let Some((fid, fn_start, objs)) = stashed
-                {
-                    commit_did_far_frame_objs(m, fid, fn_start, &objs);
-                }
-                res
             }
         }
+        cx.small_reserve = prev_reserve;
+        cx.out_args_override = prev_out_args;
+        cx.did_far_frame_objs = None;
+        Err("function exceeded far/outgoing-argument retry limit".into())
     }
 
     fn lower_key_once(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: &Key, fid: FuncId) -> R<()> {
@@ -1212,6 +1263,75 @@ mod tests {
                 "post-legalize OP_FRAMEADDR({}) uncovered by {stored:?}",
                 op.a
             );
+        }
+    }
+
+    #[test]
+    fn wave131_dynamic_out_args_208b_rav1e_and_compact_safety() {
+        use concorde_codegen::ir::Caps;
+        use concorde_gpu::MetalContext;
+
+        assert_eq!(parse_needed_out_args("call needs 208 B of outgoing stack arguments, 192 reserved"), Some(208));
+        assert_eq!(parse_needed_out_args("variadic call needs more than the 192 B reserved"), Some(384));
+        assert_eq!(parse_needed_out_args("frame slot out of direct reach"), None);
+
+        // Build a 34-argument (`208 B` outgoing stack args, matching `rav1e::daala_fdct64`) caller -> callee pair
+        // with a >2 KiB frame so `peephole::compact` runs, verifying `[0..208)` is never clobbered and ARM64 JIT
+        // returns the exact sum `1 + 2 + ... + 34 = 595`!
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 4, blocks: 16 }).unwrap();
+        let f_callee = m.declare_func();
+        let f_main = m.declare_func();
+        m.entry_func = f_main.0;
+        let arg_tys = [TY_I64; 34];
+
+        {
+            let mut b = FuncBuilder::new(&mut m, f_callee, OUT_ARGS);
+            let ps = b.params(&arg_tys);
+            let mut acc = b.konst_new(TY_I64, 0);
+            for p in ps {
+                acc = b.bin_new(OP_ADD, TY_I64, acc, p);
+            }
+            b.ret_val(TY_I64, acc);
+            b.finish();
+        }
+        {
+            let needed = 208u32.next_multiple_of(64);
+            let mut b = FuncBuilder::new(&mut m, f_main, needed);
+            // Pad frame past the compaction threshold so `compact_clean_scalar_slots` runs on `[needed..]`!
+            let _dead_pad = b.slot_bytes_untracked(4096, 16);
+            let mut call_args = Vec::with_capacity(34);
+            for i in 1..=34u64 {
+                let s = b.konst_new(TY_I64, i);
+                call_args.push((TY_I64, s));
+            }
+            let r = b.call(f_callee, &call_args, Some(TY_I64)).unwrap();
+            b.ret_val(TY_I64, r);
+            b.finish();
+            // Mark `OP_PROLOGUE.d = 2` so deferred peephole + frame compaction runs.
+            let st = m.func_first_op.as_slice()[f_main.0 as usize] as usize;
+            m.ops.as_mut_slice()[st].d = 2;
+        }
+
+        let mut plan = concorde_codegen::strip::Funcs::reachable(&m);
+        crate::peephole::optimize_and_prune_reachable(
+            &mut m,
+            &mut plan,
+            true,
+            true,
+            true,
+            false,
+            crate::opt::OptCfg::NONE,
+        );
+        // Verify compaction kept `f_main`'s frame >= 208 B and never placed any scalar slot below 208 B!
+        let st = m.func_first_op.as_slice()[f_main.0 as usize] as usize;
+        assert!(m.ops.as_slice()[st].a >= 208, "frame {} < 208 B outgoing args", m.ops.as_slice()[st].a);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            let mut jit = JitImage::load(&m, JitConfig::default()).unwrap();
+            assert_eq!(jit.run(&["w131_208b"]).unwrap(), (34 * 35 / 2) as i32);
         }
     }
 }

@@ -333,6 +333,8 @@ fn clone_cfg_for_jit(
         precompiled_std: cfg.precompiled_std,
         incremental: None,
         incremental_explicit: false,
+        inc_opt: cfg.inc_opt.clone(),
+        pgo_profile: cfg.pgo_profile.clone(),
         in_memory: true,
         keep_going: cfg.keep_going,
         edition: cfg.edition,

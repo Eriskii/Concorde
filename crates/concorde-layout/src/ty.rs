@@ -324,10 +324,17 @@ impl<C: TyCx> LayoutCx<C> {
         // Strictly gated on `OptimizeConfig::low_bit_ptr_tagging` AND a valid `ClosedWorldCert` from `TyCx::ptr_tag_cert`!
         if is_enum
             && l.size > POINTER_SIZE
+            && l.align <= POINTER_SIZE
             && !repr.inhibit_enum_layout_opt()
+            && repr.align.is_none_or(|a| a <= POINTER_SIZE)
             && let Some(cfg) = self.policy.opt_config()
         {
+            let seq_discrs = discriminants
+                .iter()
+                .enumerate()
+                .all(|(i, &(vi, d))| vi == i && d == i as u128);
             if cfg.low_bit_ptr_tagging
+                && seq_discrs
                 && !crate::optimize::PtrTagPolicy::env_explicitly_disabled()
                 && let Some(cert) = self.tcx.ptr_tag_cert(t)
                 && let Some(shapes) = crate::optimize::extract_ptr_variant_shapes(self, &adt.variants)

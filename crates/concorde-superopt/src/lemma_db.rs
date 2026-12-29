@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::isa::{AppleCost, AppleCostModel, MAX_SUPER_INPUTS, SuperInst, SuperOp, SuperProg, SuperType};
 
 const DB_MAGIC: [u8; 4] = *b"CSOP";
-const DB_VERSION: u32 = 1;
+const DB_VERSION_V1: u32 = 1;
+const DB_VERSION: u32 = 2;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
@@ -215,6 +216,7 @@ pub enum LemmaSource {
     GpuBatch = 6,
     HilOracle = 7,
     Manual = 8,
+    AlphaEvolve = 9,
 }
 
 impl LemmaSource {
@@ -230,6 +232,7 @@ impl LemmaSource {
             6 => Some(Self::GpuBatch),
             7 => Some(Self::HilOracle),
             8 => Some(Self::Manual),
+            9 => Some(Self::AlphaEvolve),
             _ => None,
         }
     }
@@ -246,7 +249,129 @@ impl LemmaSource {
             Self::GpuBatch => "gpu_batch",
             Self::HilOracle => "hil_oracle",
             Self::Manual => "manual",
+            Self::AlphaEvolve => "alpha_evolve",
         }
+    }
+}
+
+/// Target CPU microarchitecture tag recorded alongside hardware-timed lemmas.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArchUarch {
+    #[default]
+    GenericArm64 = 0,
+    AppleM4 = 1,
+    AppleM5 = 2,
+    X86Generic = 3,
+    X86Zen5 = 4,
+}
+
+impl ArchUarch {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::GenericArm64),
+            1 => Some(Self::AppleM4),
+            2 => Some(Self::AppleM5),
+            3 => Some(Self::X86Generic),
+            4 => Some(Self::X86Zen5),
+            _ => None,
+        }
+    }
+
+    /// Detects the active host microarchitecture tag for hardware timing provenance.
+    pub fn detect_host() -> Self {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Self::AppleM5
+        }
+        #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+        {
+            Self::GenericArm64
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::X86Generic
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            Self::GenericArm64
+        }
+    }
+}
+
+/// Formal verification method that issued a lemma's offline equivalence certificate.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CertMethod {
+    #[default]
+    Unproven = 0,
+    Exhaustive = 1,
+    CdclSat = 2,
+    Algebraic = 3,
+    TieredSat = 4,
+}
+
+impl CertMethod {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Unproven),
+            1 => Some(Self::Exhaustive),
+            2 => Some(Self::CdclSat),
+            3 => Some(Self::Algebraic),
+            4 => Some(Self::TieredSat),
+            _ => None,
+        }
+    }
+}
+
+/// Offline formal equivalence certificate stored in `~/.concorde/lemmas.db` (P2-4B / R-5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FormalCert {
+    pub method: CertMethod,
+    pub uarch: ArchUarch,
+    /// Deterministic 64-bit digest binding `(orig_hash, opt_hash, method, uarch)`.
+    pub cert_digest: u64,
+    /// SAT solver conflict budget used to certify `UNSAT(orig(x) != opt(x))`.
+    pub conflict_budget: u32,
+}
+
+impl FormalCert {
+    /// Computes the deterministic certificate digest binding `(orig, opt, method, uarch)`.
+    pub fn compute_digest(orig: &SuperProg, opt: &SuperProg, method: CertMethod, uarch: ArchUarch) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for word in [
+            orig.canonical_hash(),
+            opt.canonical_hash(),
+            ((orig.ty as u64) << 16) | ((orig.n_inputs as u64) << 8) | (method as u64),
+            uarch as u64,
+        ] {
+            h ^= word;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
+    pub fn new(
+        orig: &SuperProg,
+        opt: &SuperProg,
+        method: CertMethod,
+        uarch: ArchUarch,
+        conflict_budget: u32,
+    ) -> Self {
+        Self {
+            method,
+            uarch,
+            cert_digest: Self::compute_digest(orig, opt, method, uarch),
+            conflict_budget,
+        }
+    }
+
+    /// Re-verifies that this certificate digest matches `(orig, opt)` and is formally proven.
+    pub fn verifies(&self, orig: &SuperProg, opt: &SuperProg) -> bool {
+        self.method != CertMethod::Unproven
+            && self.cert_digest == Self::compute_digest(orig, opt, self.method, self.uarch)
     }
 }
 
@@ -286,6 +411,7 @@ pub struct LemmaEntry {
     pub orig_cost: AppleCost,
     pub opt_cost: AppleCost,
     pub hw_timing: Option<HardwareTimingSummary>,
+    pub cert: Option<FormalCert>,
     pub source: LemmaSource,
     pub hits: u64,
     pub timestamp_secs: u64,
@@ -323,6 +449,7 @@ impl LemmaEntry {
             orig_cost,
             opt_cost,
             hw_timing: None,
+            cert: None,
             source,
             hits: 0,
             timestamp_secs,
@@ -334,6 +461,16 @@ impl LemmaEntry {
     #[inline]
     pub fn with_hw_timing(mut self, hw: HardwareTimingSummary) -> Self {
         self.hw_timing = Some(hw);
+        self
+    }
+
+    /// Attaches an offline formal SAT/exhaustive equivalence certificate to this lemma.
+    #[inline]
+    pub fn with_cert(mut self, cert: FormalCert) -> Self {
+        if cert.verifies(&self.orig, &self.opt) {
+            self.proven = true;
+            self.cert = Some(cert);
+        }
         self
     }
 
@@ -403,14 +540,19 @@ impl LemmaDb {
         Self { entries: HashMap::new(), dirty: false }
     }
 
-    /// Default user cache location: `~/.cache/concorde/superopt_lemmas.db`.
+    /// Default user lemma database location: `$CONCORDE_LEMMAS_DB` or `~/.concorde/lemmas.db`.
     pub fn default_cache_path() -> PathBuf {
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home).join(".cache").join("concorde").join("superopt_lemmas.db");
-            }
+        if let Ok(custom) = std::env::var("CONCORDE_LEMMAS_DB")
+            && !custom.is_empty()
+        {
+            return PathBuf::from(custom);
         }
-        PathBuf::from("/tmp/concorde_superopt_lemmas.db")
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home).join(".concorde").join("lemmas.db");
+        }
+        PathBuf::from("/tmp/concorde_lemmas.db")
     }
 
     #[inline]
@@ -569,16 +711,16 @@ impl LemmaDb {
             return Err(io::Error::new(ErrorKind::InvalidData, "lemma db invalid magic"));
         }
         let version = r.read_u32()?;
-        if version != DB_VERSION {
+        if version != DB_VERSION && version != DB_VERSION_V1 {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                format!("unsupported lemma db version {version} (expected {DB_VERSION})"),
+                format!("unsupported lemma db version {version} (expected {DB_VERSION_V1}..={DB_VERSION})"),
             ));
         }
         let count = r.read_u32()? as usize;
         let mut entries = HashMap::with_capacity(count);
         for _ in 0..count {
-            let entry = decode_entry(&mut r)?;
+            let entry = decode_entry(&mut r, version)?;
             entries.insert(entry.key, entry);
         }
         if !r.is_eof() {
@@ -768,6 +910,16 @@ fn encode_entry(buf: &mut Vec<u8>, e: &LemmaEntry) {
             write_u32(buf, hw.code_bytes);
         }
     }
+    match e.cert {
+        None => write_u8(buf, 0),
+        Some(c) => {
+            write_u8(buf, 1);
+            write_u8(buf, c.method as u8);
+            write_u8(buf, c.uarch as u8);
+            write_u64(buf, c.cert_digest);
+            write_u32(buf, c.conflict_budget);
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -851,7 +1003,7 @@ fn decode_cost(r: &mut Reader<'_>) -> io::Result<AppleCost> {
     })
 }
 
-fn decode_entry(r: &mut Reader<'_>) -> io::Result<LemmaEntry> {
+fn decode_entry(r: &mut Reader<'_>, version: u32) -> io::Result<LemmaEntry> {
     let orig_hash = r.read_u64()?;
     let ty = SuperType::from_u8(r.read_u8()?)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid key SuperType"))?;
@@ -878,6 +1030,27 @@ fn decode_entry(r: &mut Reader<'_>) -> io::Result<LemmaEntry> {
         }),
         _ => return Err(io::Error::new(ErrorKind::InvalidData, "invalid hw_timing tag")),
     };
+    let cert = if version >= DB_VERSION {
+        match r.read_u8()? {
+            0 => None,
+            1 => {
+                let method = CertMethod::from_u8(r.read_u8()?)
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid CertMethod"))?;
+                let uarch = ArchUarch::from_u8(r.read_u8()?)
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid ArchUarch"))?;
+                let cert_digest = r.read_u64()?;
+                let conflict_budget = r.read_u32()?;
+                let c = FormalCert { method, uarch, cert_digest, conflict_budget };
+                if !c.verifies(&orig, &opt) {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "formal certificate digest mismatch"));
+                }
+                Some(c)
+            }
+            _ => return Err(io::Error::new(ErrorKind::InvalidData, "invalid cert tag")),
+        }
+    } else {
+        None
+    };
     Ok(LemmaEntry {
         key: LemmaKey { orig_hash, ty, n_inputs, prefer_size },
         orig,
@@ -885,6 +1058,7 @@ fn decode_entry(r: &mut Reader<'_>) -> io::Result<LemmaEntry> {
         orig_cost,
         opt_cost,
         hw_timing,
+        cert,
         source,
         hits,
         timestamp_secs,

@@ -1,0 +1,983 @@
+//! P2-1: Hardware-PMU AutoFDO profile data structures, `.ccprof` binary codec,
+//! and whole-program SSA query helpers (`ProfileData`).
+//!
+//! Shared contract across:
+//! - `concorde-driver` (`pgo.rs`, `cli.rs`): produces/loads `.ccprof` files from
+//!   macOS `sample`/`xctrace`/`kpc` or Linux `perf` traces and passes `ProfileData`
+//!   (or `CONCORDE_PGO_PROFILE=<path>`) into `concorde-opt`.
+//! - `concorde-opt::prefetch`: replaces static Wu-Larus branch guesses with measured
+//!   branch/block probabilities where profile coverage exists.
+//! - `concorde-opt::layout`: drives C³ / ExtTSP True Hot-Ribbon function packing
+//!   into the first `2 MiB` superpage of `__text` and profile-guided block layout.
+//! - `concorde-opt::inline`: drives profile-guided call-edge budgets, partial
+//!   inlining (`>= 95%` hot fast path vs `< 5%` cold slow path), and dominant
+//!   `dyn Trait` / indirect-call target peeling.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Portable binary magic header for Concorde `.ccprof` profile files.
+pub const CCPROF_MAGIC: [u8; 8] = *b"CCPROF01";
+/// Current `.ccprof` wire format version.
+pub const CCPROF_VERSION: u32 = 1;
+
+/// Profile contains direct LBR / basic-block branch edge probabilities.
+pub const FLAG_HAS_LBR_EDGES: u32 = 1 << 0;
+/// Profile contains hardware PMU cache-miss (`L1I` / `L2` / `DRAM`) samples.
+pub const FLAG_HAS_PMU_MISSES: u32 = 1 << 1;
+/// Profile contains profiled indirect (`dyn Trait` / fn-ptr) call targets.
+pub const FLAG_HAS_INDIRECT_TARGETS: u32 = 1 << 2;
+/// Profile was collected via sampling (macOS `sample`/`xctrace`/`kpc` or `perf`).
+pub const FLAG_SAMPLE_BASED: u32 = 1 << 3;
+
+/// Sentinel `callsite_bb` indicating an aggregated function-pair call edge
+/// (e.g. from call-stack sampling without exact basic-block attribution).
+pub const CALLSITE_BB_UNKNOWN: u32 = u32::MAX;
+
+/// Canonicalizes a symbol name across Mach-O (leading `_`) and ELF/SSA names.
+#[inline]
+pub fn canonical_symbol_name(name: &str) -> &str {
+    name.strip_prefix('_').unwrap_or(name)
+}
+
+/// Deterministic, cross-process 64-bit FNV-1a hash of a canonical symbol name.
+#[inline]
+pub fn fn_name_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in canonical_symbol_name(name).as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One profiled outgoing direct or indirect call edge from a caller function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallEdgeProfile {
+    /// Basic block index of the callsite, or [`CALLSITE_BB_UNKNOWN`] if aggregated.
+    pub callsite_bb: u32,
+    /// Deterministic [`fn_name_hash`] of `callee_name`.
+    pub callee_hash: u64,
+    /// Canonical symbol name of the callee (no leading Mach-O `_`).
+    pub callee_name: String,
+    /// Measured sample / execution count along this call edge.
+    pub count: u64,
+    /// `true` when collected at an indirect callsite (`dyn Trait` / fn pointer).
+    pub is_indirect: bool,
+}
+
+/// Profiled execution counters for a single function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncProfile {
+    /// Canonical symbol name (no leading Mach-O `_`).
+    pub name: String,
+    /// Deterministic [`fn_name_hash`] of `name`.
+    pub name_hash: u64,
+    /// Measured function entry / call-in count (or total stack-inclusive count).
+    pub entry_count: u64,
+    /// Self CPU samples attributed to this function body.
+    pub total_samples: u64,
+    /// Hardware PMU miss samples (`L1I` / `L2` / `DRAM`), or `0` if unavailable.
+    pub miss_samples: u64,
+    /// Measured basic-block counts `(bb_idx, count)`, sorted by `bb_idx`.
+    pub block_counts: Vec<(u32, u64)>,
+    /// Explicit branch-edge probabilities `(src_bb, dst_bb, permille 0..=1000)`.
+    pub edge_probs: Vec<(u32, u32, u16)>,
+    /// Profiled outgoing direct and indirect call edges.
+    pub call_edges: Vec<CallEdgeProfile>,
+}
+
+impl FuncProfile {
+    /// Creates an empty profile record for `name`.
+    pub fn new(name: &str) -> Self {
+        let canon = canonical_symbol_name(name);
+        Self {
+            name: canon.to_string(),
+            name_hash: fn_name_hash(canon),
+            entry_count: 0,
+            total_samples: 0,
+            miss_samples: 0,
+            block_counts: Vec::new(),
+            edge_probs: Vec::new(),
+            call_edges: Vec::new(),
+        }
+    }
+
+    /// Returns the measured sample count for basic block `bb`, if recorded.
+    pub fn block_count(&self, bb: u32) -> Option<u64> {
+        self.block_counts
+            .binary_search_by_key(&bb, |&(b, _)| b)
+            .ok()
+            .map(|i| self.block_counts[i].1)
+    }
+
+    /// Returns an explicit recorded branch probability for `src_bb -> dst_bb` in permille.
+    pub fn explicit_edge_prob(&self, src_bb: u32, dst_bb: u32) -> Option<u16> {
+        self.edge_probs
+            .binary_search_by_key(&(src_bb, dst_bb), |&(s, d, _)| (s, d))
+            .ok()
+            .map(|i| self.edge_probs[i].2.min(1000))
+    }
+
+    /// Sorts and deduplicates internal vectors so binary lookup & encoding are deterministic.
+    pub fn normalize(&mut self) {
+        self.name = canonical_symbol_name(&self.name).to_string();
+        self.name_hash = fn_name_hash(&self.name);
+
+        if !self.block_counts.is_empty() {
+            self.block_counts.sort_unstable_by_key(|&(b, _)| b);
+            let mut merged: Vec<(u32, u64)> = Vec::with_capacity(self.block_counts.len());
+            for &(bb, cnt) in &self.block_counts {
+                if let Some(last) = merged.last_mut()
+                    && last.0 == bb
+                {
+                    last.1 = last.1.saturating_add(cnt);
+                } else {
+                    merged.push((bb, cnt));
+                }
+            }
+            self.block_counts = merged;
+        }
+
+        if !self.edge_probs.is_empty() {
+            self.edge_probs.sort_unstable_by_key(|&(s, d, _)| (s, d));
+            let mut merged: Vec<(u32, u32, u16)> = Vec::with_capacity(self.edge_probs.len());
+            for &(s, d, p) in &self.edge_probs {
+                let clamped = p.min(1000);
+                if let Some(last) = merged.last_mut()
+                    && last.0 == s
+                    && last.1 == d
+                {
+                    last.2 = ((last.2 as u32 + clamped as u32) / 2) as u16;
+                } else {
+                    merged.push((s, d, clamped));
+                }
+            }
+            self.edge_probs = merged;
+        }
+
+        if !self.call_edges.is_empty() {
+            for e in &mut self.call_edges {
+                let canon = canonical_symbol_name(&e.callee_name);
+                if canon.len() != e.callee_name.len() {
+                    e.callee_name = canon.to_string();
+                }
+                e.callee_hash = fn_name_hash(&e.callee_name);
+            }
+            self.call_edges.sort_unstable_by(|a, b| {
+                a.callsite_bb
+                    .cmp(&b.callsite_bb)
+                    .then_with(|| a.callee_hash.cmp(&b.callee_hash))
+                    .then_with(|| a.is_indirect.cmp(&b.is_indirect))
+                    .then_with(|| a.callee_name.cmp(&b.callee_name))
+            });
+            let mut merged: Vec<CallEdgeProfile> = Vec::with_capacity(self.call_edges.len());
+            for e in self.call_edges.drain(..) {
+                if let Some(last) = merged.last_mut()
+                    && last.callsite_bb == e.callsite_bb
+                    && last.callee_hash == e.callee_hash
+                    && last.is_indirect == e.is_indirect
+                    && last.callee_name == e.callee_name
+                {
+                    last.count = last.count.saturating_add(e.count);
+                } else {
+                    merged.push(e);
+                }
+            }
+            self.call_edges = merged;
+        }
+    }
+}
+
+/// Summary hint telling `inline.rs` that a hot function splits cleanly into a
+/// dominant fast path (`>= hot_permille_min`) and a rare slow path to outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartialInlineHint {
+    /// Entry branch block where the fast/slow split occurs.
+    pub guard_bb: u32,
+    /// Hot fast-path successor basic block (`>= hot_permille_min`).
+    pub hot_succ: u32,
+    /// Cold slow-path successor basic block (`<= 1000 - hot_permille_min`).
+    pub cold_succ: u32,
+    /// Measured fast-path probability in permille (`0..=1000`).
+    pub hot_permille: u16,
+    /// Total entry sample weight of the function.
+    pub entry_count: u64,
+}
+
+/// Whole-program hardware-PMU AutoFDO profile shared across `concorde-driver`
+/// and all `concorde-opt` passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileData {
+    /// Wire format version ([`CCPROF_VERSION`]).
+    pub version: u32,
+    /// Feature bitmask (`FLAG_*`).
+    pub flags: u32,
+    /// Sum of `total_samples.max(entry_count)` across all recorded functions.
+    pub total_samples: u64,
+    /// Cutoff above which a function belongs to the top-90% hot working set.
+    pub hot_threshold_samples: u64,
+    /// Cutoff below which a profiled function is considered cold (bottom 1%).
+    pub cold_threshold_samples: u64,
+    /// Deterministically sorted per-function profile records.
+    pub funcs: Vec<FuncProfile>,
+    /// Fast `O(1)` lookup from [`fn_name_hash`] -> index in `funcs`.
+    by_hash: HashMap<u64, Vec<usize>>,
+}
+
+impl Default for ProfileData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProfileData {
+    /// Creates an empty profile ready for population.
+    pub fn new() -> Self {
+        Self {
+            version: CCPROF_VERSION,
+            flags: FLAG_SAMPLE_BASED,
+            total_samples: 0,
+            hot_threshold_samples: 0,
+            cold_threshold_samples: 0,
+            funcs: Vec::new(),
+            by_hash: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` when no function profiles are recorded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.funcs.is_empty()
+    }
+
+    /// Finds or inserts a mutable [`FuncProfile`] for `name`.
+    fn get_or_insert_mut(&mut self, name: &str) -> &mut FuncProfile {
+        let canon = canonical_symbol_name(name);
+        let h = fn_name_hash(canon);
+        if let Some(indices) = self.by_hash.get(&h) {
+            for &idx in indices {
+                if self.funcs[idx].name == canon {
+                    return &mut self.funcs[idx];
+                }
+            }
+        }
+        let idx = self.funcs.len();
+        self.funcs.push(FuncProfile::new(canon));
+        self.by_hash.entry(h).or_default().push(idx);
+        &mut self.funcs[idx]
+    }
+
+    /// Inserts or merges a complete [`FuncProfile`].
+    pub fn add_func(&mut self, mut fp: FuncProfile) {
+        fp.normalize();
+        if !fp.edge_probs.is_empty() {
+            self.flags |= FLAG_HAS_LBR_EDGES;
+        }
+        if fp.miss_samples > 0 {
+            self.flags |= FLAG_HAS_PMU_MISSES;
+        }
+        if fp.call_edges.iter().any(|e| e.is_indirect) {
+            self.flags |= FLAG_HAS_INDIRECT_TARGETS;
+        }
+        let dst = self.get_or_insert_mut(&fp.name);
+        dst.entry_count = dst.entry_count.saturating_add(fp.entry_count);
+        dst.total_samples = dst.total_samples.saturating_add(fp.total_samples);
+        dst.miss_samples = dst.miss_samples.saturating_add(fp.miss_samples);
+        dst.block_counts.extend(fp.block_counts);
+        dst.edge_probs.extend(fp.edge_probs);
+        dst.call_edges.extend(fp.call_edges);
+    }
+
+    /// Records `samples` self/entry samples for `name`.
+    pub fn record_sample(&mut self, name: &str, samples: u64) {
+        let fp = self.get_or_insert_mut(name);
+        fp.total_samples = fp.total_samples.saturating_add(samples);
+        fp.entry_count = fp.entry_count.saturating_add(samples);
+    }
+
+    /// Records `miss_samples` cache-miss PMU samples for `name`.
+    pub fn record_miss_sample(&mut self, name: &str, miss_samples: u64) {
+        if miss_samples == 0 {
+            return;
+        }
+        self.flags |= FLAG_HAS_PMU_MISSES;
+        let fp = self.get_or_insert_mut(name);
+        fp.miss_samples = fp.miss_samples.saturating_add(miss_samples);
+    }
+
+    /// Records a basic-block sample count for `(name, bb)`.
+    pub fn record_block_sample(&mut self, name: &str, bb: u32, samples: u64) {
+        let fp = self.get_or_insert_mut(name);
+        fp.block_counts.push((bb, samples));
+    }
+
+    /// Records an explicit branch-edge probability (`permille` in `0..=1000`) for `src_bb -> dst_bb`.
+    pub fn record_branch_edge(&mut self, name: &str, src_bb: u32, dst_bb: u32, permille: u16) {
+        self.flags |= FLAG_HAS_LBR_EDGES;
+        let fp = self.get_or_insert_mut(name);
+        fp.edge_probs.push((src_bb, dst_bb, permille.min(1000)));
+    }
+
+    /// Records a call-edge count from `caller` to `callee` (direct or indirect).
+    pub fn record_call_edge(&mut self, caller: &str, callee: &str, count: u64, is_indirect: bool) {
+        self.record_callsite_edge(caller, CALLSITE_BB_UNKNOWN, callee, count, is_indirect);
+    }
+
+    /// Records a call-edge count attributed to a specific `callsite_bb` inside `caller`.
+    pub fn record_callsite_edge(
+        &mut self,
+        caller: &str,
+        callsite_bb: u32,
+        callee: &str,
+        count: u64,
+        is_indirect: bool,
+    ) {
+        if count == 0 {
+            return;
+        }
+        if is_indirect {
+            self.flags |= FLAG_HAS_INDIRECT_TARGETS;
+        }
+        let canon_callee = canonical_symbol_name(callee);
+        let fp = self.get_or_insert_mut(caller);
+        fp.call_edges.push(CallEdgeProfile {
+            callsite_bb,
+            callee_hash: fn_name_hash(canon_callee),
+            callee_name: canon_callee.to_string(),
+            count,
+            is_indirect,
+        });
+    }
+
+    /// Merges `other` into `self` and re-finalizes thresholds and indices.
+    pub fn merge(&mut self, other: &ProfileData) {
+        self.flags |= other.flags;
+        for fp in &other.funcs {
+            self.add_func(fp.clone());
+        }
+        self.finalize();
+    }
+
+    /// Normalizes all per-function vectors, sorts `funcs` deterministically,
+    /// rebuilds the `by_hash` index, and computes the 90% hot / 1% cold cutoffs.
+    pub fn finalize(&mut self) {
+        for fp in &mut self.funcs {
+            fp.normalize();
+        }
+        self.funcs.sort_unstable_by(|a, b| {
+            a.name_hash.cmp(&b.name_hash).then_with(|| a.name.cmp(&b.name))
+        });
+
+        // Deduplicate any identical function names that may have been pushed directly.
+        let mut deduped: Vec<FuncProfile> = Vec::with_capacity(self.funcs.len());
+        for fp in self.funcs.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.name_hash == fp.name_hash
+                && last.name == fp.name
+            {
+                last.entry_count = last.entry_count.saturating_add(fp.entry_count);
+                last.total_samples = last.total_samples.saturating_add(fp.total_samples);
+                last.miss_samples = last.miss_samples.saturating_add(fp.miss_samples);
+                last.block_counts.extend(fp.block_counts);
+                last.edge_probs.extend(fp.edge_probs);
+                last.call_edges.extend(fp.call_edges);
+                last.normalize();
+            } else {
+                deduped.push(fp);
+            }
+        }
+        self.funcs = deduped;
+
+        self.by_hash.clear();
+        self.by_hash.reserve(self.funcs.len());
+        let mut weights: Vec<u64> = Vec::with_capacity(self.funcs.len());
+        let mut sum: u64 = 0;
+        for (idx, fp) in self.funcs.iter().enumerate() {
+            self.by_hash.entry(fp.name_hash).or_default().push(idx);
+            let w = fp.total_samples.max(fp.entry_count);
+            if w > 0 {
+                weights.push(w);
+                sum = sum.saturating_add(w);
+            }
+        }
+        self.total_samples = sum;
+
+        if weights.is_empty() {
+            self.hot_threshold_samples = 1;
+            self.cold_threshold_samples = 0;
+            return;
+        }
+        weights.sort_unstable_by(|a, b| b.cmp(a));
+        let hot_target = sum.saturating_mul(90) / 100;
+        let cold_target = sum.saturating_mul(99) / 100;
+        let mut cum: u64 = 0;
+        let mut hot_cut = weights[weights.len() - 1];
+        let mut cold_cut = 0u64;
+        let mut found_hot = false;
+        let mut passed_cold = false;
+        for &w in &weights {
+            if passed_cold && cold_cut == 0 {
+                cold_cut = w;
+            }
+            cum = cum.saturating_add(w);
+            if !found_hot && cum >= hot_target {
+                hot_cut = w;
+                found_hot = true;
+            }
+            if !passed_cold && cum >= cold_target {
+                passed_cold = true;
+            }
+        }
+        self.hot_threshold_samples = hot_cut.max(1);
+        let pct_floor = (sum / 200).min(self.hot_threshold_samples.saturating_sub(1));
+        self.cold_threshold_samples = cold_cut.max(pct_floor).min(self.hot_threshold_samples.saturating_sub(1));
+    }
+
+    /// Looks up a function profile by symbol name (normalizing leading `_`).
+    #[inline]
+    pub fn func(&self, name: &str) -> Option<&FuncProfile> {
+        let canon = canonical_symbol_name(name);
+        let h = fn_name_hash(canon);
+        let indices = self.by_hash.get(&h)?;
+        for &idx in indices {
+            if self.funcs[idx].name == canon {
+                return Some(&self.funcs[idx]);
+            }
+        }
+        None
+    }
+
+    /// Looks up a function profile by precomputed [`fn_name_hash`].
+    #[inline]
+    pub fn func_by_hash(&self, hash: u64) -> Option<&FuncProfile> {
+        let idx = *self.by_hash.get(&hash)?.first()?;
+        self.funcs.get(idx)
+    }
+
+    /// Returns the measured weight (`entry_count.max(total_samples)`) for `name`, or `0`.
+    #[inline]
+    pub fn entry_count(&self, name: &str) -> u64 {
+        self.func(name).map_or(0, |fp| fp.entry_count.max(fp.total_samples))
+    }
+
+    /// Returns `true` if `name` falls inside the top-90% hot working set.
+    #[inline]
+    pub fn is_hot_func(&self, name: &str) -> bool {
+        self.hot_threshold_samples > 0 && self.entry_count(name) >= self.hot_threshold_samples
+    }
+
+    /// Returns `true` if `self` is non-empty and `name` falls below the cold cutoff.
+    #[inline]
+    pub fn is_cold_func(&self, name: &str) -> bool {
+        if self.is_empty() || self.total_samples == 0 {
+            return false;
+        }
+        let c = self.entry_count(name);
+        c == 0 || c <= self.cold_threshold_samples
+    }
+
+    /// Returns the total profiled call count from `caller` to `callee` (all callsites).
+    pub fn call_edge_count(&self, caller: &str, callee: &str) -> u64 {
+        let Some(fp) = self.func(caller) else {
+            return 0;
+        };
+        let canon_callee = canonical_symbol_name(callee);
+        let target_hash = fn_name_hash(canon_callee);
+        let mut total = 0u64;
+        for e in &fp.call_edges {
+            if e.callee_hash == target_hash && e.callee_name == canon_callee {
+                total = total.saturating_add(e.count);
+            }
+        }
+        total
+    }
+
+    /// Returns dominant profiled indirect-call (`dyn Trait` / fn-ptr) targets for `caller`
+    /// (optionally filtered to `callsite_bb`), sorted descending by count, filtered to targets
+    /// whose share is at least `min_share_permille` (`0..=1000`).
+    pub fn hot_indirect_targets(
+        &self,
+        caller: &str,
+        callsite_bb: Option<u32>,
+        min_share_permille: u16,
+    ) -> Vec<(&str, u64, u16)> {
+        let Some(fp) = self.func(caller) else {
+            return Vec::new();
+        };
+        let mut agg: HashMap<&str, u64> = HashMap::new();
+        let mut total: u64 = 0;
+        for e in &fp.call_edges {
+            if !e.is_indirect {
+                continue;
+            }
+            if let Some(bb) = callsite_bb
+                && e.callsite_bb != bb
+                && e.callsite_bb != CALLSITE_BB_UNKNOWN
+            {
+                continue;
+            }
+            *agg.entry(e.callee_name.as_str()).or_insert(0) += e.count;
+            total = total.saturating_add(e.count);
+        }
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(&str, u64, u16)> = agg
+            .into_iter()
+            .filter_map(|(callee, cnt)| {
+                let share = ((cnt as u128 * 1000) / total as u128).min(1000) as u16;
+                (share >= min_share_permille).then_some((callee, cnt, share))
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        out
+    }
+
+    /// Returns the measured sample count for `(func_name, bb)`, if present.
+    #[inline]
+    pub fn block_count(&self, func_name: &str, bb: u32) -> Option<u64> {
+        self.func(func_name)?.block_count(bb)
+    }
+
+    /// Returns the profiled probability (`1..=999` permille) of taking `src_bb -> then_bb`
+    /// over `src_bb -> else_bb`, or `None` if the profile has no coverage for this branch.
+    ///
+    /// Checks explicit LBR edge probabilities first, then derives a Laplace-smoothed
+    /// probability from measured `block_counts` of `then_bb` and `else_bb`.
+    pub fn branch_prob_permille(
+        &self,
+        func_name: &str,
+        src_bb: u32,
+        then_bb: u32,
+        else_bb: u32,
+    ) -> Option<u16> {
+        let fp = self.func(func_name)?;
+        if let Some(pt) = fp.explicit_edge_prob(src_bb, then_bb) {
+            return Some(pt.clamp(1, 999));
+        }
+        if let Some(pe) = fp.explicit_edge_prob(src_bb, else_bb) {
+            return Some((1000u16.saturating_sub(pe)).clamp(1, 999));
+        }
+        let tc = fp.block_count(then_bb);
+        let ec = fp.block_count(else_bb);
+        match (tc, ec) {
+            (Some(t), Some(e)) if t.saturating_add(e) > 0 => {
+                let total = t.saturating_add(e);
+                let p = ((t as u128 * 1000) / total as u128) as u16;
+                Some(p.clamp(1, 999))
+            }
+            (Some(t), None) if t > 0 => Some(950),
+            (None, Some(e)) if e > 0 => Some(50),
+            _ => None,
+        }
+    }
+
+    /// Checks whether a hot profiled function exhibits a skewed guard branch (`>= hot_permille_min`
+    /// on the fast path) suitable for profile-guided partial inlining (`inline.rs`).
+    pub fn partial_inline_split_hint(
+        &self,
+        func_name: &str,
+        hot_permille_min: u16,
+    ) -> Option<PartialInlineHint> {
+        let fp = self.func(func_name)?;
+        let entry = fp.entry_count.max(fp.total_samples);
+        if entry == 0 || entry < self.hot_threshold_samples {
+            return None;
+        }
+        // Group explicit edge_probs by `src_bb` and find a 2-successor entry/near-entry guard
+        // whose dominant successor meets `hot_permille_min`.
+        let mut by_src: HashMap<u32, Vec<(u32, u16)>> = HashMap::new();
+        for &(s, d, p) in &fp.edge_probs {
+            by_src.entry(s).or_default().push((d, p));
+        }
+        let mut best: Option<PartialInlineHint> = None;
+        for (src, mut succs) in by_src {
+            if succs.len() != 2 {
+                continue;
+            }
+            succs.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let (hot_succ, hot_p) = succs[0];
+            let (cold_succ, _cold_p) = succs[1];
+            if hot_p >= hot_permille_min {
+                let cand = PartialInlineHint {
+                    guard_bb: src,
+                    hot_succ,
+                    cold_succ,
+                    hot_permille: hot_p,
+                    entry_count: entry,
+                };
+                if best.is_none_or(|b| {
+                    cand.guard_bb < b.guard_bb
+                        || (cand.guard_bb == b.guard_bb && cand.hot_permille > b.hot_permille)
+                }) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best
+    }
+
+    /// Encodes `self` into the deterministic, portable, CRC32-verified `.ccprof` binary format.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.funcs.len() * 64);
+        out.extend_from_slice(&CCPROF_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.total_samples.to_le_bytes());
+        out.extend_from_slice(&self.hot_threshold_samples.to_le_bytes());
+        out.extend_from_slice(&self.cold_threshold_samples.to_le_bytes());
+        out.extend_from_slice(&(self.funcs.len() as u32).to_le_bytes());
+
+        for fp in &self.funcs {
+            let name_bytes = fp.name.as_bytes();
+            out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&fp.name_hash.to_le_bytes());
+            out.extend_from_slice(&fp.entry_count.to_le_bytes());
+            out.extend_from_slice(&fp.total_samples.to_le_bytes());
+            out.extend_from_slice(&fp.miss_samples.to_le_bytes());
+
+            out.extend_from_slice(&(fp.block_counts.len() as u32).to_le_bytes());
+            for &(bb, cnt) in &fp.block_counts {
+                out.extend_from_slice(&bb.to_le_bytes());
+                out.extend_from_slice(&cnt.to_le_bytes());
+            }
+
+            out.extend_from_slice(&(fp.edge_probs.len() as u32).to_le_bytes());
+            for &(s, d, p) in &fp.edge_probs {
+                out.extend_from_slice(&s.to_le_bytes());
+                out.extend_from_slice(&d.to_le_bytes());
+                out.extend_from_slice(&p.to_le_bytes());
+            }
+
+            out.extend_from_slice(&(fp.call_edges.len() as u32).to_le_bytes());
+            for e in &fp.call_edges {
+                let cbytes = e.callee_name.as_bytes();
+                out.extend_from_slice(&e.callsite_bb.to_le_bytes());
+                out.extend_from_slice(&e.callee_hash.to_le_bytes());
+                out.extend_from_slice(&(cbytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(cbytes);
+                out.extend_from_slice(&e.count.to_le_bytes());
+                out.push(u8::from(e.is_indirect));
+            }
+        }
+
+        let crc = crc32_ieee(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Decodes and verifies a `.ccprof` byte slice (checking magic, version, bounds, and CRC32).
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 48 {
+            return Err(format!("ccprof truncated: {} bytes < 48 header+crc", bytes.len()));
+        }
+        let payload_len = bytes.len() - 4;
+        let expected_crc = u32::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+        let actual_crc = crc32_ieee(&bytes[..payload_len]);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "ccprof CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            ));
+        }
+        let mut r = Reader::new(&bytes[..payload_len]);
+        let magic = r.take(8)?;
+        if magic != CCPROF_MAGIC {
+            return Err("ccprof invalid magic header".to_string());
+        }
+        let version = r.u32()?;
+        if version != CCPROF_VERSION {
+            return Err(format!("ccprof unsupported version {version} (expected {CCPROF_VERSION})"));
+        }
+        let flags = r.u32()?;
+        let total_samples = r.u64()?;
+        let hot_threshold_samples = r.u64()?;
+        let cold_threshold_samples = r.u64()?;
+        let n_funcs = r.u32()? as usize;
+
+        let mut funcs = Vec::with_capacity(n_funcs.min(1 << 20));
+        for _ in 0..n_funcs {
+            let name = r.string()?;
+            let name_hash = r.u64()?;
+            let entry_count = r.u64()?;
+            let total_fn_samples = r.u64()?;
+            let miss_samples = r.u64()?;
+
+            let n_blocks = r.u32()? as usize;
+            let mut block_counts = Vec::with_capacity(n_blocks.min(1 << 16));
+            for _ in 0..n_blocks {
+                let bb = r.u32()?;
+                let cnt = r.u64()?;
+                block_counts.push((bb, cnt));
+            }
+
+            let n_edges = r.u32()? as usize;
+            let mut edge_probs = Vec::with_capacity(n_edges.min(1 << 16));
+            for _ in 0..n_edges {
+                let s = r.u32()?;
+                let d = r.u32()?;
+                let p = r.u16()?;
+                edge_probs.push((s, d, p));
+            }
+
+            let n_calls = r.u32()? as usize;
+            let mut call_edges = Vec::with_capacity(n_calls.min(1 << 16));
+            for _ in 0..n_calls {
+                let callsite_bb = r.u32()?;
+                let callee_hash = r.u64()?;
+                let callee_name = r.string()?;
+                let count = r.u64()?;
+                let is_indirect = r.u8()? != 0;
+                call_edges.push(CallEdgeProfile {
+                    callsite_bb,
+                    callee_hash,
+                    callee_name,
+                    count,
+                    is_indirect,
+                });
+            }
+
+            funcs.push(FuncProfile {
+                name,
+                name_hash,
+                entry_count,
+                total_samples: total_fn_samples,
+                miss_samples,
+                block_counts,
+                edge_probs,
+                call_edges,
+            });
+        }
+        if r.remaining() != 0 {
+            return Err(format!("ccprof trailing {} unparsed bytes", r.remaining()));
+        }
+
+        let mut prof = Self {
+            version,
+            flags,
+            total_samples,
+            hot_threshold_samples,
+            cold_threshold_samples,
+            funcs,
+            by_hash: HashMap::new(),
+        };
+        prof.finalize();
+        Ok(prof)
+    }
+
+    /// Atomically writes `self` to `path` via a sibling temp file + `rename(2)`.
+    pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.encode();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+        let pid = std::process::id();
+        let tmp = path.with_extension(format!("ccprof.tmp.{pid}"));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("rename {} -> {}: {e}", tmp.display(), path.display())
+        })
+    }
+
+    /// Reads and decodes a `.ccprof` profile from `path`.
+    pub fn read_from_file(path: &Path) -> Result<Self, String> {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::decode(&bytes)
+    }
+}
+
+/// Process-wide active profile (explicitly installed via [`set_active_profile`] or lazily
+/// loaded from `CONCORDE_PGO_PROFILE`). Guarded by an `AtomicBool` fast path so non-PGO
+/// compilations pay a single relaxed atomic load (~0.3 ns) with zero lock traffic.
+static HAS_EXPLICIT_PROFILE: AtomicBool = AtomicBool::new(false);
+static EXPLICIT_PROFILE: OnceLock<RwLock<Option<Arc<ProfileData>>>> = OnceLock::new();
+static ACTIVE_ENV_PROFILE: OnceLock<Option<Arc<ProfileData>>> = OnceLock::new();
+
+/// Explicitly installs (or clears with `None`) the active process-wide [`ProfileData`].
+///
+/// Called by `concorde-driver` when `--pgo-profile <path>` is passed so every `concorde-opt`
+/// pass (`prefetch`, `layout`, `inline`) automatically consumes the profile without extra
+/// pipeline plumbing.
+pub fn set_active_profile(profile: Option<Arc<ProfileData>>) {
+    let non_empty = profile.as_ref().is_some_and(|p| !p.is_empty());
+    let slot = EXPLICIT_PROFILE.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = slot.write() {
+        *guard = if non_empty { profile } else { None };
+        HAS_EXPLICIT_PROFILE.store(non_empty, Ordering::Release);
+    }
+}
+
+/// Returns the active [`ProfileData`] installed via [`set_active_profile`] or lazily loaded
+/// from `CONCORDE_PGO_PROFILE`, or `None` when PGO is disabled.
+pub fn active_profile() -> Option<Arc<ProfileData>> {
+    if HAS_EXPLICIT_PROFILE.load(Ordering::Acquire)
+        && let Some(slot) = EXPLICIT_PROFILE.get()
+        && let Ok(guard) = slot.read()
+        && let Some(prof) = guard.as_ref()
+    {
+        return Some(Arc::clone(prof));
+    }
+    ACTIVE_ENV_PROFILE
+        .get_or_init(|| {
+            let path = std::env::var_os("CONCORDE_PGO_PROFILE")?;
+            if path.is_empty() {
+                return None;
+            }
+            match ProfileData::read_from_file(Path::new(&path)) {
+                Ok(prof) if !prof.is_empty() => Some(Arc::new(prof)),
+                Ok(_) => None,
+                Err(err) => {
+                    eprintln!(
+                        "concorde: warning: failed to load CONCORDE_PGO_PROFILE={}: {err}",
+                        Path::new(&path).display()
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+        .map(Arc::clone)
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| format!("ccprof unexpected EOF at offset {} (need {n} bytes)", self.pos))?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let len = self.u32()? as usize;
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw)
+            .map(|s| s.to_string())
+            .map_err(|e| format!("ccprof invalid utf-8 symbol: {e}"))
+    }
+}
+
+/// Standard IEEE 802.3 CRC-32 (polynomial `0xEDB8_8320`) with zero external dependencies.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ccprof_binary_roundtrip_crc_and_queries() {
+        let mut p = ProfileData::new();
+        p.record_sample("_hot_intern_ty", 8000);
+        p.record_miss_sample("_hot_intern_ty", 420);
+        p.record_block_sample("hot_intern_ty", 0, 8000);
+        p.record_block_sample("hot_intern_ty", 1, 7800);
+        p.record_block_sample("hot_intern_ty", 2, 200);
+        p.record_branch_edge("hot_intern_ty", 0, 1, 975);
+        p.record_branch_edge("hot_intern_ty", 0, 2, 25);
+        p.record_call_edge("hot_intern_ty", "_sharded_lock", 6500, false);
+        p.record_callsite_edge("hot_intern_ty", 3, "dyn_impl_fast", 920, true);
+        p.record_callsite_edge("hot_intern_ty", 3, "dyn_impl_rare", 80, true);
+
+        p.record_sample("sharded_lock", 1500);
+        p.record_sample("cold_diag_err", 5);
+        p.finalize();
+
+        assert!(p.is_hot_func("hot_intern_ty"));
+        assert!(p.is_hot_func("_hot_intern_ty"));
+        assert!(p.is_cold_func("cold_diag_err"));
+        assert!(p.is_cold_func("unseen_cold_fn"));
+        assert_eq!(p.call_edge_count("hot_intern_ty", "sharded_lock"), 6500);
+        assert_eq!(p.branch_prob_permille("hot_intern_ty", 0, 1, 2), Some(975));
+        assert_eq!(p.branch_prob_permille("hot_intern_ty", 0, 2, 1), Some(25));
+
+        let hint = p.partial_inline_split_hint("hot_intern_ty", 950).expect("split hint");
+        assert_eq!(hint.guard_bb, 0);
+        assert_eq!(hint.hot_succ, 1);
+        assert_eq!(hint.cold_succ, 2);
+        assert_eq!(hint.hot_permille, 975);
+
+        let indirect = p.hot_indirect_targets("hot_intern_ty", Some(3), 500);
+        assert_eq!(indirect, vec![("dyn_impl_fast", 920, 920)]);
+
+        let encoded = p.encode();
+        let decoded = ProfileData::decode(&encoded).expect("decode valid ccprof");
+        assert_eq!(decoded, p);
+
+        // Corrupt 1 byte -> CRC32 must reject cleanly.
+        let mut corrupt = encoded.clone();
+        corrupt[20] ^= 0x55;
+        assert!(ProfileData::decode(&corrupt).is_err());
+
+        // Truncated payload -> must reject cleanly.
+        assert!(ProfileData::decode(&encoded[..20]).is_err());
+    }
+
+    #[test]
+    fn ccprof_merge_combines_counts_deterministically() {
+        let mut a = ProfileData::new();
+        a.record_sample("foo", 100);
+        a.record_call_edge("foo", "bar", 40, false);
+        a.finalize();
+
+        let mut b = ProfileData::new();
+        b.record_sample("_foo", 250);
+        b.record_call_edge("_foo", "_bar", 60, false);
+        b.record_sample("baz", 50);
+        b.finalize();
+
+        a.merge(&b);
+        assert_eq!(a.entry_count("foo"), 350);
+        assert_eq!(a.call_edge_count("foo", "bar"), 100);
+        assert_eq!(a.entry_count("baz"), 50);
+    }
+}

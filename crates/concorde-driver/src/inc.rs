@@ -452,6 +452,8 @@ const CODEGEN_ENV_KEYS: &[&str] = &[
     "CONCORDE_OPT_NO_DEVIRT",
     "CONCORDE_OPT_NO_CONST_SPEC",
     "CONCORDE_OPT_NO_ARG_PROMO",
+    "CONCORDE_PGO_PROFILE",
+    "CONCORDE_INC_OPT",
 ];
 
 /// Computes a deterministic 128-bit configuration fingerprint covering every compiler flag, target setting, sysroot,
@@ -617,6 +619,15 @@ fn build_key_with_codegen_envs(cfg: &Cfg, codegen_envs: &[(&str, &str)]) -> u128
     }
     if cfg.strip_syms {
         put(40, &[1]);
+    }
+    if let Some(pgo) = &cfg.pgo_profile {
+        put(41, pgo.as_os_str().as_encoded_bytes());
+        if let Ok(h) = hash_file_128(pgo) {
+            put(42, &h.to_le_bytes());
+        }
+    }
+    if let Some(inc_opt_dir) = &cfg.inc_opt {
+        put(43, inc_opt_dir.as_os_str().as_encoded_bytes());
     }
     hash_bytes_128(&buf)
 }
@@ -2241,7 +2252,25 @@ pub fn load_front_snapshot_for(
     if no_std_pack_env() {
         return None;
     }
-    let dir = cargo_cache_root(cfg)?;
+    // P1-1A: When running under Cargo (or with an explicit `CONCORDE_STORE_DIR`), prefer the global
+    // content-addressed store (`~/.concorde/store`, bypassed by `CONCORDE_NO_STORE=1`) — checking
+    // zero-copy `.ccw` `WorldStore` first, then shared `std/` `.cpack` — so `std` front snapshots are
+    // reused across all workspaces on the machine.
+    let explicit_store_dir = std::env::var_os("CONCORDE_STORE_DIR").filter(|s| !s.is_empty());
+    let cargo_dir = cargo_cache_root(cfg);
+    if (explicit_store_dir.is_some() || cargo_dir.is_some())
+        && let Some(store) = crate::store::Store::open_default()
+    {
+        if skip_auto_std_pack_reason(cfg, opts).is_none()
+            && let Some(hit) = crate::store::try_mount_std_world(&store, opts)
+        {
+            return Some(hit);
+        }
+        if let Some(hit) = load_or_build_cargo_std_pack_in(&store.std_dir(), cfg, opts) {
+            return Some(hit);
+        }
+    }
+    let dir = cargo_dir?;
     load_or_build_cargo_std_pack_in(&dir, cfg, opts)
 }
 

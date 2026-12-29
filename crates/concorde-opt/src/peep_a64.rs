@@ -443,7 +443,6 @@ pub(crate) fn for_each_phys_def(inst: &MInst, mut f: impl FnMut(u8, bool)) {
         | MInst::StpImm { .. }
         | MInst::SlotCopy { .. }
         | MInst::MemCpy { .. }
-        | MInst::Prefetch { .. }
         | MInst::AtomicStore { .. }
         | MInst::Fence { .. }
         | MInst::Call { .. }
@@ -454,6 +453,12 @@ pub(crate) fn for_each_phys_def(inst: &MInst, mut f: impl FnMut(u8, bool)) {
         | MInst::Ret { .. }
         | MInst::TailCall { .. }
         | MInst::Trap => {}
+        MInst::Prefetch { off, .. } => {
+            if prefetch_clobbers_scratch(*off) {
+                f(16, true);
+                f(17, true);
+            }
+        }
         MInst::MovImm { dst, .. }
         | MInst::SlotAddr { dst, .. }
         | MInst::ParamAddr { dst, .. }
@@ -17046,6 +17051,11 @@ fn ldp_off_ok(sz: MemSize, off: i32) -> bool {
 }
 
 #[inline]
+const fn prefetch_clobbers_scratch(off: i32) -> bool {
+    off < -256 || off > 32767
+}
+
+#[inline]
 fn inst_clobbers_scratch_gpr(inst: &MInst, slot_offs: &[u32]) -> bool {
     match *inst {
         MInst::SlotCopy { .. }
@@ -17063,7 +17073,7 @@ fn inst_clobbers_scratch_gpr(inst: &MInst, slot_offs: &[u32]) -> bool {
         }
         MInst::LoadStackParam { size, off, .. } => mem_imm_needs_scratch(size, 16 + off as i32),
         MInst::StoreStackArg { size, off, .. } => mem_imm_needs_scratch(size, off as i32),
-        MInst::Prefetch { off, .. } => !((off >= 0 && (off & 7) == 0 && off <= 32760) || (-256..=255).contains(&off)),
+        MInst::Prefetch { off, .. } => prefetch_clobbers_scratch(off),
         _ => false,
     }
 }

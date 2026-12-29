@@ -24,7 +24,21 @@ pub(super) fn compact_clean_scalar_slots(
     far_align: u32,
 ) -> usize {
     let orig_frame = ops[0].a as usize;
-    let out_args = crate::fx::out_args_for(is_x86) as usize;
+    let mut out_args = crate::fx::out_args_for(is_x86) as usize;
+    for op in &ops[1..new_len] {
+        if op.code == OP_ARGSTK {
+            let sz = if (op.flags & 7) == 1 {
+                crate::peephole::classify::tsz(op.ty) as usize
+            } else {
+                (crate::peephole::classify::tsz(op.ty) as usize).max(8)
+            };
+            let end = (op.b as usize).saturating_add(sz);
+            if end > out_args {
+                out_args = end;
+            }
+        }
+    }
+    out_args = out_args.next_multiple_of(16);
     let has_far = far_base > 0;
     let scalar_lim = if has_far { far_base as usize } else { orig_frame };
     if orig_frame <= out_args

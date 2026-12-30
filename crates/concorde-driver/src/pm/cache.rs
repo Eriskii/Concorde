@@ -32,13 +32,14 @@ pub(super) struct CacheSlot {
     pub global_immutable: bool,
 }
 
-/// Returns `true` when every crate in `host_graph` is an immutable pure-Rust registry/sysroot crate, making its
-/// compiled proc-macro host binary safely shareable across all workspaces via `~/.concorde/store/pm/`.
+/// Returns `true` when every crate in `host_graph` is a pure-Rust non-sysroot crate (no native `-l`/framework
+/// link inputs), making its compiled proc-macro host binary safely shareable across target dirs via
+/// `~/.concorde/store/pm/` (every `.rs` and `include_*!` input file is stamped and verified on every load, and
+/// `CONCORDE_NO_STORE=1` / `CONCORDE_NO_PM_CACHE=1` bypasses cleanly).
 pub(super) fn is_all_immutable_host_graph(host_graph: &Graph) -> bool {
     !host_graph.libs.is_empty()
         && host_graph.libs.iter().all(|m| {
-            crate::store::is_immutable_crate(&m.root)
-                && !inc::is_sysroot_crate_name(&m.name)
+            !inc::is_sysroot_crate_name(&m.name)
                 && m.link.is_empty()
                 && m.frameworks.is_empty()
         })

@@ -1965,6 +1965,65 @@ impl Fx<'_, '_, '_> {
                             return Ok(Some(self.emit_neon_bin16(a, b, base | sz, &rtl)));
                         }
                     }
+                    // Native x86_64 16B/32B SSE2 `punpck{l,h}{bw,wd,dq,qdq}` (`blake3::sse41::transpose_msg_vecs`
+                    // `_mm_unpack{lo,hi}_epi{8,16,32,64}`, `_mm_unpack{lo,hi}_{ps,pd}`, `_mm_move{lh,hl}_ps`!).
+                    if self.cx.target.arch == concorde_load::Arch::X86_64
+                        && !self.cx.ceval.mode
+                        && vtl.size == rtl.size
+                        && rn == n
+                        && matches!(vtl.size, 16 | 32)
+                        && matches!(esz, 1 | 2 | 4 | 8)
+                    {
+                        let per128 = (16 / esz) as usize;
+                        let half = per128 / 2;
+                        let n_chunks = (vtl.size / 16) as usize;
+                        let is_zip1 = (0..n_chunks).all(|c| {
+                            let base = c * per128;
+                            (0..half).all(|k| {
+                                idxs[base + 2 * k] == (base + k) as u32
+                                    && idxs[base + 2 * k + 1] == n32 + (base + k) as u32
+                            })
+                        });
+                        let is_zip2 = !is_zip1
+                            && (0..n_chunks).all(|c| {
+                                let base = c * per128;
+                                (0..half).all(|k| {
+                                    idxs[base + 2 * k] == (base + half + k) as u32
+                                        && idxs[base + 2 * k + 1] == n32 + (base + half + k) as u32
+                                })
+                            });
+                        if is_zip1 || is_zip2 {
+                            let sub = match (esz, is_zip2) {
+                                (4, false) => 0, // punpckldq  (ZipLo I32)
+                                (4, true) => 1,  // punpckhdq  (ZipHi I32)
+                                (1, false) => 2, // punpcklbw  (ZipLo I8)
+                                (1, true) => 3,  // punpckhbw  (ZipHi I8)
+                                (2, false) => 4, // punpcklwd  (ZipLo I16)
+                                (2, true) => 5,  // punpckhwd  (ZipHi I16)
+                                (8, false) => 6, // punpcklqdq (ZipLo I64)
+                                _ => 7,          // punpckhqdq (ZipHi I64)
+                            };
+                            if let Some(v) = self.emit_x86_simd128_bin_ty(TY_I32, sub, a, b, out, &rtl) {
+                                return Ok(Some(v));
+                            }
+                        }
+                        // 16B `4x32-bit` half-swaps (`_mm_movelh_ps` `[0,1,4,5]` -> `punpcklqdq(a, b)`,
+                        // `[2,3,6,7]` -> `punpckhqdq(a, b)`, `_mm_movehl_ps` `[6,7,2,3]` -> `punpckhqdq(b, a)`).
+                        if vtl.size == 16 && esz == 4 {
+                            let pair = match idxs.as_slice() {
+                                [0, 1, 4, 5] => Some((6u16, a, b)),
+                                [4, 5, 0, 1] => Some((6u16, b, a)),
+                                [2, 3, 6, 7] => Some((7u16, a, b)),
+                                [6, 7, 2, 3] => Some((7u16, b, a)),
+                                _ => None,
+                            };
+                            if let Some((sub, lhs, rhs)) = pair
+                                && let Some(v) = self.emit_x86_simd128_bin_ty(TY_I32, sub, lhs, rhs, out, &rtl)
+                            {
+                                return Ok(Some(v));
+                            }
+                        }
+                    }
                     // Native ARM64 16B NEON + 64-bit SWAR byte-reverse fast paths (`vrev64`, `vrev32`, `vrev16`!):
                     if !float && esz == 1 && (rn == 8 || rn == 16) && idxs.iter().all(|&ix| ix < n32) {
                         let is_rev = |chunk: usize| -> bool {

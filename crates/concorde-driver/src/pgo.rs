@@ -577,6 +577,9 @@ pub fn parse_pc_samples_with_symtab(text: &str, symtab: &MachoSymtab, slide: u64
 pub struct PgoSampleArgs {
     pub out: Option<PathBuf>,
     pub duration_secs: u32,
+    pub repeat: u32,
+    pub repeat_explicit: bool,
+    pub min_samples: u64,
     pub filter: Option<String>,
     pub from_sample: Option<PathBuf>,
     pub from_pcs: Option<PathBuf>,
@@ -588,7 +591,7 @@ pub struct PgoSampleArgs {
 }
 
 pub fn parse_pgo_sample_args(args: &[String]) -> Result<PgoSampleArgs, String> {
-    let mut out = PgoSampleArgs { duration_secs: 5, ..Default::default() };
+    let mut out = PgoSampleArgs { duration_secs: 5, repeat: 1, ..Default::default() };
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -606,6 +609,17 @@ pub fn parse_pgo_sample_args(args: &[String]) -> Result<PgoSampleArgs, String> {
                 i += 1;
                 let v = args.get(i).ok_or("option `--duration` requires seconds")?;
                 out.duration_secs = v.parse::<u32>().map_err(|_| format!("invalid `--duration`: `{v}`"))?.max(1);
+            }
+            "--repeat" => {
+                i += 1;
+                let v = args.get(i).ok_or("option `--repeat` requires a shot count")?;
+                out.repeat = v.parse::<u32>().map_err(|_| format!("invalid `--repeat`: `{v}`"))?.max(1);
+                out.repeat_explicit = true;
+            }
+            "--min-samples" => {
+                i += 1;
+                let v = args.get(i).ok_or("option `--min-samples` requires a sample count")?;
+                out.min_samples = v.parse::<u64>().map_err(|_| format!("invalid `--min-samples`: `{v}`"))?;
             }
             "--filter" => {
                 i += 1;
@@ -649,6 +663,11 @@ pub fn parse_pgo_sample_args(args: &[String]) -> Result<PgoSampleArgs, String> {
                     out.out = Some(PathBuf::from(v));
                 } else if let Some(v) = a.strip_prefix("--duration=") {
                     out.duration_secs = v.parse::<u32>().map_err(|_| format!("invalid `--duration`: `{v}`"))?.max(1);
+                } else if let Some(v) = a.strip_prefix("--repeat=") {
+                    out.repeat = v.parse::<u32>().map_err(|_| format!("invalid `--repeat`: `{v}`"))?.max(1);
+                    out.repeat_explicit = true;
+                } else if let Some(v) = a.strip_prefix("--min-samples=") {
+                    out.min_samples = v.parse::<u64>().map_err(|_| format!("invalid `--min-samples`: `{v}`"))?;
                 } else if let Some(v) = a.strip_prefix("--filter=") {
                     out.filter = Some(v.to_string());
                 } else if let Some(v) = a.strip_prefix("--from-sample=") {
@@ -671,6 +690,18 @@ pub fn parse_pgo_sample_args(args: &[String]) -> Result<PgoSampleArgs, String> {
     Ok(out)
 }
 
+fn exclusive_self_samples(prof: &ProfileData) -> (u64, usize) {
+    let mut self_sum = 0u64;
+    let mut unique_self_fns = 0usize;
+    for fp in &prof.funcs {
+        if fp.total_samples > 0 {
+            self_sum = self_sum.saturating_add(fp.total_samples);
+            unique_self_fns += 1;
+        }
+    }
+    (self_sum, unique_self_fns)
+}
+
 fn format_profile_summary(prof: &ProfileData) -> String {
     let mut top: Vec<&FuncProfile> = prof.funcs.iter().collect();
     top.sort_unstable_by(|a, b| {
@@ -680,12 +711,16 @@ fn format_profile_summary(prof: &ProfileData) -> String {
             .then_with(|| a.name.cmp(&b.name))
     });
     let total_edges: usize = prof.funcs.iter().map(|f| f.call_edges.len()).sum();
+    let (self_samples, unique_self_fns) = exclusive_self_samples(prof);
     let mut s = format!(
-        "ccprof v{}: {} functions, {} call edges, {} total samples (hot >= {}, cold <= {})\n",
+        "ccprof v{}: {} functions ({} on-CPU), {} call edges, {} total samples \
+         ({} self, hot >= {}, cold <= {})\n",
         prof.version,
         prof.funcs.len(),
+        unique_self_fns,
         total_edges,
         prof.total_samples,
+        self_samples,
         prof.hot_threshold_samples,
         prof.cold_threshold_samples
     );
@@ -729,6 +764,7 @@ pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
             .to_string()
     })?;
 
+    let mut shots_run = 0u32;
     let mut collected = if let Some(sample_path) = &opts.from_sample {
         let text = std::fs::read_to_string(sample_path)
             .map_err(|e| format!("{}: {e}", sample_path.display()))?;
@@ -749,44 +785,66 @@ pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
             bin_path.file_name().and_then(|n| n.to_str()).map(str::to_string)
         });
         let resolved_bin = opts.binary.clone().or_else(|| resolve_executable_path(bin_path));
+        // Parse Mach-O `LC_SYMTAB` once and reuse across all `--repeat` shots.
         let symtab = resolved_bin.as_deref().and_then(|b| read_macho_symtab_addrs(b).ok());
-        let tmp_sample = std::env::temp_dir().join(format!(
-            "concorde-pgo-sample-{}-{}.txt",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let mut child = std::process::Command::new(&opts.cmd[0])
-            .args(&opts.cmd[1..])
-            .spawn()
-            .map_err(|e| format!("failed to spawn `{}`: {e}", opts.cmd[0]))?;
-        let pid = child.id().to_string();
-        let dur = opts.duration_secs.to_string();
-        let sample_out = std::process::Command::new("/usr/bin/sample")
-            .args([&pid, &dur, "1", "-mayDie", "-file"])
-            .arg(&tmp_sample)
-            .output()
-            .map_err(|e| {
-                let _ = child.wait();
-                format!("failed to run `/usr/bin/sample`: {e}")
-            })?;
-        let _ = child.wait();
-        let text = match std::fs::read_to_string(&tmp_sample) {
-            Ok(s) => {
-                let _ = std::fs::remove_file(&tmp_sample);
-                s
-            }
-            Err(_) => {
-                let _ = std::fs::remove_file(&tmp_sample);
-                String::from_utf8_lossy(&sample_out.stdout).into_owned()
-            }
+        let max_shots = if opts.repeat_explicit {
+            opts.repeat.max(1)
+        } else if opts.min_samples > 0 {
+            16
+        } else {
+            1
         };
-        if text.trim().is_empty() && !sample_out.status.success() {
-            let err = String::from_utf8_lossy(&sample_out.stderr);
-            return Err(format!("`/usr/bin/sample` failed ({}): {}", sample_out.status, err.trim()));
+        let dur = opts.duration_secs.to_string();
+        let mut merged = ProfileData::new();
+        merged.flags |= FLAG_SAMPLE_BASED;
+        for shot in 0..max_shots {
+            let tmp_sample = std::env::temp_dir().join(format!(
+                "concorde-pgo-sample-{}-{shot}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let mut child = std::process::Command::new(&opts.cmd[0])
+                .args(&opts.cmd[1..])
+                .spawn()
+                .map_err(|e| format!("failed to spawn `{}`: {e}", opts.cmd[0]))?;
+            let pid = child.id().to_string();
+            let sample_out = std::process::Command::new("/usr/bin/sample")
+                .args([&pid, &dur, "1", "-mayDie", "-file"])
+                .arg(&tmp_sample)
+                .output()
+                .map_err(|e| {
+                    let _ = child.wait();
+                    format!("failed to run `/usr/bin/sample`: {e}")
+                })?;
+            let _ = child.wait();
+            let text = match std::fs::read_to_string(&tmp_sample) {
+                Ok(s) => {
+                    let _ = std::fs::remove_file(&tmp_sample);
+                    s
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp_sample);
+                    String::from_utf8_lossy(&sample_out.stdout).into_owned()
+                }
+            };
+            if text.trim().is_empty() && !sample_out.status.success() {
+                if shots_run > 0 {
+                    break;
+                }
+                let err = String::from_utf8_lossy(&sample_out.stderr);
+                return Err(format!("`/usr/bin/sample` failed ({}): {}", sample_out.status, err.trim()));
+            }
+            let shot_prof = parse_macos_sample_output_with_symtab(&text, bin_name.as_deref(), symtab.as_ref());
+            merged.merge(&shot_prof);
+            shots_run += 1;
+            if opts.min_samples > 0 && exclusive_self_samples(&merged).0 >= opts.min_samples {
+                break;
+            }
         }
-        parse_macos_sample_output_with_symtab(&text, bin_name.as_deref(), symtab.as_ref())
+        merged.finalize();
+        merged
     } else if !opts.merge_inputs.is_empty() {
         ProfileData::new()
     } else {
@@ -804,7 +862,11 @@ pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
         collected = merge_profiles(all.iter());
     }
     save_ccprof(&mut collected, out_path)?;
-    print!("wrote {} -> {}", out_path.display(), format_profile_summary(&collected));
+    if shots_run > 1 {
+        print!("wrote {} ({shots_run} shots) -> {}", out_path.display(), format_profile_summary(&collected));
+    } else {
+        print!("wrote {} -> {}", out_path.display(), format_profile_summary(&collected));
+    }
     Ok(())
 }
 
@@ -957,6 +1019,9 @@ Total number in stack (recursive counted multiple, when >=5):
             "/tmp/app.ccprof",
             "--duration",
             "10",
+            "--repeat",
+            "4",
+            "--min-samples=5000",
             "--filter",
             "myapp",
             "--",
@@ -969,8 +1034,15 @@ Total number in stack (recursive counted multiple, when >=5):
         let parsed = parse_pgo_sample_args(&args).expect("parse_pgo_sample_args");
         assert_eq!(parsed.out, Some(PathBuf::from("/tmp/app.ccprof")));
         assert_eq!(parsed.duration_secs, 10);
+        assert_eq!(parsed.repeat, 4);
+        assert!(parsed.repeat_explicit);
+        assert_eq!(parsed.min_samples, 5000);
         assert_eq!(parsed.filter.as_deref(), Some("myapp"));
         assert_eq!(parsed.cmd, vec!["./myapp".to_string(), "--bench".to_string()]);
+        let prof = parse_macos_sample_output(SAMPLE_FIXTURE, Some("mybin"));
+        let summary = format_profile_summary(&prof);
+        assert!(summary.contains("on-CPU"), "{summary}");
+        assert!(summary.contains("self, hot >="), "{summary}");
     }
 
     #[test]

@@ -231,8 +231,19 @@ impl TpdeScratch {
     }
 
     fn poison_range(&mut self, lo: usize, hi: usize, lim: usize) {
-        let end = hi.min(lim);
-        for off in lo.min(lim)..end {
+        let mut start = lo.min(lim);
+        let mut end = hi.min(lim);
+        if start >= end {
+            return;
+        }
+        let ep = self.epoch;
+        while start > 0 && self.slots.get(start).is_some_and(|s| s.epoch == ep && s.kind == KIND_CONT) {
+            start -= 1;
+        }
+        while end < lim && self.slots.get(end).is_some_and(|s| s.epoch == ep && s.kind == KIND_CONT) {
+            end += 1;
+        }
+        for off in start..end {
             self.slot_mut(off).kind = KIND_POISON;
         }
     }
@@ -509,6 +520,17 @@ fn analyze_fn(
                 }
                 OP_SELECT if (op.flags & 7) == 0 => {
                     let sz = tsz(op.ty) as usize;
+                    sc.poison_range(op.b as usize, op.b as usize + 2 * sz, max_slot);
+                    any_aliased = true;
+                }
+                OP_MADD | OP_MSUB => {
+                    let sz = tsz(op.ty) as usize;
+                    sc.poison_range(op.a as usize, op.a as usize + 2 * sz, max_slot);
+                    any_aliased = true;
+                }
+                OP_ATOMIC_CAS => {
+                    let sz = tsz(op.ty) as usize;
+                    sc.poison_range(op.d as usize, op.d as usize + sz + 1, max_slot);
                     sc.poison_range(op.b as usize, op.b as usize + 2 * sz, max_slot);
                     any_aliased = true;
                 }
@@ -3501,6 +3523,74 @@ mod tests {
         for x in [0, 1, -13, 42, 9999] {
             assert_eq!(get1(&jit_tpde, "_fs_no_stk")(x), get1(&jit_std, "_fs_no_stk")(x));
             assert_eq!(get1(&jit_tpde, "_fs_with_stk")(x), get1(&jit_std, "_fs_with_stk")(x));
+        }
+    }
+
+    #[test]
+    fn wave134_tpde_a64_subslot_overlap_poisons_enclosing_clean_head_live_jit() {
+        // Reproduces `#4039` (`chrono-0.4.45` `Time::minute` + `tracing-attributes` on `rustc-main`):
+        // a 2-reg call writes `OP_RETVAL(TY_I64)` at `[slot..slot+8)` & `[slot+8..slot+16)`, and a later op reads
+        // an interior `TY_I32` at `slot + 4` (which landed on `KIND_CONT` without poisoning the head at `slot`).
+        let ctx = MetalContext::host_only();
+        let build = || {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 16 }).unwrap();
+            let f_hms = m.declare_func();
+            let f_minute = m.declare_func();
+            m.exports.push(("_hms".into(), f_hms.0));
+            m.exports.push(("_minute".into(), f_minute.0));
+            m.names = vec!["_hms".into(), "_minute".into()];
+            m.entry_func = f_minute.0;
+
+            // Returns `(h | (m << 32))` in `x0` and `s` in `x1`.
+            {
+                let mut b = FuncBuilder::new(&mut m, f_hms, 192);
+                let ps = b.params(&[TY_I64]);
+                let c60 = b.konst_new(TY_I64, 60);
+                let sec = b.bin_new(OP_UREM, TY_I64, ps[0], c60);
+                let mins = b.bin_new(OP_UDIV, TY_I64, ps[0], c60);
+                let h = b.bin_new(OP_UDIV, TY_I64, mins, c60);
+                let min = b.bin_new(OP_UREM, TY_I64, mins, c60);
+                let min_hi = b.slot(TY_I64);
+                b.imm(OP_SHLI, TY_I64, min_hi, min, 32);
+                let w0 = b.bin_new(OP_OR, TY_I64, h, min_hi);
+                b.op(OP_ARG, TY_I64, 0, 0, w0, 0);
+                b.op(OP_ARG, TY_I64, 1, 0, sec, 0);
+                b.op(OP_RET, TY_I8, 0, 0, 0, 0);
+                b.finish();
+            }
+            // Calls `_hms(secs)`, stores `x0` at `ret_buf+0`, `x1` at `ret_buf+8`, then reads `TY_I32` at `ret_buf+4`!
+            {
+                let mut b = FuncBuilder::new(&mut m, f_minute, 192);
+                let ps = b.params(&[TY_I64]);
+                let ret_buf = b.slot_bytes(16, 8);
+                b.op(OP_ARG, TY_I64, 0, 0, ps[0], 0);
+                b.op(OP_CALL, TY_I64, 0, 0, f_hms.0, 0);
+                b.op(OP_RETVAL, TY_I64, 0, ret_buf, 0, 0);
+                b.op(OP_RETVAL, TY_I64, 1, ret_buf + 8, 0, 0);
+                let out = b.slot(TY_I64);
+                b.op(OP_ZEXT, TY_I64, TY_I32 as u16, out, ret_buf + 4, 0);
+                b.ret_val(TY_I64, out);
+                let s = b.first_op();
+                b.finish();
+                m.ops.as_mut_slice()[s].d = 2;
+            }
+            m
+        };
+
+        let m_std = build();
+        let mut m_tpde = build();
+        let plan = Funcs::reachable(&m_tpde);
+        let stats = compile_module_tpde_a64(&mut m_tpde, &plan, true);
+        assert_eq!(stats.compiled, 2);
+
+        let jit_std = JitImage::load(&m_std, JitConfig::default()).expect("std JIT");
+        let jit_tpde = JitImage::load(&m_tpde, JitConfig::default()).expect("TPDE JIT");
+        let get1 = |j: &JitImage, name: &str| -> extern "C" fn(i64) -> i64 {
+            let p = j.fn_addr(sym_hash(name)).expect(name);
+            unsafe { std::mem::transmute(p) }
+        };
+        for secs in [0, 59, 60, 3 * 3600 + 5 * 60 + 7, 23 * 3600 + 59 * 60 + 59] {
+            assert_eq!(get1(&jit_tpde, "_minute")(secs), get1(&jit_std, "_minute")(secs), "secs={secs}");
         }
     }
 

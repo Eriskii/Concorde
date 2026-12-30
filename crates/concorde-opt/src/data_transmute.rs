@@ -2019,7 +2019,9 @@ fn collect_local_black_box_passthroughs(f: &SsaFn) -> BTreeMap<Val, Val> {
 
 /// Checks whether a `grow_one` cold block `grow_bb` is mathematically unreachable because its sole
 /// predecessor guards `len != cap` inside a `0..N` counted loop where `N <= cap` and `len` starts
-/// at `0` before the loop and increments by `+1` once per iteration.
+/// at `0` before the loop and increments by `+1` once per iteration (supports BOTH top-tested
+/// `SlotLoad(slot, 16)` loops AND bottom-tested rotated loops with SROA-promoted `len` `Phi`!).
+/// Returns `(guard_bb, promoted_len_next_opt)`.
 fn is_provably_dead_grow_block(
     f: &SsaFn,
     dom: &DomTree,
@@ -2029,13 +2031,13 @@ fn is_provably_dead_grow_block(
     init_block: BlockId,
     grow_bb: BlockId,
     consts: &[Option<u64>],
-) -> Option<BlockId> {
+) -> Option<(BlockId, Option<Val>)> {
     if preds[grow_bb.index()].len() != 1 {
         return None;
     }
     let guard_bb = preds[grow_bb.index()][0];
     let guard_term = &f.blocks[guard_bb.index()].term;
-    let (len_v, cap_v, ok_bb) = match *guard_term {
+    let (lhs_v, rhs_v, ok_bb) = match *guard_term {
         Terminator::BrICmp { op: ICmpOp::Ne, lhs, rhs, then_bb, else_bb, .. }
             if else_bb == grow_bb =>
         {
@@ -2049,82 +2051,187 @@ fn is_provably_dead_grow_block(
         _ => return None,
     };
 
-    // Confirm `len_v = SlotLoad(slot, 16)` and `cap_v = SlotLoad(slot, 0)` (in either order).
-    let is_slot_load = |v: Val, expected_off: u32| -> bool {
-        f.blocks[guard_bb.index()].insts.iter().any(|inst| {
-            matches!(*inst, Inst::SlotLoad { dst, slot: s, off, .. } if dst == v && s == slot && off == expected_off)
+    let is_slot_load_in = |bid: BlockId, v: Val, expected_off: u32| -> bool {
+        f.blocks[bid.index()].insts.iter().any(|inst| {
+            matches!(
+                *inst,
+                Inst::SlotLoad { dst, slot: s, off, .. }
+                    if dst == v && s == slot && off == expected_off
+            )
         })
     };
-    let (len_load, ok_loads) = if is_slot_load(len_v, 16) && is_slot_load(cap_v, 0) {
-        (len_v, true)
-    } else if is_slot_load(cap_v, 16) && is_slot_load(len_v, 0) {
-        (cap_v, true)
-    } else {
-        (Val::INVALID, false)
+    let is_cap_val = |v: Val| -> bool {
+        is_slot_load_in(guard_bb, v, 0)
+            || is_slot_load_in(init_block, v, 0)
+            || consts.get(v.index()).copied().flatten() == Some(cap)
     };
-    if !ok_loads {
-        return None;
-    }
 
-    // Confirm `slot.off = 16` (`len`) has ONLY two stores in the entire function:
-    // 1. `SlotStore(slot, 16, 0)` in `init_block`,
-    // 2. `SlotStore(slot, 16, len_load + 1)` in `ok_bb`.
-    let mut saw_init_zero = false;
-    let mut saw_ok_inc = false;
-    for (bi, b) in f.blocks.iter().enumerate() {
-        let bid = BlockId(bi as u32);
-        for inst in &b.insts {
-            if let Inst::SlotStore { slot: s, off: 16, val, .. } = *inst
-                && s == slot
+    // Pattern A: top-tested loop with `SlotLoad(slot, 16)` + `SlotLoad(slot, 0)`.
+    let slot_len_opt = if is_slot_load_in(guard_bb, lhs_v, 16) && is_cap_val(rhs_v) {
+        Some(lhs_v)
+    } else if is_slot_load_in(guard_bb, rhs_v, 16) && is_cap_val(lhs_v) {
+        Some(rhs_v)
+    } else {
+        None
+    };
+
+    if let Some(len_load) = slot_len_opt {
+        let mut saw_init_zero = false;
+        let mut saw_ok_inc = false;
+        let mut bad_store = false;
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let bid = BlockId(bi as u32);
+            for inst in &b.insts {
+                if let Inst::SlotStore { slot: s, off: 16, val, .. } = *inst
+                    && s == slot
+                {
+                    if bid == init_block && consts[val.index()] == Some(0) {
+                        saw_init_zero = true;
+                    } else if bid == ok_bb && is_add_one(b, val, len_load, consts) {
+                        saw_ok_inc = true;
+                    } else {
+                        bad_store = true;
+                    }
+                }
+            }
+        }
+        if saw_init_zero
+            && saw_ok_inc
+            && !bad_store
+            && preds[guard_bb.index()].len() == 1
+        {
+            let hdr = preds[guard_bb.index()][0];
+            if dom.dominates(init_block, hdr)
+                && f.blocks[ok_bb.index()].term == Terminator::Jump(hdr)
             {
-                if bid == init_block && consts[val.index()] == Some(0) {
-                    saw_init_zero = true;
-                } else if bid == ok_bb && is_add_one(b, val, len_load, consts) {
-                    saw_ok_inc = true;
-                } else {
-                    return None;
+                let hdr_bound = match f.blocks[hdr.index()].term {
+                    Terminator::BrICmpImm { op: ICmpOp::ULt, lhs, imm, then_bb, .. }
+                        if then_bb == guard_bb =>
+                    {
+                        Some((lhs, imm))
+                    }
+                    Terminator::BrICmp { op: ICmpOp::ULt, lhs, rhs, then_bb, .. }
+                        if then_bb == guard_bb && consts[rhs.index()].is_some() =>
+                    {
+                        Some((lhs, consts[rhs.index()].unwrap()))
+                    }
+                    _ => None,
+                };
+                if let Some((iv_val, bound)) = hdr_bound
+                    && bound <= cap
+                    && f.blocks[hdr.index()].phis.iter().any(|p| {
+                        p.dst == iv_val
+                            && p.args.len() == 2
+                            && p.args
+                                .iter()
+                                .any(|&(pb, pv)| pb == init_block && consts[pv.index()] == Some(0))
+                            && p.args.iter().any(|&(pb, pv)| {
+                                pb == ok_bb && is_add_one(&f.blocks[ok_bb.index()], pv, iv_val, consts)
+                            })
+                    })
+                {
+                    return Some((guard_bb, None));
                 }
             }
         }
     }
-    if !saw_init_zero || !saw_ok_inc {
-        return None;
-    }
 
-    // Confirm `guard_bb` is entered from a counted loop header `hdr` with `iv = phi [init_block: 0, ok_bb: iv + 1]`
-    // guarded by `BrICmpImm(ULt, iv, bound, guard_bb, _)` where `bound <= cap` and `ok_bb` jumps back to `hdr`.
-    if preds[guard_bb.index()].len() != 1 {
+    // Pattern B: bottom-tested rotated `Vec::push` loop where `guard_bb` IS the loop header
+    // (`preds[guard_bb] == [pre_bb, ok_bb]`), `len_v` is a `Phi [pre_bb: 0, ok_bb: len_v + 1]`,
+    // and `ok_bb` branches back to `guard_bb` only while a parallel `0..bound` IV has `iv_next < bound <= cap`.
+    if preds[guard_bb.index()].len() != 2 || !preds[guard_bb.index()].contains(&ok_bb) {
         return None;
     }
-    let hdr = preds[guard_bb.index()][0];
-    if !dom.dominates(init_block, hdr) || f.blocks[ok_bb.index()].term != Terminator::Jump(hdr) {
+    let pre_bb = preds[guard_bb.index()].iter().copied().find(|&p| p != ok_bb)?;
+    if !dom.dominates(init_block, pre_bb) {
         return None;
     }
-    let (iv_val, bound) = match f.blocks[hdr.index()].term {
-        Terminator::BrICmpImm { op: ICmpOp::ULt, lhs, imm, then_bb, .. }
-            if then_bb == guard_bb =>
-        {
-            (lhs, imm)
-        }
-        Terminator::BrICmp { op: ICmpOp::ULt, lhs, rhs, then_bb, .. }
-            if then_bb == guard_bb && consts[rhs.index()].is_some() =>
-        {
-            (lhs, consts[rhs.index()].unwrap())
-        }
-        _ => return None,
+    let len_phi_v = if is_cap_val(rhs_v) {
+        lhs_v
+    } else if is_cap_val(lhs_v) {
+        rhs_v
+    } else {
+        return None;
     };
+    let ok_blk = &f.blocks[ok_bb.index()];
+    let find_zero_to_inc_phi = |phi_v: Val| -> Option<Val> {
+        let p = f.blocks[guard_bb.index()].phis.iter().find(|p| p.dst == phi_v)?;
+        if p.args.len() != 2 {
+            return None;
+        }
+        let has_zero = p
+            .args
+            .iter()
+            .any(|&(pb, pv)| pb == pre_bb && consts.get(pv.index()).copied().flatten() == Some(0));
+        let back_v = p.args.iter().find(|&&(pb, _)| pb == ok_bb).map(|&(_, pv)| pv)?;
+        (has_zero && is_add_one(ok_blk, back_v, phi_v, consts)).then_some(back_v)
+    };
+    let len_next = find_zero_to_inc_phi(len_phi_v)?;
+
+    // Verify `ok_bb` backedge to `guard_bb` proves `iv_next < bound <= cap` for a parallel `0..` IV.
+    let latch_iv_and_bound: Option<(Val, u64)> = match ok_blk.term {
+        Terminator::BrICmpImm { op: ICmpOp::ULt | ICmpOp::Ne, lhs, imm, then_bb, else_bb, .. }
+            if then_bb == guard_bb && else_bb != guard_bb && imm > 0 =>
+        {
+            Some((lhs, imm))
+        }
+        Terminator::BrICmpImm { op: ICmpOp::UGe | ICmpOp::Eq, lhs, imm, then_bb, else_bb, .. }
+            if else_bb == guard_bb && then_bb != guard_bb && imm > 0 =>
+        {
+            Some((lhs, imm))
+        }
+        Terminator::BrICmp { op: ICmpOp::ULt | ICmpOp::Ne, lhs, rhs, then_bb, else_bb, .. }
+            if then_bb == guard_bb && else_bb != guard_bb =>
+        {
+            consts.get(rhs.index()).copied().flatten().filter(|&b| b > 0).map(|b| (lhs, b))
+        }
+        Terminator::BrICmpImm { op: ICmpOp::Eq, lhs, imm: 0, then_bb, else_bb, .. }
+            if then_bb == guard_bb && else_bb != guard_bb =>
+        {
+            // Power-of-two strength-reduced guard: `(iv_next & !(2^k - 1)) == 0` <=> `iv_next < 2^k`.
+            ok_blk.insts.iter().find_map(|inst| {
+                if let Inst::IntBinImm { dst, op: IntBinOp::And, lhs: iv_next, imm: mask, .. } = *inst
+                    && dst == lhs
+                    && mask != 0
+                    && mask != u64::MAX
+                {
+                    let bound = (!mask).wrapping_add(1);
+                    (bound >= 2 && bound.is_power_of_two()).then_some((iv_next, bound))
+                } else {
+                    None
+                }
+            })
+        }
+        Terminator::BrICmpImm { op: ICmpOp::Ne, lhs, imm: 0, then_bb, else_bb, .. }
+            if else_bb == guard_bb && then_bb != guard_bb =>
+        {
+            ok_blk.insts.iter().find_map(|inst| {
+                if let Inst::IntBinImm { dst, op: IntBinOp::And, lhs: iv_next, imm: mask, .. } = *inst
+                    && dst == lhs
+                    && mask != 0
+                    && mask != u64::MAX
+                {
+                    let bound = (!mask).wrapping_add(1);
+                    (bound >= 2 && bound.is_power_of_two()).then_some((iv_next, bound))
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    };
+    let (latch_iv_next, bound) = latch_iv_and_bound?;
     if bound > cap {
         return None;
     }
-    let ok_phi = f.blocks[hdr.index()].phis.iter().any(|p| {
-        p.dst == iv_val
-            && p.args.len() == 2
-            && p.args.iter().any(|&(pb, pv)| pb == init_block && consts[pv.index()] == Some(0))
-            && p.args
-                .iter()
-                .any(|&(pb, pv)| pb == ok_bb && is_add_one(&f.blocks[ok_bb.index()], pv, iv_val, consts))
-    });
-    ok_phi.then_some(guard_bb)
+    let latch_ok = f.blocks[guard_bb.index()]
+        .phis
+        .iter()
+        .any(|p| find_zero_to_inc_phi(p.dst) == Some(latch_iv_next));
+    if !latch_ok {
+        return None;
+    }
+    Some((guard_bb, Some(len_next)))
 }
 
 fn is_add_one(b: &Block, dst_val: Val, base_val: Val, consts: &[Option<u64>]) -> bool {
@@ -2310,6 +2417,25 @@ impl VecSplitPlan {
             }
         }
         None
+    }
+
+    /// Coalesces `[0..orig_stride)` into minimal contiguous `(orig_off, len, is_hot, plane_off)`
+    /// runs so a whole-element init `MemCpy(elem, src, stride)` splits cleanly across hot/cold planes.
+    fn whole_elem_memcpy_runs(&self) -> Vec<(u32, u32, bool, u32)> {
+        let mut runs: Vec<(u32, u32, bool, u32)> = Vec::new();
+        for (ri, r) in self.regions.iter().enumerate() {
+            let (is_hot, new_off) = self.region_map[ri];
+            if let Some(last) = runs.last_mut()
+                && last.2 == is_hot
+                && last.0 + last.1 == r.orig_off
+                && last.3 + last.1 == new_off
+            {
+                last.1 += r.size;
+            } else {
+                runs.push((r.orig_off, r.size, is_hot, new_off));
+            }
+        }
+        runs
     }
 }
 
@@ -2800,11 +2926,16 @@ fn build_auto_vec_split_plan(
     }
 
     // 1. Collect atomic MemCpy blobs first (must be mutually non-overlapping).
+    // Whole-element init `MemCpy(dst=elem+0, src=tmp, len=stride)` (e.g. `Vec::push(BigStruct)`)
+    // is splittable across hot/cold planes in `rewrite_vec_fn`, so do NOT treat it as an atomic blob!
     let mut blobs: Vec<(u32, u32)> = Vec::new();
     for acc in accesses {
         if let VecAccessOp::MemCpyDst { off, len } = acc.op {
             if len == 0 || off + len > stride {
                 return None;
+            }
+            if acc.is_init_store && off == 0 && len == stride {
+                continue;
             }
             if !blobs.contains(&(off, off + len)) {
                 blobs.push((off, off + len));
@@ -3119,7 +3250,7 @@ fn extract_owner_root(
                 return None;
             }
 
-            let dead_grow_guards = verify_slot_addr_uses(
+            let (dead_grow_guards, promoted_lens) = verify_slot_addr_uses(
                 fns,
                 f,
                 dom,
@@ -3130,6 +3261,11 @@ fn extract_owner_root(
                 consts,
                 alloc_syms,
             )?;
+            for lv in promoted_lens {
+                if !len_loads.contains(&lv) {
+                    len_loads.push(lv);
+                }
+            }
 
             Some(OwnerRootInfo {
                 ptr_init_val,
@@ -3289,7 +3425,7 @@ fn verify_slot_addr_uses(
     stack_addrs: &[(BlockId, Val)],
     consts: &[Option<u64>],
     alloc_syms: &AllocSyms,
-) -> Option<Vec<(BlockId, BlockId)>> {
+) -> Option<(Vec<(BlockId, BlockId)>, Vec<Val>)> {
     let mut slot_addr_vals: Vec<Val> = stack_addrs.iter().map(|&(_, v)| v).collect();
     for _ in 0..4 {
         let mut added = false;
@@ -3310,6 +3446,7 @@ fn verify_slot_addr_uses(
     }
 
     let mut dead_grow_guards: Vec<(BlockId, BlockId)> = Vec::new();
+    let mut promoted_lens: Vec<Val> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         let bid = BlockId(bi as u32);
         for phi in &b.phis {
@@ -3323,12 +3460,17 @@ fn verify_slot_addr_uses(
                     if slot_addr_vals.contains(src) && slot_addr_vals.contains(dst) => {}
                 Inst::Call(ci) if ci.args.iter().any(|&(_, _, v)| slot_addr_vals.contains(&v)) => {
                     if let Some((cap, init_block)) = vec_grow_ctx
-                        && let Some(guard_bb) = is_provably_dead_grow_block(
+                        && let Some((guard_bb, len_next_opt)) = is_provably_dead_grow_block(
                             f, dom, preds, slot, cap, init_block, bid, consts,
                         )
                     {
                         if !dead_grow_guards.contains(&(guard_bb, bid)) {
                             dead_grow_guards.push((guard_bb, bid));
+                        }
+                        if let Some(ln) = len_next_opt
+                            && !promoted_lens.contains(&ln)
+                        {
+                            promoted_lens.push(ln);
                         }
                         continue;
                     }
@@ -3364,7 +3506,7 @@ fn verify_slot_addr_uses(
             return None;
         }
     }
-    Some(dead_grow_guards)
+    Some((dead_grow_guards, promoted_lens))
 }
 
 /// Infers a unique element stride (`32..=4096 B`) dividing `alloc_bytes` (with `cap >= 64`)
@@ -4161,56 +4303,110 @@ fn rewrite_vec_fn(
     }
 
     let mut rewritten = 0usize;
+    let whole_runs = plan.whole_elem_memcpy_runs();
+    let orig_stride: u32 = plan.regions.iter().map(|r| r.size).sum();
+
+    let emit_elem_ptr_for_plane = |f: &mut SsaFn,
+                                   pre: &mut Vec<Inst>,
+                                   bid: BlockId,
+                                   acc: VecAccessRecord,
+                                   is_hot: bool|
+     -> Result<Val, String> {
+        let plane_stride = if is_hot { plan.hot_stride } else { plan.cold_stride };
+        match acc.kind {
+            VecElemAccessKind::PtrIv { iv_phi } => Ok(iv_phi),
+            _ => {
+                let base_ptr = if let Some(bm) = owner_bases {
+                    bm.get(&bid)
+                        .and_then(|v| {
+                            v.iter().find(|&&(ii, _)| ii == acc.inst_idx).map(|&(_, p)| p)
+                        })
+                        .ok_or_else(|| "missing owner base ptr".to_string())?
+                } else {
+                    callee_base.ok_or_else(|| "missing callee base ptr".to_string())?
+                };
+                Ok(match acc.kind {
+                    VecElemAccessKind::PtrIv { iv_phi } => iv_phi,
+                    VecElemAccessKind::BaseElem0 => {
+                        if is_hot {
+                            base_ptr
+                        } else {
+                            emit_add_u64_ptr(f, pre, base_ptr, plan.cold_base_off)
+                        }
+                    }
+                    VecElemAccessKind::ConstElem { elem_idx } => {
+                        let byte_off = (if is_hot { 0 } else { plan.cold_base_off })
+                            .checked_add(
+                                elem_idx.checked_mul(plane_stride as u64).ok_or("overflow")?,
+                            )
+                            .ok_or("overflow")?;
+                        emit_add_u64_ptr(f, pre, base_ptr, byte_off)
+                    }
+                    VecElemAccessKind::Indexed { idx } => {
+                        let pbase = if is_hot {
+                            base_ptr
+                        } else {
+                            emit_add_u64_ptr(f, pre, base_ptr, plan.cold_base_off)
+                        };
+                        emit_plane_elem_addr(f, pre, pbase, idx, plane_stride)
+                    }
+                })
+            }
+        }
+    };
+
     for (bid, mut list) in by_block {
         list.sort_by(|a, b| b.inst_idx.cmp(&a.inst_idx));
         for acc in list {
             let (lo, hi) = acc.byte_range();
+            let ii = acc.inst_idx;
+
+            // Whole-element init `MemCpy(dst=elem+0, src=tmp, len=orig_stride)` splits cleanly across
+            // the coalesced hot/cold runs in `whole_runs`, preserving every byte bit-for-bit!
+            if matches!(acc.op, VecAccessOp::MemCpyDst { off: 0, len } if len == orig_stride)
+                && acc.is_init_store
+                && plan.map_access(lo, hi - lo).is_none()
+            {
+                let Inst::MemCpy { src, .. } = f.blocks[bid.index()].insts[ii] else {
+                    return Err("expected MemCpy at whole-elem split site".to_string());
+                };
+                let mut repl_insts = Vec::new();
+                let mut hot_elem: Option<Val> = None;
+                let mut cold_elem: Option<Val> = None;
+                for &(orig_off, run_len, is_hot, plane_off) in &whole_runs {
+                    let elem_ptr = if is_hot {
+                        match hot_elem {
+                            Some(p) => p,
+                            None => {
+                                let p = emit_elem_ptr_for_plane(f, &mut repl_insts, bid, acc, true)?;
+                                hot_elem = Some(p);
+                                p
+                            }
+                        }
+                    } else {
+                        match cold_elem {
+                            Some(p) => p,
+                            None => {
+                                let p = emit_elem_ptr_for_plane(f, &mut repl_insts, bid, acc, false)?;
+                                cold_elem = Some(p);
+                                p
+                            }
+                        }
+                    };
+                    let dst_run = emit_add_u64_ptr(f, &mut repl_insts, elem_ptr, plane_off as u64);
+                    let src_run = emit_add_u64_ptr(f, &mut repl_insts, src, orig_off as u64);
+                    repl_insts.push(Inst::MemCpy { dst: dst_run, src: src_run, len: run_len });
+                }
+                f.blocks[bid.index()].insts.splice(ii..=ii, repl_insts);
+                rewritten += 1;
+                continue;
+            }
+
             let (is_hot, new_off) = plan
                 .map_access(lo, hi - lo)
                 .ok_or_else(|| "access outside split plan".to_string())?;
-            let plane_stride = if is_hot { plan.hot_stride } else { plan.cold_stride };
-
             let mut pre = Vec::new();
-            let new_ptr = match acc.kind {
-                VecElemAccessKind::PtrIv { iv_phi } => iv_phi,
-                _ => {
-                    let base_ptr = if let Some(bm) = owner_bases {
-                        bm.get(&bid)
-                            .and_then(|v| {
-                                v.iter().find(|&&(ii, _)| ii == acc.inst_idx).map(|&(_, p)| p)
-                            })
-                            .ok_or_else(|| "missing owner base ptr".to_string())?
-                    } else {
-                        callee_base.ok_or_else(|| "missing callee base ptr".to_string())?
-                    };
-                    match acc.kind {
-                        VecElemAccessKind::PtrIv { iv_phi } => iv_phi,
-                        VecElemAccessKind::BaseElem0 => {
-                            if is_hot {
-                                base_ptr
-                            } else {
-                                emit_add_u64_ptr(f, &mut pre, base_ptr, plan.cold_base_off)
-                            }
-                        }
-                        VecElemAccessKind::ConstElem { elem_idx } => {
-                            let byte_off = (if is_hot { 0 } else { plan.cold_base_off })
-                                .checked_add(
-                                    elem_idx.checked_mul(plane_stride as u64).ok_or("overflow")?,
-                                )
-                                .ok_or("overflow")?;
-                            emit_add_u64_ptr(f, &mut pre, base_ptr, byte_off)
-                        }
-                        VecElemAccessKind::Indexed { idx } => {
-                            let pbase = if is_hot {
-                                base_ptr
-                            } else {
-                                emit_add_u64_ptr(f, &mut pre, base_ptr, plan.cold_base_off)
-                            };
-                            emit_plane_elem_addr(f, &mut pre, pbase, idx, plane_stride)
-                        }
-                    }
-                }
-            };
+            let new_ptr = emit_elem_ptr_for_plane(f, &mut pre, bid, acc, is_hot)?;
 
             // For `MemCpy`, fold `new_off` directly into `dst` pointer since `MemCpy` has no `off` field.
             let final_ptr = if acc.is_memcpy() && new_off != 0 {
@@ -4220,7 +4416,6 @@ fn rewrite_vec_fn(
             };
 
             let blk = &mut f.blocks[bid.index()];
-            let ii = acc.inst_idx;
             match &mut blk.insts[ii] {
                 Inst::Load { ptr, off, .. } => {
                     *ptr = final_ptr;
@@ -6411,5 +6606,256 @@ mod tests {
                 "hostile escape mode {mode} MUST be rejected!"
             );
         }
+    }
+
+    #[test]
+    fn wave134_vec_push_bottom_tested_memcpy_split_and_live_jit() {
+        // Real-Rust `Vec::with_capacity(256)` + rotated bottom-tested `for i in 0..256 { v.push(Gaussian); }`
+        // with promoted `len_phi`, power-of-2 bitmask latch `(i_next & !0xff) == 0`, whole-struct 128B `MemCpy`,
+        // hot-only slice scan (`px@0, py@4, pz@8, opacity@12`), and cold read (`sh[27]@124`)!
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let make_mod = |bound_mask: u64, with_escape: bool| -> (Vec<Option<SsaFn>>, ModuleBuf) {
+            let mut f_alloc = SsaFn::new(0, "__rdl_alloc".into());
+            let ab = f_alloc.new_block();
+            let ap = f_alloc.new_val(Ty::Ptr);
+            f_alloc.blocks[ab.index()].insts = vec![Inst::Const { dst: ap, ty: Ty::Ptr, val: 0 }];
+            f_alloc.blocks[ab.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, ap)]);
+
+            let mut f_grow = SsaFn::new(1, "grow_one".into());
+            let gb = f_grow.new_block();
+            let gp = f_grow.new_val(Ty::Ptr);
+            f_grow.params = vec![(AbiReg::Gpr(0), Ty::Ptr, gp)];
+            f_grow.blocks[gb.index()].insts = vec![Inst::Param { dst: gp, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }];
+            f_grow.blocks[gb.index()].term = Terminator::Trap;
+
+            // Callee 2: `scan_hot(ptr, len)` reading only hot `@0` and `@8` (16B hot out of 128B!).
+            let mut f_scan = SsaFn::new(2, "scan_hot_push".into());
+            let sb0 = f_scan.new_block();
+            let sb_loop = f_scan.new_block();
+            let sb_done = f_scan.new_block();
+            let [s_base, s_end, s_piv, s_piv2] = [
+                f_scan.new_val(Ty::Ptr),
+                f_scan.new_val(Ty::Ptr),
+                f_scan.new_val(Ty::Ptr),
+                f_scan.new_val(Ty::Ptr),
+            ];
+            let [s_len, s_sh, s_z, s_acc, s_acc2, s_v0, s_v1, s_sum] = [
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+            ];
+            f_scan.params = vec![(AbiReg::Gpr(0), Ty::Ptr, s_base), (AbiReg::Gpr(1), Ty::I64, s_len)];
+            f_scan.blocks[sb0.index()].insts = vec![
+                Inst::Param { dst: s_base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: s_len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::IntBinImm { dst: s_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: s_len, imm: 7 },
+                Inst::IntBin { dst: s_end, ty: Ty::Ptr, op: IntBinOp::Add, lhs: s_base, rhs: s_sh },
+                Inst::Const { dst: s_z, ty: Ty::I64, val: 0 },
+            ];
+            f_scan.blocks[sb0.index()].term = Terminator::Jump(sb_loop);
+            f_scan.blocks[sb_loop.index()].phis = vec![
+                Phi { dst: s_piv, ty: Ty::Ptr, args: vec![(sb0, s_base), (sb_loop, s_piv2)] },
+                Phi { dst: s_acc, ty: Ty::I64, args: vec![(sb0, s_z), (sb_loop, s_acc2)] },
+            ];
+            f_scan.blocks[sb_loop.index()].insts = vec![
+                Inst::Load { dst: s_v0, ty: Ty::I64, ptr: s_piv, off: 0 },
+                Inst::Load { dst: s_v1, ty: Ty::I64, ptr: s_piv, off: 8 },
+                Inst::IntBin { dst: s_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: s_v0, rhs: s_v1 },
+                Inst::IntBin { dst: s_acc2, ty: Ty::I64, op: IntBinOp::Add, lhs: s_acc, rhs: s_sum },
+                Inst::IntBinImm { dst: s_piv2, ty: Ty::Ptr, op: IntBinOp::Add, lhs: s_piv, imm: 128 },
+            ];
+            f_scan.blocks[sb_loop.index()].term = Terminator::BrICmp {
+                ty: Ty::Ptr,
+                op: ICmpOp::Ne,
+                lhs: s_piv2,
+                rhs: s_end,
+                then_bb: sb_loop,
+                else_bb: sb_done,
+            };
+            f_scan.blocks[sb_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s_acc2)]);
+
+            // Owner 3: `owner(ext_buf)` allocates `Vec<128B>` cap=256, pushes 256 elems via MemCpy(128),
+            // calls `scan_hot_push(ptr, len_next)`, reads cold `@120` of elem 42, returns `hot + cold`!
+            let mut f_own = SsaFn::new(3, "owner_push_split".into());
+            let b0 = f_own.new_block();
+            let b_guard = f_own.new_block();
+            let b_grow = f_own.new_block();
+            let b_ok = f_own.new_block();
+            let b_after = f_own.new_block();
+            let vec_slot = f_own.new_slot(24, 8, 0);
+            let tmp_slot = f_own.new_slot(128, 8, 0);
+            let [ext_buf, ptr, vec_addr, tmp_addr, elem_p, ptr_ld, ptr_after, elem42_p] = [
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+            ];
+            let [
+                c_bytes, c_align, c_cap, c_zero, len_phi, cap_ld, len_next,
+                off_sh, mask_v, hot_res, cold_v, total, c_cold_val,
+            ] = [
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                    f_own.new_val(Ty::I64),
+                ];
+            f_own.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ext_buf)];
+            f_own.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: ext_buf, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: c_bytes, ty: Ty::I64, val: 256 * 128 },
+                Inst::Const { dst: c_align, ty: Ty::I64, val: 8 },
+                Inst::Const { dst: c_cap, ty: Ty::I64, val: 256 },
+                Inst::Const { dst: c_zero, ty: Ty::I64, val: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, c_bytes), (AbiReg::Gpr(1), Ty::I64, c_align)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::SlotStore { ty: Ty::I64, slot: vec_slot, off: 0, val: c_cap },
+                Inst::SlotStore { ty: Ty::Ptr, slot: vec_slot, off: 8, val: ptr },
+                Inst::StackAddr { dst: tmp_addr, slot: tmp_slot, off: 0 },
+            ];
+            f_own.blocks[b0.index()].term = Terminator::Jump(b_guard);
+            f_own.blocks[b_guard.index()].phis = vec![Phi {
+                dst: len_phi,
+                ty: Ty::I64,
+                args: vec![(b0, c_zero), (b_ok, len_next)],
+            }];
+            f_own.blocks[b_guard.index()].insts = vec![
+                Inst::SlotLoad { dst: cap_ld, ty: Ty::I64, slot: vec_slot, off: 0 },
+                Inst::IntBinImm { dst: c_cold_val, ty: Ty::I64, op: IntBinOp::Add, lhs: len_phi, imm: 1000 },
+                Inst::SlotStore { ty: Ty::I64, slot: tmp_slot, off: 0, val: len_phi },
+                Inst::SlotStore { ty: Ty::I64, slot: tmp_slot, off: 8, val: c_cold_val },
+                Inst::SlotStore { ty: Ty::I64, slot: tmp_slot, off: 120, val: c_cold_val },
+            ];
+            f_own.blocks[b_guard.index()].term = Terminator::BrICmp {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: len_phi,
+                rhs: cap_ld,
+                then_bb: b_grow,
+                else_bb: b_ok,
+            };
+            f_own.blocks[b_grow.index()].insts = vec![
+                Inst::StackAddr { dst: vec_addr, slot: vec_slot, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, vec_addr)],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f_own.blocks[b_grow.index()].term = Terminator::Jump(b_ok);
+            f_own.blocks[b_ok.index()].insts = vec![
+                Inst::SlotLoad { dst: ptr_ld, ty: Ty::Ptr, slot: vec_slot, off: 8 },
+                Inst::IntBinImm { dst: off_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: len_phi, imm: 7 },
+                Inst::IntBin { dst: elem_p, ty: Ty::Ptr, op: IntBinOp::Add, lhs: ptr_ld, rhs: off_sh },
+                Inst::MemCpy { dst: elem_p, src: tmp_addr, len: 128 },
+                Inst::IntBinImm { dst: len_next, ty: Ty::I64, op: IntBinOp::Add, lhs: len_phi, imm: 1 },
+                Inst::IntBinImm { dst: mask_v, ty: Ty::I64, op: IntBinOp::And, lhs: len_next, imm: bound_mask },
+            ];
+            f_own.blocks[b_ok.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: mask_v,
+                imm: 0,
+                then_bb: b_guard,
+                else_bb: b_after,
+            };
+            let mut after_insts = vec![
+                Inst::SlotLoad { dst: ptr_after, ty: Ty::Ptr, slot: vec_slot, off: 8 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr_after), (AbiReg::Gpr(1), Ty::I64, len_next)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, hot_res)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBinImm { dst: elem42_p, ty: Ty::Ptr, op: IntBinOp::Add, lhs: ptr_after, imm: 42 * 128 },
+                Inst::Load { dst: cold_v, ty: Ty::I64, ptr: elem42_p, off: 120 },
+                Inst::IntBin { dst: total, ty: Ty::I64, op: IntBinOp::Add, lhs: hot_res, rhs: cold_v },
+            ];
+            if with_escape {
+                after_insts.push(Inst::Store { ty: Ty::Ptr, ptr: ext_buf, off: 0, val: ptr_after });
+            }
+            f_own.blocks[b_after.index()].insts = after_insts;
+            f_own.blocks[b_after.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, total)]);
+
+            let fns = vec![Some(f_alloc), Some(f_grow), Some(f_scan), Some(f_own)];
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 8 }).unwrap();
+            m.n_funcs = 4;
+            m.names = vec![
+                "__rdl_alloc".into(),
+                "grow_one".into(),
+                "scan_hot_push".into(),
+                "owner_push_split".into(),
+            ];
+            (fns, m)
+        };
+
+        // 1. Positive case: bound = 256 == cap (`!0xff`), zero escape -> MUST split 128B -> 16B hot + 112B cold!
+        let (mut fns_ok, m_ok) = make_mod(!0xffu64, false);
+        let st = run_module(&mut fns_ok, &m_ok, 3, None);
+        assert_eq!(st.certified_hot_cold, 1, "rotated Vec::push MemCpy(128) must certify & split!");
+        let scan_f = fns_ok[2].as_ref().unwrap();
+        let has_stride16 = scan_f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(*i, Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, imm: 16, .. }))
+        });
+        assert!(has_stride16, "scan_hot_push must compress stride 128 B -> 16 B!");
+        let own_f = fns_ok[3].as_ref().unwrap();
+        let memcpy_lens: Vec<u32> = own_f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match *i {
+                Inst::MemCpy { len, .. } => Some(len),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            (2..=3).contains(&memcpy_lens.len())
+                && memcpy_lens.contains(&16)
+                && memcpy_lens.iter().sum::<u32>() == 128,
+            "whole-struct 128B MemCpy must split cleanly into 16B hot + 112B cold runs, got {memcpy_lens:?}"
+        );
+
+        // 2. Hostile negative #1: loop bound 512 > cap 256 (`!0x1ff`) -> grow_one IS reachable -> MUST reject!
+        let (mut fns_over, m_over) = make_mod(!0x1ffu64, false);
+        assert_eq!(
+            run_module(&mut fns_over, &m_over, 3, None).certified_hot_cold,
+            0,
+            "bound 512 > cap 256 can reach grow_one and MUST be rejected!"
+        );
+
+        // 3. Hostile negative #2: ptr escapes to ext_buf -> MUST reject!
+        let (mut fns_esc, m_esc) = make_mod(!0xffu64, true);
+        assert_eq!(
+            run_module(&mut fns_esc, &m_esc, 3, None).certified_hot_cold,
+            0,
+            "escaped Vec pointer MUST be rejected!"
+        );
     }
 }

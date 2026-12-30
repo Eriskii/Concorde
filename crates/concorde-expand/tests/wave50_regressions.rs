@@ -3661,3 +3661,126 @@ fn n0_future_derive_default_helper_preserved_across_pin_project_attr() {
     );
     assert!(unknown[0].1.contains("cannot find attribute `default`"), "unexpected diag: {:?}", unknown[0]);
 }
+
+#[test]
+fn wave134_block_local_macro_emitted_use_alias_expands_attr_via_block_scan() {
+    use concorde_expand::procmacro::{ATTR, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let decls = vec![PmDecl { name: "my_attr".into(), kind: ATTR, index: 0, attrs: vec![] }];
+    let stub = stub_text(&decls);
+    let app_src = r#"
+macro_rules! emit_use {
+    () => {
+        use pm_impl::my_attr as local_alias;
+    };
+}
+macro_rules! emit_item {
+    () => {
+        #[local_alias]
+        fn inner_from_macro() -> u32 { 7 }
+    };
+}
+pub fn outer() -> u32 {
+    emit_item!();
+    emit_use!();
+    #[local_alias]
+    fn inner_direct() -> u32 { 1 }
+    inner_direct() + inner_from_macro()
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&stub, app_src],
+        &[("pm_impl", 2021, 0, &[]), ("app", 2021, 1, &[("pm_impl", 0)])],
+    );
+    let hits = Arc::new(Mutex::new(0usize));
+    struct Host(Arc<Mutex<usize>>);
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            _index: u32,
+            _globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            _cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            *self.0.lock().unwrap() += 1;
+            Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
+        }
+    }
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host(hits.clone())))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    // Parse bodies and expand body macros (exercises `attr_scan_blocks` on block-local `use` aliases).
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(*hits.lock().unwrap(), 2, "both direct & macro-emitted #[local_alias] items must expand");
+}
+
+#[test]
+fn wave134_macro_rules_deferred_fn_body_materialized_for_attr_proc_macro_like_async_trait() {
+    use concorde_expand::procmacro::{ATTR, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text, tag};
+    use std::sync::{Arc, Mutex};
+
+    let decls = vec![PmDecl { name: "async_trait".into(), kind: ATTR, index: 0, attrs: vec![] }];
+    let stub = stub_text(&decls);
+    let app_src = r#"
+pub trait T1 {
+    fn id(&self) -> i32;
+}
+macro_rules! impl_t1 {
+    ($ty:ty, $id:expr) => {
+        #[pm_impl::async_trait]
+        impl T1 for $ty {
+            fn id(&self) -> i32 {
+                $id
+            }
+        }
+    };
+}
+pub struct Foo;
+impl_t1!(Foo, 42);
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&stub, app_src],
+        &[("pm_impl", 2021, 0, &[]), ("app", 2021, 1, &[("pm_impl", 0)])],
+    );
+    assert!(ex.opts.defer_bodies, "test must exercise deferred macro_rules fn bodies");
+    let saw_42 = Arc::new(Mutex::new(false));
+    struct Host(Arc<Mutex<bool>>);
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            _index: u32,
+            _globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            _cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            if input.iter().any(|t| t.tag == tag::LIT && t.text == "42") {
+                *self.0.lock().unwrap() = true;
+            }
+            Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] })
+        }
+    }
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host(saw_42.clone())))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert!(
+        *saw_42.lock().unwrap(),
+        "attribute proc macro must receive materialized deferred macro_rules fn body literal `42`, not empty `{{}}`"
+    );
+}

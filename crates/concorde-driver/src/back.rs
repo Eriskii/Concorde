@@ -700,6 +700,43 @@ pub(crate) fn back(
         let split = krates.partition_point(|&k| k < min_non);
         (split > 0 && krates[split..].iter().all(|&k| k >= min_non)).then_some(split as u32)
     });
+    let shards = if cfg.build_script { LOWER_SHARDS.min(cfg.threads.max(1)) } else { LOWER_SHARDS };
+    let ccs_eligible = cfg.opt_mode == 0
+        && !cfg.check_only
+        && !cfg.pm_host
+        && !cfg.in_memory
+        && !cfg.keep_going
+        && cfg.pgo_profile.is_none()
+        && !keep
+        && host.is_none()
+        && taken.lowered.is_none()
+        && shards > 1
+        && tw_ctx.is_some_and(|c| c.prefix_lib_count > 0)
+        && tw_max_prefix_def.is_some_and(|mpd| (mpd as u64) * 2 >= (src_n_real as u64))
+        && !crate::store::Store::is_disabled()
+        && std::env::var_os("CONCORDE_NO_CCS").is_none();
+    let mut ccs_loaded: Option<(concorde_lower::prior::OnPrior, ModuleBuf)> = None;
+    if ccs_eligible
+        && let (Some(ctx), Some(max_prefix_def)) = (tw_ctx, tw_max_prefix_def)
+    {
+        let extra_caps = concorde_codegen::ir::Caps { ops: 1 << 20, funcs: 1 << 16, blocks: 1 << 18 };
+        if let Some((on_prior, base_mod, ccs_path)) = crate::store::try_load_ccs_store(
+            cfg,
+            ctx,
+            max_prefix_def,
+            src_n_real,
+            &p.sworld,
+            &mut p.tcx,
+            &world.ctx,
+            extra_caps,
+        ) {
+            if !tracked_inputs.is_empty() {
+                tracked_inputs.push(ccs_path);
+            }
+            ccs_loaded = Some((on_prior, base_mod));
+        }
+    }
+    let ccs_hit = ccs_loaded.is_some();
     let od = on_demand.then(|| {
         p.tcx.freeze();
         let od = concorde_check::on_demand::OnDemand::new(p.tcx.clone(), p.sworld.defs.len());
@@ -722,8 +759,11 @@ pub(crate) fn back(
         concorde_cpu::purge_alloc_caches();
     }
     let t = Instant::now();
-    let (m, prior) = match taken.lowered {
-        Some((prior, m)) => (m, Some(prior)),
+    let (m, prior) = match taken.lowered.or(ccs_loaded) {
+        Some((prior, m)) => {
+            let _ = ahead.module.take();
+            (m, Some(prior))
+        }
         None => match ahead.module.take() {
             Some(m) => (m, None),
             None => {
@@ -736,7 +776,9 @@ pub(crate) fn back(
     let t = Instant::now();
     let prov_bodies = if on_demand { world.bodies.as_ref() } else { None };
     let prov = Provider { ex: &world.ex, refs: world_refs!(world, &world.ctx, prov_bodies), dump: &dump, src: &src };
-    let shards = if cfg.build_script { LOWER_SHARDS.min(cfg.threads.max(1)) } else { LOWER_SHARDS };
+    let want_ccs_publish = ccs_eligible
+        && prior.is_none()
+        && tw_ctx.is_some_and(|ctx| !crate::store::ccs_store_exists(cfg, ctx));
     let lw = Lowering { cfg, facts: &p.facts, sworld: &p.sworld, dump: &dump, user, libs: lib_krates };
     let typed_out = (keep && !host_on_demand).then(|| {
         let tcx = (shards <= 1 || host.is_some_and(|h| !h.lowering)).then_some(&p.tcx);
@@ -867,7 +909,7 @@ pub(crate) fn back(
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let pre_native = crate::generate::start_pre_native(cfg, cr, &link_frameworks);
     let span = trace::span("lower");
-    let (m, mut ls) = if use_inc_patch_lower(capture_inc, keep) {
+    let (m, mut ls) = if use_inc_patch_lower(capture_inc, keep) || (want_ccs_publish && !keep) {
         concorde_lower::worklist::lower_all_for_inc(env, sess, prov, m, &lo)?
     } else {
         concorde_lower::lower_all(env, sess, prov, m, &lo)?
@@ -880,8 +922,9 @@ pub(crate) fn back(
     module_fingerprint("lower", &m);
     sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
     if ls.prior_funcs > 0 {
+        let src_kind = if ccs_hit { "the .ccs code store" } else { "the macro host's" };
         sc.notes.push(format!(
-            "lowering: on the macro host's ({} of its functions in this module), {} lowered here",
+            "lowering: on {src_kind} ({} of its functions in this module), {} lowered here",
             ls.prior_funcs,
             m.n_funcs - ls.prior_funcs
         ));
@@ -962,7 +1005,10 @@ pub(crate) fn back(
         m.n_funcs,
     );
     let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks, pre_native, use_patch_map: capture_inc };
-    let overlapped = !capture_inc && !free_before_cg && bck.as_ref().is_some_and(|b| !b.is_finished());
+    let overlapped = !capture_inc
+        && !want_ccs_publish
+        && !free_before_cg
+        && bck.as_ref().is_some_and(|b| !b.is_finished());
     let cg_res = overlapped.then(|| {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake.take())
@@ -1041,6 +1087,15 @@ pub(crate) fn back(
             let cname = crate::inc::crate_name_for_cfg(cfg);
             let slim_in = inc_verdicts.take().map(|v| (std::mem::take(&mut keep_alive), v, prior.take()));
             let od_ref = inc_od.as_deref();
+            struct SendSlimMod(ModuleBuf);
+            // SAFETY: Constructed solely on `MetalContext::host_only()` (pure CPU `Vec` storage, no Metal pointers)
+            // and moved whole into one scoped thread.
+            unsafe impl Send for SendSlimMod {}
+            let pre_slim_mod = if pre_inc.is_some() && !high_mem && !crate::rss::over_fraction(1, 2) {
+                clone_slim_module_for_disk_inc(&lowered.m).map(SendSlimMod)
+            } else {
+                None
+            };
             let (cg_res, pre_out, slim_out) = std::thread::scope(|s| {
                 let h_ast = pre_inc.as_ref().map(|(dir, key)| {
                     let ap = dir.join(format!("ast-{key:032x}.ccast"));
@@ -1062,6 +1117,7 @@ pub(crate) fn back(
                     })
                 });
                 let cp_opt = pre_inc.as_ref().map(|(dir, key)| dir.join(format!("checked-{key:032x}.cckp")));
+                let pp_opt = pre_inc.as_ref().map(|(dir, key)| dir.join(format!("prior-{key:032x}.ccpr")));
                 let target_triple = cfg.target.triple;
                 let h_slim = slim_in.map(|(ka, vs, mut pr)| {
                     s.spawn(move || {
@@ -1075,40 +1131,54 @@ pub(crate) fn back(
                             od_ref,
                             true,
                         );
-                        if let Some(cp) = cp_opt {
-                            let mut next_cl = (sworld_ref.defs.len() as u32).max(mc);
-                            let entries: Vec<concorde_check::inc_pack::CheckedEntry> = tv
-                                .into_iter()
-                                .zip(vs_out)
-                                .map(|(typed, verdict)| {
-                                    for cl in &typed.closures {
-                                        if cl.def != concorde_check::ast::NONE && cl.def >= next_cl {
-                                            next_cl = cl.def + 1;
+                        let (slim_res, cp_saved, pp_saved) = std::thread::scope(|inner| {
+                            let h_pp = pp_opt.zip(pre_slim_mod).and_then(|(pp, sm)| {
+                                let pr_ref = pr.as_deref()?;
+                                Some(inner.spawn(move || {
+                                    let sm = sm;
+                                    concorde_lower::PriorPack::save(&pp, pr_ref, &sm.0).is_ok().then_some(pp)
+                                }))
+                            });
+                            let (slim_res, cp_saved) = if let Some(cp) = cp_opt {
+                                let mut next_cl = (sworld_ref.defs.len() as u32).max(mc);
+                                let entries: Vec<concorde_check::inc_pack::CheckedEntry> = tv
+                                    .into_iter()
+                                    .zip(vs_out)
+                                    .map(|(typed, verdict)| {
+                                        for cl in &typed.closures {
+                                            if cl.def != concorde_check::ast::NONE && cl.def >= next_cl {
+                                                next_cl = cl.def + 1;
+                                            }
                                         }
-                                    }
-                                    concorde_check::inc_pack::CheckedEntry { def: typed.def, verdict, typed }
-                                })
-                                .collect();
-                            let empty_tcx = concorde_ty::solve_cpu::Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
-                            if concorde_check::inc_pack::CheckedPack::save_parts(
-                                &cp,
-                                target_triple,
-                                stamps_ref,
-                                facts_ref,
-                                sworld_ref,
-                                &empty_tcx,
-                                &entries,
-                                next_cl,
-                            )
-                            .is_ok()
-                            {
-                                return (None, Some(cp), pr);
-                            }
-                            let (tv, vs_out): (Vec<_>, Vec<_>) =
-                                entries.into_iter().map(|e| (e.typed, e.verdict)).unzip();
-                            return (Some((tv, vs_out, mc)), None, pr);
-                        }
-                        (Some((tv, vs_out, mc)), None, pr)
+                                        concorde_check::inc_pack::CheckedEntry { def: typed.def, verdict, typed }
+                                    })
+                                    .collect();
+                                let empty_tcx = concorde_ty::solve_cpu::Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
+                                if concorde_check::inc_pack::CheckedPack::save_parts(
+                                    &cp,
+                                    target_triple,
+                                    stamps_ref,
+                                    facts_ref,
+                                    sworld_ref,
+                                    &empty_tcx,
+                                    &entries,
+                                    next_cl,
+                                )
+                                .is_ok()
+                                {
+                                    (None, Some(cp))
+                                } else {
+                                    let (tv, vs_out): (Vec<_>, Vec<_>) =
+                                        entries.into_iter().map(|e| (e.typed, e.verdict)).unzip();
+                                    (Some((tv, vs_out, mc)), None)
+                                }
+                            } else {
+                                (Some((tv, vs_out, mc)), None)
+                            };
+                            let pp_saved = h_pp.and_then(|h| h.join().ok().flatten());
+                            (slim_res, cp_saved, pp_saved)
+                        });
+                        (slim_res, cp_saved, pp_saved, pr)
                     })
                 });
                 let cg_res = crate::generate::codegen(
@@ -1124,13 +1194,14 @@ pub(crate) fn back(
                 let sig_arena_path = h_ast.and_then(|h| h.join().ok().flatten());
                 let (stamped_inputs, fp_saved) =
                     h_fp_stamp.and_then(|h| h.join().ok()).unwrap_or((None, false));
-                let (slim_res, checked_pack_path, pr) = match h_slim.and_then(|h| h.join().ok()) {
-                    Some((res, cp, pr)) => (res, cp, pr),
-                    None => (None, None, None),
+                let (slim_res, checked_pack_path, prior_pack_path, pr) = match h_slim.and_then(|h| h.join().ok()) {
+                    Some((res, cp, pp, pr)) => (res, cp, pp, pr),
+                    None => (None, None, None, None),
                 };
                 let pre = pre_inc.map(|_| crate::inc_patch::PreSavedInc {
                     sig_arena_path,
                     checked_pack_path,
+                    prior_pack_path,
                     fp_saved,
                     stamped_inputs,
                 });
@@ -1154,6 +1225,11 @@ pub(crate) fn back(
             drop(inc_od);
         }
         undo.apply(&mut lowered.m);
+        if want_ccs_publish
+            && let (Some(ctx), Some(max_prefix_def), Some(pr)) = (tw_ctx, tw_max_prefix_def, prior.as_deref())
+        {
+            crate::store::publish_ccs_store(cfg, ctx, max_prefix_def, src_n_real, &p.sworld, pr, &lowered.m);
+        }
         if !cfg.in_memory {
             slim_module_for_disk_inc(&mut lowered.m);
         }
@@ -1233,6 +1309,11 @@ pub(crate) fn back(
             std::mem::forget(deferred_drops);
         }
         return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
+    }
+    if want_ccs_publish
+        && let (Some(ctx), Some(max_prefix_def), Some(pr)) = (tw_ctx, tw_max_prefix_def, lowered.ls.prior.take())
+    {
+        crate::store::publish_ccs_store(cfg, ctx, max_prefix_def, src_n_real, &p.sworld, &pr, &lowered.m);
     }
     let free_before_cg = crate::generate::should_free_before_codegen(
         crate::rss::over_fraction(1, 2),
@@ -1531,6 +1612,37 @@ fn slim_module_for_disk_inc(m: &mut ModuleBuf) {
     m.vtable_method_relocs.clear();
     m.link_files.clear();
     m.raw_a64.clear();
+}
+
+/// Copies only the dirty-essential fields of `m` (matching `slim_module_for_disk_inc`) into a host-only `ModuleBuf`
+/// so `prior-*.ccpr` can be written concurrently with `codegen` without aliasing `m.ops` or `m.strip_plan`.
+fn clone_slim_module_for_disk_inc(m: &ModuleBuf) -> Option<ModuleBuf> {
+    let host_ctx = concorde_gpu::MetalContext::host_only();
+    let mut dst = ModuleBuf::new(
+        &host_ctx,
+        concorde_codegen::ir::Caps { ops: 1, funcs: m.n_funcs.max(1), blocks: 1 },
+    )
+    .ok()?;
+    dst.n_funcs = m.n_funcs;
+    dst.entry_func = m.entry_func;
+    dst.bound_words = m.bound_words;
+    dst.func_first_op.as_mut_slice()[..m.n_funcs].copy_from_slice(&m.func_first_op.as_slice()[..m.n_funcs]);
+    dst.rodata = m.rodata.clone();
+    dst.data = m.data.clone();
+    dst.tdata = m.tdata.clone();
+    dst.imports = m.imports.clone();
+    dst.weak_imports = m.weak_imports.clone();
+    dst.relocs = m.relocs.clone();
+    dst.tlvs = m.tlvs.clone();
+    dst.tdata_relocs = m.tdata_relocs.clone();
+    dst.tbss_len = m.tbss_len;
+    dst.personality = m.personality;
+    dst.data_items = m.data_items.clone();
+    dst.rodata_items = m.rodata_items.clone();
+    dst.names = m.names.clone();
+    dst.init_array = m.init_array;
+    dst.compact_eh = m.compact_eh;
+    Some(dst)
 }
 
 /// Whether prep/typeck dead buffers (`BodyBatch`, `PreFlat`, `TypedRun`, `OnDemand`, `leaf_rec`) should be reclaimed

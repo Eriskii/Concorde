@@ -498,9 +498,10 @@ where
     // Wave 132 (`P2-1`): Install function-name table for call-stack-driven AutoFDO (0 ns no-op unless PGO is active).
     let _pgo_names = pgo_profile::ActiveFnNamesGuard::install(&m.names);
 
-    // Wave 133 (`P1-3`): Non-blocking (<0.01ms) Metal shader prewarm overlapping Stage 1 lift & Stage 2 inline!
+    // Wave 133/134 (`P1-3`): Non-blocking (<0.01ms) Metal shader prewarm overlapping Stage 1 lift & Stage 2 inline,
+    // gated by `m.n_funcs >= MIN_PREWARM_FUNCS` (`#4044`) so small crates pay 0 ms GPU/XPC overhead!
     if cfg.opt_mode >= 2 {
-        gpu_batch::prewarm_async();
+        gpu_batch::prewarm_async_for_module(m.n_funcs);
     }
 
     let bisect = OptBisect::from_env();

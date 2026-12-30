@@ -67,76 +67,147 @@ pub(super) type DefSites = (
 
 /// Fused single-pass scan over `dump.defs` collecting `impl_trait_sites`, `async_sites`, `tait_sites` raw aliases,
 /// `deleg::find_sites`, and `anon::discriminant_sites` in one cache-friendly pass instead of 5 separate sweeps.
+/// Splits across up to `pieces` scoped threads for large worlds (`>= 16k` defs), preserving exact ascending def order.
 pub(super) fn collect_def_sites(
     dump: &Dump<'_>,
     ex: &concorde_expand::driver::Expander,
     merged_old: &[u32],
+    pieces: usize,
 ) -> DefSites {
-    let p = &dump.c.parsed;
-    let ast = &p.ast;
-    let (head, parent, size, tok_lo, tok_hi) = (
-        ast.head.as_slice(),
-        ast.parent.as_slice(),
-        ast.size.as_slice(),
-        ast.tok_lo.as_slice(),
-        ast.tok_hi.as_slice(),
-    );
-    let (lex_lo, lex_hi, src) = (p.lex.lo.as_slice(), p.lex.hi.as_slice(), p.src());
-    let mut impl_s = Vec::new();
-    let mut async_s = Vec::new();
-    let mut tait_raw: Vec<super::tait::RawTait> = Vec::new();
-    let mut deleg_s = Vec::new();
-    let mut discr_s = Discriminants::default();
-    let (mut impls, mut ret_impls) = (Vec::new(), Vec::new());
-    let mut tait_leaves = Vec::new();
-    let mut discr_toks = Vec::new();
-    for (i, def) in dump.defs.iter().enumerate() {
-        let n = def.node;
-        if n == NONE {
-            continue;
-        }
-        match def.kind {
-            dk::FN | dk::ASSOC_FN => {
-                let h = head[n as usize];
-                if k::flags_of(h) & (k::F_ASYNC | k::F_GEN) != 0 {
-                    async_s.push(i as u32);
-                }
-                super::deleg::check_fn_site(dump, ex, merged_old, parent, def.id, n, &mut deleg_s);
-                super::synth::check_impl_trait_fn(dump, head, size, def.id, n, h, &mut impls, &mut ret_impls, &mut impl_s);
-            }
-            dk::TY_ALIAS => {
-                tait_leaves.clear();
-                super::synth::impl_nodes(dump, n, &mut tait_leaves);
-                if !tait_leaves.is_empty() {
-                    tait_raw.push((def.id, def.parent, def.name, std::mem::take(&mut tait_leaves), false));
-                }
-            }
-            dk::ASSOC_TY if def.parent != NONE && dump.defs[def.parent as usize].kind == dk::IMPL => {
-                tait_leaves.clear();
-                super::synth::impl_nodes(dump, n, &mut tait_leaves);
-                if !tait_leaves.is_empty() {
-                    tait_raw.push((def.id, def.parent, def.name, std::mem::take(&mut tait_leaves), true));
-                }
-            }
-            dk::VARIANT => {
-                super::anon::check_variant_discriminants(
-                    dump,
-                    head,
-                    size,
-                    tok_lo,
-                    tok_hi,
-                    lex_lo,
-                    lex_hi,
-                    src,
-                    def.id,
-                    n as usize,
-                    &mut discr_toks,
-                    &mut discr_s,
-                );
-            }
-            _ => {}
+    struct ReadOnlyRef<T>(*const T);
+    // SAFETY: `collect_def_sites` only reads immutable CPU slices (`ast`, `lex`, `src`, `defs`, `ex`) from
+    // `Dump` and `Expander`, never touches `Dump`'s `GpuBuffer` handles, and joins all scoped workers before
+    // returning.
+    unsafe impl<T> Send for ReadOnlyRef<T> {}
+    unsafe impl<T> Sync for ReadOnlyRef<T> {}
+    impl<T> Clone for ReadOnlyRef<T> {
+        fn clone(&self) -> Self {
+            *self
         }
     }
+    impl<T> Copy for ReadOnlyRef<T> {}
+    impl<T> ReadOnlyRef<T> {
+        // SAFETY: caller guarantees the referent outlives the call and is accessed read-only.
+        unsafe fn as_ref<'a>(self) -> &'a T {
+            unsafe { &*self.0 }
+        }
+    }
+
+    let dump_ref = ReadOnlyRef(dump as *const Dump<'_>);
+    let ex_ref = ReadOnlyRef(ex as *const concorde_expand::driver::Expander);
+    let scan_slice = move |lo: usize, hi: usize| {
+        // SAFETY: `dump` and `ex` outlive the scoped worker threads and are only accessed read-only.
+        let dump = unsafe { dump_ref.as_ref() };
+        let ex = unsafe { ex_ref.as_ref() };
+        let p = &dump.c.parsed;
+        let ast = &p.ast;
+        let (head, parent, size, tok_lo, tok_hi) = (
+            ast.head.as_slice(),
+            ast.parent.as_slice(),
+            ast.size.as_slice(),
+            ast.tok_lo.as_slice(),
+            ast.tok_hi.as_slice(),
+        );
+        let (lex_lo, lex_hi, src) = (p.lex.lo.as_slice(), p.lex.hi.as_slice(), p.src());
+        let mut impl_s = Vec::new();
+        let mut async_s = Vec::new();
+        let mut tait_raw: Vec<super::tait::RawTait> = Vec::new();
+        let mut deleg_s = Vec::new();
+        let mut discr_s = Discriminants::default();
+        let (mut impls, mut ret_impls) = (Vec::new(), Vec::new());
+        let mut tait_leaves = Vec::new();
+        let mut discr_toks = Vec::new();
+        for (off, def) in dump.defs[lo..hi].iter().enumerate() {
+            let i = lo + off;
+            let n = def.node;
+            if n == NONE {
+                continue;
+            }
+            match def.kind {
+                dk::FN | dk::ASSOC_FN => {
+                    let h = head[n as usize];
+                    if k::flags_of(h) & (k::F_ASYNC | k::F_GEN) != 0 {
+                        async_s.push(i as u32);
+                    }
+                    super::deleg::check_fn_site(dump, ex, merged_old, parent, def.id, n, &mut deleg_s);
+                    super::synth::check_impl_trait_fn(
+                        dump,
+                        head,
+                        size,
+                        def.id,
+                        n,
+                        h,
+                        &mut impls,
+                        &mut ret_impls,
+                        &mut impl_s,
+                    );
+                }
+                dk::TY_ALIAS => {
+                    tait_leaves.clear();
+                    super::synth::impl_nodes(dump, n, &mut tait_leaves);
+                    if !tait_leaves.is_empty() {
+                        tait_raw.push((def.id, def.parent, def.name, std::mem::take(&mut tait_leaves), false));
+                    }
+                }
+                dk::ASSOC_TY if def.parent != NONE && dump.defs[def.parent as usize].kind == dk::IMPL => {
+                    tait_leaves.clear();
+                    super::synth::impl_nodes(dump, n, &mut tait_leaves);
+                    if !tait_leaves.is_empty() {
+                        tait_raw.push((def.id, def.parent, def.name, std::mem::take(&mut tait_leaves), true));
+                    }
+                }
+                dk::VARIANT => {
+                    super::anon::check_variant_discriminants(
+                        dump,
+                        head,
+                        size,
+                        tok_lo,
+                        tok_hi,
+                        lex_lo,
+                        lex_hi,
+                        src,
+                        def.id,
+                        n as usize,
+                        &mut discr_toks,
+                        &mut discr_s,
+                    );
+                }
+                _ => {}
+            }
+        }
+        (impl_s, async_s, tait_raw, deleg_s, discr_s)
+    };
+    let n_defs = dump.defs.len();
+    let workers = pieces.clamp(1, 4);
+    let (impl_s, async_s, tait_raw, deleg_s, discr_s) = if workers == 1 || n_defs < 16_384 {
+        scan_slice(0, n_defs)
+    } else {
+        let per = n_defs.div_ceil(workers);
+        let parts: Vec<_> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (1..workers)
+                .map(|w| {
+                    let lo = (w * per).min(n_defs);
+                    let hi = ((w + 1) * per).min(n_defs);
+                    sc.spawn(move || scan_slice(lo, hi))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(workers);
+            out.push(scan_slice(0, per.min(n_defs)));
+            out.extend(hs.into_iter().map(|h| h.join().expect("collect_def_sites worker")));
+            out
+        });
+        let mut it = parts.into_iter();
+        let (mut impl_s, mut async_s, mut tait_raw, mut deleg_s, mut discr_s) = it.next().unwrap();
+        for (im, asy, tr, dl, ds) in it {
+            impl_s.extend(im);
+            async_s.extend(asy);
+            tait_raw.extend(tr);
+            deleg_s.extend(dl);
+            discr_s.sites.extend(ds.sites);
+            discr_s.values.extend(ds.values);
+        }
+        (impl_s, async_s, tait_raw, deleg_s, discr_s)
+    };
     let tait_s = super::tait::finish_tait_sites(dump, tait_raw);
     (impl_s, async_s, tait_s, deleg_s, discr_s)
 }

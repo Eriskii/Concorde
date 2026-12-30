@@ -3192,6 +3192,18 @@ impl Emitter {
             (VecBinOp::MinS | VecBinOp::FMin, VecElem::F64) => (Some(0x66), None, 0x5D),
             (VecBinOp::MaxS | VecBinOp::FMax, VecElem::F32) => (None, None, 0x5F),
             (VecBinOp::MaxS | VecBinOp::FMax, VecElem::F64) => (Some(0x66), None, 0x5F),
+            (VecBinOp::ZipLo, VecElem::I8) => (Some(0x66), None, 0x60),
+            (VecBinOp::ZipLo, VecElem::I16) => (Some(0x66), None, 0x61),
+            (VecBinOp::ZipLo, VecElem::I32) => (Some(0x66), None, 0x62),
+            (VecBinOp::ZipLo, VecElem::I64) => (Some(0x66), None, 0x6C),
+            (VecBinOp::ZipLo, VecElem::F32) => (None, None, 0x14),
+            (VecBinOp::ZipLo, VecElem::F64) => (Some(0x66), None, 0x14),
+            (VecBinOp::ZipHi, VecElem::I8) => (Some(0x66), None, 0x68),
+            (VecBinOp::ZipHi, VecElem::I16) => (Some(0x66), None, 0x69),
+            (VecBinOp::ZipHi, VecElem::I32) => (Some(0x66), None, 0x6A),
+            (VecBinOp::ZipHi, VecElem::I64) => (Some(0x66), None, 0x6D),
+            (VecBinOp::ZipHi, VecElem::F32) => (None, None, 0x15),
+            (VecBinOp::ZipHi, VecElem::F64) => (Some(0x66), None, 0x15),
             _ => return None,
         })
     }
@@ -3327,7 +3339,9 @@ impl Emitter {
             | VecBinOp::FMul
             | VecBinOp::FDiv
             | VecBinOp::FMin
-            | VecBinOp::FMax => {
+            | VecBinOp::FMax
+            | VecBinOp::ZipLo
+            | VecBinOp::ZipHi => {
                 let (pfx, opc2, opc) = Self::vec_bin_opcode(op, elem)?;
                 self.emit_sse_rr(pfx, opc2, opc, d, eff_r);
             }

@@ -36,7 +36,7 @@ impl<'a> Services<'a> {
 /// back to `CpuLexer::lex_blocking` on any non-ASCII byte, comment, char literal, raw lifetime/string, escape, hex/
 /// octal/binary/float literal, or unusual character. Handles common ASCII lifetimes (`'a`, `'w`, `'static`, `'_`) and
 /// ASCII raw identifiers (`r#type`, `r#in`). Output is 100% identical to `lex_toks_slow`.
-fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, String>> {
+pub(super) fn lex_toks_ascii_fast(text: &str, span: PmSpan) -> Option<Result<Vec<PmTok>, String>> {
     let b = text.as_bytes();
     let n = b.len();
     let mut out: Vec<PmTok> = Vec::with_capacity((n / 3).max(4));

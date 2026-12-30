@@ -449,12 +449,10 @@ pub(super) fn merged(
     // What a later lowering of the same world takes (`Opts::keep`): the claims' forms, the logs, the statics.
     let kept = match keep_start {
         Some((prefix, start_keys)) => {
-            let forms: Vec<Vec<u32>> =
-                claim_order_opt.as_ref().map_or_else(Vec::new, |co| co.forms.iter().map(|f| f.to_vec()).collect());
-            let mut by_hash: FxMap<u64, Vec<u32>> = FxMap::default();
-            for (g, f) in forms.iter().enumerate() {
-                by_hash.entry(form_hash(f)).or_default().push(g as u32);
-            }
+            let _s = trace::span("lower: kept prior forms + index");
+            let forms: Vec<Arc<[u32]>> =
+                claim_order_opt.as_mut().map_or_else(Vec::new, |co| std::mem::take(&mut co.forms));
+            let by_hash = crate::prior::FormIndex::build_parallel(&forms);
             let claim_fid: Vec<u32> = (0..claim_pos.len() as u32)
                 .map(|g| slot_mf[n_roots as usize + claim_pos[g as usize] as usize])
                 .collect();

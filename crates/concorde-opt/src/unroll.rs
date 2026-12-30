@@ -53,7 +53,7 @@ fn term_weight(t: &Terminator) -> usize {
 }
 
 fn unwinds(b: &Block) -> bool {
-    matches!(b.insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some())
+    b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()))
 }
 
 // ── What is left of an iteration ─────────────────────────────────────────────────────────────────────────
@@ -716,9 +716,7 @@ fn peelable(f: &SsaFn, a: &Analysis, l: usize, size: usize) -> bool {
     if phis[0].args.iter().any(|arg| pad(&f.blocks[arg.0.index()])) {
         return false;
     }
-    let same = |x: Val, y: Val| {
-        x == y || (a.defs.konst(f, x).is_some() && a.defs.konst(f, x) == a.defs.konst(f, y))
-    };
+    let same = |x: Val, y: Val| x == y || (a.defs.konst(f, x).is_some() && a.defs.konst(f, x) == a.defs.konst(f, y));
     phis.iter().any(|p| {
         let Some(&(_, back)) = p.args.iter().find(|arg| arg.0 == latch) else { return false };
         let inv = a.defs.konst(f, back).is_some() || !lp.blocks.contains(&a.defs.block(back));
@@ -1025,9 +1023,7 @@ fn find_split_reds(
         };
         let match_update = |v: Val| -> Option<(SplitKind, Option<Val>, usize)> {
             match find_inst(v) {
-                Some(&Inst::IntBin { ty: t, op, lhs, rhs, .. })
-                    if t == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) =>
-                {
+                Some(&Inst::IntBin { ty: t, op, lhs, rhs, .. }) if t == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) => {
                     let id = assoc_id(ty, op)?;
                     Some((SplitKind::Bin(op, id), None, 1))
                 }
@@ -1162,6 +1158,7 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
     let h = p.header;
     let (count, exit) = p.count.as_ref().zip(p.exit(f)).expect("a loop with a count");
     let before = entry(f, h, &p.latches);
+    debug_assert!(!unwinds(&f.blocks[before.index()]), "unroll preheader must not contain an unwinding call");
     let split_reds = find_split_reds(f, p, before, count.block, exit, times);
     let mut clones: Vec<Cloned> = (0..times).map(|_| clone_blocks(f, &p.blocks)).collect();
     let head = |i: usize| clones[i].block(h);
@@ -1248,13 +1245,8 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
     let heads: Vec<BlockId> = (0..times).map(head).collect();
     for sr in split_reds {
         let latch = p.latches[0];
-        let start_val = f.blocks[heads[0].index()]
-            .phis[sr.phi_idx]
-            .args
-            .iter()
-            .find(|a| a.0 == before)
-            .expect("before arg")
-            .1;
+        let start_val =
+            f.blocks[heads[0].index()].phis[sr.phi_idx].args.iter().find(|a| a.0 == before).expect("before arg").1;
         let id_val = match sr.kind {
             SplitKind::Bin(_, identity) => {
                 let v = f.new_val(sr.ty);
@@ -1825,9 +1817,11 @@ mod tests {
         let mut f = v4.clone();
         assert_eq!(partial(&mut f, 3, &mut Vec::new()), 1, "vec4_slp loop should unroll at -O3");
         f.verify().unwrap();
-        let has_4x = f.blocks.iter().flat_map(|blk| &blk.insts).any(|inst| {
-            matches!(inst, Inst::IntBinImm { op: IntBinOp::LShr, imm: 2, .. })
-        });
+        let has_4x = f
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.insts)
+            .any(|inst| matches!(inst, Inst::IntBinImm { op: IntBinOp::LShr, imm: 2, .. }));
         assert!(has_4x, "vec4_slp loop must unroll 4x (LShr 2) at -O3:\n{}", crate::dump::text(&f));
     }
 
@@ -1856,9 +1850,11 @@ mod tests {
         let mut f = hash_fn.clone();
         assert_eq!(partial(&mut f, 2, &mut Vec::new()), 1, "tight FxHash loop should unroll at -O2");
         f.verify().unwrap();
-        let has_4x = f.blocks.iter().flat_map(|blk| &blk.insts).any(|inst| {
-            matches!(inst, Inst::IntBinImm { op: IntBinOp::LShr, imm: 2, .. })
-        });
+        let has_4x = f
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.insts)
+            .any(|inst| matches!(inst, Inst::IntBinImm { op: IntBinOp::LShr, imm: 2, .. }));
         assert!(has_4x, "tight FxHash loop must unroll 4x (LShr 2):\n{}", crate::dump::text(&f));
 
         // 2. Tiny non-counted bit-scan loop (`while x != 0 { cnt += 1; x &= x - 1 }`):
@@ -1885,7 +1881,12 @@ mod tests {
         assert_eq!(partial(&mut pf, 3, &mut done), 1, "tiny bit-scan loop should unroll 2x at -O3");
         assert_eq!(partial(&mut pf, 3, &mut done), 0, "once is enough");
         pf.verify().unwrap();
-        let ands = pf.blocks.iter().flat_map(|blk| &blk.insts).filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::And, .. })).count();
+        let ands = pf
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.insts)
+            .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::And, .. }))
+            .count();
         assert_eq!(ands, 2, "bit-scan loop should have 2 unrolled copies:\n{}", crate::dump::text(&pf));
         for val in [0u64, 1, 2, 3, 7, 15, 0x5555_AAAA, 0x8000_0000_0000_0001, u64::MAX] {
             let r0 = crate::interp::run_with(&pop, &[val], 1000, |_, _| {}).end;
@@ -1924,11 +1925,8 @@ mod tests {
             f.new_val(Ty::I64),
             f.new_val(Ty::Ptr),
         );
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, items),
-            (AbiReg::Gpr(1), Ty::I64, len),
-            (AbiReg::Gpr(2), Ty::Ptr, tgt),
-        ];
+        f.params =
+            vec![(AbiReg::Gpr(0), Ty::Ptr, items), (AbiReg::Gpr(1), Ty::I64, len), (AbiReg::Gpr(2), Ty::Ptr, tgt)];
         f.blocks[e0.index()].insts = vec![
             Inst::Param { dst: items, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -1976,7 +1974,12 @@ mod tests {
             .map(|b| b.insts.iter().filter(|i| matches!(i, Inst::VecLoad { .. })).count())
             .max()
             .unwrap_or(0);
-        assert_eq!(max_vloads, 8, "4x unrolled 2x V128 struct32 loop must have 8 VecLoads (128B/iter):\n{}", crate::dump::text(&u));
+        assert_eq!(
+            max_vloads,
+            8,
+            "4x unrolled 2x V128 struct32 loop must have 8 VecLoads (128B/iter):\n{}",
+            crate::dump::text(&u)
+        );
         // Wave 120: the 4x-unrolled `struct32_eq_scan` must ALSO split `hits` into 4 parallel accumulators
         // (`>= 7` header phis: iv, ptr, counter, + 4 independent `hits` phis)!
         let main_bb = u
@@ -2046,11 +2049,7 @@ mod tests {
             f.new_val(Ty::I64),
             f.new_val(Ty::I64),
         );
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, tbl),
-            (AbiReg::Gpr(1), Ty::Ptr, idx),
-            (AbiReg::Gpr(2), Ty::I64, len),
-        ];
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, tbl), (AbiReg::Gpr(1), Ty::Ptr, idx), (AbiReg::Gpr(2), Ty::I64, len)];
         f.blocks[e0.index()].insts = vec![
             Inst::Param { dst: tbl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: idx, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -2074,7 +2073,8 @@ mod tests {
             Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
         ];
         f.blocks[body.index()].term = Terminator::Jump(head);
-        f.blocks[exit.index()].insts = vec![Inst::IntBin { dst: ret, ty: Ty::I64, op: IntBinOp::Xor, lhs: sum, rhs: mask }];
+        f.blocks[exit.index()].insts =
+            vec![Inst::IntBin { dst: ret, ty: Ty::I64, op: IntBinOp::Xor, lhs: sum, rhs: mask }];
         f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
         f.verify().unwrap();
 
@@ -2146,13 +2146,8 @@ mod tests {
         // parallel accumulators initialized to `start` (breaking serial `cmp + csel` chains 4x!).
         let mut f = SsaFn::new(0, "gather_minmax_w123".into());
         let (e0, head, body, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
-        let (tbl, idxs, n, init_max, init_min) = (
-            f.new_val(Ty::Ptr),
-            f.new_val(Ty::Ptr),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-        );
+        let (tbl, idxs, n, init_max, init_min) =
+            (f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
         let (z0, iv, bmax, bmin, k, x, cmax, bmax_n, cmin, bmin_n, iv_n, res) = (
             f.new_val(Ty::I64),
             f.new_val(Ty::I64),
@@ -2262,10 +2257,7 @@ mod tests {
             nf.new_val(Ty::I64),
             nf.new_val(Ty::Ptr),
         );
-        nf.params = vec![
-            (crate::ir::AbiReg::Gpr(0), Ty::Ptr, base),
-            (crate::ir::AbiReg::Gpr(1), Ty::I64, len),
-        ];
+        nf.params = vec![(crate::ir::AbiReg::Gpr(0), Ty::Ptr, base), (crate::ir::AbiReg::Gpr(1), Ty::I64, len)];
         nf.blocks[ne0.index()].insts = vec![
             Inst::Param { dst: base, ty: Ty::Ptr, reg: crate::ir::AbiReg::Gpr(0) },
             Inst::Param { dst: len, ty: Ty::I64, reg: crate::ir::AbiReg::Gpr(1) },
@@ -2273,27 +2265,15 @@ mod tests {
             Inst::IntBin { dst: end, ty: Ty::I64, op: IntBinOp::Add, lhs: base, rhs: bytes },
             Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
         ];
-        nf.blocks[ne0.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I64,
-            op: ICmpOp::Eq,
-            lhs: len,
-            imm: 0,
-            then_bb: nexit,
-            else_bb: nhdr,
-        };
+        nf.blocks[ne0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: len, imm: 0, then_bb: nexit, else_bb: nhdr };
         nf.blocks[nhdr.index()].phis = vec![
             Phi { dst: ptr, ty: Ty::Ptr, args: vec![(ne0, base), (nlatch, ptr_n)] },
             Phi { dst: acc, ty: Ty::I64, args: vec![(ne0, z0), (nlatch, acc_n)] },
         ];
         nf.blocks[nhdr.index()].insts = vec![Inst::Load { dst: tag, ty: Ty::I8, ptr, off: 0 }];
-        nf.blocks[nhdr.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I8,
-            op: ICmpOp::Eq,
-            lhs: tag,
-            imm: 1,
-            then_bb: nthen,
-            else_bb: nlatch,
-        };
+        nf.blocks[nhdr.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I8, op: ICmpOp::Eq, lhs: tag, imm: 1, then_bb: nthen, else_bb: nlatch };
         nf.blocks[nthen.index()].insts = vec![
             Inst::Load { dst: val, ty: Ty::I64, ptr, off: 8 },
             Inst::IntBinImm { dst: odd, ty: Ty::I64, op: IntBinOp::And, lhs: val, imm: 1 },
@@ -2304,21 +2284,13 @@ mod tests {
             Inst::Select { dst: sel, ty: Ty::I64, cond: ok, tval: sum, fval: acc },
         ];
         nf.blocks[nthen.index()].term = Terminator::Jump(nlatch);
-        nf.blocks[nlatch.index()].phis =
-            vec![Phi { dst: acc_n, ty: Ty::I64, args: vec![(nhdr, acc), (nthen, sel)] }];
+        nf.blocks[nlatch.index()].phis = vec![Phi { dst: acc_n, ty: Ty::I64, args: vec![(nhdr, acc), (nthen, sel)] }];
         nf.blocks[nlatch.index()].insts =
             vec![Inst::IntBinImm { dst: ptr_n, ty: Ty::I64, op: IntBinOp::Add, lhs: ptr, imm: 48 }];
-        nf.blocks[nlatch.index()].term = Terminator::BrICmp {
-            ty: Ty::I64,
-            op: ICmpOp::Ne,
-            lhs: ptr_n,
-            rhs: end,
-            then_bb: nhdr,
-            else_bb: nexit,
-        };
+        nf.blocks[nlatch.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Ne, lhs: ptr_n, rhs: end, then_bb: nhdr, else_bb: nexit };
         let nres = nf.new_val(Ty::I64);
-        nf.blocks[nexit.index()].phis =
-            vec![Phi { dst: nres, ty: Ty::I64, args: vec![(ne0, z0), (nlatch, acc_n)] }];
+        nf.blocks[nexit.index()].phis = vec![Phi { dst: nres, ty: Ty::I64, args: vec![(ne0, z0), (nlatch, acc_n)] }];
         nf.blocks[nexit.index()].term = Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::I64, nres)]);
         nf.verify().unwrap();
 
@@ -2368,10 +2340,8 @@ mod tests {
         let acc_n = f.new_val(Ty::I64);
         let iv_n = f.new_val(Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
-        f.blocks[b0.index()].insts = vec![
-            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-            Inst::Const { dst: z, ty: Ty::I64, val: 0 },
-        ];
+        f.blocks[b0.index()].insts =
+            vec![Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, Inst::Const { dst: z, ty: Ty::I64, val: 0 }];
         f.blocks[b0.index()].term = Terminator::Jump(b1);
         f.blocks[b1.index()].phis = vec![
             Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z), (b1, iv_n)] },
@@ -2395,5 +2365,61 @@ mod tests {
         }
         let mut f3 = f.clone();
         assert_eq!(full(&mut f3, 3), 1, "-O3 must still full-unroll 8-iter loop");
+    }
+
+    /// Wave 134 (`#4003`): When a loop's sole predecessor ends with an unwinding `Call(lpad: Some(_))`,
+    /// `unroll::partial` (`group()` / `entry()`) must split a fresh preheader rather than appending
+    /// loop-count setup or parallel-accumulator `Const`s after the unwinding call!
+    #[test]
+    fn wave134_unroll_never_appends_to_unwinding_preheader() {
+        use crate::ir::{AbiReg, CallInfo, CallTarget};
+        let mut f = SsaFn::new(0, "unroll_after_unwind_call".into());
+        let (b0, hdr, lpad, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+        let (p, n, z, iv, acc, elem, acc_n, iv_n) = (
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+        );
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, n)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(99),
+                args: vec![],
+                rets: vec![],
+                lpad: Some(lpad),
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(hdr);
+        f.blocks[hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z), (hdr, iv_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b0, z), (hdr, acc_n)] },
+        ];
+        f.blocks[hdr.index()].insts = vec![
+            Inst::LoadIdx { dst: elem, ty: Ty::I64, base: p, idx: iv, scale: 3 },
+            Inst::IntBin { dst: acc_n, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: elem },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, rhs: n, then_bb: hdr, else_bb: exit };
+        f.blocks[lpad.index()].term = Terminator::Trap;
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_n)]);
+        f.verify().unwrap();
+
+        let mut done = Vec::new();
+        assert_eq!(partial(&mut f, 3, &mut done), 1, "must unroll loop behind unwinding preheader");
+        f.verify().unwrap();
+        assert!(
+            matches!(f.blocks[b0.index()].insts.last(), Some(Inst::Call(ci)) if ci.lpad == Some(lpad)),
+            "unwinding call must remain the last instruction in b0!"
+        );
     }
 }

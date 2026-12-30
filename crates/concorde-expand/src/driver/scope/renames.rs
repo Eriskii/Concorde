@@ -64,6 +64,11 @@ pub struct Renames {
     upto: usize,
     /// Monotonic revision incremented whenever a new `use`, `mod`, or `extern crate` entry is inserted.
     pub(crate) rev: u64,
+    /// Monotonic revision incremented ONLY for non-block (`MOD`/crate-root) `use`, `mod`, or `extern crate` entries,
+    /// so body-local `use` items inside `E_BLOCK` never trigger a full-arena `attr_scan`.
+    pub(crate) mod_rev: u64,
+    /// `E_BLOCK` anchors that received new block-local `use` or `extern crate` entries since the last `attr_scan`.
+    block_use_anchors: Vec<u32>,
     pub(super) map: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     pub(super) plain: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     pub(super) globs: concorde_cpu::FxMap<u16, Vec<u32>>,
@@ -154,6 +159,17 @@ impl Expander {
     /// can thread `&Renames` through `ResolveCtxMemo` with zero per-call `RwLock::read()` contention.
     pub(crate) fn with_renames_read<T>(&self, f: impl FnOnce(&Renames) -> T) -> T {
         self.with_renames(f)
+    }
+
+    /// Returns `(mod_rev, new_block_anchors)` after bringing `Renames` up to date, draining any pending block-local
+    /// `use` anchors so `attr_scan` only rechecks affected `E_BLOCK`s instead of rescanning the entire arena.
+    pub(in crate::driver) fn take_attr_scan_state(&self) -> (u64, Vec<u32>) {
+        let (mod_rev, has_blocks) = self.with_renames_read(|r| (r.mod_rev, !r.block_use_anchors.is_empty()));
+        if !has_blocks {
+            return (mod_rev, Vec::new());
+        }
+        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+        (r.mod_rev, std::mem::take(&mut r.block_use_anchors))
     }
 
     /// Scans any newly added (or newly linked) `EXTERN_CRATE`, `MOD`, and `USE_TREE` nodes into `self.renames`.
@@ -410,6 +426,9 @@ impl Expander {
         let record_anchor = |r: &mut Renames, anchor: u32| {
             if anchor != NONE && self.arena.kind(anchor as usize) == k::E_BLOCK {
                 r.block_anchors.insert(anchor);
+                r.block_use_anchors.push(anchor);
+            } else {
+                r.mod_rev += 1;
             }
             r.rev += 1;
         };
@@ -431,6 +450,7 @@ impl Expander {
             UseEntry::Mod { cr, parent_mod_sym, name } => {
                 if r.submods.insert((cr, parent_mod_sym, name)) {
                     r.rev += 1;
+                    r.mod_rev += 1;
                 }
             }
             UseEntry::Glob { cr, anchor, mod_sym, node } => {

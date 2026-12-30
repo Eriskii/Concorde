@@ -1918,6 +1918,8 @@ fn build_tables() -> X86Tables {
         // - `TY_I128`: 0=pshufb, 1=psubusb, 2=pmaddubsw, 3=pmaddwd, 4=pavgb, 5=pmulhuw, 6=paddusb, 7=psubsb
         // - `TY_I8`:   0=paddsb, 1=paddb, 2=pcmpgtb, 3=pcmpeqb, 4=psubb
         // - `TY_I16`:  0=pmullw, 1=paddw, 2=psubw
+        // - `TY_I32`:  0=punpckldq, 1=punpckhdq, 2=punpcklbw, 3=punpckhbw, 4=punpcklwd, 5=punpckhwd,
+        //              6=punpcklqdq, 7=punpckhqdq
         for &(ty, sub, op_bytes) in &[
             (TY_I128, 0u8, &[0x66u8, 0x0F, 0x38, 0x00, 0xC1][..]), // pshufb xmm0, xmm1
             (TY_I128, 1, &[0x66, 0x0F, 0xD8, 0xC1][..]),           // psubusb xmm0, xmm1
@@ -1935,6 +1937,14 @@ fn build_tables() -> X86Tables {
             (TY_I16, 0, &[0x66, 0x0F, 0xD5, 0xC1][..]),            // pmullw xmm0, xmm1
             (TY_I16, 1, &[0x66, 0x0F, 0xFD, 0xC1][..]),            // paddw xmm0, xmm1
             (TY_I16, 2, &[0x66, 0x0F, 0xF9, 0xC1][..]),            // psubw xmm0, xmm1
+            (TY_I32, 0, &[0x66, 0x0F, 0x62, 0xC1][..]),            // punpckldq xmm0, xmm1
+            (TY_I32, 1, &[0x66, 0x0F, 0x6A, 0xC1][..]),            // punpckhdq xmm0, xmm1
+            (TY_I32, 2, &[0x66, 0x0F, 0x60, 0xC1][..]),            // punpcklbw xmm0, xmm1
+            (TY_I32, 3, &[0x66, 0x0F, 0x68, 0xC1][..]),            // punpckhbw xmm0, xmm1
+            (TY_I32, 4, &[0x66, 0x0F, 0x61, 0xC1][..]),            // punpcklwd xmm0, xmm1
+            (TY_I32, 5, &[0x66, 0x0F, 0x69, 0xC1][..]),            // punpckhwd xmm0, xmm1
+            (TY_I32, 6, &[0x66, 0x0F, 0x6C, 0xC1][..]),            // punpcklqdq xmm0, xmm1
+            (TY_I32, 7, &[0x66, 0x0F, 0x6D, 0xC1][..]),            // punpckhqdq xmm0, xmm1
         ] {
             let mut v = XAsm::new();
             v.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(0, S_A); // movdqu xmm0, [rsp + S_A]

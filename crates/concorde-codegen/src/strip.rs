@@ -163,11 +163,15 @@ impl Funcs {
         let head = f.starts.len();
         let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
         let mut of_id = if with_of_id { vec![u32::MAX; ffo.len()] } else { Vec::new() };
+        let mut filled = 0usize;
         // Ops after the measured ones before the next `Prologue` belong to the last measured function.
         let joined = ops.get(ms.hi as usize).is_some_and(|op| op.code != OP_PROLOGUE);
         for (k, mf) in ms.funcs.iter().enumerate() {
             f.starts.push(mf.first);
             if with_of_id && ffo.get(mf.id as usize) == Some(&mf.first) {
+                if of_id[mf.id as usize] == u32::MAX {
+                    filled += 1;
+                }
                 of_id[mf.id as usize] = (head + k) as u32;
             }
             if mf.words == u32::MAX || (joined && k + 1 == ms.funcs.len()) {
@@ -184,10 +188,12 @@ impl Funcs {
         }
         f.scan(ops, ms.hi, n_ops as u32);
         if with_of_id {
-            let n = n_ops as u32;
-            let lookup = |o: u32| if o < n { f.holder(o).map_or(u32::MAX, |i| i as u32) } else { u32::MAX };
-            for (id, x) in of_id.iter_mut().enumerate().filter(|(_, x)| **x == u32::MAX) {
-                *x = lookup(ffo[id]);
+            if filled < ffo.len() {
+                let n = n_ops as u32;
+                let lookup = |o: u32| if o < n { f.holder(o).map_or(u32::MAX, |i| i as u32) } else { u32::MAX };
+                for (id, x) in of_id.iter_mut().enumerate().filter(|(_, x)| **x == u32::MAX) {
+                    *x = lookup(ffo[id]);
+                }
             }
             f.of_id = of_id;
         }
@@ -350,50 +356,120 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
     let of_id = &f.of_id;
     let id = |x: u32| of_id.get(x as usize).filter(|&&i| i != u32::MAX).map(|&i| i as usize);
     // The data items and their relocations (by place), pruning uncalled `tk::DYN` vtable method slots under VFE.
+    // For large sorted `data_items`, a 1 KiB direct-mapped bucket index narrows every `item_of(o)` lookup from an
+    // 18-step binary search across L2/L3 to a single cache-line window.
     let items = &m.data_items;
+    const ITEM_BUCKET_SHIFT: u32 = 10;
+    const MAX_ITEM_BUCKETS: usize = 262_144;
+    let item_max_end = items.last().map_or(0u32, |&(o, l)| o.saturating_add(l));
+    let item_buckets: Vec<u32> = if items.len() >= 1024 {
+        let nb = ((item_max_end as usize) >> ITEM_BUCKET_SHIFT) + 1;
+        if nb <= MAX_ITEM_BUCKETS {
+            let mut b = vec![0u32; nb + 1];
+            let mut idx = 0usize;
+            for (bi, slot) in b.iter_mut().enumerate() {
+                let lim = (bi as u64) << ITEM_BUCKET_SHIFT;
+                while idx < items.len() && (items[idx].0 as u64) < lim {
+                    idx += 1;
+                }
+                *slot = idx as u32;
+            }
+            b
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let item_of = |o: u32| {
-        let i = items.partition_point(|x| x.0 <= o).checked_sub(1)?;
+        if items.is_empty() || o >= item_max_end {
+            return None;
+        }
+        let i = if !item_buckets.is_empty() {
+            let b = (o as usize) >> ITEM_BUCKET_SHIFT;
+            let lo = item_buckets[b].saturating_sub(1) as usize;
+            let hi = item_buckets[b + 1] as usize;
+            lo + items[lo..hi].partition_point(|x| x.0 <= o).checked_sub(1)?
+        } else {
+            items.partition_point(|x| x.0 <= o).checked_sub(1)?
+        };
         (o < items[i].0 + items[i].1).then_some(i)
     };
+    enum Rels<'a> {
+        Orig(&'a [crate::ir::Reloc]),
+        Owned(Vec<(u32, RelocTarget)>),
+    }
+    impl Rels<'_> {
+        #[inline]
+        fn len(&self) -> usize {
+            match self {
+                Self::Orig(s) => s.len(),
+                Self::Owned(v) => v.len(),
+            }
+        }
+        #[inline]
+        fn at(&self, i: usize) -> u32 {
+            match self {
+                Self::Orig(s) => s[i].at,
+                Self::Owned(v) => v[i].0,
+            }
+        }
+        #[inline]
+        fn target(&self, i: usize) -> RelocTarget {
+            match self {
+                Self::Orig(s) => s[i].target,
+                Self::Owned(v) => v[i].1,
+            }
+        }
+    }
     let vfe_dead = vfe_dead_reloc_offs(m);
     let m_relocs = m.relocs.as_slice();
-    let mut rels: Vec<(u32, RelocTarget)> = if m_relocs.len() >= 16_384 && !vfe_dead.is_empty() {
-        const REL_CHUNK: usize = 4096;
-        let n_chunks = m_relocs.len().div_ceil(REL_CHUNK);
-        let mut chunks: Vec<Vec<(u32, RelocTarget)>> = (0..n_chunks).map(|_| Vec::new()).collect();
-        let chunks_base = chunks.as_mut_ptr() as usize;
-        par_chunks(shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
-            let mut vfe_hint = 0usize;
-            for c in lo_c..hi_c {
-                let lo = c * REL_CHUNK;
-                let hi = (lo + REL_CHUNK).min(m_relocs.len());
-                let mut local = Vec::with_capacity(hi - lo);
-                for r in &m_relocs[lo..hi] {
-                    if !(matches!(r.target, RelocTarget::Func(_)) && vfe_contains_hint(&vfe_dead, r.at, &mut vfe_hint)) {
-                        local.push((r.at, r.target));
-                    }
-                }
-                // SAFETY: chunk index `c` is uniquely owned by this worker.
-                unsafe { *(chunks_base as *mut Vec<(u32, RelocTarget)>).add(c) = local };
-            }
-        });
-        let total_r: usize = chunks.iter().map(Vec::len).sum();
-        let mut v = Vec::with_capacity(total_r);
-        for ch in chunks {
-            v.extend(ch);
-        }
-        v
+    let rels: Rels<'_> = if vfe_dead.is_empty() && m_relocs.is_sorted_by_key(|r| r.at) {
+        Rels::Orig(m_relocs)
     } else {
-        let mut vfe_hint = 0usize;
-        m_relocs
-            .iter()
-            .filter(|r| !(matches!(r.target, RelocTarget::Func(_)) && vfe_contains_hint(&vfe_dead, r.at, &mut vfe_hint)))
-            .map(|r| (r.at, r.target))
-            .collect()
+        let mut v: Vec<(u32, RelocTarget)> = if m_relocs.len() >= 16_384 && !vfe_dead.is_empty() {
+            const REL_CHUNK: usize = 4096;
+            let n_chunks = m_relocs.len().div_ceil(REL_CHUNK);
+            let mut chunks: Vec<Vec<(u32, RelocTarget)>> = (0..n_chunks).map(|_| Vec::new()).collect();
+            let chunks_base = chunks.as_mut_ptr() as usize;
+            par_chunks(shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+                let mut vfe_hint = 0usize;
+                for c in lo_c..hi_c {
+                    let lo = c * REL_CHUNK;
+                    let hi = (lo + REL_CHUNK).min(m_relocs.len());
+                    let mut local = Vec::with_capacity(hi - lo);
+                    for r in &m_relocs[lo..hi] {
+                        if !(matches!(r.target, RelocTarget::Func(_))
+                            && vfe_contains_hint(&vfe_dead, r.at, &mut vfe_hint))
+                        {
+                            local.push((r.at, r.target));
+                        }
+                    }
+                    // SAFETY: chunk index `c` is uniquely owned by this worker.
+                    unsafe { *(chunks_base as *mut Vec<(u32, RelocTarget)>).add(c) = local };
+                }
+            });
+            let total_r: usize = chunks.iter().map(Vec::len).sum();
+            let mut flat = Vec::with_capacity(total_r);
+            for ch in chunks {
+                flat.extend(ch);
+            }
+            flat
+        } else {
+            let mut vfe_hint = 0usize;
+            m_relocs
+                .iter()
+                .filter(|r| {
+                    !(matches!(r.target, RelocTarget::Func(_)) && vfe_contains_hint(&vfe_dead, r.at, &mut vfe_hint))
+                })
+                .map(|r| (r.at, r.target))
+                .collect()
+        };
+        if !v.is_sorted_by_key(|r| r.0) {
+            v.sort_by_key(|r| r.0);
+        }
+        Rels::Owned(v)
     };
-    if !rels.is_sorted_by_key(|r| r.0) {
-        rels.sort_by_key(|r| r.0);
-    }
     let tlv_rng = tlv_ranges(m);
     let mut trels: Vec<(u32, RelocTarget)> = m.tdata_relocs.iter().map(|r| (r.at, r.target)).collect();
     if !trels.is_sorted_by_key(|r| r.0) {
@@ -473,20 +549,22 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
     // item's exact `(lo, hi)` slice in `rels` so the BFS visits every reachable item in O(1) with zero binary searches.
     let mut item_rels: Vec<(u32, u32)> = Vec::with_capacity(items.len());
     let mut k = 0usize;
+    let n_rels = rels.len();
     for &(at, len) in items {
-        while k < rels.len() && rels[k].0 < at {
-            follow(&mut w, rels[k].1);
+        while k < n_rels && rels.at(k) < at {
+            follow(&mut w, rels.target(k));
             k += 1;
         }
         let lo = k;
         let end = at.saturating_add(len);
-        while k < rels.len() && rels[k].0 < end {
+        while k < n_rels && rels.at(k) < end {
             k += 1;
         }
         item_rels.push((lo as u32, k as u32));
     }
-    for r in &rels[k..] {
-        follow(&mut w, r.1);
+    while k < n_rels {
+        follow(&mut w, rels.target(k));
+        k += 1;
     }
     // Any `tdata_relocs` outside every non-zero TLV interval (should be empty for `add_tlv`) remain roots.
     if !trels.is_empty() {
@@ -500,8 +578,8 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
     loop {
         if let Some(i) = w.items.pop() {
             let (lo, hi) = item_rels[i as usize];
-            for r in &rels[lo as usize..hi as usize] {
-                follow(&mut w, r.1);
+            for ri in lo as usize..hi as usize {
+                follow(&mut w, rels.target(ri));
             }
             continue;
         }

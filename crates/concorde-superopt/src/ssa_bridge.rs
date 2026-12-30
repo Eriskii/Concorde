@@ -2991,12 +2991,7 @@ impl ConcretePortfolioEngines {
             None
         };
         let gpu = if twin_by_env() || cfg.use_gpu && !gpu_disabled_by_env() {
-            let mut ev = Evaluator::new(true);
-            if ev.has_gpu() {
-                Some(Arc::new(Mutex::new(ev)))
-            } else {
-                None
-            }
+            Some(Arc::new(Mutex::new(Evaluator::new(true))))
         } else {
             None
         };
@@ -5299,8 +5294,14 @@ impl PortfolioRunner {
 
                 let outcomes: Vec<Mutex<Option<WaveOutcome>>> =
                     (0..snapshots.len()).map(|_| Mutex::new(None)).collect();
-                let gpu_shared = engines.gpu.clone();
-                let has_gpu = gpu_shared.is_some();
+                // Wave 134 (`#4105`): On `small_crate_o3` (`<= 3s` auto-`-O3`, `<= 16` cones, `6ms` burst),
+                // running the 16 cones in parallel across 16 P-cores (~6ms wall) beats cold Metal `Session::new()`
+                // + serialized `concorde-gpu.lock` (~110ms wall), eliminating the `+91ms` `bench_gpu_soa` tax
+                // while keeping `-O4` & `rustc-main` (`budget > 3s`) Metal GPU STOKE 100% intact!
+                let gpu_shared = if small_crate_o3 { None } else { engines.gpu.clone() };
+                let has_gpu = gpu_shared
+                    .as_ref()
+                    .is_some_and(|g| g.lock().is_ok_and(|mut ev| ev.has_gpu()));
                 let max_ops = engines.max_ops;
                 let sat_budget = eff_sat_budget;
                 let run_obs_this_cycle = cycle == tier_idx || cycle % 3 == 0;

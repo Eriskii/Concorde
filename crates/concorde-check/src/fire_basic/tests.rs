@@ -3082,3 +3082,105 @@ mod m_num_bigint {
         assert_eq!(sv, &Verdict::Clean, "sig_const def={} sig_len={} failed: {sv:?}", sb.def, sb.sig_len);
     }
 }
+
+/// Regression for `stringdex-0.0.6` (`let mut v = vec![&b""[..]]; v.push(b"\0");`):
+/// a later coercion targeting `?T` must wait while an earlier coercion (such as `vec!`'s
+/// `Box<[?E; 1]> -> Box<[?T]>` and element `&b""[..] -> ?E`) still decides `?T`, so `&[u8; 1]`
+/// unsizes cleanly to `&[u8]` without weakening mismatch detection on array/wrong-type pushes.
+#[test]
+fn vec_slice_elem_push_bytestr_unsize_and_soundness() {
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+    let path = std::env::temp_dir().join(format!("concorde_stringdex_unsize_{}.rs", std::process::id()));
+    let src = r#"
+fn check_slices(_: &[&[u8]]) {}
+
+pub fn ok_push_bytestr() {
+    let mut v = vec![&b""[..]];
+    v.push(b"\0");
+}
+
+pub fn ok_loop_and_check() {
+    let mut strings_to_insert = vec![&b""[..]];
+    for _ in 0..2 {
+        strings_to_insert.push(b"\0");
+    }
+    strings_to_insert.push(b"");
+    check_slices(&strings_to_insert);
+}
+
+pub fn ok_deref_string() {
+    let mut v = vec![&""[..]];
+    let s = String::new();
+    v.push(&s);
+}
+
+pub fn ok_empty_vec_first_push_decides() {
+    let mut v = Vec::new();
+    v.push("a");
+    let s = String::new();
+    v.push(&s);
+}
+
+pub fn bad_array_len_mismatch() {
+    let mut v = vec![b"a"];
+    v.push(b"bb");
+}
+
+pub fn bad_elem_ty_mismatch() {
+    let mut v = vec![&b""[..]];
+    v.push(&123u32);
+}
+
+pub fn bad_slice_to_array_narrow() {
+    let mut v = vec![&b""[..]];
+    let _: &[u8; 1] = v[0];
+}
+"#;
+    std::fs::write(&path, src).expect("write temp crate");
+    let mut opts = concorde_front::Options::new(library);
+    opts.lazy = true;
+    opts.bodies = true;
+    opts.lazy_std_bodies = true;
+    opts.user = Some(concorde_load::UserCrate {
+        name: "stringdex_unsize".into(),
+        root: path.clone(),
+        edition: 2021,
+        debug: true,
+        features: vec![],
+        cfgs: vec![],
+    });
+    let mut world = concorde_front::run(&opts, std::time::Instant::now())
+        .expect("front")
+        .into_world()
+        .expect("world");
+    let want: Vec<String> = [
+        "ok_push_bytestr",
+        "ok_loop_and_check",
+        "ok_deref_string",
+        "ok_empty_vec_first_push_decides",
+        "bad_array_len_mismatch",
+        "bad_elem_ty_mismatch",
+        "bad_slice_to_array_narrow",
+    ]
+    .into_iter()
+    .map(|f| format!("stringdex_unsize::{f}"))
+    .collect();
+    let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+    let _ = std::fs::remove_file(&path);
+
+    let lang = Lang::new(&prep.facts);
+    let body_refs: Vec<&Body> = prep.bodies.iter().collect();
+    let mut chk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, prep.tcx), &lang, body_refs);
+    chk.run();
+    let (_, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts.len(), want.len());
+    for (p, v) in prep.body_paths.iter().zip(&verdicts) {
+        if p.contains("::ok_") {
+            assert_eq!(v, &Verdict::Clean, "{p} must type-check clean: {v:?}");
+        } else {
+            assert!(matches!(v, Verdict::TypeError(_)), "{p} must be rejected with a type error: {v:?}");
+        }
+    }
+}

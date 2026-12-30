@@ -63,6 +63,20 @@ pub(super) fn is_type(kind: u16) -> bool {
     (k::TY_PATH..=k::TY_TYPEOF).contains(&kind)
 }
 
+#[inline]
+fn kids_iter<'a>(d: &'a Dump<'_>, n: u32) -> impl Iterator<Item = u32> + 'a {
+    let size = d.c.parsed.ast.size.as_slice();
+    let mut c = n as usize + 1;
+    let end = n as usize + size[n as usize] as usize;
+    std::iter::from_fn(move || {
+        (c < end).then(|| {
+            let at = c;
+            c = c.saturating_add((size[c] as usize).max(1));
+            at as u32
+        })
+    })
+}
+
 #[inline(always)]
 fn ty_kids_have_candidate(tcx: &Tcx, kd: u32, a: u32, b: u32, mut check: impl FnMut(u32) -> bool) -> bool {
     match kd {
@@ -609,7 +623,7 @@ impl Rw<'_, '_> {
         let d = self.d;
         let mut n = n;
         while d.kind(n) == k::TY_PAREN {
-            let Some(c) = d.children(n).into_iter().next() else { break };
+            let Some(c) = kids_iter(d, n).next() else { break };
             n = c;
         }
         if tcx.kind(t) == tk::ERROR
@@ -648,14 +662,23 @@ impl Rw<'_, '_> {
                 _ => {}
             }
         }
-        let syn: Vec<u32> = match (tcx.kind(t), d.kind(n)) {
-            (tk::ARRAY, k::TY_ARRAY)
-            | (tk::TUPLE, k::TY_TUPLE)
-            | (tk::SLICE, k::TY_SLICE)
-            | (tk::PTR_CONST | tk::PTR_MUT, k::TY_PTR) => d.children(n),
-            (tk::REF | tk::REF_MUT, k::TY_REF) => {
-                d.children(n).into_iter().filter(|&c| d.kind(c) != k::LIFETIME).collect()
+        match (tcx.kind(t), d.kind(n)) {
+            (tk::SLICE, k::TY_SLICE) | (tk::PTR_CONST | tk::PTR_MUT, k::TY_PTR) => {
+                let Some(m) = kids_iter(d, n).next() else { return t };
+                let c = tcx.ent(t)[1];
+                let nc = self.walk_kid(tcx, c, m);
+                return if nc == c { t } else { tcx.rebuild(t, &[nc]) };
             }
+            (tk::REF | tk::REF_MUT, k::TY_REF) => {
+                let Some(m) = kids_iter(d, n).find(|&c| d.kind(c) != k::LIFETIME) else { return t };
+                let c = tcx.ent(t)[1];
+                let nc = self.walk_kid(tcx, c, m);
+                return if nc == c { t } else { tcx.rebuild(t, &[nc]) };
+            }
+            _ => {}
+        }
+        let syn: Vec<u32> = match (tcx.kind(t), d.kind(n)) {
+            (tk::ARRAY, k::TY_ARRAY) | (tk::TUPLE, k::TY_TUPLE) => d.children(n),
             (tk::FN_PTR, k::TY_FN) => d
                 .children(n)
                 .into_iter()
@@ -891,20 +914,20 @@ fn components(
     memo: &[u8],
     has_self_ty: bool,
 ) -> Vec<(u32, Option<u32>)> {
-    let kids = d.children(node);
     if matches!(kind, dk::FN | dk::ASSOC_FN) {
         let ins = tcx.list(tcx.ent(t)[1]);
         let (ins, ret) = (&ins[1..ins.len() - 1], ins[ins.len() - 1]);
         let mut v = Vec::with_capacity(ins.len() + 1);
         let any_in_cand = has_self_ty || ins.iter().any(|&it| memo.get(it as usize) != Some(&1));
         if any_in_cand {
-            let params = kids.iter().copied().find(|&c| d.kind(c) == k::PARAMS);
-            let ps: Vec<u32> = params.map(|p| d.children(p)).unwrap_or_default();
-            for (i, &it) in ins.iter().enumerate() {
+            let params = kids_iter(d, node).find(|&c| d.kind(c) == k::PARAMS);
+            let mut ps = params.into_iter().flat_map(|p| kids_iter(d, p));
+            for &it in ins {
+                let p = ps.next();
                 let tn = if !has_self_ty && memo.get(it as usize) == Some(&1) {
                     None
                 } else {
-                    ps.get(i).and_then(|&p| d.children(p).into_iter().rev().find(|&c| is_type(d.kind(c))))
+                    p.and_then(|p| kids_iter(d, p).filter(|&c| is_type(d.kind(c))).last())
                 };
                 v.push((it, tn));
             }
@@ -916,20 +939,20 @@ fn components(
         let ret_node = if !has_self_ty && memo.get(ret as usize) == Some(&1) {
             None
         } else {
-            kids.iter().copied().find(|&c| is_type(d.kind(c)))
+            kids_iter(d, node).find(|&c| is_type(d.kind(c)))
         };
         v.push((ret, ret_node));
         return v;
     }
     // An impl's type is its self type, its last type child (after the trait's path).
     if kind == dk::IMPL {
-        return vec![(t, kids.iter().copied().rev().find(|&c| is_type(d.kind(c))))];
+        return vec![(t, kids_iter(d, node).filter(|&c| is_type(d.kind(c))).last())];
     }
     // Tuple struct / tuple variant fields have the type node directly as `def.node`.
     if is_type(d.kind(node)) {
         return vec![(t, Some(node))];
     }
-    vec![(t, kids.iter().copied().find(|&c| is_type(d.kind(c))))]
+    vec![(t, kids_iter(d, node).find(|&c| is_type(d.kind(c))))]
 }
 
 
@@ -1163,8 +1186,9 @@ pub(super) fn anon_consts(
             memo,
         };
         let mut new_parts = Vec::with_capacity(comps.len());
+        let mut changed_part = false;
         for (ct, node) in comps {
-            new_parts.push(match (node, self_ty) {
+            let nct = match (node, self_ty) {
                 (Some(n), _) => rw.walk(tcx, ct, n),
                 (None, Some((old, new))) if ct == old => new,
                 (None, Some((old, new))) if matches!(tcx.kind(ct), tk::REF | tk::REF_MUT) && tcx.ent(ct)[1] == old => {
@@ -1174,7 +1198,9 @@ pub(super) fn anon_consts(
                     tcx.rebuild(ct, &kids)
                 }
                 _ => ct,
-            });
+            };
+            changed_part |= nct != ct;
+            new_parts.push(nct);
         }
         // An impl's trait arguments (`impl Print<L> for Printer` with `const L: usize = 4`: the const item).
         if def.kind == dk::IMPL
@@ -1197,7 +1223,13 @@ pub(super) fn anon_consts(
             }
         }
         // A fn pointer type's kids are its inputs and its result (`Tcx::kids`).
-        let nt = if fnlike { tcx.rebuild(t, &new_parts) } else { new_parts[0] };
+        let nt = if !changed_part {
+            t
+        } else if fnlike {
+            tcx.rebuild(t, &new_parts)
+        } else {
+            new_parts[0]
+        };
         if nt != t {
             w.ty_of[def.id as usize] = nt;
             // An impl's self type is also its record's, and the first argument of its trait ref.

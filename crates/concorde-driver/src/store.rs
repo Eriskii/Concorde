@@ -118,6 +118,7 @@ pub struct StoreStats {
     pub root: PathBuf,
     pub world_count: u64,
     pub type_world_count: u64,
+    pub ccs_count: u64,
     pub std_pack_count: u64,
     pub pm_host_count: u64,
     pub bs_count: u64,
@@ -187,27 +188,33 @@ impl Store {
         self.root.join("tw")
     }
 
+    /// Directory inside the store holding `.ccs` pre-lowered registry code slices (`<root>/ccs/`).
+    pub fn ccs_dir(&self) -> PathBuf {
+        self.root.join("ccs")
+    }
+
     /// Returns a [`WorldStore`] rooted at `self.root` (`<root>/world/v1/<hh>/<hex>.ccw`).
     pub fn front_world_store(&self) -> WorldStore {
         WorldStore::open_dir(&self.root)
     }
 
-    /// Inspects store disk usage and object counts across `world/`, `tw/` / `typeworld/`, `std/`, `pm/`, and `bs/`.
+    /// Inspects store disk usage and object counts across `world/`, `tw/`, `ccs/`, `std/`, `pm/`, and `bs/`.
     pub fn stats(&self) -> StoreStats {
         let mut st = StoreStats { root: self.root.clone(), ..Default::default() };
         walk_dir_stats(&self.root.join("world"), &mut st.world_count, &mut st.total_bytes);
         walk_dir_stats(&self.tw_dir(), &mut st.type_world_count, &mut st.total_bytes);
         walk_dir_stats(&self.root.join("typeworld"), &mut st.type_world_count, &mut st.total_bytes);
+        walk_dir_stats(&self.ccs_dir(), &mut st.ccs_count, &mut st.total_bytes);
         walk_dir_stats(&self.std_dir(), &mut st.std_pack_count, &mut st.total_bytes);
         walk_dir_stats(&self.pm_dir(), &mut st.pm_host_count, &mut st.total_bytes);
         walk_dir_stats(&self.bs_dir(), &mut st.bs_count, &mut st.total_bytes);
         st
     }
 
-    /// Removes all cached artifacts (`world`, `tw`, `typeworld`, `std`, `pm`, `bs`) under `self.root`.
+    /// Removes all cached artifacts (`world`, `tw`, `typeworld`, `ccs`, `std`, `pm`, `bs`) under `self.root`.
     pub fn clear(&self) -> Result<u64, String> {
         let before = self.stats().total_bytes;
-        for sub in ["world", "tw", "typeworld", "std", "pm", "bs"] {
+        for sub in ["world", "tw", "typeworld", "ccs", "std", "pm", "bs"] {
             let p = self.root.join(sub);
             if p.exists() {
                 std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -498,12 +505,13 @@ fn collect_dir_files_depth(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
             continue;
         };
         if ft.is_file() {
-            // Skip native linker/object archives (`.a`/`.o` embed wall-clock `ar` timestamps on macOS) and
-            // Cargo dep-info/stamp files that front-end `include!` / `include_str!` / `include_bytes!` never read.
+            // Skip native linker/object archives (`.a`/`.o` embed wall-clock `ar` timestamps on macOS),
+            // Cargo dep-info/stamp files, and Concorde's own ephemeral `*.stdin.rs` probe files (`autocfg`).
             let skip_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 matches!(e, "a" | "o" | "obj" | "d" | "lib" | "so" | "dylib" | "pdb" | "timestamp")
             });
-            if !skip_ext {
+            let skip_stdin = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".stdin.rs"));
+            if !skip_ext && !skip_stdin {
                 out.push(p);
             }
         } else if ft.is_dir() && depth < 2 {
@@ -1111,6 +1119,297 @@ pub(crate) fn publish_on_demand_type_world(
 }
 
 // ---------------------------------------------------------------------------
+// Pre-Lowered `.ccs` Immutable Registry Code Slice Store (`<store>/ccs/`, P1-1A Phase 2)
+// ---------------------------------------------------------------------------
+
+const CCS_META_MAGIC: &[u8; 6] = b"CCCS\x00\x01";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CcsMeta {
+    max_prefix_def: u32,
+    src_n_real: u32,
+    src_n_defs: u32,
+    synth_opaques: Vec<(u32, u32)>,
+}
+
+fn encode_ccs_meta(meta: &CcsMeta) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(26 + meta.synth_opaques.len() * 8);
+    buf.extend_from_slice(CCS_META_MAGIC);
+    buf.extend_from_slice(&meta.max_prefix_def.to_le_bytes());
+    buf.extend_from_slice(&meta.src_n_real.to_le_bytes());
+    buf.extend_from_slice(&meta.src_n_defs.to_le_bytes());
+    buf.extend_from_slice(&(meta.synth_opaques.len() as u32).to_le_bytes());
+    for &(owner, node) in &meta.synth_opaques {
+        buf.extend_from_slice(&owner.to_le_bytes());
+        buf.extend_from_slice(&node.to_le_bytes());
+    }
+    let crc = crc32c(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn decode_ccs_meta(bytes: &[u8]) -> Option<CcsMeta> {
+    if bytes.len() < 26 || &bytes[..6] != CCS_META_MAGIC {
+        return None;
+    }
+    let body = &bytes[..bytes.len() - 4];
+    let want_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().ok()?);
+    if crc32c(body) != want_crc {
+        return None;
+    }
+    let max_prefix_def = u32::from_le_bytes(body[6..10].try_into().ok()?);
+    let src_n_real = u32::from_le_bytes(body[10..14].try_into().ok()?);
+    let src_n_defs = u32::from_le_bytes(body[14..18].try_into().ok()?);
+    let n_synth = u32::from_le_bytes(body[18..22].try_into().ok()?) as usize;
+    if src_n_real < max_prefix_def || src_n_defs < src_n_real || body.len() != 22 + n_synth.checked_mul(8)? {
+        return None;
+    }
+    let mut synth_opaques = Vec::with_capacity(n_synth);
+    for i in 0..n_synth {
+        let off = 22 + i * 8;
+        let owner = u32::from_le_bytes(body[off..off + 4].try_into().ok()?);
+        let node = u32::from_le_bytes(body[off + 4..off + 8].try_into().ok()?);
+        synth_opaques.push((owner, node));
+    }
+    Some(CcsMeta { max_prefix_def, src_n_real, src_n_defs, synth_opaques })
+}
+
+/// Computes the content-addressed BLAKE3-256 key for a pre-lowered `.ccs` immutable-prefix code slice,
+/// binding `ctx.front_key`, compiler identity, target, and all lowering/codegen-affecting flags.
+pub(crate) fn compute_ccs_key(cfg: &Cfg, ctx: &TypeWorldCtx) -> StoreKey {
+    let mut h = Blake3Hasher::new();
+    h.update(b"concorde-ccs-v1");
+    h.update_u32(STORE_ABI_VERSION);
+    h.update_u64(crate::inc::compiler_exe_id());
+    h.update_len_bytes(crate::rustc::compiler_version_str().as_bytes());
+    h.update(&ctx.front_key.0);
+    h.update_len_bytes(cfg.target.triple.as_bytes());
+    h.update_u8(cfg.opt_mode);
+    h.update_u8(u8::from(cfg.panic_abort));
+    h.update_u8(u8::from(cfg.overflow_checks));
+    h.update_u8(u8::from(cfg.debug_assertions));
+    h.update_u8(u8::from(cfg.ub_checks));
+    h.update_u8(u8::from(cfg.static_pie));
+    h.update_u8(u8::from(cfg.strip_syms));
+    h.update_u8(u8::from(cfg.build_script));
+    h.update_u8(cfg.output_kind as u8);
+    let mut f_on = cfg.target_features_on.clone();
+    f_on.sort_unstable();
+    f_on.dedup();
+    h.update_u64(f_on.len() as u64);
+    for f in &f_on {
+        h.update_len_bytes(f.as_bytes());
+    }
+    let mut f_off = cfg.target_features_off.clone();
+    f_off.sort_unstable();
+    f_off.dedup();
+    h.update_u64(f_off.len() as u64);
+    for f in &f_off {
+        h.update_len_bytes(f.as_bytes());
+    }
+    StoreKey(h.finalize())
+}
+
+fn ccs_artifact_paths(store: &Store, key: StoreKey) -> (PathBuf, PathBuf) {
+    let hex = key.to_hex();
+    let dir = store.ccs_dir().join(&hex[..2]);
+    (dir.join(format!("{hex}.ccs")), dir.join(format!("{hex}.ccs.meta")))
+}
+
+/// Fast lock-free check whether `<store>/ccs/` already holds a candidate code slice for `(cfg, ctx)`.
+pub(crate) fn ccs_store_exists(cfg: &Cfg, ctx: &TypeWorldCtx) -> bool {
+    let Some(store) = Store::open_default() else {
+        return false;
+    };
+    let (ccs_path, meta_path) = ccs_artifact_paths(&store, compute_ccs_key(cfg, ctx));
+    ccs_path.is_file() && meta_path.is_file()
+}
+
+/// Attempts to load a verified `<store>/ccs/` pre-lowered immutable-prefix code slice (`PriorPack` + `.ccs.meta`),
+/// remapping its prefix types into `dst_tcx` (BEFORE `dst_tcx.freeze()`) with workspace defs `>= max_prefix_def`
+/// strictly isolated via `UNSET`. Auto-evicts corrupt `.ccs`/`.ccs.meta` files cleanly and returns `None` on miss.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_load_ccs_store(
+    cfg: &Cfg,
+    ctx: &TypeWorldCtx,
+    max_prefix_def: u32,
+    dst_n_real: u32,
+    dst_sworld: &concorde_ty::solve_cpu::World,
+    dst_tcx: &mut concorde_ty::solve_cpu::Tcx,
+    metal_ctx: &concorde_gpu::MetalContext,
+    extra_caps: concorde_codegen::ir::Caps,
+) -> Option<(concorde_lower::prior::OnPrior, concorde_codegen::ir::ModuleBuf, PathBuf)> {
+    let store = Store::open_default()?;
+    let key = compute_ccs_key(cfg, ctx);
+    let (ccs_path, meta_path) = ccs_artifact_paths(&store, key);
+    if !ccs_path.is_file() || !meta_path.is_file() {
+        return None;
+    }
+    let debug = cfg.timings || std::env::var_os("CONCORDE_STORE_DEBUG").is_some();
+    let t0 = std::time::Instant::now();
+    let Ok(meta_bytes) = std::fs::read(&meta_path) else {
+        return None;
+    };
+    let Some(meta) = decode_ccs_meta(&meta_bytes) else {
+        if debug {
+            eprintln!("[ccs-store] corrupt meta {}, evicting", meta_path.display());
+        }
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_file(&ccs_path);
+        return None;
+    };
+    if meta.max_prefix_def != max_prefix_def {
+        return None;
+    }
+    let loaded = concorde_lower::PriorPack::load_with_caps(&ccs_path, Some(metal_ctx), extra_caps);
+    let (mut prior, mut base_mod) = match loaded {
+        Ok(pair) => pair,
+        Err(e) => {
+            if debug {
+                eprintln!("[ccs-store] corrupt {} ({e}), evicting and rebuilding", ccs_path.display());
+            }
+            let _ = std::fs::remove_file(&ccs_path);
+            let _ = std::fs::remove_file(&meta_path);
+            return None;
+        }
+    };
+    // Double-enforce strict prefix isolation on statics/items even for legacy/re-loaded packs.
+    prior.prune_to_prefix(max_prefix_def);
+    base_mod.entry_func = 0;
+    base_mod.exports.clear();
+    base_mod.data_exports.clear();
+
+    // Build `DefMap`: `0..max_prefix_def` map 1:1; `max_prefix_def..meta.src_n_real` (stale workspace defs) map to
+    // `UNSET`; `meta.src_n_real..meta.src_n_defs` map prefix synthetic opaques (`owner < max_prefix_def`) by
+    // `(owner, node)` into `dst_sworld.defs[dst_n_real..]`.
+    let synth_len = meta.src_n_defs.saturating_sub(max_prefix_def) as usize;
+    let mut synth = vec![concorde_ty::consts::UNSET; synth_len];
+    if !meta.synth_opaques.is_empty() {
+        let mut dst_by_key: concorde_cpu::FxMap<(u32, u32), u32> = concorde_cpu::FxMap::default();
+        for (d, info) in dst_sworld.defs.iter().enumerate().skip(dst_n_real as usize) {
+            if info.parent < max_prefix_def {
+                dst_by_key.insert((info.parent, info.node), d as u32);
+            }
+        }
+        let opaque_off = meta.src_n_real.saturating_sub(max_prefix_def) as usize;
+        for (i, &(owner, node)) in meta.synth_opaques.iter().enumerate() {
+            if owner < max_prefix_def
+                && opaque_off + i < synth.len()
+                && let Some(&mapped) = dst_by_key.get(&(owner, node))
+            {
+                synth[opaque_off + i] = mapped;
+            }
+        }
+    }
+    // Reserve `closure_base` in the unallocated gap `[0x1800_0000, 0x2000_0000)` (well above all real/closure defs
+    // and strictly below `OVERFLOW_CLOSURE_BIT = 1 << 29` / `ON_DEMAND_CLOSURE_BIT = 1 << 30`) so workspace closures
+    // and async coroutines in `dst` NEVER match stale workspace closures in `prior`, while prefix on-demand closures
+    // (`ON_DEMAND_CLOSURE_BIT`, `owner < max_prefix_def`) still match 1:1 via `OnPrior::host_def`.
+    const CCS_ISOLATED_CLOSURE_BASE: u32 = 0x1800_0000;
+    let def_map = concorde_check::remap::DefMap {
+        n_real: max_prefix_def,
+        n_defs: meta.src_n_defs,
+        synth,
+        closure_base: CCS_ISOLATED_CLOSURE_BASE,
+    };
+    let tys = {
+        let mut rm = concorde_check::remap::Remap::new(&prior.tcx, dst_tcx, &def_map);
+        rm.all_types();
+        rm.types().to_vec()
+    };
+    let n_funcs = prior.n_funcs;
+    let on_prior = concorde_lower::prior::OnPrior::new(prior, tys, def_map);
+    if debug {
+        eprintln!(
+            "[ccs-store] HIT {} ({n_funcs} funcs, {} prefix libs) in {:.1} ms",
+            ccs_path.display(),
+            ctx.prefix_lib_count,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    Some((on_prior, base_mod, ccs_path))
+}
+
+/// Atomically publishes a prefix-pruned `(Prior, ModuleBuf)` code slice into `<store>/ccs/` under a non-blocking
+/// `FileLock`. Skips when the build uses workspace `#[global_allocator]` or `#[panic_handler]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_ccs_store(
+    cfg: &Cfg,
+    ctx: &TypeWorldCtx,
+    max_prefix_def: u32,
+    src_n_real: u32,
+    sworld: &concorde_ty::solve_cpu::World,
+    prior: &concorde_lower::prior::Prior,
+    base_mod: &concorde_codegen::ir::ModuleBuf,
+) {
+    let Some(store) = Store::open_default() else {
+        return;
+    };
+    // Skip publishing when a workspace static (`d >= max_prefix_def`) carries `#[no_mangle]`/`#[export_name]`
+    // (allocated on main `cx` before `shards::run`), while allowing prefix data exports (e.g. `ring`/`objc2`).
+    const WORKSPACE_EXPORT_STATIC_MASK: u32 = (1 << 20) | (1 << 21);
+    let has_ws_data_export = !base_mod.data_exports.is_empty()
+        && (max_prefix_def..src_n_real).any(|d| {
+            sworld.kind(d) == concorde_resolve::consts::dk::STATIC
+                && prior.attr_bits.get(d as usize).copied().unwrap_or(0) & WORKSPACE_EXPORT_STATIC_MASK != 0
+        });
+    if has_ws_data_export
+        || prior.settings.panic_handler.is_some_and(|d| d >= max_prefix_def)
+        || prior.settings.global_alloc.is_some_and(|d| d >= max_prefix_def)
+    {
+        return;
+    }
+    let key = compute_ccs_key(cfg, ctx);
+    let (ccs_path, meta_path) = ccs_artifact_paths(&store, key);
+    if ccs_path.is_file() && meta_path.is_file() {
+        return;
+    }
+    let lock_path = meta_path.with_extension("lock");
+    let Ok(Some(_guard)) = crate::inc::FileLock::try_acquire(&lock_path) else {
+        return;
+    };
+    if ccs_path.is_file() && meta_path.is_file() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let debug = cfg.timings || std::env::var_os("CONCORDE_STORE_DEBUG").is_some();
+    let synth_opaques: Vec<(u32, u32)> = sworld
+        .defs
+        .get(src_n_real as usize..)
+        .map(|s| s.iter().map(|i| (i.parent, i.node)).collect())
+        .unwrap_or_default();
+    let meta = CcsMeta {
+        max_prefix_def,
+        src_n_real,
+        src_n_defs: sworld.defs.len() as u32,
+        synth_opaques,
+    };
+    if let Err(e) = concorde_lower::PriorPack::save(&ccs_path, prior, base_mod) {
+        if debug {
+            eprintln!("[ccs-store] save skipped ({e})");
+        }
+        return;
+    }
+    let meta_bytes = encode_ccs_meta(&meta);
+    if let Err(e) = write_file_atomic(&meta_path, &meta_bytes) {
+        let _ = std::fs::remove_file(&ccs_path);
+        if debug {
+            eprintln!("[ccs-store] meta save skipped ({e})");
+        }
+        return;
+    }
+    if debug {
+        let sz = std::fs::metadata(&ccs_path).map_or(0, |m| m.len()) as f64 / 1024.0;
+        eprintln!(
+            "[ccs-store] SAVED {} ({} funcs, {sz:.1} KiB) in {:.1} ms",
+            ccs_path.display(),
+            prior.n_funcs,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Global Immutable Registry `build_script_build` Executable Cache (`<store>/bs/`)
 // ---------------------------------------------------------------------------
 
@@ -1137,7 +1436,16 @@ fn clonefile_or_copy_exec(src: &Path, dst: &Path) -> Result<(), String> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         match (CString::new(src.as_os_str().as_bytes()), CString::new(tmp.as_os_str().as_bytes())) {
-            (Ok(c_src), Ok(c_tmp)) => unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) == 0 },
+            (Ok(c_src), Ok(c_tmp)) => unsafe {
+                if libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) == 0 {
+                    // Refresh `mtime` to now (preserving APFS CoW blocks) so Cargo's fingerprint
+                    // check never treats a restored `<store>/bs/` executable as stale on no-op rebuilds.
+                    let _ = libc::utimes(c_tmp.as_ptr(), std::ptr::null());
+                    true
+                } else {
+                    false
+                }
+            },
             _ => false,
         }
     };
@@ -1228,9 +1536,6 @@ fn build_script_store_key(cfg: &Cfg) -> Option<StoreKey> {
         return None;
     }
     let abs = std::fs::canonicalize(&cfg.file).ok()?;
-    if !is_immutable_crate(&abs) {
-        return None;
-    }
     let src_bytes = std::fs::read(&abs).ok()?;
     let (lib_dir, _) = crate::sysroot::library_paths(cfg.sysroot.as_deref()).ok()?;
     let sysroot_h = crate::inc::std_sysroot_source_hash(Path::new(&lib_dir));
@@ -1472,6 +1777,7 @@ pub fn run_store_cli(args: &[String]) -> Result<(), String> {
                 "concorde store: {}{disabled}\n\
                  \x20 world (.ccw):   {}\n\
                  \x20 type (.cctw):   {}\n\
+                 \x20 code (.ccs):    {}\n\
                  \x20 std packs:      {}\n\
                  \x20 pm hosts:       {}\n\
                  \x20 build scripts:  {}\n\
@@ -1479,6 +1785,7 @@ pub fn run_store_cli(args: &[String]) -> Result<(), String> {
                 st.root.display(),
                 st.world_count,
                 st.type_world_count,
+                st.ccs_count,
                 st.std_pack_count,
                 st.pm_host_count,
                 st.bs_count,
@@ -1800,7 +2107,57 @@ mod tests {
         // 1-byte edit to generated file in OUT_DIR must change sanitized env immediately.
         std::fs::write(od2.join("gen.rs"), "pub const X: u32 = 2;\n").unwrap();
         assert_ne!(sanitize_prefix_env(&e1), sanitize_prefix_env(&e2));
+
+        // Ephemeral `autocfg` probe files (`*.stdin.rs`) with random names must NOT perturb OUT_DIR hashing.
+        std::fs::write(od2.join("gen.rs"), "pub const X: u32 = 1;\n").unwrap();
+        std::fs::write(od1.join("autocfg_1111_0.stdin.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(od2.join("autocfg_9999_0.stdin.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        assert_eq!(sanitize_prefix_env(&e1), sanitize_prefix_env(&e2));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ccs_meta_roundtrip_corruption_and_store_stats() {
+        let meta = CcsMeta {
+            max_prefix_def: 12_345,
+            src_n_real: 14_000,
+            src_n_defs: 14_002,
+            synth_opaques: vec![(100, 77), (13_000, 99)],
+        };
+        let encoded = encode_ccs_meta(&meta);
+        assert_eq!(decode_ccs_meta(&encoded), Some(meta));
+
+        // Corrupt 1 bit in CRC or payload -> rejected.
+        let mut bad_crc = encoded.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0x01;
+        assert_eq!(decode_ccs_meta(&bad_crc), None);
+
+        let mut bad_body = encoded.clone();
+        bad_body[8] ^= 0x80;
+        assert_eq!(decode_ccs_meta(&bad_body), None);
+
+        // `src_n_real < max_prefix_def` -> rejected.
+        let invalid = CcsMeta {
+            max_prefix_def: 500,
+            src_n_real: 400,
+            src_n_defs: 500,
+            synth_opaques: vec![],
+        };
+        assert_eq!(decode_ccs_meta(&encode_ccs_meta(&invalid)), None);
+
+        // Store stats + clear track `ccs/` cleanly.
+        let dir = std::env::temp_dir().join(format!("concorde-store-ccs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone());
+        let (ccs_p, meta_p) = ccs_artifact_paths(&store, StoreKey(blake3_256(b"ccs-test-key")));
+        write_file_atomic(&ccs_p, b"dummy-ccs").unwrap();
+        write_file_atomic(&meta_p, &encoded).unwrap();
+        assert_eq!(store.stats().ccs_count, 2);
+        let freed = store.clear().unwrap();
+        assert!(freed >= 9 + encoded.len() as u64);
+        assert_eq!(store.stats().ccs_count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1933,14 +2290,21 @@ mod tests {
         // Cold miss
         assert!(matches!(lookup_build_script_store_in(&store, key1, &out_bin, false), BuildScriptLookup::Miss(_)));
 
-        // Publish and verify warm hit
+        // Publish, backdate cached `.bin` mtime by 60s, and verify warm hit refreshes `out_bin` mtime for Cargo.
         publish_build_script_store_in(&store, key1, &src_bin, std::slice::from_ref(&build_rs));
         assert!(store.stats().bs_count >= 2);
+        let (cached_bin_init, _) = bs_artifact_paths(&store, key1);
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&cached_bin_init) {
+            let _ = f.set_modified(old_time);
+        }
         match lookup_build_script_store_in(&store, key1, &out_bin, false) {
             BuildScriptLookup::Hit(files) => assert_eq!(files, vec![build_rs.clone()]),
             _ => panic!("expected warm build script store hit"),
         }
         assert_eq!(std::fs::read(&out_bin).unwrap(), fake_exe);
+        let out_mtime = std::fs::metadata(&out_bin).unwrap().modified().unwrap();
+        assert!(out_mtime > old_time + std::time::Duration::from_secs(30), "clonefile must refresh mtime for Cargo");
 
         // `--cfg` flip changes key -> miss
         let mut cfg_flipped = Cfg::default();

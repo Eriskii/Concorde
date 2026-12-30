@@ -12,9 +12,9 @@ use crate::program::Program;
 use concorde_cpu::RawSlice;
 
 /// Nodes per chunk of the parallel passes.
-const CHUNK: usize = 8192;
+const CHUNK: usize = 4096;
 /// Fewer chunks than this are scanned on the calling thread.
-const PAR_CHUNKS: usize = 4;
+const PAR_CHUNKS: usize = 2;
 
 /// Subtrees stripped by `#[cfg]` (node ranges), diagnostics, classified events, `EXTERN_CRATE`/`USE_TREE`
 /// candidates, attribute-macro `k::ATTR` candidates, and the attributes set aside (`unknown.rs`) for one chunk.
@@ -119,6 +119,89 @@ pub fn copy_shift_parents_u32(dst: &mut [u32], src: &[u32], base: u32, root_pare
     }
 }
 
+/// Like [`copy_shift_parents_u32`], also pushing `(node_base + i) as u32` into `roots` for every lane where
+/// `src[i] == NONE` (16-lane NEON fast skip when no root occurs in the block).
+#[inline]
+pub fn copy_shift_parents_roots_u32(
+    dst: &mut [u32],
+    src: &[u32],
+    base: u32,
+    root_parent: u32,
+    node_base: usize,
+    roots: &mut Vec<u32>,
+) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; loop bounds keep all 4-lane loads/stores in `0..n`.
+        unsafe {
+            let v_none = vdupq_n_u32(NONE);
+            let v_root = vdupq_n_u32(root_parent);
+            let v_base = vdupq_n_u32(base);
+            while i + 16 <= n {
+                let p0 = vld1q_u32(sp.add(i));
+                let m0 = vceqq_u32(p0, v_none);
+                vst1q_u32(dp.add(i), vbslq_u32(m0, v_root, vaddq_u32(p0, v_base)));
+                let p1 = vld1q_u32(sp.add(i + 4));
+                let m1 = vceqq_u32(p1, v_none);
+                vst1q_u32(dp.add(i + 4), vbslq_u32(m1, v_root, vaddq_u32(p1, v_base)));
+                let p2 = vld1q_u32(sp.add(i + 8));
+                let m2 = vceqq_u32(p2, v_none);
+                vst1q_u32(dp.add(i + 8), vbslq_u32(m2, v_root, vaddq_u32(p2, v_base)));
+                let p3 = vld1q_u32(sp.add(i + 12));
+                let m3 = vceqq_u32(p3, v_none);
+                vst1q_u32(dp.add(i + 12), vbslq_u32(m3, v_root, vaddq_u32(p3, v_base)));
+                let any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+                if vmaxvq_u32(any) != 0 {
+                    for k in 0..16 {
+                        if *sp.add(i + k) == NONE {
+                            roots.push((node_base + i + k) as u32);
+                        }
+                    }
+                }
+                i += 16;
+            }
+            while i + 4 <= n {
+                let p = vld1q_u32(sp.add(i));
+                let m = vceqq_u32(p, v_none);
+                vst1q_u32(dp.add(i), vbslq_u32(m, v_root, vaddq_u32(p, v_base)));
+                if vmaxvq_u32(m) != 0 {
+                    for k in 0..4 {
+                        if *sp.add(i + k) == NONE {
+                            roots.push((node_base + i + k) as u32);
+                        }
+                    }
+                }
+                i += 4;
+            }
+        }
+        while i < n {
+            let p = src[i];
+            if p == NONE {
+                dst[i] = root_parent;
+                roots.push((node_base + i) as u32);
+            } else {
+                dst[i] = p.wrapping_add(base);
+            }
+            i += 1;
+        }
+        return;
+    }
+    for (i, (d, &p)) in dst.iter_mut().zip(src).enumerate() {
+        if p == NONE {
+            *d = root_parent;
+            roots.push((node_base + i) as u32);
+        } else {
+            *d = p.wrapping_add(base);
+        }
+    }
+}
+
 /// Copies `payload` into `dst`, adding `tok_base` wherever `Arena::payload_is_token_of(head, payload)` holds
 /// (NEON-vectorized on AArch64 for full DRAM bandwidth across body/macro arena merges).
 #[inline]
@@ -208,12 +291,36 @@ impl Expander {
         let base = self.arena.len();
         let n = seg.len();
         if n < 2 * CHUNK {
-            let roots = if collect_roots {
-                seg.parent.iter().enumerate().filter(|&(_, &p)| p == NONE).map(|(i, _)| (base + i) as u32).collect()
-            } else {
-                vec![]
-            };
-            self.arena.append(seg, tok_base, root_parent);
+            let base32 = base as u32;
+            let a = &mut self.arena;
+            a.head.extend_from_slice(seg.head);
+            a.size.extend_from_slice(seg.size);
+            a.parent.reserve(n);
+            a.tok_lo.reserve(n);
+            a.tok_hi.reserve(n);
+            a.payload.reserve(n);
+            let mut roots = Vec::new();
+            // SAFETY: capacity was reserved for `n` elements in each column; every slot in `base..base + n` is written.
+            unsafe {
+                let p_dst = std::slice::from_raw_parts_mut(a.parent.as_mut_ptr().add(base), n);
+                if collect_roots {
+                    copy_shift_parents_roots_u32(p_dst, seg.parent, base32, root_parent, base, &mut roots);
+                } else {
+                    copy_shift_parents_u32(p_dst, seg.parent, base32, root_parent);
+                }
+                copy_add_u32(std::slice::from_raw_parts_mut(a.tok_lo.as_mut_ptr().add(base), n), seg.tok_lo, tok_base);
+                copy_add_u32(std::slice::from_raw_parts_mut(a.tok_hi.as_mut_ptr().add(base), n), seg.tok_hi, tok_base);
+                copy_rebase_payload_u32(
+                    std::slice::from_raw_parts_mut(a.payload.as_mut_ptr().add(base), n),
+                    seg.head,
+                    seg.payload,
+                    tok_base,
+                );
+                a.parent.set_len(base + n);
+                a.tok_lo.set_len(base + n);
+                a.tok_hi.set_len(base + n);
+                a.payload.set_len(base + n);
+            }
             return (base, roots);
         }
         let a = &mut self.arena;
@@ -238,14 +345,14 @@ impl Expander {
                 copy_add_u32(tok_lo.slice_mut(lo, hi), &seg.tok_lo[lo..hi], tok_base);
                 copy_add_u32(tok_hi.slice_mut(lo, hi), &seg.tok_hi[lo..hi], tok_base);
                 if collect_roots {
-                    for (off, (d, &p)) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]).enumerate() {
-                        if p == NONE {
-                            *d = root_parent;
-                            local_roots.push((base + lo + off) as u32);
-                        } else {
-                            *d = p.wrapping_add(base32);
-                        }
-                    }
+                    copy_shift_parents_roots_u32(
+                        parent.slice_mut(lo, hi),
+                        &seg.parent[lo..hi],
+                        base32,
+                        root_parent,
+                        base + lo,
+                        &mut local_roots,
+                    );
                 } else {
                     copy_shift_parents_u32(parent.slice_mut(lo, hi), &seg.parent[lo..hi], base32, root_parent);
                 }
@@ -282,6 +389,16 @@ impl Expander {
         let mut all_chunks: Vec<(usize, usize)> = vec![];
         let mut attr_cands: Vec<u32> = vec![];
         let check_attrs = self.any_attr_names();
+        // Pre-resolve the 6 semantic attribute-value symbol IDs once per `kill_scan` so `scan_chunk` avoids
+        // `syms.text()` pointer chases on hundreds of thousands of `#[doc]`/`#[cfg]`/`#[allow]` attributes.
+        let attr_val_syms: [u32; 6] = [
+            self.syms.peek(&self.src, b"link_name").unwrap_or(NONE),
+            self.syms.peek(&self.src, b"export_name").unwrap_or(NONE),
+            self.syms.peek(&self.src, b"link_section").unwrap_or(NONE),
+            self.syms.peek(&self.src, b"path").unwrap_or(NONE),
+            concorde_lex::sym::KW_UNSAFE,
+            self.names.cfg_attr,
+        ];
         let mut macro_nodes: Vec<u32> = vec![];
         // Only an all-crate-root scan covers the whole arena: on a restored snapshot (`--std-pack`), `renames` starts
         // empty while `start_crates` scans only newly appended user roots, so normal `prescan_uses` must still cover
@@ -308,9 +425,14 @@ impl Expander {
             // `self.dead` updates.
             let collect_uses = initial_scan || (!linked_wave && ranges.len() == 1);
             let results: Vec<ScanResult> = if n < PAR_CHUNKS || total_nodes < PAR_CHUNKS * CHUNK {
-                chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses, check_attrs)).collect()
+                chunks
+                    .iter()
+                    .map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses, check_attrs, &attr_val_syms))
+                    .collect()
             } else {
-                self.par_map_blocks(n, 1, 256, |c| self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses, check_attrs))
+                self.par_map_blocks(n, 1, 256, |c| {
+                    self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses, check_attrs, &attr_val_syms)
+                })
             };
             let mut any_kills = false;
             let (mut evs, uses): (Vec<(u32, Ev)>, Vec<u32>) = if results.len() == 1 {
@@ -461,14 +583,17 @@ impl Expander {
         // `use`/`mod`/`extern crate` items arrived in this wave, inspect only the matching `k::ATTR` candidates
         // collected during `scan_chunk`.
         if self.any_attr_names() {
-            let uses_rev = self.with_renames_read(|r| r.rev);
+            let (mod_rev, block_anchors) = self.take_attr_scan_state();
             if self.attr_rule_names.len() != self.attr_names_scanned
-                || uses_rev != self.attr_uses_rev
+                || mod_rev != self.attr_uses_rev
                 || !check_attrs
             {
                 self.attr_scan(&all_chunks);
             } else {
                 self.attr_scan_cands(&attr_cands);
+                if !block_anchors.is_empty() {
+                    self.attr_scan_blocks(&block_anchors);
+                }
             }
         }
     }
@@ -484,7 +609,14 @@ impl Expander {
 
     /// Fused `#[cfg]` evaluation, node classification, optional `EXTERN_CRATE`/`USE_TREE` collection, and optional
     /// attribute-macro candidate collection over `lo..hi`, in node order.
-    fn scan_chunk(&self, lo: usize, hi: usize, collect_uses: bool, check_attrs: bool) -> ScanResult {
+    fn scan_chunk(
+        &self,
+        lo: usize,
+        hi: usize,
+        collect_uses: bool,
+        check_attrs: bool,
+        attr_val_syms: &[u32; 6],
+    ) -> ScanResult {
         let (mut kills, mut diags, mut evs, mut uses, mut attr_cands) = (vec![], vec![], vec![], vec![], vec![]);
         let mut odd = vec![];
         let a = &self.arena;
@@ -540,10 +672,8 @@ impl Expander {
                         odd.push(i as u32);
                     }
                     if (a.tok_hi[i] as usize).saturating_sub(a.tok_lo[i] as usize) >= 9
-                        && matches!(
-                            self.syms.text(&self.src, p),
-                            b"link_name" | b"export_name" | b"link_section" | b"path" | b"unsafe" | b"cfg_attr"
-                        )
+                        && p != NONE
+                        && attr_val_syms.contains(&p)
                     {
                         let (tlo, thi) = (a.tok_lo[i] as usize, (a.tok_hi[i] as usize).min(self.toks.len()));
                         let (mut has_eq, mut has_bang) = (false, false);
@@ -732,7 +862,7 @@ const fn scan_kind_mask(collect_uses: bool) -> [u64; 4] {
     m
 }
 
-const fn mask_to_lut32(m: [u64; 4]) -> [u8; 32] {
+pub(super) const fn mask_to_lut32(m: [u64; 4]) -> [u8; 32] {
     // Bit 255 must be clear so saturating `u16 -> u8` (`vqmovn_u16`) maps every kind `>= 255` to a non-match.
     assert!((m[3] >> 63) == 0);
     let mut lut = [0u8; 32];
@@ -753,7 +883,7 @@ const fn mask_to_lut32(m: [u64; 4]) -> [u8; 32] {
 /// present in the 256-bit `tbl` (`bit 255 == 0`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn scan_kind_hits_16(heads: &[u32], off: usize, tbl: &[u8; 32]) -> u64 {
+pub(super) fn scan_kind_hits_16(heads: &[u32], off: usize, tbl: &[u8; 32]) -> u64 {
     use std::arch::aarch64::*;
     const POW2: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
     // SAFETY: caller guarantees `off + 16 <= heads.len()` and NEON is verified.
@@ -819,6 +949,14 @@ mod tests {
             let exp_p: Vec<u32> =
                 src_p.iter().map(|&p| if p == NONE { 999 } else { p.wrapping_add(100_000) }).collect();
             assert_eq!(got_p, exp_p, "copy_shift_parents_u32 mismatch at len={len}");
+
+            let mut got_pr = vec![0u32; len];
+            let mut got_roots = Vec::new();
+            copy_shift_parents_roots_u32(&mut got_pr, &src_p, 100_000, 999, 500, &mut got_roots);
+            let exp_roots: Vec<u32> =
+                src_p.iter().enumerate().filter(|&(_, &p)| p == NONE).map(|(i, _)| (500 + i) as u32).collect();
+            assert_eq!(got_pr, exp_p, "copy_shift_parents_roots_u32 parent mismatch at len={len}");
+            assert_eq!(got_roots, exp_roots, "copy_shift_parents_roots_u32 roots mismatch at len={len}");
 
             let heads: Vec<u32> = (0..len).map(|i| kinds[(i + len) % kinds.len()]).collect();
             let payload: Vec<u32> = (0..len as u32).map(|i| if i % 6 == 0 { NONE } else { i + 10 }).collect();

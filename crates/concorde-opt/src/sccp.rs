@@ -2741,13 +2741,17 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
     }
     let is_int_eq_ty = |ty: Ty| matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
 
-    // Fast early exit: skip functions with neither `Ptr|I64` `== 0`/`!= 0` checks nor integer equality branches.
+    // Fast early exit: skip functions with no `Ptr|I64` zero/eq checks and no integer equality branches.
     let mut has_zero_check = false;
     let mut has_int_eq_branch = false;
+    let mut has_ptr_eq = false;
     for b in &f.blocks {
         match b.term {
             Terminator::BrICmpImm { ty: Ty::Ptr | Ty::I64, op: ICmpOp::Eq | ICmpOp::Ne, imm: 0, .. } => {
                 has_zero_check = true;
+            }
+            Terminator::BrICmp { ty: Ty::Ptr, op: ICmpOp::Eq | ICmpOp::Ne, .. } => {
+                has_ptr_eq = true;
             }
             Terminator::BrICmp { ty, op: ICmpOp::Eq | ICmpOp::Ne, .. } if is_int_eq_ty(ty) => {
                 has_int_eq_branch = true;
@@ -2759,23 +2763,27 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                 Inst::ICmpImm { ty: Ty::Ptr | Ty::I64, op: ICmpOp::Eq | ICmpOp::Ne, imm: 0, .. } => {
                     has_zero_check = true;
                 }
+                Inst::ICmp { ty: Ty::Ptr, op: ICmpOp::Eq | ICmpOp::Ne, .. } => {
+                    has_ptr_eq = true;
+                }
                 Inst::ICmp { ty, op: ICmpOp::Eq | ICmpOp::Ne, .. } if is_int_eq_ty(ty) => {
                     has_int_eq_branch = true;
                 }
                 _ => {}
             }
         }
-        if has_zero_check && has_int_eq_branch {
+        if has_zero_check && has_int_eq_branch && has_ptr_eq {
             break;
         }
     }
-    if !has_zero_check && !has_int_eq_branch {
+    if !has_zero_check && !has_int_eq_branch && !has_ptr_eq {
         return false;
     }
 
     let (dom, preds) = DomTree::compute_with_preds(f);
-    let mut bc_src: Vec<Val> = if has_zero_check { vec![Val::INVALID; nv] } else { Vec::new() };
-    let mut base_off: Vec<Option<(Val, i64)>> = if has_zero_check { vec![None; nv] } else { Vec::new() };
+    let track_base_off = has_zero_check || has_int_eq_branch || has_ptr_eq;
+    let mut bc_src: Vec<Val> = if track_base_off { vec![Val::INVALID; nv] } else { Vec::new() };
+    let mut base_off: Vec<Option<(Val, i64)>> = if track_base_off { vec![None; nv] } else { Vec::new() };
 
     let mut const_val: Vec<Option<u64>> = if has_int_eq_branch { vec![None; nv] } else { Vec::new() };
     let mut icmp_def: Vec<Option<(Ty, ICmpOp, Val, Val)>> =
@@ -2804,7 +2812,7 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
 
     for &b in &dom.rpo {
         for inst in &f.blocks[b.index()].insts {
-            if has_zero_check {
+            if track_base_off {
                 match *inst {
                     Inst::Bitcast { dst, dst_ty: Ty::Ptr | Ty::I64, src }
                         if matches!(f.val_ty(src), Ty::Ptr | Ty::I64) =>
@@ -3231,6 +3239,19 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                                 const_val[dst.index()] = Some(u64::from(res));
                                 changed = true;
                             }
+                            Inst::ICmp { dst, ty: Ty::Ptr | Ty::I64, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, rhs }
+                                if track_base_off =>
+                            {
+                                let (ls, rs) = (strip_bc(lhs, &bc_src), strip_bc(rhs, &bc_src));
+                                let (b1, o1) = base_off[ls.index()].unwrap_or((ls, 0));
+                                let (b2, o2) = base_off[rs.index()].unwrap_or((rs, 0));
+                                if b1 == b2 {
+                                    let res = if op == ICmpOp::Eq { o1 == o2 } else { o1 != o2 };
+                                    *inst = Inst::Const { dst, ty: Ty::I8, val: u64::from(res) };
+                                    const_val[dst.index()] = Some(u64::from(res));
+                                    changed = true;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -3246,7 +3267,29 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                     });
                 }
 
-                if has_zero_check
+                let mut term_folded = false;
+                if track_base_off
+                    && let Terminator::BrICmp {
+                        ty: Ty::Ptr | Ty::I64,
+                        op: op @ (ICmpOp::Eq | ICmpOp::Ne),
+                        lhs,
+                        rhs,
+                        then_bb,
+                        else_bb,
+                    } = f.blocks[bi].term
+                {
+                    let (ls, rs) = (strip_bc(lhs, &bc_src), strip_bc(rhs, &bc_src));
+                    let (b1, o1) = base_off[ls.index()].unwrap_or((ls, 0));
+                    let (b2, o2) = base_off[rs.index()].unwrap_or((rs, 0));
+                    if b1 == b2 {
+                        let taken = if op == ICmpOp::Eq { o1 == o2 } else { o1 != o2 };
+                        f.blocks[bi].term = Terminator::Jump(if taken { then_bb } else { else_bb });
+                        changed = true;
+                        term_folded = true;
+                    }
+                }
+                if !term_folded
+                    && has_zero_check
                     && let Terminator::BrICmpImm {
                         ty: Ty::Ptr | Ty::I64,
                         op: op @ (ICmpOp::Eq | ICmpOp::Ne),
@@ -3259,7 +3302,7 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                 {
                     f.blocks[bi].term = Terminator::Jump(if op == ICmpOp::Ne { then_bb } else { else_bb });
                     changed = true;
-                } else if has_int_eq_branch && !eq_map.is_empty() {
+                } else if !term_folded && has_int_eq_branch && !eq_map.is_empty() {
                     match f.blocks[bi].term {
                         Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb }
                             if is_int_eq_ty(ty) && lhs == rhs =>
@@ -7750,6 +7793,41 @@ mod tests {
         assert!(
             after <= 5,
             "4 normalized Ptr/I64/Const/trampoline arms ({before} blocks) must collapse to <= 5 blocks (got {after}): {:?}",
+            f.blocks
+        );
+    }
+
+    #[test]
+    fn wave134_sccp_folds_same_base_add_imm_eq_ne() {
+        let mut f = SsaFn::new(0, "t".into());
+        let b0 = f.new_block();
+        let b_empty = f.new_block();
+        let b_body = f.new_block();
+        let p = f.new_val(Ty::Ptr);
+        let end = f.new_val(Ty::Ptr);
+        let eq_v = f.new_val(Ty::I8);
+        let c0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::IntBinImm { dst: end, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p, imm: 16 },
+            Inst::ICmp { dst: eq_v, ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, rhs: end },
+        ];
+        f.blocks[b0.index()].term =
+            Terminator::BrICmp { ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, rhs: end, then_bb: b_empty, else_bb: b_body };
+        f.blocks[b_empty.index()].insts = vec![Inst::Const { dst: c0, ty: Ty::I64, val: 0 }];
+        f.blocks[b_empty.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        f.blocks[b_body.index()].insts = vec![Inst::Const { dst: c1, ty: Ty::I64, val: 42 }];
+        f.blocks[b_body.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c1)]);
+        f.verify().unwrap();
+
+        assert!(run(&mut f));
+        f.verify().unwrap();
+        assert_eq!(
+            f.blocks.len(),
+            1,
+            "p == p + 16 empty-slice guard must fold unconditionally to body: {:?}",
             f.blocks
         );
     }

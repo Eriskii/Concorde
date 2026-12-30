@@ -380,7 +380,7 @@ fn pure_vec_key(f: &SsaFn, defs: &Defs, inst: &Inst) -> Option<(Val, Ty, PureVec
     }
 }
 
-fn propagate_copies(f: &mut SsaFn) {
+fn propagate_copies(f: &mut SsaFn, track: Option<&mut std::collections::HashMap<Val, (Val, u8, usize)>>) {
     let n = f.val_ty.len();
     let mut repl: Vec<Val> = (0..n).map(|i| Val(i as u32)).collect();
     let mut any = false;
@@ -418,6 +418,13 @@ fn propagate_copies(f: &mut SsaFn) {
             inst.remap_uses(|v| *v = repl[v.index()]);
         }
         b.term.remap_uses(|v| *v = repl[v.index()]);
+    }
+    if let Some(map) = track {
+        for (vec_v, _, _) in map.values_mut() {
+            if vec_v.index() < n {
+                *vec_v = repl[vec_v.index()];
+            }
+        }
     }
 }
 
@@ -494,13 +501,16 @@ fn match_i64_bitwise(f: &SsaFn, defs: &Defs, v: Val) -> Option<(VecBinOp, Val, V
 }
 
 /// Hoists non-trivial (`lo != hi`) `VecConst` tables and loop-invariant `VecSplat`/`VecInsert` vector builds
-/// out of call-free loops into `before_loops` (capped at 12 per preheader so SIMD register pressure stays low).
+/// out of call-free loops into `before_loops` (capped at 12 per preheader so SIMD register pressure stays low),
+/// and clones call-crossing `VecConst`s used `>= 2` times inside call-free loops into their preheader so
+/// `regalloc` never rematerializes `movi.16b` into a single scratch register on every in-loop use (`memchr`/`bstr`).
 fn hoist_loop_vconsts(
     f: &mut SsaFn,
     dom: &DomTree,
     forest: &LoopForest,
     preds: &[Vec<BlockId>],
     loop_has_call: &[bool],
+    fn_has_call: bool,
 ) -> usize {
     if forest.loops.is_empty() {
         return 0;
@@ -568,7 +578,291 @@ fn hoist_loop_vconsts(
             }
         }
     }
+    if fn_has_call {
+        let defs = Defs::new(f);
+        for (li, lp) in forest.loops.iter().enumerate() {
+            if loop_has_call[li] {
+                continue;
+            }
+            // Prefer the outermost call-free enclosing loop that has a non-unwinding preheader.
+            if let Some(up) = lp.parent
+                && !loop_has_call[up as usize]
+                && let Some(p_up) = forest.preheader(f, preds, up as usize)
+                && !f.blocks[p_up.index()].insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()))
+            {
+                continue;
+            }
+            let Some(pre) = forest.preheader(f, preds, li) else {
+                continue;
+            };
+            let pi = pre.index();
+            if f.blocks[pi].insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some())) {
+                continue;
+            }
+            let last_call_in_pre = f.blocks[pi].insts.iter().rposition(|i| matches!(i, Inst::Call(_)));
+            let mut vc_uses: Vec<(Val, u32)> = Vec::new();
+            let mut bump = |v: Val| {
+                let Some((db, di)) = defs.pos(v) else {
+                    return;
+                };
+                if forest.contains(li, BlockId(db as u32)) {
+                    return;
+                }
+                if db == pi && last_call_in_pre.is_none_or(|ci| di > ci) {
+                    return;
+                }
+                if !matches!(f.blocks[db].insts[di], Inst::VecConst { .. }) {
+                    return;
+                }
+                if let Some(e) = vc_uses.iter_mut().find(|(x, _)| *x == v) {
+                    e.1 += 1;
+                } else {
+                    vc_uses.push((v, 1));
+                }
+            };
+            for &bb in &lp.blocks {
+                let blk = &f.blocks[bb.index()];
+                for phi in &blk.phis {
+                    for &(_, v) in &phi.args {
+                        bump(v);
+                    }
+                }
+                for inst in &blk.insts {
+                    inst.for_each_use(&mut bump);
+                }
+                blk.term.for_each_use(&mut bump);
+            }
+            vc_uses.retain(|&(_, c)| c >= 2);
+            vc_uses.sort_by(|a, b| b.1.cmp(&a.1));
+            vc_uses.truncate(4);
+            if vc_uses.is_empty() {
+                continue;
+            }
+            let mut remap: std::collections::HashMap<Val, Val> = std::collections::HashMap::new();
+            for (vc, _) in vc_uses {
+                let Some((db, di)) = defs.pos(vc) else {
+                    continue;
+                };
+                if let Inst::VecConst { lo, hi, .. } = f.blocks[db].insts[di] {
+                    let local_vc = f.new_val(Ty::V128);
+                    f.blocks[pi].insts.push(Inst::VecConst { dst: local_vc, lo, hi });
+                    remap.insert(vc, local_vc);
+                    moved += 1;
+                }
+            }
+            if !remap.is_empty() {
+                for &bb in &lp.blocks {
+                    let blk = &mut f.blocks[bb.index()];
+                    for phi in &mut blk.phis {
+                        for (_, v) in &mut phi.args {
+                            if let Some(&nv) = remap.get(v) {
+                                *v = nv;
+                            }
+                        }
+                    }
+                    for inst in &mut blk.insts {
+                        inst.remap_uses(|v| {
+                            if let Some(&nv) = remap.get(v) {
+                                *v = nv;
+                            }
+                        });
+                    }
+                    blk.term.remap_uses(|v| {
+                        if let Some(&nv) = remap.get(v) {
+                            *v = nv;
+                        }
+                    });
+                }
+            }
+        }
+    }
     moved
+}
+
+/// Folds `extract_i64(MaxU(UnzipEven(a, b), UnzipOdd(a, b)), lane) ==/!= 0` (from ARM64 `vpmaxq_u8` in
+/// `memchr`/`bstr`/`aho-corasick`) into `VecAnyTrue(lane == 0 ? a : b) ==/!= 0` (`uzp1+uzp2+umax+mov.d` ->
+/// `umaxp.4s+fmov`, bit-exact for all `2^128` inputs on `I8`/`I16`/`I32` lanes!).
+fn fold_pairwise_maxu_any_true(f: &mut SsaFn, dom: &DomTree) -> usize {
+    let mut inst_hits: Vec<(usize, usize, Val)> = Vec::new();
+    let mut term_hits: Vec<(usize, Val)> = Vec::new();
+    {
+        let defs = Defs::new(f);
+        let match_src = |v: Val| -> Option<Val> {
+            let v = strip_copy_val(f, &defs, v);
+            let &Inst::VecExtract { elem: VecElem::I64, vec: mv, lane: lane @ (0 | 1), .. } = defs.inst(f, v)? else {
+                return None;
+            };
+            let mv = strip_copy_val(f, &defs, mv);
+            let &Inst::VecBin {
+                elem: e @ (VecElem::I8 | VecElem::I16 | VecElem::I32),
+                op: VecBinOp::MaxU,
+                lhs,
+                rhs,
+                ..
+            } = defs.inst(f, mv)?
+            else {
+                return None;
+            };
+            let (x, y) = (strip_copy_val(f, &defs, lhs), strip_copy_val(f, &defs, rhs));
+            let (ix, iy) = (defs.inst(f, x)?, defs.inst(f, y)?);
+            let pair = match (ix, iy) {
+                (
+                    &Inst::VecBin { elem: e1, op: VecBinOp::UnzipEven, lhs: a1, rhs: b1, .. },
+                    &Inst::VecBin { elem: e2, op: VecBinOp::UnzipOdd, lhs: a2, rhs: b2, .. },
+                )
+                | (
+                    &Inst::VecBin { elem: e2, op: VecBinOp::UnzipOdd, lhs: a2, rhs: b2, .. },
+                    &Inst::VecBin { elem: e1, op: VecBinOp::UnzipEven, lhs: a1, rhs: b1, .. },
+                ) if e1 == e && e2 == e => {
+                    let (a1, b1) = (strip_copy_val(f, &defs, a1), strip_copy_val(f, &defs, b1));
+                    let (a2, b2) = (strip_copy_val(f, &defs, a2), strip_copy_val(f, &defs, b2));
+                    (a1 == a2 && b1 == b2).then_some((a1, b1))
+                }
+                _ => None,
+            }?;
+            Some(if lane == 0 { pair.0 } else { pair.1 })
+        };
+        for bi in 0..f.blocks.len() {
+            let bb = BlockId(bi as u32);
+            for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
+                if let Inst::ICmpImm { ty: Ty::I64, op: ICmpOp::Eq | ICmpOp::Ne, lhs, imm: 0, .. } = *inst
+                    && let Some(src_v) = match_src(lhs)
+                    && defs.block(src_v).index() < f.blocks.len()
+                    && dom.dominates(defs.block(src_v), bb)
+                {
+                    inst_hits.push((bi, ii, src_v));
+                }
+            }
+            if let Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq | ICmpOp::Ne, lhs, imm: 0, .. } =
+                f.blocks[bi].term
+                && !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()))
+                && let Some(src_v) = match_src(lhs)
+                && defs.block(src_v).index() < f.blocks.len()
+                && dom.dominates(defs.block(src_v), bb)
+            {
+                term_hits.push((bi, src_v));
+            }
+        }
+    }
+    let mut done = 0usize;
+    for (bi, ii, src_v) in inst_hits.into_iter().rev() {
+        let any = f.new_val(Ty::I64);
+        if let Inst::ICmpImm { lhs, .. } = &mut f.blocks[bi].insts[ii] {
+            *lhs = any;
+        }
+        f.blocks[bi].insts.insert(ii, Inst::VecAnyTrue { dst: any, vec: src_v });
+        done += 1;
+    }
+    for (bi, src_v) in term_hits {
+        let any = f.new_val(Ty::I64);
+        f.blocks[bi].insts.push(Inst::VecAnyTrue { dst: any, vec: src_v });
+        if let Terminator::BrICmpImm { lhs, .. } = &mut f.blocks[bi].term {
+            *lhs = any;
+        }
+        done += 1;
+    }
+    done
+}
+
+/// When `fold_vec_packs` folded `(Load(I64, p, off), Load(I64, p, off+8))` into a `VecLoad` in `def_bb`,
+/// if either scalar `Load(I64)` is still live ONLY in strictly colder/exiting blocks dominated by `def_bb`
+/// (e.g. `encoding_rs::utf_8::fast_utf8_valid_up_to`'s cold non-ASCII `check_block` path!), sink a pure
+/// `VecExtract(I64, vec_v, lane)` into those cold blocks so the redundant `ldp` vanishes from the hot loop!
+fn sink_cold_folded_load_uses(
+    f: &mut SsaFn,
+    dom: &DomTree,
+    forest: &LoopForest,
+    block_calls: &[u32],
+    folded_load_vec: &std::collections::HashMap<Val, (Val, u8, usize)>,
+) -> usize {
+    if folded_load_vec.is_empty() {
+        return 0;
+    }
+    let loop_depth_of = |bi: usize| -> u32 {
+        let mut d = 0u32;
+        let mut l = forest.of_block[bi];
+        while l != NONE {
+            d += 1;
+            l = forest.loops[l as usize].parent.unwrap_or(NONE);
+        }
+        d
+    };
+    let defs = Defs::new(f);
+    let mut uses = Vec::new();
+    fill_uses(f, &mut uses);
+    let mut candidates: Vec<(Val, Val, u8, usize)> = folded_load_vec
+        .iter()
+        .filter_map(|(&ld, &(vec_v, lane, def_bb))| {
+            if ld.index() >= uses.len()
+                || uses[ld.index()] == 0
+                || vec_v.index() >= f.val_ty.len()
+                || f.val_ty(vec_v) != Ty::V128
+            {
+                return None;
+            }
+            if defs.pos(ld).is_none_or(|(b, _)| b != def_bb) || defs.pos(vec_v).is_none_or(|(b, _)| b != def_bb) {
+                return None;
+            }
+            Some((ld, vec_v, lane, def_bb))
+        })
+        .collect();
+    candidates.sort_by_key(|c| c.0.0);
+    let mut sunk = 0usize;
+    for (ld, vec_v, lane, def_bb) in candidates {
+        let def_id = BlockId(def_bb as u32);
+        let def_depth = loop_depth_of(def_bb);
+        let mut use_bbs: Vec<usize> = Vec::new();
+        let mut ok = true;
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if blk.phis.iter().any(|p| p.args.iter().any(|&(_, v)| v == ld)) {
+                ok = false;
+                break;
+            }
+            let mut used_here = false;
+            for inst in &blk.insts {
+                inst.for_each_use(|v| {
+                    if v == ld {
+                        used_here = true;
+                    }
+                });
+            }
+            blk.term.for_each_use(|v| {
+                if v == ld {
+                    used_here = true;
+                }
+            });
+            if used_here {
+                let colder = loop_depth_of(bi) < def_depth || blk.is_cold || block_calls[bi] > 0;
+                if bi == def_bb || !colder || !dom.dominates(def_id, BlockId(bi as u32)) {
+                    ok = false;
+                    break;
+                }
+                use_bbs.push(bi);
+            }
+        }
+        if !ok || use_bbs.is_empty() {
+            continue;
+        }
+        for u_bb in use_bbs {
+            let ex = f.new_val(Ty::I64);
+            let blk = &mut f.blocks[u_bb];
+            for inst in &mut blk.insts {
+                inst.remap_uses(|v| {
+                    if *v == ld {
+                        *v = ex;
+                    }
+                });
+            }
+            blk.term.remap_uses(|v| {
+                if *v == ld {
+                    *v = ex;
+                }
+            });
+            blk.insts.insert(0, Inst::VecExtract { dst: ex, dst_ty: Ty::I64, elem: VecElem::I64, vec: vec_v, lane });
+            sunk += 1;
+        }
+    }
+    sunk
 }
 
 /// Fast O(N) `V128` pack/constant/splat/shift/load/store/CSE/hoist cleanup (zero cost when `f.val_ty` has no `V128`):
@@ -590,6 +884,7 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
     }
     let mut total = 0usize;
     let mut replaced_loads: std::collections::HashSet<Val> = std::collections::HashSet::new();
+    let mut folded_load_vec: std::collections::HashMap<Val, (Val, u8, usize)> = std::collections::HashMap::new();
     let (dom, preds) = DomTree::compute_with_preds(f);
     let forest = LoopForest::build(f, &dom, &preds);
     let block_calls: Vec<u32> =
@@ -892,6 +1187,8 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 f.blocks[bi].insts[ii] = Inst::VecLoad { dst, ptr: p0, off: off0 };
                                 replaced_loads.insert(lo);
                                 replaced_loads.insert(hi);
+                                folded_load_vec.entry(lo).or_insert((dst, 0, bi));
+                                folded_load_vec.entry(hi).or_insert((dst, 1, bi));
                                 round_done += 1;
                                 rewrote = true;
                             } else if let (Some((s0, e0, u0)), Some((s1, e1, u1))) =
@@ -931,6 +1228,8 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                     };
                                     replaced_loads.insert(s0);
                                     replaced_loads.insert(s1);
+                                    folded_load_vec.entry(s0).or_insert((vl, 0, bi));
+                                    folded_load_vec.entry(s1).or_insert((vl, 1, bi));
                                     Some(vl)
                                 } else {
                                     None
@@ -1114,13 +1413,15 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
             break;
         }
     }
-    total += hoist_loop_vconsts(f, &dom, &forest, &preds, &loop_has_call);
+    total += fold_pairwise_maxu_any_true(f, &dom);
+    total += hoist_loop_vconsts(f, &dom, &forest, &preds, &loop_has_call, fn_has_call);
     if total > 0 {
         // Propagate every `Copy` created by `fold_vec_packs` so `isel_vec` sees direct `VecSplat(F32) -> FMul`
         // (unlocking ARM64 NEON by-element `fmul.4s v, v_m, v_s[0]` in `glam`!) and DCE drops dead copies/loads.
-        propagate_copies(f);
+        propagate_copies(f, Some(&mut folded_load_vec));
         if !replaced_loads.is_empty() {
             crate::gvn::dce(f);
+            total += sink_cold_folded_load_uses(f, &dom, &forest, &block_calls, &folded_load_vec);
             let mut uses = Vec::new();
             fill_uses(f, &mut uses);
             for b in &mut f.blocks {
@@ -1899,12 +2200,10 @@ fn unpack_f32_pair(w: &View, seg: &Segment, v: Val) -> Option<(Val, Val)> {
 }
 
 /// Finds zero-store straight-line tuple roots from multi-register `Terminator::Ret`, sibling successor `Phi` args,
-/// or enclosing loop-header backedge `Phi`s (e.g. `glam` `Mat4 * Vec4` loops split across a branch!).
+/// enclosing loop-header backedge `Phi`s, or float `VecSplat` lane groups (e.g. `glam` `Mat4 * Vec4` chains where
+/// intermediate `t = m * p` feeds 4x `VecSplat(F32, t.x..t.w)` into `r = m_inv * t`!).
 fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<TupleOutSeed> {
     let blk = &w.f.blocks[seg.block];
-    if seg.end != blk.insts.len() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     let push_groups = |vals: &[Val], allow_wide2: bool, out: &mut Vec<TupleOutSeed>| {
         if vals.len() < 2 {
@@ -1958,6 +2257,42 @@ fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<Tu
             }
         }
     };
+    // Float `VecSplat` consumer groups anywhere in `blk` after `seg.start`: when an earlier SLP pass vectorizes
+    // `r = m_inv * t`, it emits 4x `VecSplat(F32, t.x..t.w)` (or 2x `F64`); seeding those distinct isomorphic float
+    // producers defined in `seg` lets the next SLP pass pack `t = m * p` into `V128` as well!
+    let mut splat_groups: Vec<((VecElem, u8), Vec<Val>)> = Vec::new();
+    for inst in &blk.insts[seg.start..] {
+        let Inst::VecSplat { elem, src, .. } = *inst else {
+            continue;
+        };
+        if !elem.is_float() || seg.find(w.defs, src).is_none() {
+            continue;
+        }
+        let tag = match w.defs.inst(w.f, src) {
+            Some(Inst::FltBin { op, .. }) => 1 + (*op as u8),
+            Some(Inst::FltUn { op, .. }) => 16 + (*op as u8),
+            Some(Inst::MAdd { .. }) => 32,
+            Some(Inst::Load { .. } | Inst::LoadIdx { .. }) => 48,
+            _ => continue,
+        };
+        let key = (elem, tag);
+        if let Some((_, list)) = splat_groups.iter_mut().find(|(k, _)| *k == key) {
+            if !list.contains(&src) {
+                list.push(src);
+            }
+        } else {
+            splat_groups.push((key, vec![src]));
+        }
+    }
+    for ((elem, _), list) in splat_groups {
+        let one = 128 / elem.bits() as usize;
+        for chunk in list.chunks_exact(one) {
+            out.push(TupleOutSeed { elem, lanes: chunk.iter().copied().map(Arg::Val).collect() });
+        }
+    }
+    if seg.end != blk.insts.len() {
+        return out;
+    }
     match &blk.term {
         Terminator::Ret(rets) if rets.len() >= 2 => {
             let vals: Vec<Val> = rets.iter().map(|&(_, _, v)| v).collect();

@@ -1595,6 +1595,7 @@ fn run_with_budget(
     let pgo_stat_hot_edges = AtomicUsize::new(0);
     let pgo_stat_hot_caller_boosts = AtomicUsize::new(0);
     let pgo_stat_partial = AtomicUsize::new(0);
+    let pgo_stat_partial_cold = AtomicUsize::new(0);
     let pgo_stat_ind_peeled = AtomicUsize::new(0);
 
     // 1. Build whole-program call graph, total direct call-site counts, and address-taken / exported flags in parallel.
@@ -1699,7 +1700,7 @@ fn run_with_budget(
     }
     let canon_by_hash_ref = &canon_by_hash;
     let stripped_by_hash_ref = &stripped_by_hash;
-    let mut inferred_ind_targets: Vec<Vec<(u32, u16)>> =
+    let mut inferred_ind_targets: Vec<Vec<(u32, u64, u16)>> =
         if canon_by_hash.is_empty() { Vec::new() } else { vec![Vec::new(); n] };
     let ind_targets_raw = DisjointMut::new(&mut inferred_ind_targets);
     let has_ind_buf = !inferred_ind_targets.is_empty();
@@ -1708,7 +1709,7 @@ fn run_with_budget(
     shared_pool().for_each_claimed(n, 32, |fid| {
         let mut edges: Vec<u32> = Vec::new();
         let mut all_callees: Vec<u32> = Vec::new();
-        let mut my_ind_targets: Vec<(u32, u16)> = Vec::new();
+        let mut my_ind_targets: Vec<(u32, u64, u16)> = Vec::new();
         if let Some(f) = fns_ref[fid].as_ref() {
             if f.is_exported {
                 addr_taken[fid].store(true, Ordering::Relaxed);
@@ -1783,7 +1784,7 @@ fn run_with_budget(
                 && !canon_by_hash_ref.is_empty()
                 && let Some(prof) = active_prof
             {
-                let mut push_ind_target = |target_name: &str, share: u16| {
+                let mut push_ind_target = |target_name: &str, count: u64, share: u16| {
                     let Some(c) =
                         resolve_pgo_indirect_target(target_name, canon_by_hash_ref, stripped_by_hash_ref)
                     else {
@@ -1800,23 +1801,26 @@ fn run_with_budget(
                         return;
                     }
                     edges.push(c);
-                    if !my_ind_targets.iter().any(|&(prev, _)| prev == c) {
-                        my_ind_targets.push((c, share));
+                    if !my_ind_targets.iter().any(|&(prev, _, _)| prev == c) {
+                        my_ind_targets.push((c, count, share));
                     }
                 };
                 let explicit = prof.hot_indirect_targets(&f.name, None, PGO_INDIRECT_PEEL_MIN_PERMILLE);
                 if !explicit.is_empty() {
-                    for (target_name, _, share) in explicit {
-                        push_ind_target(target_name, share);
+                    for (target_name, count, share) in explicit {
+                        push_ind_target(target_name, count, share);
                     }
                 } else {
-                    for (target_name, _, share) in prof.inferred_indirect_targets_for_fn(
+                    let min_cnt = if prof_is_sample_based { PGO_INDIRECT_INFERRED_MIN_SAMPLES } else { 1 };
+                    for (target_name, count, share) in prof.inferred_indirect_targets_for_fn(
                         f,
                         fn_names_ref,
                         imports_pre_ref,
                         PGO_INDIRECT_PEEL_MIN_PERMILLE,
                     ) {
-                        push_ind_target(&target_name, share);
+                        if count >= min_cnt {
+                            push_ind_target(&target_name, count, share);
+                        }
                     }
                 }
             }
@@ -1865,7 +1869,7 @@ fn run_with_budget(
             }
         }
     });
-    let inferred_ind_targets_ref: &[Vec<(u32, u16)>] = &inferred_ind_targets;
+    let inferred_ind_targets_ref: &[Vec<(u32, u64, u16)>] = &inferred_ind_targets;
 
     // 2. Iterative Tarjan SCC decomposition (callees appear in lower SCCs than callers).
     let (scc_of, n_sccs) = tarjan_sccs(n, &callees);
@@ -2027,7 +2031,19 @@ fn run_with_budget(
             let caller_is_alloc_grow = is_alloc_grow_caller_name(&caller.name);
             let caller_alloc_grow_only = caller.is_cold && caller_is_alloc_grow;
             let caller_prof_cnt = active_prof.map_or(0, |p| p.entry_count(&caller.name));
-            let pgo_caller_hot = active_prof.is_some_and(|p| p.is_hot_func(&caller.name));
+            let caller_self_cnt = active_prof.map_or(0, |p| p.self_samples(&caller.name));
+            let pgo_hot_cut = active_prof.map_or(1, |p| {
+                if prof_is_sample_based {
+                    p.hot_threshold_samples.max(2)
+                } else {
+                    p.hot_threshold_samples.max(1)
+                }
+            });
+            let pgo_caller_hot = active_prof.is_some_and(|p| {
+                p.is_hot_func(&caller.name) && (!prof_is_sample_based || caller_self_cnt >= pgo_hot_cut)
+            });
+            let pgo_caller_boost_hot =
+                pgo_caller_hot && (!prof_is_sample_based || caller_self_cnt >= pgo_hot_cut.max(3));
             // P2-1 AutoFDO: In `FLAG_SAMPLE_BASED` profiles (`concorde pgo-sample`), functions that were ALREADY
             // inlined into the training binary have `entry_count == 0`! Only treat explicitly-sampled bottom-tail
             // callers (`0 < cnt <= cold_threshold`) as hard-cold; zero-sample top-level callers (`!has_higher_caller`)
@@ -2156,7 +2172,7 @@ fn run_with_budget(
             let mut bi = 0usize;
             let eff_max_caller_insts =
                 if pgo_caller_lean_unprof { budget.max_caller_insts.min(512) } else { budget.max_caller_insts };
-            let eff_always_cap = if pgo_caller_hot {
+            let eff_always_cap = if pgo_caller_boost_hot {
                 budget.max_caller_insts.max(2600)
             } else {
                 budget.max_caller_insts.max(2200)
@@ -2183,16 +2199,16 @@ fn run_with_budget(
                     && cur_in_depth <= 4
                     && (!bi_is_cold || caller_alloc_grow_only);
                 let allow_tiny = tiny_budget_ok && cur_in_depth < TINY_LEAF_MAX_DEPTH && !caller_alloc_grow_only;
-                // Wave 122 / Wave 126: Pure-leaf sole-caller-fn kernel budget (e.g. `sha256_digest_round_x2` 32× inside
-                // `sha256_digest_block_u32`, `blake3::portable::round` 7× `#[inline(always)]` inside `compress_pre` so
-                // `[u32; 16]` state promotes to registers via SROA): ZERO cross-binary fanout (`caller_fn_cnt == 1 &&
-                // !addr_taken` dead-strips the callee once all sites inline!).
+                // Wave 122 / Wave 126 / Wave 134: Pure-leaf sole-caller-fn kernel budget (e.g. `sha256_digest_round_x2`
+                // 32× inside `sha256_digest_block_u32`, `blake3::{portable,rust_sse41,rust_avx2}::round` 7×
+                // `#[inline(always)]` inside `compress_pre`/`hash4` so `[u32/__m128i; 16]` state promotes to registers
+                // via SROA): ZERO cross-binary fanout (`caller_fn_cnt == 1 && !addr_taken` dead-strips the callee!).
                 let sole_leaf_budget_ok = !bi_is_cold
                     && !caller_alloc_grow_only
                     && cur_in_depth <= 2
-                    && caller_insts < 4096
+                    && caller_insts < 10_000
                     && normal_inlines < 72
-                    && budget.hot_small_helper_max >= 80;
+                    && (budget.hot_small_helper_max >= 80 || budget.is_round2);
                 if !allow_normal && !allow_always && !allow_tiny && !sole_leaf_budget_ok {
                     bi += 1;
                     continue;
@@ -2261,17 +2277,19 @@ fn run_with_budget(
                     let is_always_hint = (sum.hint & FN_HINT_INLINE_ALWAYS) != 0;
                     let is_inline_small = (sum.hint & FN_HINT_INLINE) != 0 && sum.eff_cost <= INLINE_SMALL_MAX_COST;
                     let is_single_caller = call_cnt_ref[cid] == 1 && !addr_ref[cid];
-                    let (pgo_callee_cold, pgo_edge_hot) = match active_prof {
+                    let (pgo_callee_cold, pgo_edge_hot, pgo_callee_hot) = match active_prof {
                         Some(prof) => {
                             let edge_cnt = prof.call_edge_count(&caller_ro.name, &cal.name);
-                            let pgo_callee_hot = prof.is_hot_func(&cal.name);
+                            let callee_hot = prof.is_hot_func(&cal.name)
+                                && (!prof_is_sample_based || prof.self_samples(&cal.name) >= pgo_hot_cut);
                             // Under `FLAG_SAMPLE_BASED`, require at least one endpoint to be on-CPU hot so
                             // `0-self / high-inclusive` outer startup wrappers (`main -> run_compiler`) never bloat!
                             let edge_hot = edge_cnt > 0
-                                && (!prof_is_sample_based || pgo_caller_hot || pgo_callee_hot)
-                                && (edge_cnt >= prof.hot_threshold_samples.max(1)
+                                && (!prof_is_sample_based || pgo_caller_hot || callee_hot)
+                                && (edge_cnt >= pgo_hot_cut
                                     || (pgo_caller_hot
-                                        && edge_cnt.saturating_mul(10) >= prof.hot_threshold_samples.max(1)));
+                                        && (!prof_is_sample_based || edge_cnt >= 2)
+                                        && edge_cnt.saturating_mul(10) >= pgo_hot_cut));
                             // In sampling AutoFDO (`FLAG_SAMPLE_BASED`), `entry_count == 0` includes hot helpers
                             // already inlined into the training binary; only suppress explicitly-sampled cold callees!
                             let callee_cold = if prof_is_sample_based {
@@ -2279,9 +2297,9 @@ fn run_with_budget(
                             } else {
                                 prof.is_cold_func(&cal.name)
                             };
-                            (callee_cold, edge_hot)
+                            (callee_cold, edge_hot, callee_hot)
                         }
-                        None => (false, false),
+                        None => (false, false, false),
                     };
                     let r2_tiny_ok = !budget.is_round2
                         || (!bi_is_cold
@@ -2315,12 +2333,15 @@ fn run_with_budget(
                         && sum.is_leaf
                         && !sum.has_loop
                         && !sum.has_lpad
-                        && ((call_cnt_ref[cid] <= 40 && sum.eff_cost <= 96 && sum.total_insts <= 140)
+                        && ((caller_insts < 4096
+                            && call_cnt_ref[cid] <= 40
+                            && sum.eff_cost <= 96
+                            && sum.total_insts <= 140)
                             || (is_always_hint
                                 && (has_stack_arg || has_int_const_arg)
                                 && call_cnt_ref[cid] <= 12
-                                && sum.eff_cost <= 480
-                                && sum.total_insts <= 720));
+                                && sum.eff_cost <= 1400
+                                && sum.total_insts <= 2000));
                     let sole_loop_closure_r2 = ci_opt.is_some()
                         && budget.is_round2
                         && call_cnt_ref[cid] == 1
@@ -2376,18 +2397,30 @@ fn run_with_budget(
                         }
                         return None;
                     }
-                    // P2-1: For multi-caller non-`#[inline(always)]` callees whose `>= 95%` fast path is tiny
-                    // compared to a large `< 5%` slow path, defer full inlining to Profile-Guided Partial Inlining
-                    // so callers stay compact instead of duplicating cold slow-path baggage!
+                    // P2-1: For multi-caller non-`#[inline(always)]` callees at hot sites whose fast path is tiny
+                    // compared to a large slow path, defer full inlining to Profile-Guided Partial Inlining
+                    // so hot callers stay compact instead of duplicating cold slow-path baggage!
+                    let partial_cap = if pgo_caller_hot { eff_always_cap } else { budget.max_caller_insts };
+                    let partial_site_hot = pgo_caller_hot || pgo_callee_hot || pgo_edge_hot;
                     if let Some(prof) = active_prof
+                        && partial_site_hot
+                        && (allow_normal || (pgo_caller_hot && !bi_is_cold && cur_in_depth <= 2))
                         && ci_opt.is_some()
                         && !is_single_caller
                         && !is_always_hint
                         && !use_tiny_bypass
                         && !alloc_wrapper_ok
-                        && sum.total_insts >= 64
-                        && let Some(plan) = find_pgo_partial_inline_plan(cal, prof, fn_names_ref, imports_ref)
-                        && plan.fast_insts.saturating_mul(2) < sum.total_insts
+                        && sum.total_insts >= 80
+                        && let Some((plan, _)) = find_pgo_partial_inline_plan(
+                            cal,
+                            prof,
+                            fn_names_ref,
+                            cold_fns_ref,
+                            imports_ref,
+                            true,
+                        )
+                        && plan.fast_insts.saturating_mul(3) <= sum.total_insts
+                        && caller_insts + plan.fast_insts <= partial_cap
                     {
                         return None;
                     }
@@ -2397,7 +2430,7 @@ fn run_with_budget(
                         && sum.n_lpad_blks <= 2
                         && eff_sum.eff_cost <= budget.hot_small_helper_max.saturating_add(200)
                         && sum.total_insts <= 540;
-                    let pgo_hot_caller_ok = pgo_caller_hot
+                    let pgo_hot_caller_ok = pgo_caller_boost_hot
                         && !pgo_hot_edge_ok
                         && !bi_is_cold
                         && !pgo_callee_cold
@@ -2694,12 +2727,18 @@ fn run_with_budget(
                             caller_slot_bytes = caller_slot_bytes.saturating_add(s.size);
                         }
                     }
-                } else if allow_normal
+                } else if (allow_normal
+                    || (pgo_caller_hot
+                        && !bi_is_cold
+                        && !caller_alloc_grow_only
+                        && cur_in_depth <= 2
+                        && caller_insts < eff_always_cap))
                     && let Some(prof) = active_prof
                 {
-                    // P2-1(a): Profile-Guided Partial Inlining for hot callees with >= 95% fast path / < 5% slow path
-                    // that exceeded full-inlining budget. Exiles the < 5% fallback call into `.text.cold`!
-                    let mut partial_cand: Option<(usize, u32, bool, PartialInlinePlan)> = None;
+                    // P2-1(a): Profile-Guided Partial Inlining for hot callees with dominant fast path / cold slow
+                    // path that exceeded full-inlining budget. Exiles the rare fallback call into `.text.cold`!
+                    let partial_cap = if pgo_caller_hot { eff_always_cap } else { budget.max_caller_insts };
+                    let mut partial_cand: Option<(usize, u32, bool, PartialInlinePlan, bool)> = None;
                     for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
                         let Inst::Call(ci) = inst else {
                             continue;
@@ -2744,28 +2783,35 @@ fn run_with_budget(
                             continue;
                         }
                         let edge_cnt = prof.call_edge_count(&caller.name, &cal.name);
-                        let is_hot_site = pgo_caller_hot
-                            || prof.is_hot_func(&cal.name)
-                            || (edge_cnt > 0 && edge_cnt >= prof.hot_threshold_samples.max(1));
+                        let callee_hot = prof.is_hot_func(&cal.name)
+                            && (!prof_is_sample_based || prof.self_samples(&cal.name) >= pgo_hot_cut);
+                        let is_hot_site = pgo_caller_hot || callee_hot || (edge_cnt >= pgo_hot_cut);
                         if !is_hot_site {
                             continue;
                         }
-                        let Some(plan) = find_pgo_partial_inline_plan(cal, prof, fn_names_ref, imports_ref) else {
+                        let Some((plan, from_prof)) = find_pgo_partial_inline_plan(
+                            cal,
+                            prof,
+                            fn_names_ref,
+                            cold_fns_ref,
+                            imports_ref,
+                            true,
+                        ) else {
                             continue;
                         };
-                        if caller_insts + plan.fast_insts > budget.max_caller_insts
-                            || raw_caller_insts + plan.fast_insts + 2 > budget.max_caller_insts.saturating_mul(3)
+                        if caller_insts + plan.fast_insts > partial_cap
+                            || raw_caller_insts + plan.fast_insts + 2 > partial_cap.saturating_mul(3)
                         {
                             continue;
                         }
                         if !abi_can_inline_call(ci, cal, &plan.cloned_blks) {
                             continue;
                         }
-                        partial_cand = Some((ii, callee_id, is_same_scc, plan));
+                        partial_cand = Some((ii, callee_id, is_same_scc, plan, from_prof));
                         break;
                     }
 
-                    if let Some((call_idx, callee_id, is_same_scc, plan)) = partial_cand {
+                    if let Some((call_idx, callee_id, is_same_scc, plan, from_prof)) = partial_cand {
                         let cal = if is_same_scc {
                             scc_clones_ref.get(&callee_id).unwrap()
                         } else {
@@ -2784,6 +2830,9 @@ fn run_with_budget(
                             normal_inlines += 1;
                             if pgo_stats {
                                 pgo_stat_partial.fetch_add(1, Ordering::Relaxed);
+                                if !from_prof {
+                                    pgo_stat_partial_cold.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             if is_same_scc {
                                 intra_scc_inlines += 1;
@@ -2858,29 +2907,33 @@ fn run_with_budget(
                                 }
                             }
                         }
-                    } else if peeled_indirect_sites < PGO_MAX_INDIRECT_PEELS_PER_CALLER
+                    } else if allow_normal
+                        && peeled_indirect_sites < PGO_MAX_INDIRECT_PEELS_PER_CALLER
                         && !canon_by_hash_ref.is_empty()
                     {
-                        // P2-1(c): Profile-Guided `dyn Trait` / Indirect-Call Hot-Target Peeling (`>= 70%` target).
-                        // Uses explicit per-BB targets first, then falls back to call-stack-inferred targets
-                        // (plain macOS `sample` profiles). Allows peeling `#[inline(never)]` targets to direct `bl`
-                        // while `eval_cand` continues honoring `#[inline(never)]` without inlining their body!
+                        // P2-1(c): Precision Profile-Guided `dyn Trait` / Indirect-Call Hot-Target Peeling.
+                        // Uses explicit per-BB targets first, then falls back to high-confidence call-stack-inferred
+                        // targets (only on hot callers and unambiguous ABI-matching indirect sites so polymorphic
+                        // multi-site `rustc` functions never receive mispredicted cold traps!).
                         let orig_bb = orig_blk_id[bi];
                         let bb_filter = (orig_bb != u32::MAX).then_some(orig_bb);
                         let explicit_targets =
                             prof.hot_indirect_targets(&caller.name, bb_filter, PGO_INDIRECT_PEEL_MIN_PERMILLE);
-                        let mut resolved_targets: Vec<(u32, u16)> = Vec::new();
-                        if !explicit_targets.is_empty() {
-                            for &(target_name, _, share) in &explicit_targets {
+                        let is_inferred_peel = explicit_targets.is_empty();
+                        let mut resolved_targets: Vec<(u32, u64, u16)> = Vec::new();
+                        if !is_inferred_peel {
+                            for &(target_name, cnt, share) in &explicit_targets {
                                 if let Some(hot_cid) = resolve_pgo_indirect_target(
                                     target_name,
                                     canon_by_hash_ref,
                                     stripped_by_hash_ref,
                                 ) {
-                                    resolved_targets.push((hot_cid, share));
+                                    resolved_targets.push((hot_cid, cnt, share));
                                 }
                             }
-                        } else if let Some(inferred) = inferred_ind_targets_ref.get(fid as usize) {
+                        } else if (!prof_is_sample_based || pgo_caller_hot)
+                            && let Some(inferred) = inferred_ind_targets_ref.get(fid as usize)
+                        {
                             resolved_targets.extend_from_slice(inferred);
                         }
                         let mut peel_cand: Option<(usize, u32, bool, bool)> = None;
@@ -2892,12 +2945,25 @@ fn run_with_budget(
                                 if !matches!(ci.target, CallTarget::Indirect(_)) {
                                     continue;
                                 }
-                                for &(hot_cid, share) in &resolved_targets {
+                                for &(hot_cid, cnt, share) in &resolved_targets {
                                     let hcid = hot_cid as usize;
                                     if hcid >= n || hot_cid == fid || (hint_of(hot_cid) & FN_HINT_COLD) != 0 {
                                         continue;
                                     }
+                                    if is_inferred_peel
+                                        && prof_is_sample_based
+                                        && cnt < PGO_INDIRECT_INFERRED_MIN_SAMPLES
+                                    {
+                                        continue;
+                                    }
                                     let is_inline_never = (hint_of(hot_cid) & FN_HINT_INLINE_NEVER) != 0;
+                                    if is_inline_never
+                                        && (share < PGO_INDIRECT_COLD_FALLBACK_PERMILLE
+                                            || (prof_is_sample_based
+                                                && cnt < PGO_INDIRECT_COLD_FALLBACK_MIN_SAMPLES))
+                                    {
+                                        continue;
+                                    }
                                     let hot_scc = scc_of_ref[hcid];
                                     let (sum, cal, is_same_scc) = if hot_scc == my_scc {
                                         if cur_scc_depth >= INTRA_SCC_MAX_DEPTH
@@ -2922,17 +2988,35 @@ fn run_with_budget(
                                         };
                                         (s, c, false)
                                     };
-                                    if cal.is_cold
-                                        || cal.blocks.is_empty()
-                                        || (!is_inline_never && (!sum.eligible || sum.total_insts > 480))
-                                    {
+                                    let peel_inlinable = sum.eligible
+                                        && !sum.has_catch_lpad
+                                        && sum.n_lpad_blks <= 2
+                                        && !(ci.lpad.is_some() && sum.has_lpad)
+                                        && sum.total_insts <= 300
+                                        && sum.eff_cost <= budget.hot_small_helper_max.saturating_add(160)
+                                        && caller_insts + sum.eff_cost < eff_always_cap;
+                                    if cal.is_cold || cal.blocks.is_empty() || (!is_inline_never && !peel_inlinable) {
                                         continue;
                                     }
                                     let cal_rpo = cal.rpo();
                                     if !abi_can_inline_call(ci, cal, &cal_rpo) {
                                         continue;
                                     }
-                                    let cold_fb = share >= PGO_INDIRECT_COLD_FALLBACK_PERMILLE;
+                                    if is_inferred_peel || is_inline_never {
+                                        let (tot_matches, loop_matches) = count_matching_indirect_sites(
+                                            caller,
+                                            &blk_depth,
+                                            &blk_inline_depth,
+                                            cal,
+                                            &cal_rpo,
+                                        );
+                                        if tot_matches > 1 && !(loop_d > 0 && loop_matches == 1) {
+                                            continue;
+                                        }
+                                    }
+                                    let cold_fb = share >= PGO_INDIRECT_COLD_FALLBACK_PERMILLE
+                                        && (!prof_is_sample_based
+                                            || cnt >= PGO_INDIRECT_COLD_FALLBACK_MIN_SAMPLES);
                                     peel_cand = Some((ii, hot_cid, is_same_scc, cold_fb));
                                     break 'peel_scan;
                                 }
@@ -3002,11 +3086,15 @@ fn run_with_budget(
                     .filter(|b| !b.is_cold && !matches!(b.term, Terminator::Trap | Terminator::Unreachable))
                     .map(|b| b.insts.len() + b.phis.len())
                     .sum();
+                let is_sole_always_callee = (hint_of(fid) & FN_HINT_INLINE_ALWAYS) != 0
+                    && caller_fn_cnt_ref[fid as usize] == 1
+                    && !addr_ref[fid as usize];
+                let (cgscc_hot_cap, cgscc_tot_cap) = if is_sole_always_callee { (2000, 2400) } else { (600, 1200) };
                 if has_higher_caller_ref[fid as usize]
                     && !caller.is_cold
                     && !is_cold_diag_caller_name(&caller.name)
-                    && caller_hot_insts <= 600
-                    && caller.inst_count() <= 1200
+                    && caller_hot_insts <= cgscc_hot_cap
+                    && caller.inst_count() <= cgscc_tot_cap
                 {
                     if let Some(cx) = cgscc {
                         if cx.full_cgscc {
@@ -3037,7 +3125,7 @@ fn run_with_budget(
                             {
                                 cfg_cache = None;
                             }
-                            if !cx.skip_gvn && caller.inst_count() <= 1400 {
+                            if !cx.skip_gvn && caller.inst_count() <= cgscc_tot_cap.max(1400) {
                                 if crate::gvn::run_with_attrs_cached(caller, 1, cx.fn_attrs_opt, &mut cfg_cache)
                                     && !cx.skip_sccp
                                 {
@@ -3050,6 +3138,9 @@ fn run_with_budget(
                         }
                     } else if did_const_collapse {
                         crate::sccp::run(caller);
+                    }
+                    if ran_full_cgscc {
+                        caller.cut_after_unwinding_calls();
                     }
                 }
                 // Update summary so callers at higher levels (`> lv`) see our post-simplified size & eligibility!
@@ -3100,7 +3191,7 @@ fn run_with_budget(
         eprintln!(
             "[pgo-inline] round={round} sample_based={prof_is_sample_based} matched={} \
              hot_callers={} lean_unprof={} cold_callers={} hot_edges={} hot_caller_boosts={} \
-             partial={} ind_peeled={} cold_callees_skipped={} total_inlined={}",
+             partial={} (cold_fb={}) ind_peeled={} cold_callees_skipped={} total_inlined={}",
             pgo_stat_matched.load(Ordering::Relaxed),
             pgo_stat_hot_callers.load(Ordering::Relaxed),
             pgo_stat_lean_unprof.load(Ordering::Relaxed),
@@ -3108,6 +3199,7 @@ fn run_with_budget(
             pgo_stat_hot_edges.load(Ordering::Relaxed),
             pgo_stat_hot_caller_boosts.load(Ordering::Relaxed),
             pgo_stat_partial.load(Ordering::Relaxed),
+            pgo_stat_partial_cold.load(Ordering::Relaxed),
             pgo_stat_ind_peeled.load(Ordering::Relaxed),
             pgo_stat_cold_callees.load(Ordering::Relaxed),
             total_inlined.load(Ordering::Relaxed),
@@ -3168,7 +3260,7 @@ fn fold_callee_with_args(
         && has_int_const_arg
         && cal.blocks.len() > 1
         && cal.blocks.len() <= 200
-        && sum.total_insts <= 800
+        && sum.total_insts <= if is_always_hint { 2000 } else { 800 }
         && (sum.eff_cost > 12 || is_always_hint || sum.alloc_wrapper_kind != 0)
     {
         let rpo = cal.rpo();
@@ -3213,7 +3305,11 @@ fn callee_fits_budget(
     let max_cap = if use_tiny_bypass {
         TINY_LEAF_MAX_CALLER_INSTS
     } else if is_sole_caller_fn_leaf {
-        budget.max_caller_insts.max(4096)
+        if is_always_hint {
+            budget.max_caller_insts.max(10_000)
+        } else {
+            budget.max_caller_insts.max(4096)
+        }
     } else if is_always_hint
         || alloc_wrapper_ok
         || folded
@@ -3493,6 +3589,20 @@ fn should_inline_with_raw(
     // True `#[inline(always)]` rule: always inline whenever folded cost `<= always_folded_max` (`120` at -O2/-O3/-O4)
     // and raw pre-fold size `<= always_raw_max` (`600`), collapsing 25-branch `atomic_compare_exchange` -> 1 `casab`!
     if is_always_hint && sum.eff_cost <= b.always_folded_max && raw_total_insts <= b.always_raw_max {
+        return true;
+    }
+    // Wave 134 (`#4082`): Single-caller `#[inline(always)]` leaf helpers inside hot loops (`transpose_msg_vecs`
+    // in `blake3::sse41::hash4`): strictly NEGATIVE net `__text` (dead-strips callee!) and unlocks full SROA!
+    if is_single_caller
+        && is_always_hint
+        && sum.is_leaf
+        && !sum.has_lpad
+        && loop_depth >= 1
+        && caller_insts < 1200
+        && (b.single_caller_max >= 200 || b.is_round2)
+        && sum.eff_cost <= 480
+        && raw_total_insts <= 640
+    {
         return true;
     }
     // Wave 98–103 (`#2305` §3, `#2388`/`#2418`): Compact fast-path-bypassing integer decoders
@@ -4945,23 +5055,132 @@ fn pgo_inline_stats_enabled() -> bool {
 const PARTIAL_INLINE_MAX_FAST_BLKS: usize = 8;
 /// Maximum total weighted instructions + phis across `ENTRY` + fast-path blocks for P2-1 Partial Inlining.
 const PARTIAL_INLINE_MAX_FAST_INSTS: usize = 48;
-/// Minimum dynamic branch probability (`950` permille = `95%`) on the fast edge for P2-1 Partial Inlining.
-const PGO_PARTIAL_INLINE_MIN_PERMILLE: u16 = 950;
+/// Minimum dynamic branch probability (`880` permille = `88%`) on the fast edge for P2-1 Partial Inlining.
+const PGO_PARTIAL_INLINE_MIN_PERMILLE: u16 = 880;
 /// Minimum dominant target share (`700` permille = `70%`) for P2-1 `dyn Trait` / indirect-call peeling.
 const PGO_INDIRECT_PEEL_MIN_PERMILLE: u16 = 700;
+/// Minimum sample count required for call-stack-inferred indirect peeling (avoids 1-3 tick noise).
+const PGO_INDIRECT_INFERRED_MIN_SAMPLES: u64 = 4;
 /// Dominant target share (`900` permille = `90%`) above which the peeled indirect fallback is marked cold.
 const PGO_INDIRECT_COLD_FALLBACK_PERMILLE: u16 = 900;
+/// Minimum sample count required before marking a peeled indirect fallback cold (or peeling `#[inline(never)]`).
+const PGO_INDIRECT_COLD_FALLBACK_MIN_SAMPLES: u64 = 10;
 /// Maximum number of indirect call sites peeled per caller to prevent code-size bloat.
-const PGO_MAX_INDIRECT_PEELS_PER_CALLER: usize = 8;
+const PGO_MAX_INDIRECT_PEELS_PER_CALLER: usize = 4;
 
-/// Queries `prof` for a `>= 95%` entry branch split on `cal` (supporting both explicit LBR/`block_counts`
-/// and plain macOS `sample` call-stack-inferred CFG profiles) and validates its [`PartialInlinePlan`].
+/// Counts how many live indirect call sites in `caller` (total, and inside loops `depth > 0`) are ABI-compatible
+/// with `cal`, skipping already-peeled fallback blocks (`blk_inline_depth == u8::MAX`).
+fn count_matching_indirect_sites(
+    caller: &SsaFn,
+    blk_depth: &[u16],
+    blk_inline_depth: &[u8],
+    cal: &SsaFn,
+    cal_rpo: &[BlockId],
+) -> (usize, usize) {
+    let mut tot = 0usize;
+    let mut in_loop = 0usize;
+    for (b_i, b) in caller.blocks.iter().enumerate() {
+        if blk_inline_depth.get(b_i).copied().unwrap_or(0) == u8::MAX {
+            continue;
+        }
+        let is_loop = blk_depth.get(b_i).copied().unwrap_or(0) > 0;
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && matches!(ci.target, CallTarget::Indirect(_))
+                && abi_can_inline_call(ci, cal, cal_rpo)
+            {
+                tot += 1;
+                if is_loop {
+                    in_loop += 1;
+                }
+            }
+        }
+    }
+    (tot, in_loop)
+}
+
+/// Returns true if the subgraph reachable from `arm_bb` (without returning to `ENTRY`) is a statically cold
+/// or heavy slow path (cold block, cold/grow/panic call, unwinding call, or internal loop).
+fn is_cold_or_loop_slow_arm(
+    cal: &SsaFn,
+    arm_bb: BlockId,
+    cal_cold: &[bool],
+    cold_fns: &[bool],
+    imports: &[String],
+) -> bool {
+    let nb = cal.blocks.len();
+    let ai = arm_bb.index();
+    if ai >= nb {
+        return false;
+    }
+    if cal.blocks[ai].is_cold || cal_cold[ai] {
+        return true;
+    }
+    let n_cold = cold_fns.len();
+    let mut state = vec![0u8; nb];
+    let mut stack: Vec<(usize, bool)> = vec![(ai, false)];
+    while let Some((bi, expanded)) = stack.pop() {
+        if expanded {
+            state[bi] = 2;
+            continue;
+        }
+        if state[bi] == 2 {
+            continue;
+        }
+        if state[bi] == 1 {
+            return true;
+        }
+        if bi == 0 {
+            continue;
+        }
+        let b = &cal.blocks[bi];
+        if b.is_cold || cal_cold[bi] {
+            return true;
+        }
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && (ci.lpad.is_some() || is_cold_call_target(ci.target, n_cold, cold_fns, imports))
+            {
+                return true;
+            }
+        }
+        if let Terminator::TailCall { target, .. } = b.term
+            && is_cold_call_target(target, n_cold, cold_fns, imports)
+        {
+            return true;
+        }
+        state[bi] = 1;
+        stack.push((bi, true));
+        let mut found_cycle = false;
+        b.term.for_each_succ(|s| {
+            let si = s.index();
+            if si < nb && si != 0 {
+                if state[si] == 1 {
+                    found_cycle = true;
+                } else if state[si] == 0 {
+                    stack.push((si, false));
+                }
+            }
+        });
+        if found_cycle {
+            return true;
+        }
+    }
+    false
+}
+
+/// Queries `prof` for a dominant (`>= 88%`) entry branch split on `cal` (supporting explicit LBR/`block_counts`,
+/// call-stack-inferred CFG profiles, and — when `allow_cold_slow_fallback` is set on a PGO-hot site whose callee
+/// lacks internal branch samples — unmistakable tiny-fast vs cold/heavy-slow splits like `Vec::push`/`Arena::alloc`)
+/// and validates its [`PartialInlinePlan`]. Returns `(plan, from_profile_branch)`.
 fn find_pgo_partial_inline_plan(
     cal: &SsaFn,
     prof: &crate::pgo_profile::ProfileData,
     fn_names: &[Box<str>],
+    cold_fns: &[bool],
     imports: &[String],
-) -> Option<PartialInlinePlan> {
+    allow_cold_slow_fallback: bool,
+) -> Option<(PartialInlinePlan, bool)> {
     if cal.blocks.len() < 3 || !cal.blocks[0].phis.is_empty() {
         return None;
     }
@@ -4969,15 +5188,39 @@ fn find_pgo_partial_inline_plan(
     if !cal.blocks[0].insts.iter().all(is_partial_inline_entry_pure) {
         return None;
     }
-    let p_then = prof.inferred_branch_prob_permille(cal, fn_names, imports, 0, t_bb.0, e_bb.0)?;
-    let (fast_bb, slow_bb) = if p_then >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
-        (t_bb, e_bb)
-    } else if 1000u16.saturating_sub(p_then) >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
-        (e_bb, t_bb)
-    } else {
+    if let Some(p_then) = prof.inferred_branch_prob_permille(cal, fn_names, imports, 0, t_bb.0, e_bb.0) {
+        let (fast_bb, slow_bb) = if p_then >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
+            (t_bb, e_bb)
+        } else if 1000u16.saturating_sub(p_then) >= PGO_PARTIAL_INLINE_MIN_PERMILLE {
+            (e_bb, t_bb)
+        } else {
+            return None;
+        };
+        return find_partial_inline_plan(cal, fast_bb, slow_bb, imports).map(|p| (p, true));
+    }
+    if !allow_cold_slow_fallback {
         return None;
+    }
+    let cal_total = cal.inst_count();
+    if cal_total < 48 {
+        return None;
+    }
+    let cal_cold = compute_cold_blocks(cal, cold_fns, imports);
+    let t_slow = is_cold_or_loop_slow_arm(cal, t_bb, &cal_cold, cold_fns, imports);
+    let e_slow = is_cold_or_loop_slow_arm(cal, e_bb, &cal_cold, cold_fns, imports);
+    let (fast_bb, slow_bb) = match (t_slow, e_slow) {
+        (false, true) => (t_bb, e_bb),
+        (true, false) => (e_bb, t_bb),
+        _ => return None,
     };
-    find_partial_inline_plan(cal, fast_bb, slow_bb, imports)
+    let plan = find_partial_inline_plan(cal, fast_bb, slow_bb, imports)?;
+    if plan.fast_insts > 32
+        || plan.cloned_blks.len() > 6
+        || plan.fast_insts.saturating_mul(3) > cal_total
+    {
+        return None;
+    }
+    Some((plan, false))
 }
 
 /// Resolves a profiled indirect target symbol name to its unique canonical `FuncId` (collision-checked,
@@ -5008,8 +5251,8 @@ fn resolve_pgo_indirect_target(
     Some(*cid)
 }
 
-/// Validated plan for P2-1 Profile-Guided Partial Inlining of a callee's `>= 95%` hot fast path while
-/// exiling the `< 5%` slow path into a cold fallback call to the original out-of-line callee.
+/// Validated plan for P2-1 Profile-Guided Partial Inlining of a callee's dominant hot fast path while
+/// exiling the rare slow path into a cold fallback call to the original out-of-line callee.
 #[derive(Clone, Debug)]
 struct PartialInlinePlan {
     /// Entry block (`BlockId::ENTRY`) followed by the acyclic fast-path blocks in RPO order.
@@ -5021,8 +5264,8 @@ struct PartialInlinePlan {
 }
 
 /// Strictly pure & non-trapping entry-block instructions that can safely re-execute inside the out-of-line
-/// callee if the `< 5%` slow branch is taken (zero stores, zero atomics, zero calls, zero stack-slot ops,
-/// zero trapping integer div/rem).
+/// callee if the slow branch is taken (zero external stores, zero atomics, zero calls, zero trapping div/rem;
+/// callee-private stack-slot ops operate strictly on cloned local slots discarded on the slow fallback!).
 fn is_partial_inline_entry_pure(inst: &Inst) -> bool {
     match inst {
         Inst::Param { .. }
@@ -5048,6 +5291,25 @@ fn is_partial_inline_entry_pure(inst: &Inst) -> bool {
         | Inst::PtrIdx { .. }
         | Inst::Load { .. }
         | Inst::LoadIdx { .. }
+        | Inst::StackAddr { .. }
+        | Inst::SlotLoad { .. }
+        | Inst::SlotStore { .. }
+        | Inst::SlotCopy { .. }
+        | Inst::VecSplat { .. }
+        | Inst::VecConst { .. }
+        | Inst::VecLoad { .. }
+        | Inst::VecBin { .. }
+        | Inst::VecUn { .. }
+        | Inst::VecBsl { .. }
+        | Inst::VecExtract { .. }
+        | Inst::VecInsert { .. }
+        | Inst::VecLow { .. }
+        | Inst::VecReduceAdd { .. }
+        | Inst::VecReduce { .. }
+        | Inst::VecAnyTrue { .. }
+        | Inst::VecFirstTrue { .. }
+        | Inst::VecExt { .. }
+        | Inst::VecTbl { .. }
         | Inst::GlobalAddr { .. } => true,
         Inst::IntBin { op, .. } | Inst::IntBinImm { op, .. } => !matches!(
             op,
@@ -8183,8 +8445,9 @@ mod tests {
             "without PGO, 130-inst 12-caller leaf must stay outlined at depth 0"
         );
 
-        // With profile: boost hot edge (0 -> 1), throttle cold caller (2) & cold callee (3)!
+        // With exact-count profile (`flags = 0`): boost hot edge (0 -> 1), throttle cold caller (2) & cold callee (3)!
         let mut prof = ProfileData::new();
+        prof.flags = 0;
         prof.record_sample("_w131_budget_hot_caller", 20_000);
         prof.record_sample("_w131_med_shared", 20_000);
         prof.record_call_edge("_w131_budget_hot_caller", "_w131_med_shared", 18_000, false);
@@ -8516,9 +8779,10 @@ mod tests {
         prof.finalize();
 
         let cfg = OptConfig::for_mode(3);
-        run_with_profile(&mut fns, &m, &cfg, Some(&prof));
-        let hot = fns[0].as_ref().unwrap();
-        let mid = fns[3].as_ref().unwrap();
+        let mut fns_sample = fns.clone();
+        run_with_profile(&mut fns_sample, &m, &cfg, Some(&prof));
+        let hot = fns_sample[0].as_ref().unwrap();
+        let mid = fns_sample[3].as_ref().unwrap();
         hot.verify().unwrap();
         mid.verify().unwrap();
         assert!(
@@ -8530,8 +8794,22 @@ mod tests {
             "0-sample intermediate wrapper (has_higher_caller) must still inline inner_leaf bottom-up!"
         );
         assert!(
-            has_direct_call(hot, 2),
-            "explicitly-sampled cold callee (cnt=1 <= cold_threshold) must stay outlined!"
+            !has_direct_call(hot, 2),
+            "executed 1-sample callee must NOT be demoted to cold under sample_self_mode (cold_threshold=0)!"
+        );
+
+        // Contrast with exact-count profile (`flags = 0`): 1-sample cold callee stays outlined!
+        let mut prof_cnt = ProfileData::new();
+        prof_cnt.flags = 0;
+        prof_cnt.record_sample("_w133_hot_caller", 10_000);
+        prof_cnt.record_sample("_w133_explicit_cold_callee", 1);
+        prof_cnt.finalize();
+        run_with_profile(&mut fns, &m, &cfg, Some(&prof_cnt));
+        let hot_cnt = fns[0].as_ref().unwrap();
+        hot_cnt.verify().unwrap();
+        assert!(
+            has_direct_call(hot_cnt, 2),
+            "exact-count cold callee (cnt=1 <= cold_threshold) must stay outlined!"
         );
 
         // Part B: Real-Rust bounds-check `Trap` block inside a partial-inlined fast path (live M5 MAP_JIT)!
@@ -8604,6 +8882,278 @@ mod tests {
                 let want = if x < 1000 { x.wrapping_mul(3).wrapping_add(7) } else { x.wrapping_add(slow_sum) };
                 assert_eq!(exec(x), want, "live M5 MAP_JIT bounds-check partial-inline mismatch at x={x}");
             }
+        }
+    }
+
+    #[test]
+    fn wave134_pgo_cold_slow_partial_inline_with_entry_slot_and_live_jit() {
+        use crate::pgo_profile::{FLAG_SAMPLE_BASED, ProfileData};
+
+        // Callee fid 1 (`_w134_arena_bump_alloc`): ENTRY uses callee-private `SlotStore` + `SlotLoad`,
+        // tiny 5-inst fast path (`x < 512`), and cold 150-inst slow path (`is_cold = true`) — with ZERO
+        // `edge_probs`, ZERO `block_counts`, and ZERO inner-call samples (`caller_inclusive = 12 < 20`)!
+        let (mut f_cal, b0) = FnB::new(1, "_w134_arena_bump_alloc");
+        let b_fast = f_cal.blk();
+        let b_slow = f_cal.blk();
+        let s0 = f_cal.0.new_slot(8, 8, u32::MAX);
+        let x = f_cal.param(b0, AbiReg::Gpr(0), Ty::I64);
+        f_cal.push(b0, Inst::SlotStore { ty: Ty::I64, slot: s0, off: 0, val: x });
+        let lx = f_cal.0.new_val(Ty::I64);
+        f_cal.push(b0, Inst::SlotLoad { dst: lx, ty: Ty::I64, slot: s0, off: 0 });
+        f_cal.br_imm(b0, ICmpOp::SLt, Ty::I64, lx, 512, b_fast, b_slow);
+
+        let f_res = f_cal.bin_imm(b_fast, Ty::I64, IntBinOp::Add, lx, 17);
+        f_cal.ret_i64(b_fast, f_res);
+
+        f_cal.0.blocks[b_slow.index()].is_cold = true;
+        let s_res = f_cal.chain(b_slow, Ty::I64, IntBinOp::Add, lx, 150, |i| (i as u64) + 1);
+        f_cal.ret_i64(b_slow, s_res);
+
+        let mut fns: Vec<Option<SsaFn>> = vec![
+            Some(make_i64_caller(0, "_w134_hot_arena_caller", 1)),
+            Some(f_cal.finish()),
+            Some(make_i64_caller(2, "_w134_peer_a", 1)),
+            Some(make_i64_caller(3, "_w134_peer_b", 1)),
+            Some(make_i64_caller(4, "_w134_peer_c", 1)),
+        ];
+        let mut m = empty_mod(fns.len(), 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.exports = vec![("_w134_hot_arena_caller".into(), 0)];
+
+        let mut prof = ProfileData::new();
+        prof.flags |= FLAG_SAMPLE_BASED;
+        prof.record_sample("_w134_hot_arena_caller", 12);
+        prof.record_sample("_w134_arena_bump_alloc", 6);
+        prof.record_call_edge("_w134_hot_arena_caller", "_w134_arena_bump_alloc", 6, false);
+        prof.finalize();
+
+        let cfg = OptConfig::for_mode(3);
+        let inl = run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+        assert!(inl >= 1, "PGO-hot cold-slow callee with entry SlotStore must partially inline (got {inl})");
+
+        let caller = fns[0].as_ref().unwrap();
+        caller.verify().expect("partially inlined caller with entry slot must verify");
+        assert!(
+            caller.inst_count() < 40,
+            "partial inline must stay compact (got {} insts)",
+            caller.inst_count()
+        );
+        assert!(
+            caller.blocks.iter().any(|b| {
+                b.is_cold && b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(1)))
+            }),
+            "slow fallback call must remain exiled in a cold block"
+        );
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf0 = crate::emit_a64::compile_fn(fns[0].as_ref().unwrap()).expect("compile caller");
+            let nf1 = crate::emit_a64::compile_fn(fns[1].as_ref().unwrap()).expect("compile callee");
+            let jit = crate::emit_a64::tests::load_native_jit(vec![
+                ("_w134_hot_arena_caller", nf0),
+                ("_w134_arena_bump_alloc", nf1),
+            ]);
+            let exec: extern "C" fn(i64) -> i64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w134_hot_arena_caller")).unwrap() as usize) };
+            let slow_sum: i64 = (1i64..=150).sum();
+            for x in [-5i64, 0, 1, 511, 512, 513, 4096] {
+                let want = if x < 512 { x.wrapping_add(17) } else { x.wrapping_add(slow_sum) };
+                assert_eq!(exec(x), want, "live M5 MAP_JIT cold-slow partial-inline mismatch at x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave134_pgo_precision_indirect_peel_guardrails_and_lpad_midblock_verify() {
+        use crate::pgo_profile::{FLAG_SAMPLE_BASED, ProfileData};
+
+        let make_target = |fid: u32, name: &str| -> SsaFn {
+            let (mut f, b0) = FnB::new(fid, name);
+            let x = f.param(b0, AbiReg::Gpr(0), Ty::I64);
+            let out = f.bin_imm(b0, Ty::I64, IntBinOp::Add, x, 11);
+            f.ret_i64(b0, out);
+            f.finish()
+        };
+
+        let cfg = OptConfig::for_mode(3);
+
+        // Guardrail (i): Low-sample (`count = 2 < 4`) call-stack-inferred indirect target MUST NOT peel.
+        {
+            let (mut f_d, b0) = FnB::new(0, "_w134_low_sample_disp");
+            let ps = f_d.gpr(b0, &[Ty::Ptr, Ty::I64]);
+            let rv = f_d.0.new_val(Ty::I64);
+            f_d.push(
+                b0,
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Indirect(ps[0]),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, ps[1])],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            );
+            f_d.ret_i64(b0, rv);
+            let mut fns = vec![Some(f_d.finish()), Some(make_target(1, "_w134_low_tgt"))];
+            let mut m = empty_mod(2, 0);
+            m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            let mut prof = ProfileData::new();
+            prof.flags |= FLAG_SAMPLE_BASED;
+            prof.record_sample("_w134_low_sample_disp", 10);
+            prof.record_call_edge("_w134_low_sample_disp", "_w134_low_tgt", 2, false);
+            prof.finalize();
+            assert_eq!(
+                run_with_profile(&mut fns, &m, &cfg, Some(&prof)),
+                0,
+                "2-sample inferred indirect edge must NOT trigger speculative peeling!"
+            );
+        }
+
+        // Guardrail (ii): Multi-indirect-callsite caller with 2 identical-ABI indirect sites and ONLY
+        // function-level inferred profile (no per-BB LBR) MUST NOT blindly peel both sites!
+        {
+            let (mut f_m, b0) = FnB::new(0, "_w134_multi_ind_disp");
+            let ps = f_m.gpr(b0, &[Ty::Ptr, Ty::Ptr, Ty::I64]);
+            let r1 = f_m.0.new_val(Ty::I64);
+            f_m.push(
+                b0,
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Indirect(ps[0]),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, ps[2])],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            );
+            let r2 = f_m.0.new_val(Ty::I64);
+            f_m.push(
+                b0,
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Indirect(ps[1]),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            );
+            f_m.ret_i64(b0, r2);
+            let mut fns = vec![Some(f_m.finish()), Some(make_target(1, "_w134_multi_tgt"))];
+            let mut m = empty_mod(2, 0);
+            m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            let mut prof = ProfileData::new();
+            prof.flags |= FLAG_SAMPLE_BASED;
+            prof.record_sample("_w134_multi_ind_disp", 500);
+            prof.record_sample("_w134_multi_tgt", 480);
+            prof.record_call_edge("_w134_multi_ind_disp", "_w134_multi_tgt", 480, false);
+            prof.finalize();
+            assert_eq!(
+                run_with_profile(&mut fns, &m, &cfg, Some(&prof)),
+                0,
+                "ambiguous multi-indirect-site caller without per-BB LBR must NOT blindly peel!"
+            );
+        }
+
+        // Guardrail (iii): `#4002` item #3 — caller with `Call(lpad: Some(lp))` inlines a callee containing
+        // a mid-block non-unwinding `Call(lpad: None)` followed by `SlotStore; SlotStore; BrICmpImm`.
+        // `SsaFn::verify()` must pass with ZERO mid-block unwinding calls!
+        {
+            let (mut f_caller, bc0) = FnB::new(0, "_w134_lpad_caller");
+            let bc_lp = f_caller.blk();
+            let x = f_caller.param(bc0, AbiReg::Gpr(0), Ty::I64);
+            let rv = f_caller.0.new_val(Ty::I64);
+            f_caller.push(
+                bc0,
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: Some(bc_lp),
+                    lpad_catch: false,
+                })),
+            );
+            f_caller.ret_i64(bc0, rv);
+            f_caller.0.blocks[bc_lp.index()].is_cold = true;
+            let _exc = f_caller.param(bc_lp, AbiReg::Gpr(0), Ty::Ptr);
+            f_caller.0.blocks[bc_lp.index()].term = Terminator::Trap;
+
+            let (mut f_mid, bm0) = FnB::new(1, "_w134_mid_callee");
+            let bm_t = f_mid.blk();
+            let bm_e = f_mid.blk();
+            let s0 = f_mid.0.new_slot(16, 8, u32::MAX);
+            let mx = f_mid.param(bm0, AbiReg::Gpr(0), Ty::I64);
+            let r0 = f_mid.0.new_val(Ty::I64);
+            let r1 = f_mid.0.new_val(Ty::I64);
+            f_mid.push(
+                bm0,
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, mx)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r0), (AbiReg::Gpr(1), Ty::I64, r1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            );
+            f_mid.push(bm0, Inst::SlotStore { ty: Ty::I64, slot: s0, off: 0, val: r0 });
+            f_mid.push(bm0, Inst::SlotStore { ty: Ty::I64, slot: s0, off: 8, val: r1 });
+            f_mid.br_imm(bm0, ICmpOp::Eq, Ty::I64, r0, 0, bm_t, bm_e);
+            f_mid.ret_i64(bm_t, r1);
+            let sum = f_mid.bin(bm_e, Ty::I64, IntBinOp::Add, r0, r1);
+            f_mid.ret_i64(bm_e, sum);
+
+            let (mut f_leaf, bl0) = FnB::new(2, "_w134_pair_leaf");
+            let lx = f_leaf.param(bl0, AbiReg::Gpr(0), Ty::I64);
+            let ly = f_leaf.bin_imm(bl0, Ty::I64, IntBinOp::Add, lx, 3);
+            f_leaf.0.blocks[bl0.index()].term = Terminator::Ret(vec![
+                (AbiReg::Gpr(0), Ty::I64, lx),
+                (AbiReg::Gpr(1), Ty::I64, ly),
+            ]);
+
+            let mut fns = vec![Some(f_caller.finish()), Some(f_mid.finish()), Some(f_leaf.finish())];
+            let mut m = empty_mod(3, 0);
+            m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+            m.set_fn_hint(2, FN_HINT_INLINE_NEVER);
+
+            let inl = run(&mut fns, &m, &cfg);
+            assert!(inl >= 1, "callee fid 1 must inline into lpad caller fid 0");
+            fns[0]
+                .as_ref()
+                .unwrap()
+                .verify()
+                .expect("inlined mid-block call with inherited lpad must pass SsaFn::verify()");
+        }
+
+        // Guardrail (iv): `#4045` `blake3::rust_sse41::round` (620-inst `#[inline(always)]` sole-caller leaf
+        // called 7× from a 700-inst `hash4` caller) must inline all 7 rounds cleanly!
+        {
+            let (mut f_round, br) = FnB::new(1, "blake3::rust_sse41::round");
+            let ps = f_round.gpr(br, &[Ty::Ptr, Ty::I64]);
+            let acc = f_round.chain(br, Ty::I64, IntBinOp::Add, ps[1], 620, |_| 1);
+            f_round.push(br, Inst::Store { ty: Ty::I64, ptr: ps[0], off: 0, val: acc });
+            f_round.ret(br, None);
+
+            let (mut f_h4, bh) = FnB::new(0, "blake3::rust_sse41::hash4");
+            let p0 = f_h4.param(bh, AbiReg::Gpr(0), Ty::I64);
+            let slot = f_h4.0.new_slot(256, 16, 0);
+            let sp = f_h4.0.new_val(Ty::Ptr);
+            f_h4.push(bh, Inst::StackAddr { dst: sp, slot, off: 0 });
+            let pre = f_h4.chain(bh, Ty::I64, IntBinOp::Xor, p0, 700, |i| (i as u64) + 1);
+            f_h4.push(bh, Inst::Store { ty: Ty::I64, ptr: sp, off: 0, val: pre });
+            for r in 0..7u64 {
+                let rc = f_h4.konst(bh, Ty::I64, r);
+                f_h4.call(bh, 1, &[(Ty::Ptr, sp), (Ty::I64, rc)], None);
+            }
+            f_h4.ret(bh, None);
+
+            let mut m = empty_mod(2, 0);
+            m.set_fn_hint(1, FN_HINT_INLINE_ALWAYS);
+            m.exports = vec![("blake3::rust_sse41::hash4".into(), 0)];
+            let mut fns = vec![Some(f_h4.finish()), Some(f_round.finish())];
+            assert_eq!(
+                run_r1(&mut fns, &m, 3),
+                7,
+                "all 7 blake3::rust_sse41::round calls must inline into sole caller hash4!"
+            );
+            fns[0].as_ref().unwrap().verify().unwrap();
         }
     }
 }

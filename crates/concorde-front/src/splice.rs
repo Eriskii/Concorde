@@ -999,13 +999,22 @@ pub fn splice_with_prefix(
     let head_leaves_ptr = Dst(head_leaves_per_file.as_mut_ptr());
     let (bad, unsup) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX));
     {
+        const PREFIX_COPY_CHUNK: usize = 1 << 19;
         let dst = cols_dst_ptrs(&mut cols, &mut old);
         let walked_ptr = Dst(walked.as_mut_ptr());
-        let n_copy_tasks = if prefix_n > 0 { 8 } else { 0 };
+        let prefix_len = prefix_n as usize;
+        let chunks_per_col = if prefix_len > 0 { prefix_len.div_ceil(PREFIX_COPY_CHUNK) } else { 0 };
+        let n_copy_tasks = chunks_per_col * 8;
         ex.pool.for_each_claimed(n_copy_tasks + by_size.len(), 0, |task_idx| {
             if task_idx < n_copy_tasks {
-                // SAFETY: `0..prefix_n` of column `task_idx` is exclusively written by this task.
-                unsafe { copy_u32_col_from_bytes(dst[task_idx].0, prefix.cols[task_idx], prefix_n as usize) };
+                let col = task_idx % 8;
+                let ci = task_idx / 8;
+                let lo = ci * PREFIX_COPY_CHUNK;
+                let len = (prefix_len - lo).min(PREFIX_COPY_CHUNK);
+                // SAFETY: `(col, lo..lo + len)` is disjoint across all `task_idx < n_copy_tasks`.
+                unsafe {
+                    copy_u32_col_from_bytes(dst[col].0.add(lo), &prefix.cols[col][lo * 4..(lo + len) * 4], len);
+                }
             } else {
                 let j = by_size[task_idx - n_copy_tasks];
                 // SAFETY: `by_size` is a permutation of `0..order.len()` and ranges `[b, b + w.n)` are disjoint.
@@ -1051,6 +1060,15 @@ pub fn splice_with_prefix(
         ex, ld, prefix_crates, n_crates, &order, &base, &walked, &decl_new, prefix_n, total,
         &mut range, &mut root, &mut files, &mut mod_files, &mut n_dead_dropped,
     );
+    let bg_drop = if n_old.saturating_sub(start_node) >= (1 << 17) && !concorde_cpu::is_beside() {
+        BgDrop::new(Some(std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            drop((walked, decl_new));
+        })))
+    } else {
+        drop((walked, decl_new));
+        BgDrop::default()
+    };
 
     Ok((
         Merged {
@@ -1069,7 +1087,7 @@ pub fn splice_with_prefix(
             opaque_defs,
             local_rules,
             local_rules_defs,
-            bg_drop: BgDrop::default(),
+            bg_drop,
         },
         cols,
     ))

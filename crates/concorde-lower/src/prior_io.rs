@@ -676,12 +676,12 @@ fn write_prior_dirty(w: &mut Writer, p: &Prior) {
         #[cfg(target_endian = "little")]
         {
             // SAFETY: `u32` has no padding or invalid bit patterns; little-endian matches wire order.
-            let raw = unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u8>(), std::mem::size_of_val(f.as_slice())) };
+            let raw = unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u8>(), std::mem::size_of_val(f.as_ref())) };
             w.bytes(raw);
         }
         #[cfg(not(target_endian = "little"))]
         {
-            for &x in f {
+            for &x in f.as_ref() {
                 w.u32(x);
             }
         }
@@ -821,9 +821,8 @@ fn read_prior_dirty(r: &mut Reader<'_>, settings: Settings) -> R<Prior> {
     let form_lens = r.u32_vec()?;
     let flat_words = r.u32_vec()?;
     let n_forms = form_lens.len();
-    let mut forms = Vec::with_capacity(n_forms);
-    let mut by_hash: FxMap<u64, Vec<u32>> = FxMap::default();
-    by_hash.reserve(n_forms);
+    let mut forms: Vec<Arc<[u32]>> = Vec::with_capacity(n_forms);
+    let mut by_hash = crate::prior::FormIndex::with_capacity(n_forms);
     let mut off = 0usize;
     for (i, len) in form_lens.into_iter().enumerate() {
         let end = off.checked_add(len as usize).ok_or("PriorPack: form length overflow")?;
@@ -832,8 +831,8 @@ fn read_prior_dirty(r: &mut Reader<'_>, settings: Settings) -> R<Prior> {
         }
         let slice = &flat_words[off..end];
         let h = crate::shards::form_hash(slice);
-        by_hash.entry(h).or_default().push(i as u32);
-        forms.push(slice.to_vec());
+        by_hash.push(h, i as u32);
+        forms.push(Arc::from(slice));
         off = end;
     }
     if off != flat_words.len() {
@@ -1978,9 +1977,9 @@ mod tests {
         let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
         let p_u8 = tcx.mk(tk::PTR_CONST, ty::UINT0, 0);
         let prefix = Prefix::of(&tcx);
-        let form0 = vec![0, 42, p_u8];
-        let mut by_hash = FxMap::default();
-        by_hash.insert(crate::shards::form_hash(&form0), vec![0]);
+        let form0: Arc<[u32]> = Arc::from([0, 42, p_u8]);
+        let mut by_hash = crate::prior::FormIndex::with_capacity(1);
+        by_hash.push(crate::shards::form_hash(&form0), 0);
         let mut statics = FxMap::default();
         statics.insert(10, 64);
         let mut init_of = FxMap::default();
@@ -2088,7 +2087,7 @@ mod tests {
         assert_eq!(p2.tcx.to_ents_vec(), prior.tcx.to_ents_vec());
         assert_eq!(p2.tcx.to_pool_vec(), prior.tcx.to_pool_vec());
         assert_eq!(p2.forms, prior.forms);
-        assert_eq!(p2.by_hash.get(&crate::shards::form_hash(&form0)), Some(&vec![0]));
+        assert!(p2.by_hash.contains(crate::shards::form_hash(&form0), 0));
         assert_eq!(p2.fid, prior.fid);
         assert_eq!(p2.items, prior.items);
         assert_eq!(p2.statics.get(&10), Some(&64));
@@ -2120,7 +2119,7 @@ mod tests {
         assert_eq!(p_dirty.tcx.to_ents_vec(), prior.tcx.to_ents_vec());
         assert_eq!(p_dirty.tcx.to_pool_vec(), prior.tcx.to_pool_vec());
         assert_eq!(p_dirty.forms, prior.forms);
-        assert_eq!(p_dirty.by_hash.get(&crate::shards::form_hash(&form0)), Some(&vec![0]));
+        assert!(p_dirty.by_hash.contains(crate::shards::form_hash(&form0), 0));
         assert_eq!(p_dirty.fid, prior.fid);
         assert_eq!(p_dirty.items, prior.items);
         assert_eq!(p_dirty.statics.get(&10), Some(&64));

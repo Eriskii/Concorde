@@ -28,8 +28,20 @@ use crate::builtins::{Call, split_commas};
 use crate::procmacro::{ATTR, DERIVE, Piece};
 
 /// Node kinds an attribute macro may stand on (items of modules, blocks, impls, traits and extern blocks).
-pub(crate) fn is_item_kind(kd: u16) -> bool {
-    (k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE
+pub(crate) const fn is_item_kind(kd: u16) -> bool {
+    kd >= k::MOD && kd <= k::MACRO2 && kd != k::FILE
+}
+
+const fn attr_scan_kind_mask() -> [u64; 4] {
+    let mut m = [0u64; 4];
+    let mut kd = 0u16;
+    while kd < 255 {
+        if is_item_kind(kd) || kd == k::ATTR {
+            m[(kd >> 6) as usize] |= 1u64 << (kd & 63);
+        }
+        kd += 1;
+    }
+    m
 }
 
 /// The macro an attribute or a derive names.
@@ -298,8 +310,10 @@ impl Expander {
             return;
         }
         let names = self.attr_rule_names.len();
-        let uses_rev = self.with_renames_read(|r| r.rev);
-        let all = [(0, self.arena.len())];
+        let (uses_rev, _) = self.take_attr_scan_state();
+        let len = self.arena.len();
+        let floor = self.attr_scan_floor.min(len);
+        let all = [(floor, len)];
         let ranges = if names != self.attr_names_scanned || uses_rev != self.attr_uses_rev {
             &all[..]
         } else {
@@ -307,6 +321,57 @@ impl Expander {
         };
         self.attr_names_scanned = names;
         self.attr_uses_rev = uses_rev;
+        self.attr_scan_ranges(ranges);
+    }
+
+    /// Targeted attribute-macro rescan for `E_BLOCK` anchors that received new block-local `use`/`extern crate` items
+    /// (plus any macro expansions rooted inside those blocks), avoiding a full-arena scan on every body macro round.
+    pub(crate) fn attr_scan_blocks(&mut self, anchors: &[u32]) {
+        if !self.any_attr_names() || anchors.is_empty() {
+            return;
+        }
+        let len = self.arena.len();
+        let mut seen = concorde_cpu::FxSet::default();
+        let mut queue: Vec<(usize, usize)> = Vec::with_capacity(anchors.len());
+        for &anc in anchors {
+            let lo = anc as usize;
+            if lo < len && seen.insert(anc) {
+                queue.push((lo, self.arena.end(lo).min(len)));
+            }
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(queue.len());
+        let mut seen_exp = concorde_cpu::FxSet::default();
+        while let Some((lo, hi)) = queue.pop() {
+            if hi <= lo {
+                continue;
+            }
+            ranges.push((lo, hi));
+            // Also include any prior macro expansions attached to nodes inside `lo..hi`.
+            if !self.exp_of.is_empty() {
+                for i in lo..hi {
+                    if let Some(&exp_idx) = self.exp_of.get(&(i as u32))
+                        && seen_exp.insert(exp_idx)
+                    {
+                        let root = self.expansions[exp_idx as usize].root;
+                        let mut cur = root as usize;
+                        while cur < len && self.arena.parent[cur] == i as u32 {
+                            let end = self.arena.end(cur).min(len);
+                            if end <= cur {
+                                break;
+                            }
+                            queue.push((cur, end));
+                            cur = end;
+                        }
+                    }
+                }
+            }
+        }
+        if !ranges.is_empty() {
+            self.attr_scan_ranges(&ranges);
+        }
+    }
+
+    fn attr_scan_ranges(&mut self, ranges: &[(usize, usize)]) {
         let len = self.arena.len();
         const CHUNK: usize = 8192;
         let mut chunks: Vec<(usize, usize)> = vec![];
@@ -324,42 +389,64 @@ impl Expander {
         if chunks.len() >= 4 {
             self.prescan_uses();
         }
+        let neon = concorde_cpu::Capabilities::global().has_neon();
+        const MASK_ATTR: [u64; 4] = attr_scan_kind_mask();
+        const TBL_ATTR: [u8; 32] = super::merge::mask_to_lut32(MASK_ATTR);
         let slots = self.with_renames_read(|ren| {
             let scan_one =
                 |memo: &mut super::scope::ResolveCtxMemo<'_>, (lo, hi): (usize, usize)| -> (Vec<u32>, Vec<u32>) {
                     let (mut found, mut targets) = (vec![], vec![]);
                     let pm_attrs = self.pm.as_ref().filter(|p| !p.attr_names.is_empty()).map(|p| &p.attr_names);
                     let a = &self.arena;
-                    // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[n]` on the ~4% of nodes that are
-                    // items or `k::ATTR`, avoiding a second cache-line fetch on expression/path/type nodes.
-                    for (off, &h) in a.head[lo..hi].iter().enumerate() {
-                        let kd = (h & 0xFFFF) as u16;
+                    let heads = &a.head[lo..hi];
+                    let hlen = heads.len();
+                    let mut visit = |off: usize, kd: u16| {
+                        let n = lo + off;
                         if is_item_kind(kd) {
-                            let n = lo + off;
                             // Outer `k::ATTR` children are strictly first on every item node (`AST.md`), so items
                             // without a leading `ATTR` child cannot carry an attribute macro.
                             if n + 1 >= a.len() || a.kind(n + 1) != k::ATTR || self.dead[n] != 0 {
-                                continue;
+                                return;
                             }
                             if self.attr_macro_of_with(n, Some(memo)).is_some() {
                                 found.push(n as u32);
                             }
                         } else if kd == k::ATTR
                             && let Some(attr_names) = pm_attrs
+                            && self.dead[n] == 0
+                            && self.attr_maybe_matches(n, |s| {
+                                attr_names.contains(&s) || memo.is_use_alias(s).unwrap_or(false)
+                            })
+                            && let Some(t) = self.pm_attr_target(n)
+                            && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
                         {
-                            let n = lo + off;
-                            if self.dead[n] == 0
-                                && self.attr_maybe_matches(n, |s| {
-                                    attr_names.contains(&s) || memo.is_use_alias(s).unwrap_or(false)
-                                })
-                                && let Some(t) = self.pm_attr_target(n)
-                                && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
-                            {
-                                // An attribute proc macro on a statement or an expression: the body rounds run it with
-                                // the macro calls, first (`calls.rs`).
-                                targets.push(t);
-                            }
+                            // An attribute proc macro on a statement or an expression: the body rounds run it with
+                            // the macro calls, first (`calls.rs`).
+                            targets.push(t);
                         }
+                    };
+                    let mut off = 0usize;
+                    #[cfg(target_arch = "aarch64")]
+                    if neon {
+                        while off + 16 <= hlen {
+                            let mut bits = super::merge::scan_kind_hits_16(heads, off, &TBL_ATTR);
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= !(0xFu64 << tz);
+                                let o = off + (tz >> 2) as usize;
+                                visit(o, (heads[o] & 0xFFFF) as u16);
+                            }
+                            off += 16;
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let _ = (neon, &TBL_ATTR);
+                    while off < hlen {
+                        let kd = (heads[off] & 0xFFFF) as u16;
+                        if kd < 256 && (MASK_ATTR[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0 {
+                            visit(off, kd);
+                        }
+                        off += 1;
                     }
                     (found, targets)
                 };

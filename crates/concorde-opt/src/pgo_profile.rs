@@ -511,9 +511,13 @@ impl ProfileData {
         self.hot_threshold_samples = hot_cut.max(1);
         if sample_self_mode {
             // Flat compiler/server profiles spread time across thousands of hot functions each
-            // taking < 0.5% of total CPU; never apply a `sum / 200` floor that demotes them!
-            self.cold_threshold_samples =
-                cold_cut.min(self.hot_threshold_samples.saturating_sub(1));
+            // taking < 0.5% of total CPU; never apply a `sum / 200` floor, and never demote
+            // executed `1`-sample functions (`cold_cut <= 1`) to cold!
+            self.cold_threshold_samples = if cold_cut <= 1 {
+                0
+            } else {
+                cold_cut.min(self.hot_threshold_samples.saturating_sub(1))
+            };
         } else {
             let pct_floor = (sum / 200).min(self.hot_threshold_samples.saturating_sub(1));
             self.cold_threshold_samples =
@@ -583,6 +587,22 @@ impl ProfileData {
     #[inline]
     pub fn entry_count(&self, name: &str) -> u64 {
         self.func(name).map_or(0, |fp| fp.entry_count.max(fp.total_samples))
+    }
+
+    /// Returns a combined PGO priority heat score for interprocedural ranking (`I-02`, `trace_alloc`,
+    /// `inline`): strongly weights exclusive self samples (`8×`) plus capped call-tree warmth (`<= 32`)
+    /// in sample-based mode so on-CPU hotspots outrank `0`-self startup wrappers.
+    #[inline]
+    pub fn heat_score(&self, name: &str) -> u64 {
+        let Some(fp) = self.func(name) else {
+            return 0;
+        };
+        let incl = fp.entry_count.max(fp.total_samples);
+        if self.sample_self_mode {
+            fp.total_samples.saturating_mul(8).saturating_add(incl.min(32))
+        } else {
+            incl
+        }
     }
 
     /// Returns `true` if `name` falls inside the top-90% hot working set.
@@ -1222,7 +1242,7 @@ impl ProfileData {
             } else if w_e >= 3 && w_t == 0 && call_t && !unres_ind_t {
                 let pe = ((w_e as u128 * 1000) / (w_e.saturating_add(1) as u128)) as u16;
                 Some(1000u16.saturating_sub(pe.clamp(500, 995)))
-            } else if bi == 0 && caller_inclusive >= 20 {
+            } else if bi == 0 && caller_inclusive >= 8 {
                 // `Vec::push`-style entry guard: one arm is a call-free fast leaf (`!call_arm && !cold_arm`)
                 // while the sibling arm calls a slow helper with `0` or tiny (`< 10%`) samples!
                 if call_e && !call_t && !cold_t && !loop_e && w_e.saturating_mul(10) <= caller_inclusive {

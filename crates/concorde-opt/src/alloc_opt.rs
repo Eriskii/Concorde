@@ -11585,9 +11585,20 @@ const MT_BANK_REMOTE_HEADS_OFF: i32 = 384;
 /// Rewrites hot constant-size (`1..=4096 B`, `align <= 64`) callsites of `__rdl_alloc`, `__rdl_alloc_zeroed`,
 /// `__rdl_dealloc`, and same-class `__rdl_realloc` inside `f` into direct per-size-class inline slab pop/bump/push
 /// (**0 calls, 0 `clz`, 0 size-class lookup, ~2 cycles!**), prioritizing hot loops and honoring `CONCORDE_SLAB_INLINE=0`!
+#[cfg(test)]
 fn inline_slab_fast_paths(f: &mut SsaFn, syms: &AllocSymbols, layout: SlabLayout) -> SlabInlineStats {
     let enabled = !std::env::var_os("CONCORDE_SLAB_INLINE").is_some_and(|v| v == "0");
-    inline_slab_fast_paths_with_enabled(f, syms, layout, enabled)
+    inline_slab_fast_paths_with_enabled_and_pgo(f, syms, layout, enabled, false)
+}
+
+fn inline_slab_fast_paths_with_pgo(
+    f: &mut SsaFn,
+    syms: &AllocSymbols,
+    layout: SlabLayout,
+    pgo_hot: bool,
+) -> SlabInlineStats {
+    let enabled = !std::env::var_os("CONCORDE_SLAB_INLINE").is_some_and(|v| v == "0");
+    inline_slab_fast_paths_with_enabled_and_pgo(f, syms, layout, enabled, pgo_hot)
 }
 
 /// Wave 133: Computes the Lowest Common Dominator (LCA) of `bbs` in `dom`, lifted strictly outside any natural
@@ -11766,15 +11777,16 @@ fn inline_mt_tls_slab_fast_paths(
     syms: &AllocSymbols,
     layout: SlabLayout,
     tlv_idx: u32,
+    pgo_hot: bool,
 ) -> SlabInlineStats {
     let mut stats = SlabInlineStats::default();
-    const MAX_INLINE_PER_FN: usize = 16;
+    let max_inline_per_fn: usize = if pgo_hot { 24 } else { 16 };
 
     let rpo = f.rpo();
     let cval = eval_rpo_consts(f, &rpo);
     let preds = f.preds();
     let no_ret = compute_no_return_blocks(f, &preds);
-    let is_hot_alloc_fn = f.blocks.len() <= 160;
+    let is_hot_alloc_fn = f.blocks.len() <= if pgo_hot { 512 } else { 160 };
 
     let mut realloc_sites: Vec<(BlockId, usize, usize, u16)> = Vec::new();
     let mut bank_sites: Vec<(BlockId, usize, SlabFastKind, usize, u16)> = Vec::new();
@@ -11814,7 +11826,7 @@ fn inline_mt_tls_slab_fast_paths(
 
     if !realloc_sites.is_empty() {
         realloc_sites.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.0.cmp(&b.0.0)).then_with(|| a.1.cmp(&b.1)));
-        realloc_sites.truncate(MAX_INLINE_PER_FN);
+        realloc_sites.truncate(max_inline_per_fn);
         for (bb, ii, c, _) in realloc_sites {
             all_ops.push((bb, ii, SlabFastKind::Realloc, c, None));
             total_done += 1;
@@ -11826,8 +11838,9 @@ fn inline_mt_tls_slab_fast_paths(
     }
     let dom = DomTree::compute(f);
 
-    let (my_bank, bank_hoist_loc): (Option<Val>, Option<(BlockId, usize)>) = if do_bank_inline && total_done < MAX_INLINE_PER_FN {
-        let budget = MAX_INLINE_PER_FN - total_done;
+    let (my_bank, bank_hoist_loc): (Option<Val>, Option<(BlockId, usize)>) =
+        if do_bank_inline && total_done < max_inline_per_fn {
+        let budget = max_inline_per_fn - total_done;
         bank_sites.sort_unstable_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.0.cmp(&b.0.0)).then_with(|| a.1.cmp(&b.1)));
         bank_sites.truncate(budget);
         let site_bbs: Vec<BlockId> = bank_sites.iter().map(|s| s.0).collect();
@@ -12815,11 +12828,22 @@ fn inline_mt_tls_slab_fast_paths(
 }
 
 /// Deterministic testable entry point for [`inline_slab_fast_paths`] (with explicit `enabled` toggle).
+#[cfg(test)]
 fn inline_slab_fast_paths_with_enabled(
     f: &mut SsaFn,
     syms: &AllocSymbols,
     layout: SlabLayout,
     enabled: bool,
+) -> SlabInlineStats {
+    inline_slab_fast_paths_with_enabled_and_pgo(f, syms, layout, enabled, false)
+}
+
+fn inline_slab_fast_paths_with_enabled_and_pgo(
+    f: &mut SsaFn,
+    syms: &AllocSymbols,
+    layout: SlabLayout,
+    enabled: bool,
+    pgo_hot: bool,
 ) -> SlabInlineStats {
     let mut stats = SlabInlineStats::default();
     if !enabled || f.is_cold || f.blocks.is_empty() {
@@ -12832,7 +12856,7 @@ fn inline_slab_fast_paths_with_enabled(
     }
 
     if let Some(tlv_idx) = layout.tls_bank_tlv {
-        return inline_mt_tls_slab_fast_paths(f, syms, layout, tlv_idx);
+        return inline_mt_tls_slab_fast_paths(f, syms, layout, tlv_idx, pgo_hot);
     }
 
     let rpo = f.rpo();
@@ -12840,7 +12864,7 @@ fn inline_slab_fast_paths_with_enabled(
     let preds = f.preds();
     let no_ret = compute_no_return_blocks(f, &preds);
 
-    const MAX_INLINE_PER_FN: usize = 16;
+    let max_inline_per_fn: usize = if pgo_hot { 24 } else { 16 };
     let mut sites: Vec<(BlockId, usize, SlabFastKind, usize, u16)> = Vec::new();
     for &bb in &rpo {
         let bi = bb.index();
@@ -12859,7 +12883,7 @@ fn inline_slab_fast_paths_with_enabled(
     }
     // Prioritize hot loop callsites first under the per-function anti-bloat cap, then fuse same-block batches & inline!
     sites.sort_unstable_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.0.cmp(&b.0.0)).then_with(|| a.1.cmp(&b.1)));
-    sites.truncate(MAX_INLINE_PER_FN);
+    sites.truncate(max_inline_per_fn);
     let batch_sites: Vec<(BlockId, usize, SlabFastKind, usize)> =
         sites.into_iter().map(|(bb, ii, fk, c, _)| (bb, ii, fk, c)).collect();
     inline_slab_sites_batch(f, batch_sites, &cval, layout, None, &mut stats);
@@ -13199,6 +13223,8 @@ pub fn run_pre_stage3(
         let fused_sites = AtomicUsize::new(0);
         let fused_d_batches = AtomicUsize::new(0);
         let fused_d_sites = AtomicUsize::new(0);
+        let prof_arc = crate::pgo_profile::active_profile();
+        let prof_ref = prof_arc.as_deref().filter(|p| !p.is_empty());
         let fns_raw = DisjointMut::new(fns);
         shared_pool().for_each_claimed(n, 16, |fid| {
             if (masks_ref[fid] & ALLOC_MASK_HAS_RDL_CALL) == 0 {
@@ -13206,7 +13232,8 @@ pub fn run_pre_stage3(
             }
             // SAFETY: disjoint `fid` per worker.
             let Some(f) = (unsafe { fns_raw.get_mut(fid) }).as_mut() else { return };
-            let st = inline_slab_fast_paths(f, &syms, layout);
+            let pgo_hot = prof_ref.is_some_and(|p| p.is_hot_func(&f.name));
+            let st = inline_slab_fast_paths_with_pgo(f, &syms, layout, pgo_hot);
             if st.alloc_fast_paths > 0 {
                 a_fast.fetch_add(st.alloc_fast_paths, Ordering::Relaxed);
             }
@@ -18460,5 +18487,80 @@ mod tests {
         for k in [0u64, 1, 13, 42, 9999] {
             assert_eq!(run(k), k.wrapping_add(k.wrapping_mul(7)));
         }
+    }
+
+    #[test]
+    fn wave134_pgo_hot_slab_widens_large_fn_block_cap() {
+        let syms = AllocSymbols {
+            fn_rdl_alloc: Some(0),
+            fn_rdl_alloc_zeroed: Some(1),
+            fn_rdl_dealloc: Some(2),
+            fn_rdl_realloc: Some(3),
+            ..AllocSymbols::default()
+        };
+        let layout = SlabLayout {
+            state_off: 0,
+            mt_flag_off: 0,
+            mt_guard: MtGuardKind::StaticSingleThreaded,
+            static_st: false,
+            macos: true,
+            tls_bank_tlv: Some(0),
+        };
+        let build_large_fn = || -> SsaFn {
+            let mut f = SsaFn::new(10, "_w134_pgo_hot_dealloc_fn".into());
+            let mut bbs = Vec::with_capacity(180);
+            for _ in 0..180 {
+                bbs.push(f.new_block());
+            }
+            let p0 = f.new_val(Ty::Ptr);
+            let p1 = f.new_val(Ty::Ptr);
+            let c64 = f.new_val(Ty::I64);
+            let c8 = f.new_val(Ty::I64);
+            f.params.extend([(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::Ptr, p1)]);
+            f.blocks[bbs[0].index()].insts.extend([
+                Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: c64, ty: Ty::I64, val: 64 },
+                Inst::Const { dst: c8, ty: Ty::I64, val: 8 },
+            ]);
+            for bi in 0..179 {
+                f.blocks[bbs[bi].index()].term = Terminator::Jump(bbs[bi + 1]);
+            }
+            f.blocks[bbs[179].index()].insts.extend([
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::Ptr, p0),
+                        (AbiReg::Gpr(1), Ty::I64, c64),
+                        (AbiReg::Gpr(2), Ty::I64, c8),
+                    ],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::Ptr, p1),
+                        (AbiReg::Gpr(1), Ty::I64, c64),
+                        (AbiReg::Gpr(2), Ty::I64, c8),
+                    ],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ]);
+            f.blocks[bbs[179].index()].term = Terminator::Ret(Vec::new());
+            f
+        };
+
+        let mut f_unprof = build_large_fn();
+        let st_unprof = inline_slab_fast_paths_with_enabled_and_pgo(&mut f_unprof, &syms, layout, true, false);
+        assert_eq!(st_unprof.dealloc_fast_paths, 0, "180-block unprofiled fn skips non-loop dealloc inline");
+
+        let mut f_hot = build_large_fn();
+        let st_hot = inline_slab_fast_paths_with_enabled_and_pgo(&mut f_hot, &syms, layout, true, true);
+        assert_eq!(st_hot.dealloc_fast_paths, 2, "PGO-hot 180-block fn unlocks both dealloc fast paths");
+        verify_all(&f_hot);
     }
 }

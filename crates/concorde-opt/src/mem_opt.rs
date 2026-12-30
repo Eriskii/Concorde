@@ -1518,6 +1518,8 @@ fn run_with_attrs_pass(
     let rpo_hint = cfg_cache.as_ref().and_then(|(d, _)| (d.idom.len() == f.blocks.len()).then_some(d.rpo.as_slice()));
     changed |= dead_store_elim_with_rpo(f, attrs, rpo_hint);
     changed |= coalesce_adjacent_const_stores_with_rpo(f, rpo_hint);
+    changed |= combine_adjacent_le_loads(f);
+    changed |= sink_branch_only_loads_cached(f, cfg_cache);
     changed
 }
 
@@ -10422,6 +10424,569 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Opti
 
     changed
 }
+
+/// Wave 134: Combines adjacent little-endian byte/halfword loads joined by `Or(ZExt(lo), Shl(ZExt(hi), 8|16))`
+/// within the same basic block (with zero intervening writes/calls/barriers and single-use narrow loads) into a
+/// single wider `Load` or `LoadIdx` (`I16` / `I32`), e.g. `u16::from_le_bytes` in `miniz_oxide::compress_normal`.
+#[cfg(target_endian = "little")]
+fn combine_adjacent_le_loads(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "mem_opt.combine_le_loads", combine_adjacent_le_loads_pass)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn combine_adjacent_le_loads(_f: &mut SsaFn) -> bool {
+    false
+}
+
+#[cfg(target_endian = "little")]
+fn combine_adjacent_le_loads_pass(f: &mut SsaFn) -> bool {
+    #[derive(Clone, Copy)]
+    enum NarrowLoad {
+        BaseOff { ty: Ty, ptr: Val, off: i32, epoch: u32 },
+        Idx { ty: Ty, base: Val, idx: Val, epoch: u32 },
+    }
+
+    let mut any_changed = false;
+    for _round in 0..2 {
+        let mut has_cand = false;
+        for b in &f.blocks {
+            let mut n_loads = 0u32;
+            let mut has_or = false;
+            for inst in &b.insts {
+                match *inst {
+                    Inst::Load { ty: Ty::I8 | Ty::I16, .. }
+                    | Inst::LoadIdx { ty: Ty::I8 | Ty::I16, scale: 0, .. } => n_loads += 1,
+                    Inst::IntBin { op: IntBinOp::Or, ty: Ty::I16 | Ty::I32 | Ty::I64, .. } => {
+                        has_or = true;
+                    }
+                    _ => {}
+                }
+            }
+            if n_loads >= 2 && has_or {
+                has_cand = true;
+                break;
+            }
+        }
+        if !has_cand {
+            break;
+        }
+
+        // Count total uses of every value across `f` so we only merge when BOTH narrow loads are single-use.
+        let nv = f.val_ty.len();
+        let mut use_cnt = vec![0u32; nv];
+        for b in &f.blocks {
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    if v.is_valid() {
+                        use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                    }
+                }
+            }
+            for inst in &b.insts {
+                inst.for_each_use(|v| {
+                    if v.is_valid() {
+                        use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                    }
+                });
+            }
+            b.term.for_each_use(|v| {
+                if v.is_valid() {
+                    use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                }
+            });
+        }
+
+        // Also index global AddImm/SubImm on scalar indices so `lo_idx = x - 1` defined in an earlier block matches.
+        let mut idx_off: FxMap<u32, (Val, i64)> = FxMap::default();
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::IntBinImm { dst, ty, op: op @ (IntBinOp::Add | IntBinOp::Sub), lhs, imm } = *inst
+                    && matches!(ty, Ty::I64 | Ty::I32)
+                    && imm <= 16
+                {
+                    let delta = if op == IntBinOp::Add { imm as i64 } else { -(imm as i64) };
+                    idx_off.insert(dst.0, (lhs, delta));
+                }
+            }
+        }
+        let idx_diff_matches = |lo_idx: Val, hi_idx: Val, elem_bytes: i64| -> bool {
+            if let Some(&(base, d)) = idx_off.get(&hi_idx.0)
+                && base == lo_idx
+                && d == elem_bytes
+            {
+                return true;
+            }
+            if let Some(&(base, d)) = idx_off.get(&lo_idx.0)
+                && base == hi_idx
+                && d == -elem_bytes
+            {
+                return true;
+            }
+            if let (Some(&(b1, d1)), Some(&(b2, d2))) = (idx_off.get(&lo_idx.0), idx_off.get(&hi_idx.0))
+                && b1 == b2
+                && d2.checked_sub(d1) == Some(elem_bytes)
+            {
+                return true;
+            }
+            false
+        };
+
+        let mut round_changed = false;
+        for bi in 0..f.blocks.len() {
+            let mut n_loads = 0u32;
+            let mut has_or = false;
+            for inst in &f.blocks[bi].insts {
+                match *inst {
+                    Inst::Load { ty: Ty::I8 | Ty::I16, .. }
+                    | Inst::LoadIdx { ty: Ty::I8 | Ty::I16, scale: 0, .. } => n_loads += 1,
+                    Inst::IntBin { op: IntBinOp::Or, ty: Ty::I16 | Ty::I32 | Ty::I64, .. } => {
+                        has_or = true;
+                    }
+                    _ => {}
+                }
+            }
+            if n_loads < 2 || !has_or {
+                continue;
+            }
+
+            let mut loads: FxMap<u32, NarrowLoad> = FxMap::default();
+            let mut copy_of: FxMap<u32, Val> = FxMap::default();
+            let mut zext_of: FxMap<u32, (Ty, Val)> = FxMap::default();
+            let mut shl_of: FxMap<u32, (Val, u64)> = FxMap::default();
+            let mut epoch = 0u32;
+            let mut replacements: Vec<(usize, Inst, Inst)> = Vec::new();
+
+            let unwrap_copy = |mut v: Val, cm: &FxMap<u32, Val>| -> Val {
+                for _ in 0..4 {
+                    if let Some(&s) = cm.get(&v.0) {
+                        v = s;
+                    } else {
+                        break;
+                    }
+                }
+                v
+            };
+
+            let insts = &f.blocks[bi].insts;
+            for (ii, inst) in insts.iter().enumerate() {
+                match *inst {
+                    Inst::Store { .. }
+                    | Inst::StoreIdx { .. }
+                    | Inst::VecStore { .. }
+                    | Inst::SlotStore { .. }
+                    | Inst::SlotCopy { .. }
+                    | Inst::MemCpy { .. }
+                    | Inst::Call(_)
+                    | Inst::AtomicLoad { .. }
+                    | Inst::AtomicStore { .. }
+                    | Inst::AtomicRmw { .. }
+                    | Inst::AtomicCas { .. }
+                    | Inst::Fence { .. } => {
+                        epoch = epoch.wrapping_add(1);
+                    }
+                    Inst::Load { dst, ty: ty @ (Ty::I8 | Ty::I16), ptr, off } => {
+                        loads.insert(dst.0, NarrowLoad::BaseOff { ty, ptr, off, epoch });
+                    }
+                    Inst::LoadIdx { dst, ty: ty @ (Ty::I8 | Ty::I16), base, idx, scale: 0 } => {
+                        loads.insert(dst.0, NarrowLoad::Idx { ty, base, idx, epoch });
+                    }
+                    Inst::Copy { dst, src, .. } => {
+                        copy_of.insert(dst.0, src);
+                    }
+                    Inst::ZExt { dst, src_ty, src, .. } => {
+                        zext_of.insert(dst.0, (src_ty, src));
+                    }
+                    Inst::IntBinImm { dst, op: IntBinOp::Shl, lhs, imm, .. } if imm == 8 || imm == 16 => {
+                        shl_of.insert(dst.0, (lhs, imm));
+                    }
+                    Inst::IntBin { dst, ty, op: IntBinOp::Or, lhs, rhs }
+                        if matches!(ty, Ty::I16 | Ty::I32 | Ty::I64) =>
+                    {
+                        for (lo_cand, hi_cand) in [(lhs, rhs), (rhs, lhs)] {
+                            let hi_u = unwrap_copy(hi_cand, &copy_of);
+                            let Some(&(hi_sh_src, shift)) = shl_of.get(&hi_u.0) else {
+                                continue;
+                            };
+                            let (src_ty, wide_ty, elem_bytes) = match shift {
+                                8 => (Ty::I8, Ty::I16, 1i32),
+                                16 if matches!(ty, Ty::I32 | Ty::I64) => (Ty::I16, Ty::I32, 2i32),
+                                _ => continue,
+                            };
+                            let extract_ld = |arg: Val| -> Option<Val> {
+                                let u = unwrap_copy(arg, &copy_of);
+                                if let Some(&(sty, inner)) = zext_of.get(&u.0)
+                                    && sty == src_ty
+                                {
+                                    Some(unwrap_copy(inner, &copy_of))
+                                } else {
+                                    None
+                                }
+                            };
+                            let (Some(lo_ld), Some(hi_ld)) = (extract_ld(lo_cand), extract_ld(hi_sh_src)) else {
+                                continue;
+                            };
+                            if lo_ld == hi_ld
+                                || use_cnt.get(lo_ld.index()).copied().unwrap_or(99) != 1
+                                || use_cnt.get(hi_ld.index()).copied().unwrap_or(99) != 1
+                            {
+                                continue;
+                            }
+                            let (Some(&lrec), Some(&hrec)) = (loads.get(&lo_ld.0), loads.get(&hi_ld.0)) else {
+                                continue;
+                            };
+                            let merged = match (lrec, hrec) {
+                                (
+                                    NarrowLoad::BaseOff { ty: t1, ptr: p1, off: o1, epoch: e1 },
+                                    NarrowLoad::BaseOff { ty: t2, ptr: p2, off: o2, epoch: e2 },
+                                ) if t1 == src_ty
+                                    && t2 == src_ty
+                                    && e1 == epoch
+                                    && e2 == epoch
+                                    && p1 == p2
+                                    && o1.checked_add(elem_bytes) == Some(o2) =>
+                                {
+                                    let wide_v = Val::INVALID; // placeholder, allocated below
+                                    Some((
+                                        Inst::Load { dst: wide_v, ty: wide_ty, ptr: p1, off: o1 },
+                                        wide_ty,
+                                    ))
+                                }
+                                (
+                                    NarrowLoad::Idx { ty: t1, base: b1, idx: i1, epoch: e1 },
+                                    NarrowLoad::Idx { ty: t2, base: b2, idx: i2, epoch: e2 },
+                                ) if t1 == src_ty
+                                    && t2 == src_ty
+                                    && e1 == epoch
+                                    && e2 == epoch
+                                    && b1 == b2
+                                    && idx_diff_matches(i1, i2, elem_bytes as i64) =>
+                                {
+                                    let wide_v = Val::INVALID;
+                                    Some((
+                                        Inst::LoadIdx { dst: wide_v, ty: wide_ty, base: b1, idx: i1, scale: 0 },
+                                        wide_ty,
+                                    ))
+                                }
+                                _ => None,
+                            };
+                            if let Some((ld_inst, wty)) = merged {
+                                let ext_inst = if ty == wty {
+                                    Inst::Copy { dst, ty, src: Val::INVALID }
+                                } else {
+                                    Inst::ZExt { dst, dst_ty: ty, src_ty: wty, src: Val::INVALID }
+                                };
+                                replacements.push((ii, ld_inst, ext_inst));
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if !replacements.is_empty() {
+                round_changed = true;
+                let mut new_insts = Vec::with_capacity(f.blocks[bi].insts.len() + replacements.len());
+                let mut riter = replacements.into_iter().peekable();
+                let old_insts = std::mem::take(&mut f.blocks[bi].insts);
+                for (ii, inst) in old_insts.into_iter().enumerate() {
+                    if riter.peek().is_some_and(|r| r.0 == ii) {
+                        let (_, mut ld_inst, mut ext_inst) = riter.next().unwrap();
+                        let wty = match ld_inst {
+                            Inst::Load { ty, .. } | Inst::LoadIdx { ty, .. } => ty,
+                            _ => unreachable!(),
+                        };
+                        let wide_v = f.new_val(wty);
+                        match &mut ld_inst {
+                            Inst::Load { dst, .. } | Inst::LoadIdx { dst, .. } => *dst = wide_v,
+                            _ => unreachable!(),
+                        }
+                        match &mut ext_inst {
+                            Inst::Copy { src, .. } | Inst::ZExt { src, .. } => *src = wide_v,
+                            _ => unreachable!(),
+                        }
+                        new_insts.push(ld_inst);
+                        new_insts.push(ext_inst);
+                    } else {
+                        new_insts.push(inst);
+                    }
+                }
+                f.blocks[bi].insts = new_insts;
+            }
+        }
+        if !round_changed {
+            break;
+        }
+        any_changed = true;
+    }
+    any_changed
+}
+
+/// Wave 134: Sinks `Load` / `LoadIdx` / `VecLoad` / `SlotLoad` out of a multi-successor branch block `B`
+/// into a single-predecessor successor `S` (`preds[S] == [B]`, non-lpad) when EVERY use of the loaded value
+/// is dominated by `S` and NO memory-modifying instruction/call/barrier executes after the load in `B`.
+/// Eliminates cold-exit / slow-path loads executing on hot loop iterations (e.g. `fast_utf8_valid_up_to`).
+fn sink_branch_only_loads_cached(
+    f: &mut SsaFn,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "mem_opt.sink_branch_loads", |f| {
+        sink_branch_only_loads_pass(f, cfg_cache)
+    })
+}
+
+fn sink_branch_only_loads_pass(
+    f: &mut SsaFn,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    let nb = f.blocks.len();
+    if nb < 2 {
+        return false;
+    }
+    let has_cand = f.blocks.iter().any(|b| {
+        matches!(
+            b.term,
+            Terminator::BrIf { .. }
+                | Terminator::BrICmp { .. }
+                | Terminator::BrICmpImm { .. }
+                | Terminator::Switch { .. }
+        ) && b.insts.iter().any(|i| {
+            matches!(
+                i,
+                Inst::Load { .. } | Inst::LoadIdx { .. } | Inst::VecLoad { .. } | Inst::SlotLoad { .. }
+            )
+        })
+    });
+    if !has_cand {
+        return false;
+    }
+
+    let (dom, preds) = take_cfg_cache(f, cfg_cache);
+    if dom.rpo.is_empty() {
+        *cfg_cache = Some((dom, preds));
+        return false;
+    }
+
+    let mut is_lpad = vec![false; nb];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+            {
+                is_lpad[lp.index()] = true;
+            }
+        }
+    }
+
+    // Collect single-predecessor branch targets per multi-successor block `B`.
+    let mut sp_succs: Vec<Vec<BlockId>> = vec![Vec::new(); nb];
+    for bi in 0..nb {
+        let mut succs: Vec<BlockId> = Vec::new();
+        f.blocks[bi].term.for_each_succ(|s| {
+            if !succs.contains(&s) {
+                succs.push(s);
+            }
+        });
+        if succs.len() < 2 {
+            continue;
+        }
+        let pb = BlockId(bi as u32);
+        for s in succs {
+            let si = s.index();
+            if si != bi && !is_lpad[si] && preds[si].len() == 1 && preds[si][0] == pb {
+                sp_succs[bi].push(s);
+            }
+        }
+    }
+
+    // Map each candidate load's `dst` Val -> `(def_bb, inst_idx)`.
+    let nv = f.val_ty.len();
+    let mut cand_def_bb: Vec<u32> = vec![u32::MAX; nv];
+    let mut any_eligible = false;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if sp_succs[bi].is_empty() {
+            continue;
+        }
+        for inst in &b.insts {
+            match *inst {
+                Inst::Load { dst, .. }
+                | Inst::LoadIdx { dst, .. }
+                | Inst::VecLoad { dst, .. }
+                | Inst::SlotLoad { dst, .. } => {
+                    cand_def_bb[dst.index()] = bi as u32;
+                    any_eligible = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_eligible {
+        *cfg_cache = Some((dom, preds));
+        return false;
+    }
+
+    // For every candidate `dst`, verify every use lies strictly inside the dominance subtree of ONE
+    // single-predecessor successor `S` of `def_bb`.
+    const TGT_NONE: u32 = u32::MAX;
+    const TGT_BAD: u32 = u32::MAX - 1;
+    let mut sink_tgt: Vec<u32> = vec![TGT_NONE; nv];
+    let mut record_use = |v: Val, use_bb: BlockId| {
+        if !v.is_valid() {
+            return;
+        }
+        let def_bi = cand_def_bb[v.index()];
+        if def_bi == u32::MAX {
+            return;
+        }
+        let cur = sink_tgt[v.index()];
+        if cur == TGT_BAD {
+            return;
+        }
+        if use_bb.0 == def_bi {
+            sink_tgt[v.index()] = TGT_BAD;
+            return;
+        }
+        let mut matched = TGT_BAD;
+        for &s in &sp_succs[def_bi as usize] {
+            if dom.dominates(s, use_bb) {
+                matched = s.0;
+                break;
+            }
+        }
+        if matched == TGT_BAD {
+            sink_tgt[v.index()] = TGT_BAD;
+        } else if cur == TGT_NONE {
+            sink_tgt[v.index()] = matched;
+        } else if cur != matched {
+            sink_tgt[v.index()] = TGT_BAD;
+        }
+    };
+
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        for phi in &b.phis {
+            for &(pred_bb, v) in &phi.args {
+                record_use(v, pred_bb);
+            }
+        }
+        for inst in &b.insts {
+            inst.for_each_use(|v| record_use(v, bb));
+        }
+        b.term.for_each_use(|v| record_use(v, bb));
+    }
+
+    // Walk each candidate block backwards so we never sink a load past a memory write/call/barrier.
+    let mut to_prepend: Vec<Vec<Inst>> = Vec::new();
+    let mut any_sunk = false;
+    for bi in 0..nb {
+        if sp_succs[bi].is_empty() {
+            continue;
+        }
+        let h_depth = f.blocks[bi].loop_depth;
+        let is_worthwhile_sink = |ti: usize, require_cold_or_exit: bool| -> bool {
+            let tb = &f.blocks[ti];
+            let cold_or_trap =
+                tb.is_cold || matches!(tb.term, Terminator::Trap | Terminator::Unreachable);
+            let is_loop_exit = tb.loop_depth < h_depth;
+            if require_cold_or_exit {
+                return is_loop_exit || cold_or_trap;
+            }
+            let in_same_loop = preds[bi].iter().any(|&p| dom.dominates(BlockId(ti as u32), p));
+            !in_same_loop
+                || is_loop_exit
+                || cold_or_trap
+                || tb.insts.iter().any(|i| matches!(i, Inst::Call(_)))
+        };
+        let len = f.blocks[bi].insts.len();
+        let mut remove = vec![false; len];
+        let mut seen_mem_write = false;
+        let mut written_slots: FxSet<u32> = FxSet::default();
+        let mut sunk_here: Vec<(usize, Inst)> = Vec::new();
+
+        for idx in (0..len).rev() {
+            let inst = &f.blocks[bi].insts[idx];
+            match *inst {
+                Inst::Store { .. }
+                | Inst::StoreIdx { .. }
+                | Inst::VecStore { .. }
+                | Inst::MemCpy { .. }
+                | Inst::Call(_)
+                | Inst::AtomicLoad { .. }
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCas { .. }
+                | Inst::Fence { .. } => {
+                    seen_mem_write = true;
+                }
+                Inst::SlotStore { slot, .. } => {
+                    written_slots.insert(slot.0);
+                    if f.slots[slot.index()].escaped {
+                        seen_mem_write = true;
+                    }
+                }
+                Inst::SlotCopy { dst_slot, .. } => {
+                    written_slots.insert(dst_slot.0);
+                    if f.slots[dst_slot.index()].escaped {
+                        seen_mem_write = true;
+                    }
+                }
+                Inst::Load { dst, .. } | Inst::VecLoad { dst, .. } if !seen_mem_write => {
+                    let tgt = sink_tgt[dst.index()];
+                    if tgt < TGT_BAD && is_worthwhile_sink(tgt as usize, false) {
+                        remove[idx] = true;
+                        sunk_here.push((tgt as usize, inst.clone()));
+                    }
+                }
+                Inst::LoadIdx { dst, .. } if !seen_mem_write => {
+                    let tgt = sink_tgt[dst.index()];
+                    if tgt < TGT_BAD && is_worthwhile_sink(tgt as usize, true) {
+                        remove[idx] = true;
+                        sunk_here.push((tgt as usize, inst.clone()));
+                    }
+                }
+                Inst::SlotLoad { dst, slot, .. } => {
+                    let tgt = sink_tgt[dst.index()];
+                    let slot_safe = !written_slots.contains(&slot.0)
+                        && (!f.slots[slot.index()].escaped || !seen_mem_write);
+                    if tgt < TGT_BAD && slot_safe && is_worthwhile_sink(tgt as usize, false) {
+                        remove[idx] = true;
+                        sunk_here.push((tgt as usize, inst.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !sunk_here.is_empty() {
+            any_sunk = true;
+            if to_prepend.is_empty() {
+                to_prepend.resize_with(nb, Vec::new);
+            }
+            // Reverse so instructions keep their original relative order when prepended to `S`.
+            for (ti, inst) in sunk_here.into_iter().rev() {
+                to_prepend[ti].push(inst);
+            }
+            let mut ii = 0usize;
+            f.blocks[bi].insts.retain(|_| {
+                let keep = !remove[ii];
+                ii += 1;
+                keep
+            });
+        }
+    }
+
+    if any_sunk {
+        for (ti, mut moved) in to_prepend.into_iter().enumerate() {
+            if !moved.is_empty() {
+                let tail = std::mem::take(&mut f.blocks[ti].insts);
+                moved.extend(tail);
+                f.blocks[ti].insts = moved;
+            }
+        }
+    }
+    *cfg_cache = Some((dom, preds));
+    any_sunk
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13781,6 +14346,129 @@ mod tests {
             assert_eq!(fun(mem.as_mut_ptr()), 4);
             assert_eq!(u64::from_le_bytes(mem[0xa0..0xa8].try_into().unwrap()), 4);
             assert_eq!((mem[0xb0], mem[0xb2], mem[0xb3]), (0x8b, 0x41, 0x42));
+        }
+    }
+
+    #[test]
+    fn wave134_combine_le_loads_and_sink_branch_only_loads_live_jit() {
+        // Part 1 (`miniz_oxide::compress_normal::find_match`):
+        // `lo = LoadIdx(I8, base, idx - 1); hi = LoadIdx(I8, base, idx); ZExt(lo) | (ZExt(hi) << 8)`
+        // -> single `LoadIdx(I16, base, idx - 1, scale: 0)`!
+        let mut f_le = SsaFn::new(0, "_w134_le_load_idx".into());
+        let b0 = f_le.new_block();
+        let base = f_le.new_val(Ty::Ptr);
+        let [idx, idx_m1] = new_vals(&mut f_le, Ty::I64);
+        let [b_lo, b_hi] = new_vals(&mut f_le, Ty::I8);
+        let [z_lo, z_hi, hi_sh, out] = new_vals(&mut f_le, Ty::I32);
+        f_le.params = vec![(AbiReg::Gpr(0), Ty::Ptr, base), (AbiReg::Gpr(1), Ty::I64, idx)];
+        f_le.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: idx_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: idx, imm: 1 },
+            Inst::LoadIdx { dst: b_lo, ty: Ty::I8, base, idx: idx_m1, scale: 0 },
+            Inst::LoadIdx { dst: b_hi, ty: Ty::I8, base, idx, scale: 0 },
+            Inst::ZExt { dst: z_lo, dst_ty: Ty::I32, src_ty: Ty::I8, src: b_lo },
+            Inst::ZExt { dst: z_hi, dst_ty: Ty::I32, src_ty: Ty::I8, src: b_hi },
+            Inst::IntBinImm { dst: hi_sh, ty: Ty::I32, op: IntBinOp::Shl, lhs: z_hi, imm: 8 },
+            Inst::IntBin { dst: out, ty: Ty::I32, op: IntBinOp::Or, lhs: z_lo, rhs: hi_sh },
+        ];
+        f_le.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, out)]);
+        assert!(run(&mut f_le));
+        f_le.verify().unwrap();
+        let has_i16 = f_le.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::LoadIdx { ty: Ty::I16, scale: 0, .. }));
+        assert!(has_i16, "adjacent LoadIdx(I8) + Or(Shl 8) must combine into LoadIdx(I16, scale=0)!");
+
+        // Negative guard for LE load combining: intervening Store MUST block combining!
+        let mut f_le_neg = SsaFn::new(1, "_w134_le_load_store_neg".into());
+        let nb0 = f_le_neg.new_block();
+        let nbase = f_le_neg.new_val(Ty::Ptr);
+        let [nb_lo, nb_hi, nc9] = new_vals(&mut f_le_neg, Ty::I8);
+        let [nz_lo, nz_hi, nsh, nout] = new_vals(&mut f_le_neg, Ty::I32);
+        f_le_neg.params = vec![(AbiReg::Gpr(0), Ty::Ptr, nbase)];
+        f_le_neg.blocks[nb0.index()].insts = vec![
+            Inst::Param { dst: nbase, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: nc9, ty: Ty::I8, val: 9 },
+            Inst::Load { dst: nb_lo, ty: Ty::I8, ptr: nbase, off: 0 },
+            Inst::Store { ty: Ty::I8, ptr: nbase, off: 0, val: nc9 },
+            Inst::Load { dst: nb_hi, ty: Ty::I8, ptr: nbase, off: 1 },
+            Inst::ZExt { dst: nz_lo, dst_ty: Ty::I32, src_ty: Ty::I8, src: nb_lo },
+            Inst::ZExt { dst: nz_hi, dst_ty: Ty::I32, src_ty: Ty::I8, src: nb_hi },
+            Inst::IntBinImm { dst: nsh, ty: Ty::I32, op: IntBinOp::Shl, lhs: nz_hi, imm: 8 },
+            Inst::IntBin { dst: nout, ty: Ty::I32, op: IntBinOp::Or, lhs: nz_lo, rhs: nsh },
+        ];
+        f_le_neg.blocks[nb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, nout)]);
+        run(&mut f_le_neg);
+        assert!(
+            !f_le_neg.blocks[0].insts.iter().any(|i| matches!(i, Inst::Load { ty: Ty::I16, .. })),
+            "intervening Store between byte loads MUST prevent combining!"
+        );
+
+        // Part 2 (`encoding_rs::fast_utf8_valid_up_to`):
+        // Cold-exit-only `Load`s inside hot block MUST sink into the single-pred cold exit block!
+        let mut f_sink = SsaFn::new(2, "_w134_sink_branch_loads".into());
+        let [sb0, s_hot, s_cold] = new_blocks(&mut f_sink);
+        let sp = f_sink.new_val(Ty::Ptr);
+        let [tag, cold_v0, cold_v1, csum, cz] = new_vals(&mut f_sink, Ty::I64);
+        f_sink.params = vec![(AbiReg::Gpr(0), Ty::Ptr, sp)];
+        f_sink.blocks[sb0.index()].insts = vec![
+            Inst::Param { dst: sp, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: tag, ty: Ty::I64, ptr: sp, off: 0 },
+            Inst::Load { dst: cold_v0, ty: Ty::I64, ptr: sp, off: 16 },
+            Inst::Load { dst: cold_v1, ty: Ty::I64, ptr: sp, off: 24 },
+        ];
+        f_sink.blocks[sb0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Eq,
+            lhs: tag,
+            imm: 0,
+            then_bb: s_hot,
+            else_bb: s_cold,
+        };
+        f_sink.blocks[s_hot.index()].insts = vec![Inst::Const { dst: cz, ty: Ty::I64, val: 0 }];
+        f_sink.blocks[s_hot.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, cz)]);
+        f_sink.blocks[s_cold.index()].insts = vec![
+            Inst::IntBin { dst: csum, ty: Ty::I64, op: IntBinOp::Add, lhs: cold_v0, rhs: cold_v1 },
+        ];
+        f_sink.blocks[s_cold.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, csum)]);
+        assert!(run(&mut f_sink));
+        f_sink.verify().unwrap();
+        let entry_loads = f_sink.blocks[sb0.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::Load { .. }))
+            .count();
+        let cold_loads = f_sink.blocks[s_cold.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::Load { .. }))
+            .count();
+        assert_eq!(entry_loads, 1, "only `tag` load should remain in branch block!");
+        assert_eq!(cold_loads, 2, "both cold-only loads must sink into s_cold!");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf_le = crate::emit_a64::compile_fn(&f_le).expect("compile _w134_le_load_idx");
+            let nf_sk = crate::emit_a64::compile_fn(&f_sink).expect("compile _w134_sink_branch_loads");
+            let jit = jit_load_natives(vec![
+                ("_w134_le_load_idx", nf_le),
+                ("_w134_sink_branch_loads", nf_sk),
+            ]);
+            let fle: extern "C" fn(*const u8, u64) -> u32 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w134_le_load_idx")).unwrap() as usize) };
+            let bytes = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+            assert_eq!(fle(bytes.as_ptr(), 1), 0x2211);
+            assert_eq!(fle(bytes.as_ptr(), 4), 0x5544);
+            let fsk: extern "C" fn(*const u64) -> u64 = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w134_sink_branch_loads")).unwrap() as usize)
+            };
+            let hot_buf = [0u64, 0, 100, 200];
+            let cold_buf = [1u64, 0, 100, 200];
+            assert_eq!(fsk(hot_buf.as_ptr()), 0);
+            assert_eq!(fsk(cold_buf.as_ptr()), 300);
         }
     }
 }

@@ -968,7 +968,7 @@ Usage:
   concorde precompile-std [--target <triple>] [--out <path>] [--sysroot <dir>]
   concorde precompile <lib.rs> [--crate-type lib] [-o <path.cpack>] [OPTIONS]
   concorde store [status | clear]
-  concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--filter <bin>] -- <cmd> [args...]
+  concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--repeat <N>] [--min-samples <M>] -- <cmd> [args...]
  concorde superopt-mine [--db <path>] [--generations <N>] [--population <N>] [--status]
   concorde cargo [--fast] [--incremental | --no-incremental] <cargo-args...>
   concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
@@ -1084,12 +1084,16 @@ Set `CONCORDE_NO_STORE=1` to bypass the global store completely.";
 
 const USAGE_PGO_SAMPLE: &str = "\
 usage:
-  concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--filter <bin>] -- <cmd> [args...]
+  concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--repeat <N>] [--min-samples <M>] \\
+    [--filter <bin>] -- <cmd> [args...]
   concorde pgo-sample --out <file.ccprof> --from-sample <sample.txt> [--filter <bin>]
   concorde pgo-sample --out <file.ccprof> --from-pcs <pcs.txt> --binary <macho> [--slide <hex>]
+  concorde pgo-sample --out <file.ccprof> --merge <a.ccprof> --merge <b.ccprof> ...
   concorde pgo-sample --inspect <file.ccprof>
 
-Collects or imports hardware/sampling profiles into portable `.ccprof` format for `--pgo-profile`.";
+Collects or imports hardware/sampling profiles into portable `.ccprof` format for `--pgo-profile`.
+Use `--repeat <N>` and/or `--min-samples <M>` to sample short-lived commands across multiple shots
+(parsing Mach-O symbols once and merging all shots in-process).";
 
 const USAGE_SUPEROPT_MINE: &str = "\
 usage:

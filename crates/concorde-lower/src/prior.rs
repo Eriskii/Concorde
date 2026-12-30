@@ -21,11 +21,108 @@ use crate::inst::{Key, kind};
 use crate::merge::Shift;
 use crate::refs::Refs;
 use crate::worklist::{Stub, What, class};
+use concorde_check::on_demand::ON_DEMAND_CLOSURE_BIT;
 use concorde_check::remap::DefMap;
 use concorde_codegen::ir::FuncId;
 use concorde_ty::consts::{CONST_TAG, EMPTY_LIST, UNSET, ck};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::{FxMap, dyn_parts};
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+
+const OVERFLOW_CLOSURE_BIT: u32 = 1 << 29;
+const CLOSURE_SHIFT: u32 = 9;
+const MULTI_TAG: u32 = 0x8000_0000;
+
+/// Flat hash -> form-index table storing single hits inline (`u32`, zero per-entry `Vec` allocations) and spilling
+/// only rare 64-bit hash collisions to `multi`.
+#[derive(Default)]
+pub(crate) struct FormIndex {
+    map: FxMap<u64, u32>,
+    multi: Vec<Vec<u32>>,
+}
+
+impl FormIndex {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self { map: FxMap::with_capacity_and_hasher(cap, Default::default()), multi: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, h: u64, g: u32) {
+        debug_assert!(g & MULTI_TAG == 0);
+        match self.map.entry(h) {
+            Entry::Vacant(e) => {
+                e.insert(g);
+            }
+            Entry::Occupied(mut e) => {
+                let prev = *e.get();
+                if prev & MULTI_TAG != 0 {
+                    self.multi[(prev & !MULTI_TAG) as usize].push(g);
+                } else {
+                    let bi = self.multi.len() as u32;
+                    self.multi.push(vec![prev, g]);
+                    *e.get_mut() = MULTI_TAG | bi;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find(&self, h: u64, pred: impl Fn(u32) -> bool) -> Option<u32> {
+        let v = *self.map.get(&h)?;
+        if v & MULTI_TAG == 0 {
+            pred(v).then_some(v)
+        } else {
+            self.multi[(v & !MULTI_TAG) as usize].iter().copied().find(|&g| pred(g))
+        }
+    }
+
+    /// Builds a `FormIndex` over `forms`, computing 64-bit form hashes in parallel on `shared_pool()` for large builds.
+    pub(crate) fn build_parallel(forms: &[Arc<[u32]>]) -> Self {
+        let n = forms.len();
+        let mut idx = Self::with_capacity(n);
+        let pool = concorde_cpu::shared_pool();
+        if n >= 4096 && pool.threads() >= 2 {
+            const CHUNK: usize = 1024;
+            let mut hashes = vec![0u64; n];
+            #[derive(Clone, Copy)]
+            struct Out(*mut u64);
+            // SAFETY: each worker writes disjoint index slices `lo..hi` of `hashes`.
+            unsafe impl Send for Out {}
+            unsafe impl Sync for Out {}
+            impl Out {
+                #[inline]
+                fn p(self) -> *mut u64 {
+                    self.0
+                }
+            }
+            let out = Out(hashes.as_mut_ptr());
+            let n_chunks = n.div_ceil(CHUNK);
+            pool.for_each_claimed(n_chunks, 1, |ci| {
+                let lo = ci * CHUNK;
+                let hi = (lo + CHUNK).min(n);
+                for (i, form) in forms[lo..hi].iter().enumerate() {
+                    let h = crate::shards::form_hash(form);
+                    // SAFETY: `lo + i < n` and disjoint across chunks.
+                    unsafe { *out.p().add(lo + i) = h };
+                }
+            });
+            for (g, h) in hashes.into_iter().enumerate() {
+                idx.push(h, g as u32);
+            }
+        } else {
+            for (g, f) in forms.iter().enumerate() {
+                idx.push(crate::shards::form_hash(f), g as u32);
+            }
+        }
+        idx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, h: u64, g: u32) -> bool {
+        self.find(h, |x| x == g).is_some()
+    }
+}
 
 /// What a lowering's functions depend on beyond their keys (`Cx` settings): a later lowering takes a prior one's
 /// functions only when these are the same (a program with a `#[global_allocator]`, its own `#[panic_handler]`, exported
@@ -59,8 +156,8 @@ pub struct Prior {
     pub(crate) prefix: Prefix,
     /// The canonical forms of the instances the shards claimed and of the base's instances with arguments, their merged
     /// ids, and the forms by hash (`shards::form_hash`).
-    pub(crate) forms: Vec<Vec<u32>>,
-    pub(crate) by_hash: FxMap<u64, Vec<u32>>,
+    pub(crate) forms: Vec<Arc<[u32]>>,
+    pub(crate) by_hash: FormIndex,
     pub(crate) fid: Vec<u32>,
     /// The functions without generic arguments by def (`(def, merged id)`, sorted): the roots and the base's.
     pub(crate) items: Vec<(u32, u32)>,
@@ -90,6 +187,17 @@ pub struct Prior {
     pub adts: Option<std::sync::Arc<concorde_layout::AdtTable>>,
     /// Per-def cached attribute bits (`Shared::snapshot_attr_bits`) for zero-GPU pack-only dirty lowering.
     pub attr_bits: Vec<u32>,
+}
+
+impl Prior {
+    /// Retains only prefix-crate (`def < max_prefix_def`) statics, initializers, values, and non-generic items so
+    /// cached registry lowers (`<store>/ccs/`) never leak stale workspace defs across user edits.
+    pub fn prune_to_prefix(&mut self, max_prefix_def: u32) {
+        self.statics.retain(|&d, _| d < max_prefix_def);
+        self.init_of.retain(|&d, _| d < max_prefix_def);
+        self.val_of.retain(|&d, _| d < max_prefix_def);
+        self.items.retain(|&(d, _)| d < max_prefix_def);
+    }
 }
 
 /// A prior lowering as a later one of the same world takes it: the prior, and the maps between its interner and defs
@@ -145,12 +253,29 @@ impl OnPrior {
         if d == UNSET || d < self.defs.n_real {
             return Some(d);
         }
+        if d & ON_DEMAND_CLOSURE_BIT != 0 {
+            let owner = (d & !ON_DEMAND_CLOSURE_BIT) >> CLOSURE_SHIFT;
+            return ((d & OVERFLOW_CLOSURE_BIT) == 0 && owner < self.defs.n_real).then_some(d);
+        }
         if let Some(&h) = self.synth_inv.get(&d) {
             return Some(h);
         }
         // The prior's closures (numbered from `n_defs` there) are numbers reserved from `closure_base` on here; the defs
         // between are this world's own.
         d.checked_sub(self.defs.closure_base)?.checked_add(self.defs.n_defs)
+    }
+
+    /// Maps a prior def into this world (`None` if outside the shared prefix when `!same_world`).
+    fn def_here(&self, d: u32) -> Option<u32> {
+        if d == UNSET {
+            return Some(UNSET);
+        }
+        if !self.same_world && d & ON_DEMAND_CLOSURE_BIT != 0 {
+            let owner = (d & !ON_DEMAND_CLOSURE_BIT) >> CLOSURE_SHIFT;
+            return ((d & OVERFLOW_CLOSURE_BIT) == 0 && owner < self.defs.n_real).then_some(d);
+        }
+        let r = self.defs.def(d);
+        (r != UNSET).then_some(r)
     }
 
     /// The merged id of the prior's function for `key` (named in `tcx`, an interner that extends the one the remap
@@ -166,7 +291,7 @@ impl OnPrior {
         let form = canon::canon_key_with(tcx, &HostOlds { on: self }, key)?;
         let h = crate::shards::form_hash(&form);
         let p = &self.prior;
-        let g = p.by_hash.get(&h)?.iter().copied().find(|&g| p.forms[g as usize] == form)?;
+        let g = p.by_hash.find(h, |g| p.forms[g as usize].as_ref() == form.as_slice())?;
         Some(FuncId(p.fid[g as usize]))
     }
 
@@ -176,7 +301,7 @@ impl OnPrior {
             PKey::None => None,
             PKey::Item(d) => Some(Key::item(self.defs.def(d), vec![])),
             PKey::Form(g) => {
-                let mut m = HostToHere { on: self };
+                let mut m = HostToHere { on: self, hit_unset: false };
                 canon::decanon_with(dst, &self.prior.forms[g as usize], &mut m)
             }
         }
@@ -284,7 +409,7 @@ impl OnPrior {
             dst,
             words,
             lk,
-            |_, d| Some(d),
+            |_, d| self.def_here(d),
             |dst, e| self.arg_here(dst, e),
             |dst, sub| self.list_here(dst, sub, Lk::Args),
         )?;
@@ -329,6 +454,7 @@ impl Olds for HostOlds<'_> {
 /// A canonical form of the prior read into this world's interner.
 struct HostToHere<'o> {
     on: &'o OnPrior,
+    hit_unset: bool,
 }
 
 impl OldsIn for HostToHere<'_> {
@@ -342,12 +468,18 @@ impl OldsIn for HostToHere<'_> {
     }
 
     fn def(&mut self, d: u32) -> u32 {
-        self.on.defs.def(d)
+        match self.on.def_here(d) {
+            Some(r) => r,
+            None => {
+                self.hit_unset = true;
+                UNSET
+            }
+        }
     }
 }
 
 /// Canonical forms, their indices by hash, and their merged ids.
-pub(crate) type Forms = (Vec<Vec<u32>>, FxMap<u64, Vec<u32>>, Vec<u32>);
+pub(crate) type Forms = (Vec<Arc<[u32]>>, FormIndex, Vec<u32>);
 
 /// What `shards::run` keeps of a lowering for `Prior` (`Opts::keep`); `lower_all` adds the rest (`Prior::of`).
 pub(crate) struct Kept {
@@ -372,9 +504,6 @@ pub(crate) struct Kept {
 /// without arguments, and its reference logs after this lowering's (as the replay numbered them). The rest (statics,
 /// initializers, the replay's ranges, stubs and counts, `CallExt` ops) already covers both.
 pub(crate) fn chain(mut k: Kept, on: &OnPrior, tcx: &mut Tcx) -> Kept {
-    if !on.same_world {
-        return k;
-    }
     let p = &on.prior;
     let (forms, by_hash, fid) = &mut k.claims;
     // In the order of the functions (the claims' order is the shards' timing): what reading them back interns comes
@@ -382,13 +511,33 @@ pub(crate) fn chain(mut k: Kept, on: &OnPrior, tcx: &mut Tcx) -> Kept {
     let mut order: Vec<usize> = (0..p.forms.len()).collect();
     order.sort_unstable_by_key(|&g| p.fid[g]);
     for g in order {
-        let Some(key) = canon::decanon(tcx, &p.forms[g]) else { continue };
+        let key = if on.same_world {
+            let Some(key) = canon::decanon(tcx, &p.forms[g]) else { continue };
+            key
+        } else {
+            let mut m = HostToHere { on, hit_unset: false };
+            let Some(key) = canon::decanon_with(tcx, &p.forms[g], &mut m) else { continue };
+            if m.hit_unset {
+                continue;
+            }
+            key
+        };
         let Some(form) = canon::canon_key(tcx, k.prefix, &key) else { continue };
-        by_hash.entry(crate::shards::form_hash(&form)).or_default().push(forms.len() as u32);
-        forms.push(form);
+        by_hash.push(crate::shards::form_hash(&form), forms.len() as u32);
+        forms.push(Arc::from(form));
         fid.push(p.fid[g]);
     }
-    k.roots.extend(p.items.iter().copied());
+    if on.same_world {
+        k.roots.extend(p.items.iter().copied());
+    } else {
+        for &(d, f) in &p.items {
+            if let Some(hd) = on.def_here(d)
+                && hd != UNSET
+            {
+                k.roots.push((hd, f));
+            }
+        }
+    }
     k.logs.extend(p.logs.iter().cloned());
     k
 }
@@ -419,8 +568,8 @@ impl Prior {
                 items.push((key.def, f));
             } else if let Some(form) = canon::canon_key(&tcx, k.prefix, &key) {
                 let g = forms.len() as u32;
-                by_hash.entry(crate::shards::form_hash(&form)).or_default().push(g);
-                forms.push(form);
+                by_hash.push(crate::shards::form_hash(&form), g);
+                forms.push(Arc::from(form));
                 fid.push(f);
                 if let Some(x) = keys.get_mut(f as usize) {
                     *x = PKey::Form(g);

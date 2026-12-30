@@ -250,8 +250,11 @@ pub struct Expander {
     pub(crate) derive_rule_names: concorde_cpu::FxSet<u32>,
     /// `attr_rule_names.len()` when the scan last looked for attribute macros (`attr_scan`).
     attr_names_scanned: usize,
-    /// `Renames::rev` when `attr_scan` last ran across the arena (so macro-emitted `use`s / `as` renames re-scan).
+    /// `Renames::mod_rev` when `attr_scan` last ran across the arena (so module-level macro-emitted `use`s re-scan).
     pub(crate) attr_uses_rev: u64,
+    /// Lower node bound for full `attr_scan` rescans (`prefix_arena_len` on snapshot builds, skipping upstream crates
+    /// that were already fully expanded before downstream crates loaded).
+    pub(crate) attr_scan_floor: usize,
     /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
     pub(crate) attr_pending: Vec<u32>,
     /// Built-in derive helper attribute bitmask (`default`, `pointee`, `coerce_shared`) recorded on items whose
@@ -400,6 +403,7 @@ impl Expander {
             derive_rule_names: Default::default(),
             attr_names_scanned: 0,
             attr_uses_rev: 0,
+            attr_scan_floor: 0,
             attr_pending: vec![],
             builtin_item_helpers: Default::default(),
             attr_value_pending: vec![],
@@ -417,6 +421,12 @@ impl Expander {
     #[inline]
     pub(crate) fn bump_item_epoch(&mut self) {
         self.item_epoch = self.item_epoch.wrapping_add(1);
+    }
+
+    /// Sets the lower arena node bound for full `attr_scan` rescans (e.g. `prefix_arena_len` on restored snapshots so
+    /// already-expanded upstream crates are never rescanned when downstream workspace crates emit `use` items).
+    pub fn set_attr_scan_floor(&mut self, floor: usize) {
+        self.attr_scan_floor = floor;
     }
 
     /// Inserts `(node -> idx)` into `exp_of`, recording `node` in `body_attr_exps` when it is a non-macro statement
@@ -524,6 +534,7 @@ impl Expander {
             derive_rule_names: Default::default(),
             attr_names_scanned: self.attr_names_scanned,
             attr_uses_rev: self.attr_uses_rev,
+            attr_scan_floor: self.attr_scan_floor,
             attr_pending: vec![],
             builtin_item_helpers: Default::default(),
             attr_value_pending: vec![],

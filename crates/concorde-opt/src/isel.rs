@@ -4001,18 +4001,22 @@ impl<'a> SelCx<'a> {
                 {
                     arg_gpr_mask |= 1u32 << my_phys;
                 }
+                let mut block_tail_call = false;
                 if let CallTarget::Direct(callee_fid) = *target
                     && let Some(p) = self.pin_plan
                 {
                     let cg = p.global_base_info_for(callee_fid);
                     if self.pin_info.global_pins.should_block_tail_call(cg.reserved_gpr_mask) {
-                        return None;
-                    }
-                    if let Some((_, preg)) = self.pin_info.global_pins.pinned_global
+                        arg_gpr_mask |= cg.reserved_gpr_mask;
+                        block_tail_call = true;
+                    } else if let Some((_, preg)) = self.pin_info.global_pins.pinned_global
                         && cg.pinned_global.is_some_and(|(_, cr)| cr == preg)
                     {
                         arg_gpr_mask |= 1u32 << preg.phys_reg();
                     }
+                }
+                if !block_tail_call && self.pin_info.should_block_tail_call_any(arg_gpr_mask) {
+                    block_tail_call = true;
                 }
                 let mt = match *target {
                     CallTarget::Direct(fid) => MCallTarget::Direct(fid),
@@ -4026,7 +4030,28 @@ impl<'a> SelCx<'a> {
                 if !moves.is_empty() {
                     out.push(MInst::ParCopy(moves));
                 }
-                out.push(MInst::TailCall { target: mt, arg_gpr_mask, arg_fpr_mask });
+                if block_tail_call {
+                    // Soundness: a context/global `BoundaryRoot` epilogue restores its pinned callee-saved reg, so
+                    // it MUST NOT tail-call a `PinnedCallee` expecting that reg live! Lower to `Call + Ret` (matching
+                    // `x64/isel.rs:6734`) instead of bailing out the entire function to `-O0` stencils!
+                    self.mf.has_calls = true;
+                    let ret_gpr_mask = 0x00FFu16; // x0..=x7 (all AAPCS64 integer return regs)
+                    let ret_fpr_mask = 0x0Fu8; // v0..=v3 (all AAPCS64 FP/SIMD return regs)
+                    out.push(MInst::Call {
+                        target: mt,
+                        arg_gpr_mask,
+                        arg_fpr_mask,
+                        ret_gpr_mask,
+                        ret_fpr_mask,
+                        lpad: None,
+                        lpad_catch: false,
+                        clobber_gpr: u32::MAX,
+                        clobber_fpr: u32::MAX,
+                    });
+                    out.push(MInst::Ret { ret_gpr_mask, ret_fpr_mask });
+                } else {
+                    out.push(MInst::TailCall { target: mt, arg_gpr_mask, arg_fpr_mask });
+                }
             }
             Terminator::Trap | Terminator::Unreachable => {
                 out.push(MInst::Trap);
@@ -4176,6 +4201,80 @@ mod tests {
                 && mul_u16.iter().any(|i| matches!(i, MInst::Cset { cond: Cond::Ne, .. }))
                 && !mul_u16.iter().any(|i| matches!(i, MInst::IntOvf { .. } | MInst::MovImm { .. })),
             "I32 MulU #16 must lower to lsl #4 + tst #0xF000_0000 + cset ne: {mul_u16:?}"
+        );
+    }
+
+    #[test]
+    fn wave134_global_boundary_root_tail_call_lowers_to_call_ret_not_bailout() {
+        use crate::prefetch::{
+            ContextPinPlan, ContextPinStats, FnContextRole, GlobalBasePinPlan, GlobalBasePinStats, GlobalBaseRole,
+            GlobalBaseSetupSite, PinnedAbiReg,
+        };
+
+        // fid=0 (`GlobalBaseRole::BoundaryRoot` saving `x26`) executes a `Terminator::TailCall` to
+        // fid=1 (`GlobalBaseRole::PinnedCallee` expecting `x26` live!). `isel` MUST NOT return `None`
+        // (stencil fallback), and MUST lower to `MInst::Call + MInst::Ret` preserving `x26` across the call!
+        let mut f = SsaFn::new(0, "t".into());
+        let bb0 = f.new_block();
+        let p0 = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p0));
+        f.blocks[bb0.index()].insts.push(Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[bb0.index()].term = Terminator::TailCall {
+            target: CallTarget::Direct(1),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, p0)],
+        };
+
+        let gb = GlobalBasePinPlan {
+            roles: vec![
+                GlobalBaseRole::BoundaryRoot {
+                    setup_sites: vec![GlobalBaseSetupSite {
+                        reg: PinnedAbiReg::Arm64X26,
+                        cluster_id: 0,
+                        global: GlobalKind::Data(0),
+                        block: bb0,
+                        inst_idx: 0,
+                        callee: 1,
+                    }],
+                },
+                GlobalBaseRole::PinnedCallee {
+                    cluster_id: 0,
+                    reg: PinnedAbiReg::Arm64X26,
+                    global: GlobalKind::Data(0),
+                    materializations_eliminated: 1,
+                },
+            ],
+            clusters: Vec::new(),
+            stats: GlobalBasePinStats::default(),
+        };
+        let plan = ContextPinPlan {
+            reg: PinnedAbiReg::Arm64X28,
+            regs: PinnedAbiReg::triple_arm64().to_vec(),
+            roles: vec![FnContextRole::Unpinned; 2],
+            clusters: Vec::new(),
+            stats: ContextPinStats::default(),
+            global_bases: gb,
+        };
+
+        let mf = select_fn_with_context_pin(&f, Some(&plan))
+            .expect("GlobalBase BoundaryRoot TailCall must lower to Call+Ret, never bail out!");
+        assert!(mf.has_calls, "lowered Call+Ret must set has_calls");
+        let x26_bit = 1u32 << 26;
+        let b0 = &mf.blocks[0].insts;
+        assert!(
+            b0.iter().any(|i| matches!(
+                i,
+                MInst::Call { target: MCallTarget::Direct(1), arg_gpr_mask, .. }
+                    if (*arg_gpr_mask & x26_bit) != 0
+            )),
+            "must emit Call(Direct(1)) keeping x26 live in arg_gpr_mask: {b0:?}"
+        );
+        assert!(
+            b0.iter().any(|i| matches!(i, MInst::Ret { ret_gpr_mask: 0x00FF, ret_fpr_mask: 0x0F })),
+            "must emit Ret preserving full AAPCS64 return regs: {b0:?}"
+        );
+        assert!(
+            !b0.iter().any(|i| matches!(i, MInst::TailCall { .. })),
+            "must NEVER emit raw TailCall out of a GlobalBase BoundaryRoot: {b0:?}"
         );
     }
 }

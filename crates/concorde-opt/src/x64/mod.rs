@@ -6793,4 +6793,148 @@ mod tests {
             assert_eq!(code, 77, "Rosetta 2 SSSE3 pshufb ror8/ror24 mismatch: {code}");
         }
     }
+
+    #[test]
+    fn w134_ziplo_ziphi_setfcc_and_scratch_copy_prop_live_rosetta() {
+        use crate::ir::{CallInfo, CallTarget, FCmpOp, VecBinOp, VecElem};
+        let t = X64Target::MACOS;
+
+        // 1. `SetFcc(Gt/Ge) + Test + CMov` fusion + `SCRATCH_GPR` copy-prop (`mov r10, r11; load [r11+rdi]`).
+        let mut mfp = mir::X64Func::test_new(
+            1,
+            vec![mir::X64Block::test_new(vec![
+                mir::X64Inst::UComi { is64: false, lhs: mir::X64Reg::phys(0), rhs: mir::X64Reg::phys(1) },
+                mir::X64Inst::SetFcc { dst: mir::X64Reg::phys(mir::RAX), op: FCmpOp::Gt },
+                mir::X64Inst::Test { is64: false, lhs: mir::X64Reg::phys(mir::RAX), rhs: mir::X64Reg::phys(mir::RAX) },
+                mir::X64Inst::CMov {
+                    dst: mir::X64Reg::phys(mir::RDX),
+                    is64: true,
+                    cc: mir::X64Cc::Ne,
+                    fval: mir::X64Reg::phys(mir::RDX),
+                    tval: mir::X64Reg::phys(mir::RSI),
+                },
+                mir::X64Inst::Mov {
+                    dst: mir::X64Reg::phys(mir::SCRATCH_GPR),
+                    src: mir::X64Reg::phys(mir::R10),
+                    class: mir::X64RegClass::Gpr,
+                },
+                mir::X64Inst::Load {
+                    dst: mir::X64Reg::phys(mir::RAX),
+                    size: mir::X64MemSize::U64,
+                    mem: mir::X64Mem::Sib {
+                        base: mir::X64Reg::phys(mir::SCRATCH_GPR),
+                        idx: mir::X64Reg::phys(mir::RDI),
+                        scale: 1,
+                        disp: 0,
+                    },
+                },
+                mir::X64Inst::Ret { ret_gpr_mask: (1 << mir::RAX) | (1 << mir::RDX), ret_xmm_mask: 0 },
+            ])],
+            X64Features::MACOS,
+        );
+        peep::run(&mut mfp);
+        let ins = &mfp.blocks[0].insts;
+        assert!(!ins.iter().any(|i| matches!(i, mir::X64Inst::SetFcc { .. } | mir::X64Inst::Test { .. })));
+        assert!(ins.iter().any(|i| matches!(i, mir::X64Inst::CMov { cc: mir::X64Cc::A, .. })));
+        assert!(ins.iter().any(|i| matches!(
+            i,
+            mir::X64Inst::Load { mem: mir::X64Mem::Sib { base, .. }, .. } if *base == mir::X64Reg::phys(mir::R10)
+        )));
+
+        // 2. `VecBinOp::ZipLo` / `ZipHi` across `I32`, `I64`, `I8`, `I16`, `F32`, `F64` (SSE2 & AVX) + live Rosetta 2!
+        let mut fz = SsaFn::new(1, "_w134_zip".into());
+        let b0 = fz.new_block();
+        let [pa, pb, po] = new_vals(&mut fz, Ty::Ptr);
+        let [va, vb, zl32, zh32, zl64, zh64, zf32, zmix] = new_vals(&mut fz, Ty::V128);
+        fz.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, pa),
+            (AbiReg::Gpr(1), Ty::Ptr, pb),
+            (AbiReg::Gpr(2), Ty::Ptr, po),
+        ];
+        fz.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: po, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::VecLoad { dst: va, ptr: pa, off: 0 },
+            Inst::VecLoad { dst: vb, ptr: pb, off: 0 },
+            Inst::VecBin { dst: zl32, elem: VecElem::I32, op: VecBinOp::ZipLo, lhs: va, rhs: vb },
+            Inst::VecBin { dst: zh32, elem: VecElem::I32, op: VecBinOp::ZipHi, lhs: va, rhs: vb },
+            Inst::VecBin { dst: zl64, elem: VecElem::I64, op: VecBinOp::ZipLo, lhs: zl32, rhs: zh32 },
+            Inst::VecBin { dst: zh64, elem: VecElem::I64, op: VecBinOp::ZipHi, lhs: zl32, rhs: zh32 },
+            Inst::VecBin { dst: zf32, elem: VecElem::F32, op: VecBinOp::ZipLo, lhs: zl64, rhs: zh64 },
+            Inst::VecBin { dst: zmix, elem: VecElem::I8, op: VecBinOp::Xor, lhs: zl64, rhs: zf32 },
+            Inst::VecStore { ptr: po, off: 0, val: zl32 },
+            Inst::VecStore { ptr: po, off: 16, val: zh32 },
+            Inst::VecStore { ptr: po, off: 32, val: zmix },
+        ];
+        fz.blocks[b0.index()].term = Terminator::Ret(Vec::new());
+        let nz = compile_fn(&fz, &t).expect("compile zip sse2");
+        let t_avx = X64Target { features: X64Features::V3, ..t };
+        assert!(compile_fn(&fz, &t_avx).is_some(), "compile zip avx");
+
+        let mut fm = SsaFn::new(0, "_main".into());
+        let bm = fm.new_block();
+        let sa = fm.new_slot(16, 16, 0);
+        let sb = fm.new_slot(16, 16, 16);
+        let so = fm.new_slot(48, 16, 32);
+        let [pa2, pb2, po2] = new_vals(&mut fm, Ty::Ptr);
+        let [a0, a1, b0v, b1v, g0, g1, g2, g3] = new_vals(&mut fm, Ty::I64);
+        let [e0, e1, d0, d1, d2, d3, sum, ok, c88, c1, ret] = new_vals(&mut fm, Ty::I64);
+        let ok8 = fm.new_val(Ty::I8);
+        // a = [1, 2, 3, 4], b = [10, 20, 30, 40]
+        // zl32 = [1, 10, 2, 20], zh32 = [3, 30, 4, 40]
+        let aval0 = 1u64 | (2u64 << 32);
+        let aval1 = 3u64 | (4u64 << 32);
+        let bval0 = 10u64 | (20u64 << 32);
+        let bval1 = 30u64 | (40u64 << 32);
+        let exp_lo0 = 1u64 | (10u64 << 32);
+        let exp_lo1 = 2u64 | (20u64 << 32);
+        let exp_hi0 = 3u64 | (30u64 << 32);
+        let exp_hi1 = 4u64 | (40u64 << 32);
+        fm.blocks[bm.index()].insts = vec![
+            Inst::StackAddr { dst: pa2, slot: sa, off: 0 },
+            Inst::StackAddr { dst: pb2, slot: sb, off: 0 },
+            Inst::StackAddr { dst: po2, slot: so, off: 0 },
+            Inst::Const { dst: a0, ty: Ty::I64, val: aval0 },
+            Inst::Const { dst: a1, ty: Ty::I64, val: aval1 },
+            Inst::Const { dst: b0v, ty: Ty::I64, val: bval0 },
+            Inst::Const { dst: b1v, ty: Ty::I64, val: bval1 },
+            Inst::Store { ty: Ty::I64, ptr: pa2, off: 0, val: a0 },
+            Inst::Store { ty: Ty::I64, ptr: pa2, off: 8, val: a1 },
+            Inst::Store { ty: Ty::I64, ptr: pb2, off: 0, val: b0v },
+            Inst::Store { ty: Ty::I64, ptr: pb2, off: 8, val: b1v },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, pa2),
+                    (AbiReg::Gpr(1), Ty::Ptr, pb2),
+                    (AbiReg::Gpr(2), Ty::Ptr, po2),
+                ],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Load { dst: g0, ty: Ty::I64, ptr: po2, off: 0 },
+            Inst::Load { dst: g1, ty: Ty::I64, ptr: po2, off: 8 },
+            Inst::Load { dst: g2, ty: Ty::I64, ptr: po2, off: 16 },
+            Inst::Load { dst: g3, ty: Ty::I64, ptr: po2, off: 24 },
+            Inst::Const { dst: e0, ty: Ty::I64, val: exp_lo0 ^ exp_lo1 },
+            Inst::Const { dst: e1, ty: Ty::I64, val: exp_hi0 ^ exp_hi1 },
+            Inst::IntBin { dst: d0, ty: Ty::I64, op: IntBinOp::Xor, lhs: g0, rhs: g1 },
+            Inst::IntBin { dst: d1, ty: Ty::I64, op: IntBinOp::Xor, lhs: d0, rhs: e0 },
+            Inst::IntBin { dst: d2, ty: Ty::I64, op: IntBinOp::Xor, lhs: g2, rhs: g3 },
+            Inst::IntBin { dst: d3, ty: Ty::I64, op: IntBinOp::Xor, lhs: d2, rhs: e1 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Or, lhs: d1, rhs: d3 },
+            Inst::ICmpImm { dst: ok8, ty: Ty::I64, op: ICmpOp::Eq, lhs: sum, imm: 0 },
+            Inst::ZExt { dst: ok, dst_ty: Ty::I64, src_ty: Ty::I8, src: ok8 },
+            Inst::Const { dst: c88, ty: Ty::I64, val: 88 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::Select { dst: ret, ty: Ty::I64, cond: ok, tval: c88, fval: c1 },
+        ];
+        fm.blocks[bm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        let nm = compile_fn(&fm, &t).expect("main");
+        if let Some(code) = run_rosetta_code("w134_zip", &["_main", "_w134_zip"], vec![Some(nm), Some(nz)]) {
+            assert_eq!(code, 88, "Rosetta 2 SSE2 ZipLo/ZipHi mismatch: {code}");
+        }
+    }
 }

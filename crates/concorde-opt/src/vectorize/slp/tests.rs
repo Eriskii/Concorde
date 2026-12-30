@@ -2303,8 +2303,13 @@ fn wave123_slp_memchr_simd64_vecpack_and_cold_sink_live_jit() {
         assert_eq!(ins64, 0, "expected 0 VecInsert(I64) in loop on {target:?}:\n{}", crate::dump::text(&fv));
         assert_eq!(
             exts_loop,
-            1,
-            "only vpmax exit test VecExtract may stay in loop on {target:?}:\n{}",
+            0,
+            "vpmax exit test collapses to VecAnyTrue leaving 0 VecExtract in loop on {target:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+        assert!(
+            l_insts.iter().any(|i| matches!(i, Inst::VecAnyTrue { .. })),
+            "vpmax exit test must fold to VecAnyTrue on {target:?}:\n{}",
             crate::dump::text(&fv)
         );
         assert_eq!(
@@ -3871,5 +3876,254 @@ fn wave133_slp_vload_cse_swar_shift_vconst_fold_and_inv_hoist_live_jit() {
         f0(a0.as_mut_ptr(), a0.as_mut_ptr(), 3, 0x0102_0304_0506_0708, 0x1112_1314_1516_1718);
         f1(a1.as_mut_ptr(), a1.as_mut_ptr(), 3, 0x0102_0304_0506_0708, 0x1112_1314_1516_1718);
         assert_eq!(a0, a1, "aliasing ps==pd live JIT mismatch (post-store VecLoad must not CSE!)");
+    }
+}
+
+/// Wave 134: Verifies all three `slp.rs` vector upgrades on live ARM64 `MAP_JIT`:
+/// 1. Cold-use `VecExtract` sinking deletes scalar `Load(I64)`s from the hot loop when `fold_vec_packs` creates
+///    a `VecLoad` (`encoding_rs::utf_8::fast_utf8_valid_up_to` redundant `ldp` elimination!).
+/// 2. `extract_i64(MaxU(UnzipEven(v, v), UnzipOdd(v, v)), 0) != 0` collapses to `VecAnyTrue(v) != 0` (`memchr`!).
+/// 3. Call-crossing `VecConst` used `>= 2` times inside a call-free loop clones into the loop preheader!
+#[test]
+fn wave134_slp_cold_load_sink_pairwise_any_true_and_preheader_vconst_clone_live_jit() {
+    use crate::ir::{AbiReg, CallInfo, CallTarget};
+    let mut f = SsaFn::new(0, "w134_slp_upgrades".into());
+    let (b0, pre, lp, cold, done) = (f.new_block(), f.new_block(), f.new_block(), f.new_block(), f.new_block());
+    let (p, n, z, vc_outer, iv, iv_n, ptr_i, ld0, ld1, sp0, v0, v1, eq0, eq1, or_v, ev, od, pm, lo_ex, hit_sum) = (
+        f.new_val(Ty::Ptr),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::Ptr),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+    );
+    f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, n)];
+    // `b0` defines `vc_outer` (0x5a repeated), then jumps to `pre` (with a dummy external call before loop `lp`
+    // in a separate function test? Here we simulate a non-unwinding call in `b0`? No, for live JIT we keep
+    // `b0` call-free in the JIT version and verify preheader clone on a cloned `SsaFn` with a call in `b0`!).
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+        Inst::VecConst { dst: vc_outer, lo: 0x5A5A_5A5A_5A5A_5A5A, hi: 0x5A5A_5A5A_5A5A_5A5A },
+    ];
+    f.blocks[b0.index()].term = Terminator::Jump(pre);
+    f.blocks[pre.index()].term = Terminator::Jump(lp);
+    let off_i = f.new_val(Ty::I64);
+    f.blocks[lp.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(pre, z), (lp, iv_n)] }];
+    f.blocks[lp.index()].insts = vec![
+        Inst::IntBinImm { dst: off_i, ty: Ty::I64, op: IntBinOp::Shl, lhs: iv, imm: 5 },
+        Inst::PtrIdx { dst: ptr_i, base: p, idx: off_i, scale: 0 },
+        Inst::Load { dst: ld0, ty: Ty::I64, ptr: ptr_i, off: 0 },
+        Inst::Load { dst: ld1, ty: Ty::I64, ptr: ptr_i, off: 8 },
+        Inst::VecSplat { dst: sp0, elem: VecElem::I64, src: ld0 },
+        Inst::VecInsert { dst: v0, elem: VecElem::I64, vec: sp0, lane: 1, val: ld1 },
+        Inst::VecLoad { dst: v1, ptr: ptr_i, off: 16 },
+        Inst::VecBin { dst: eq0, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: v0, rhs: vc_outer },
+        Inst::VecBin { dst: eq1, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: v1, rhs: vc_outer },
+        Inst::VecBin { dst: or_v, elem: VecElem::I8, op: VecBinOp::Or, lhs: eq0, rhs: eq1 },
+        Inst::VecBin { dst: ev, elem: VecElem::I8, op: VecBinOp::UnzipEven, lhs: or_v, rhs: or_v },
+        Inst::VecBin { dst: od, elem: VecElem::I8, op: VecBinOp::UnzipOdd, lhs: or_v, rhs: or_v },
+        Inst::VecBin { dst: pm, elem: VecElem::I8, op: VecBinOp::MaxU, lhs: ev, rhs: od },
+        Inst::VecExtract { dst: lo_ex, dst_ty: Ty::I64, elem: VecElem::I64, vec: pm, lane: 0 },
+        Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+    ];
+    let cont = f.new_block();
+    f.blocks[lp.index()].term =
+        Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: lo_ex, imm: 0, then_bb: cold, else_bb: cont };
+    f.blocks[cont.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, rhs: n, then_bb: lp, else_bb: done };
+    // Fix loop phi backedge to come from `cont`!
+    f.blocks[lp.index()].phis[0].args[1].0 = cont;
+    // Cold exit uses `ld0` and `ld1` directly!
+    f.blocks[cold.index()].insts =
+        vec![Inst::IntBin { dst: hit_sum, ty: Ty::I64, op: IntBinOp::Xor, lhs: ld0, rhs: ld1 }];
+    f.blocks[cold.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, hit_sum)]);
+    f.blocks[done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+    f.verify().unwrap();
+
+    // 1. Verify preheader `VecConst` cloning when `b0` contains a call!
+    let mut fc = f.clone();
+    fc.blocks[b0.index()].insts.push(Inst::Call(Box::new(CallInfo {
+        target: CallTarget::Direct(99),
+        args: vec![],
+        rets: vec![],
+        lpad: None,
+        lpad_catch: false,
+    })));
+    fc.verify().unwrap();
+    assert!(run(&mut fc, OptTarget::Arm64Macos) > 0);
+    fc.verify().unwrap();
+    assert!(
+        fc.blocks[pre.index()].insts.iter().any(|i| matches!(i, Inst::VecConst { lo: 0x5A5A_5A5A_5A5A_5A5A, .. })),
+        "call-crossing VecConst used >=2x in call-free loop must clone into preheader:\n{:?}",
+        fc
+    );
+
+    // 2. Verify cold load sinking + `VecAnyTrue` collapse + live ARM64 `MAP_JIT` bit-exactness!
+    let mut fv = f.clone();
+    assert!(run(&mut fv, OptTarget::Arm64Macos) > 0);
+    fv.verify().unwrap();
+    assert!(
+        fv.blocks[lp.index()].insts.iter().all(|i| !matches!(i, Inst::Load { .. })),
+        "folded scalar Load(I64)s used only in cold exit must be sunk out of hot loop:\n{:?}",
+        fv
+    );
+    assert!(
+        fv.blocks[cold.index()].insts.iter().filter(|i| matches!(i, Inst::VecExtract { .. })).count() == 2,
+        "cold exit must receive 2 sunk VecExtract(I64) instructions:\n{:?}",
+        fv
+    );
+    assert!(
+        fv.blocks[lp.index()].insts.iter().any(|i| matches!(i, Inst::VecAnyTrue { .. })),
+        "extract0(MaxU(UnzipEven, UnzipOdd)) != 0 must fold to VecAnyTrue:\n{:?}",
+        fv
+    );
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use crate::vectorize::neon_tests::jit;
+        use concorde_codegen::patch::sym_hash;
+        let nf_s = crate::emit_a64::compile_fn(&f).unwrap();
+        fv.func_id = 1;
+        let nf_v = crate::emit_a64::compile_fn(&fv).unwrap();
+        let j = jit(vec![nf_s, nf_v]);
+        let f0: extern "C" fn(*const u8, u64) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f1: extern "C" fn(*const u8, u64) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        // Miss case (no 0x5A) and hit cases at every byte position 0..32 of chunk 2!
+        let mut buf = vec![0x11u8; 128];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(17).wrapping_add(3)) & 0x7F;
+            if *b == 0x5A {
+                *b = 0x5B;
+            }
+        }
+        assert_eq!(f0(buf.as_ptr(), 4), f1(buf.as_ptr(), 4), "miss case mismatch");
+        for pos in 0..32usize {
+            let mut b2 = buf.clone();
+            b2[64 + pos] = 0x5A;
+            assert_eq!(f0(b2.as_ptr(), 4), f1(b2.as_ptr(), 4), "hit at pos={pos} mismatch");
+        }
+    }
+}
+
+/// Wave 134 (`#4045`): 2-stage `glam` `Mat4 * Vec4` (`t = m * p; r = m_inv * t`) where intermediate `t` feeds 4x
+/// `VecSplat(F32, t_i)` (not a store/Ret/Phi) must seed `TupleOut` from float `VecSplat` groups and pack `t` too!
+#[test]
+fn wave134_slp_float_vec_splat_tuple_seeding_mat4_chain_live_jit() {
+    let mut f = SsaFn::new(0, "_f0".into());
+    let b0 = f.new_block();
+    let pm = f.new_val(Ty::Ptr);
+    let pinv = f.new_val(Ty::Ptr);
+    let pp = f.new_val(Ty::Ptr);
+    let pout = f.new_val(Ty::Ptr);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, pm),
+        (AbiReg::Gpr(1), Ty::Ptr, pinv),
+        (AbiReg::Gpr(2), Ty::Ptr, pp),
+        (AbiReg::Gpr(3), Ty::Ptr, pout),
+    ];
+    let mut insts = vec![
+        Inst::Param { dst: pm, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: pinv, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        Inst::Param { dst: pp, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+        Inst::Param { dst: pout, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
+    ];
+    let mut p = [Val(0); 4];
+    for (k, slot) in p.iter_mut().enumerate() {
+        *slot = f.new_val(Ty::F32);
+        insts.push(Inst::Load { dst: *slot, ty: Ty::F32, ptr: pp, off: (k * 4) as i32 });
+    }
+    // Scalar `t = m * p` (column-major 4x4: 16 scalar FMul + 12 scalar FAdd -> 4 scalar F32 `t[0..4]`).
+    let mut t = [Val(0); 4];
+    for row in 0..4usize {
+        let mut acc = Val(0);
+        for col in 0..4usize {
+            let m_rc = f.new_val(Ty::F32);
+            let prod = f.new_val(Ty::F32);
+            insts.push(Inst::Load { dst: m_rc, ty: Ty::F32, ptr: pm, off: ((col * 4 + row) * 4) as i32 });
+            insts.push(Inst::FltBin { dst: prod, ty: Ty::F32, op: FltBinOp::FMul, lhs: m_rc, rhs: p[col] });
+            if col == 0 {
+                acc = prod;
+            } else {
+                let next = f.new_val(Ty::F32);
+                insts.push(Inst::FltBin { dst: next, ty: Ty::F32, op: FltBinOp::FAdd, lhs: acc, rhs: prod });
+                acc = next;
+            }
+        }
+        t[row] = acc;
+    }
+    // Second stage `r = m_inv * t` feeding 4x `VecSplat(F32, t[col])` and storing `r` to `pout`.
+    let mut racc = Val(0);
+    for col in 0..4usize {
+        let vcol = f.new_val(Ty::V128);
+        let vspl = f.new_val(Ty::V128);
+        let vmul = f.new_val(Ty::V128);
+        insts.push(Inst::VecLoad { dst: vcol, ptr: pinv, off: (col * 16) as i32 });
+        insts.push(Inst::VecSplat { dst: vspl, elem: VecElem::F32, src: t[col] });
+        insts.push(Inst::VecBin { dst: vmul, elem: VecElem::F32, op: VecBinOp::FMul, lhs: vcol, rhs: vspl });
+        if col == 0 {
+            racc = vmul;
+        } else {
+            let vadd = f.new_val(Ty::V128);
+            insts.push(Inst::VecBin { dst: vadd, elem: VecElem::F32, op: VecBinOp::FAdd, lhs: racc, rhs: vmul });
+            racc = vadd;
+        }
+    }
+    insts.push(Inst::VecStore { ptr: pout, off: 0, val: racc });
+    f.blocks[b0.index()].insts = insts;
+    f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    for tgt in [OptTarget::X86_64Macos, OptTarget::Arm64Macos] {
+        let mut fv = f.clone();
+        assert!(run(&mut fv, tgt) > 0, "expected SLP to vectorize t = m * p on {tgt:?}");
+        fv.verify().unwrap();
+        let n_scalar_fbin = fv.blocks[b0.index()].insts.iter().filter(|i| matches!(i, Inst::FltBin { .. })).count();
+        let n_vec_fmul = fv.blocks[b0.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FMul, .. }))
+            .count();
+        assert_eq!(n_scalar_fbin, 0, "all 28 scalar FAdd/FMul of t = m * p must vectorize on {tgt:?}");
+        assert_eq!(n_vec_fmul, 8, "both stages (4 + 4 FMul) must be V128 on {tgt:?}");
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use crate::vectorize::neon_tests::jit;
+        use concorde_codegen::patch::sym_hash;
+        let mut fv = f.clone();
+        fv.func_id = 1;
+        fv.name = "_f1".into();
+        run(&mut fv, OptTarget::Arm64Macos);
+        let j = jit(vec![crate::emit_a64::compile_fn(&f).unwrap(), crate::emit_a64::compile_fn(&fv).unwrap()]);
+        let f0: extern "C" fn(*const f32, *const f32, *const f32, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f1: extern "C" fn(*const f32, *const f32, *const f32, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let m: [f32; 16] = [1.0, 2.0, -3.0, 0.5, 0.25, -1.0, 4.0, 2.0, -0.5, 3.0, 1.0, -2.0, 2.0, 0.5, -1.5, 1.0];
+        let inv: [f32; 16] = [0.5, -1.0, 2.0, 0.25, 1.5, 0.5, -0.75, 1.0, -2.0, 1.25, 0.5, -0.5, 1.0, -0.25, 0.75, 2.0];
+        let pv: [f32; 4] = [1.5, -2.25, 3.0, 0.75];
+        let (mut o0, mut o1) = ([0.0f32; 4], [0.0f32; 4]);
+        f0(m.as_ptr(), inv.as_ptr(), pv.as_ptr(), o0.as_mut_ptr());
+        f1(m.as_ptr(), inv.as_ptr(), pv.as_ptr(), o1.as_mut_ptr());
+        assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "2-stage Mat4*Vec4 live JIT mismatch");
     }
 }

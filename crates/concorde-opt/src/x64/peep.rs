@@ -1666,6 +1666,14 @@ fn run_backward_mov_pass_x64(
                                     set_idx = Some((p, set_cc));
                                     break;
                                 }
+                                X64Inst::SetFcc { dst: sd, op: crate::ir::FCmpOp::Gt } if sd == lhs => {
+                                    set_idx = Some((p, X64Cc::A));
+                                    break;
+                                }
+                                X64Inst::SetFcc { dst: sd, op: crate::ir::FCmpOp::Ge } if sd == lhs => {
+                                    set_idx = Some((p, X64Cc::Ae));
+                                    break;
+                                }
                                 X64Inst::Extend { dst: ed, src: es, src_bits: 8, signed: false, .. }
                                     if ed == lhs && es == lhs && ext_idx.is_none() =>
                                 {
@@ -1966,7 +1974,6 @@ fn run_backward_mov_pass_x64(
                     && d != SCRATCH_GPR
                     && s != RSP
                     && s != RBP
-                    && s != SCRATCH_GPR
                     && (live_gpr & (1u16 << s)) == 0
                 {
                     let lo = i.saturating_sub(16);
@@ -1999,7 +2006,8 @@ fn run_backward_mov_pass_x64(
                         let dm = x64_gpr_def_mask(&insts[j]);
                         if (dm & s_bit) != 0 {
                             if (dm & d_bit) == 0 && !between_touches_d && !between_uses_s {
-                                if let Some(dst_ref) = untied_gpr_dst_mut_x64(&mut insts[j])
+                                if (s != SCRATCH_GPR || !insts[j].scratch_use().0)
+                                    && let Some(dst_ref) = untied_gpr_dst_mut_x64(&mut insts[j])
                                     && *dst_ref == X64Reg::phys(s)
                                 {
                                     *dst_ref = X64Reg::phys(d);
@@ -2011,7 +2019,7 @@ fn run_backward_mov_pass_x64(
                                     insts[i] = X64Inst::Nop;
                                     *any_nop = true;
                                     fused = true;
-                                } else if !flags_read(&insts[j + 1..]) {
+                                } else if s != SCRATCH_GPR && !flags_read(&insts[j + 1..]) {
                                     // Collapse 2-address `add/sub/shl1 s, ...; mov d, s` (with `s` dead & flags dead!)
                                     // into 1 single non-destructive 3-operand `lea d, [s + ...]`!
                                     let s_reg = X64Reg::phys(s);
@@ -2052,7 +2060,7 @@ fn run_backward_mov_pass_x64(
                                 // Post-RA 2-instruction mini-chain `Mov` coalescing:
                                 // `untied_op s, ...; tied_2addr_op s, ...; mov d, s` (with `s` dead & `d` untouched
                                 // in `(k..i)`) -> rename `s -> d` across `[k, j]` and delete `mov d, s`!
-                                if !fused && j > 0 {
+                                if !fused && s != SCRATCH_GPR && j > 0 {
                                     let s_reg = X64Reg::phys(s);
                                     let d_reg = X64Reg::phys(d);
                                     let j_is_tied_s = match insts[j] {
@@ -2391,7 +2399,7 @@ fn eliminate_redundant_moves_x64(
                 continue;
             }
             kill_copy(&mut copy_src, &mut from_inh, 1u16 << d);
-            if d != RSP && d != RBP && d != SCRATCH_GPR && s != RSP && s != RBP && s != SCRATCH_GPR {
+            if d != RSP && d != RBP && s != RSP && s != RBP && s != SCRATCH_GPR {
                 copy_src[d as usize] = s;
                 from_inh[d as usize] = false;
             }

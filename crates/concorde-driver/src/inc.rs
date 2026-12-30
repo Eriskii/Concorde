@@ -1416,6 +1416,7 @@ pub fn record_success_with_capture(
     let need_fp = !pre.is_some_and(|p| p.fp_saved);
     let pre_ast = pre.and_then(|p| p.sig_arena_path.clone());
     let pre_checked = pre.and_then(|p| p.checked_pack_path.clone());
+    let pre_prior = pre.and_then(|p| p.prior_pack_path.clone());
     let (patch_map_path, sig_arena_path, checked_pack_path, prior_pack_path) = if let Some(cap) = capture {
         let pm_p = pm_ref.map(|_| inc_dir.join(format!("patch-{key:032x}.cmap")));
         let ap = inc_dir.join(format!("ast-{key:032x}.ccast"));
@@ -1426,7 +1427,7 @@ pub fn record_success_with_capture(
         let (a_head, a_size, a_pay) =
             (&ast.head.as_slice()[..n], &ast.size.as_slice()[..n], &ast.payload.as_slice()[..n]);
         let checked = &cap.checked_pack;
-        let (pm_res, a_opt, c_opt, p_ok) = std::thread::scope(|s| {
+        let (pm_res, a_opt, c_opt, p_opt) = std::thread::scope(|s| {
             let h_fp = need_fp.then(|| s.spawn(write_fps));
             let h_pm = pm_ref.zip(pm_p).map(|(pm, p)| {
                 s.spawn(move || pm.save(&p).map(|()| p))
@@ -1441,7 +1442,10 @@ pub fn record_success_with_capture(
                 let cp = cp.clone();
                 s.spawn(move || checked.save(&cp).is_ok().then_some(cp))
             });
-            let p_ok = concorde_lower::PriorPack::save(&pp, &cap.on_prior.prior, &cap.base_mod).is_ok();
+            let p_opt = match pre_prior {
+                Some(existing) => Some(existing),
+                None => concorde_lower::PriorPack::save(&pp, &cap.on_prior.prior, &cap.base_mod).is_ok().then_some(pp),
+            };
             let a_opt = pre_ast.or_else(|| h_a.and_then(|h| h.join().ok().flatten()));
             let c_opt = pre_checked.or_else(|| h_c.and_then(|h| h.join().ok().flatten()));
             let pm_res = match h_pm {
@@ -1455,9 +1459,9 @@ pub fn record_success_with_capture(
             if let Some(h) = h_fp {
                 let _ = h.join();
             }
-            (pm_res, a_opt, c_opt, p_ok)
+            (pm_res, a_opt, c_opt, p_opt)
         });
-        (pm_res?, a_opt, c_opt, p_ok.then_some(pp))
+        (pm_res?, a_opt, c_opt, p_opt)
     } else {
         let pm_opt = if let Some(pm) = pm_ref {
             let p = inc_dir.join(format!("patch-{key:032x}.cmap"));
@@ -2291,7 +2295,7 @@ pub(crate) fn load_front_snapshot_with_prefix(
     if (explicit_store_dir.is_some() || cargo_dir.is_some())
         && let Some(store) = crate::store::Store::open_default()
     {
-        let allow_tw = skip_auto_std_pack_reason(cfg, opts).is_none() && !is_cargo_build_script_cfg(cfg);
+        let allow_tw = skip_auto_std_pack_reason(cfg, opts).is_none();
         if skip_auto_std_pack_reason(cfg, opts).is_none() {
             if !is_cargo_build_script_cfg(cfg)
                 && let Some(pref) = prefix

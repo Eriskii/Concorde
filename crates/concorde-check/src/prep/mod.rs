@@ -425,11 +425,12 @@ fn tables<
             let (sym_static, sym_anon) = (sym_of("static"), sym_of("_"));
             (syms, sym_static, sym_anon, file_map(w.0, strips))
         };
+        let site_pieces = if low_threads { 1 } else { threads.clamp(1, 4) };
         let run_sites = move || {
             let (w, dump) = (wr, dr);
             let _s = span("prepare_world: synth & tail sites (beside)");
             let (impl_s, async_sites, tait_s, deleg_sites, discr_sites) =
-                tail::collect_def_sites(dump.0, &w.0.ex, &w.0.merged_old);
+                tail::collect_def_sites(dump.0, &w.0.ex, &w.0.merged_old, site_pieces);
             let bound_s = synth::assoc_bound_sites(dump.0);
             (impl_s, bound_s, async_sites, tait_s, deleg_sites, discr_sites)
         };

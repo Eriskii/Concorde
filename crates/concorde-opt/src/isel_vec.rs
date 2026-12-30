@@ -252,6 +252,12 @@ impl SelCx<'_> {
             self.mark_fused(bi, if is_shr { l } else { r });
             return;
         }
+        if let Some((_, const_side)) = self.match_vec_cmp_zero(elem, op, lhs, rhs)
+            && let Some(di) = self.single_use_in_block(const_side, bi)
+        {
+            self.mark_fused(bi, di);
+            return;
+        }
         for (v, may) in [(rhs, true), (lhs, op != VecBinOp::Sub)] {
             if may
                 && let Some(di) = self.single_use_in_block(v, bi)
@@ -288,6 +294,58 @@ impl SelCx<'_> {
         let (b, i) = self.def_loc[v.index()]?;
         match self.f.blocks[b].insts[i] {
             Inst::Const { ty, val, .. } => Some(val & ty.mask_u64()),
+            _ => None,
+        }
+    }
+
+    /// Returns `(lo, hi)` if `v` is a constant 128-bit vector (`VecConst` or `VecSplat` of a constant).
+    fn const_vec_bits(&self, v: Val) -> Option<(u64, u64)> {
+        let (b, i) = self.def_loc[v.index()]?;
+        match self.f.blocks[b].insts[i] {
+            Inst::VecConst { lo, hi, .. } => Some((lo, hi)),
+            Inst::VecSplat { elem, src, .. } => {
+                let c = self.const_bits(src)?;
+                let bits = elem.bits();
+                let lane = c & (u64::MAX >> (64 - bits));
+                let w = (0..64 / bits).fold(0u64, |acc, k| acc | (lane << (k * bits)));
+                Some((w, w))
+            }
+            _ => None,
+        }
+    }
+
+    /// Matches integer vector comparisons that collapse into a single 1-operand NEON compare-against-zero
+    /// (`cmlt`/`cmge`/`cmeq`/`cmgt`/`cmle #0`), eliminating the `movi` constant register entirely!
+    /// Returns `(neon1_word, const_operand_val)` where the other operand is the dynamic input vector.
+    fn match_vec_cmp_zero(&self, elem: VecElem, op: VecBinOp, lhs: Val, rhs: Val) -> Option<(u32, Val)> {
+        if elem.is_float() {
+            return None;
+        }
+        let bits = elem.bits();
+        let sign_bit = 1u64 << (bits - 1);
+        let splat_eq = |v: Val, lane: u64| -> bool {
+            let Some((lo, hi)) = self.const_vec_bits(v) else { return false };
+            let w = (0..64 / bits).fold(0u64, |acc, k| acc | (lane << (k * bits)));
+            lo == w && hi == w
+        };
+        let sz = size(elem);
+        let (cmlt0, cmge0, cmeq0, cmgt0, cmle0) =
+            (0x4E20_A800 | sz, 0x6E20_8800 | sz, 0x4E20_9800 | sz, 0x4E20_8800 | sz, 0x6E20_9800 | sz);
+        match op {
+            // `u >= sign_bit` or `u > sign_bit - 1` <=> signed `< 0` (`cmlt #0`)
+            VecBinOp::CmGeU if splat_eq(rhs, sign_bit) => Some((cmlt0, rhs)),
+            VecBinOp::CmGtU if splat_eq(rhs, sign_bit - 1) => Some((cmlt0, rhs)),
+            // `sign_bit - 1 >= u` or `sign_bit > u` <=> unsigned `< sign_bit` <=> signed `>= 0` (`cmge #0`)
+            VecBinOp::CmGeU if splat_eq(lhs, sign_bit - 1) => Some((cmge0, lhs)),
+            VecBinOp::CmGtU if splat_eq(lhs, sign_bit) => Some((cmge0, lhs)),
+            VecBinOp::CmLtS if splat_eq(rhs, 0) => Some((cmlt0, rhs)),
+            VecBinOp::CmGtS if splat_eq(lhs, 0) => Some((cmlt0, lhs)),
+            VecBinOp::CmGeS if splat_eq(rhs, 0) => Some((cmge0, rhs)),
+            VecBinOp::CmGtS if splat_eq(rhs, 0) => Some((cmgt0, rhs)),
+            VecBinOp::CmLtS if splat_eq(lhs, 0) => Some((cmgt0, lhs)),
+            VecBinOp::CmGeS if splat_eq(lhs, 0) => Some((cmle0, lhs)),
+            VecBinOp::CmEq if splat_eq(rhs, 0) => Some((cmeq0, rhs)),
+            VecBinOp::CmEq if splat_eq(lhs, 0) => Some((cmeq0, lhs)),
             _ => None,
         }
     }
@@ -468,6 +526,11 @@ impl SelCx<'_> {
         out: &mut Vec<MInst>,
     ) -> Option<()> {
         let d = self.vreg(dst);
+        if let Some((word, const_side)) = self.match_vec_cmp_zero(elem, op, lhs, rhs) {
+            let src = if const_side == rhs { lhs } else { rhs };
+            out.push(MInst::Neon1 { dst: d, src: self.vreg(src), word });
+            return Some(());
+        }
         for (v, acc) in [(rhs, lhs), (lhs, rhs)] {
             let Some(inst) = self.fused_def(v, bi) else { continue };
             if let Inst::VecSplat { src, .. } = *inst {
@@ -574,5 +637,41 @@ mod tests {
             let ok = Inst::VecUn { dst: Val(1), elem, op: VecUnOp::SShrImm(bits - 1), src: Val(0) };
             assert!(fuse(elem, VecBinOp::Add, &ok).is_some(), "must allow max valid shift on {elem:?}");
         }
+    }
+
+    #[test]
+    fn wave134_isel_vec_cmp_zero_fuses_cmlt_cmge_cmeq_zero_movi() {
+        use crate::ir::{AbiReg, SsaFn, Terminator};
+        let mut f = SsaFn::new(0, "t".into());
+        let bb0 = f.new_block();
+        let v_in = f.new_val(Ty::V128);
+        let v_80 = f.new_val(Ty::V128);
+        let v_ge = f.new_val(Ty::V128);
+        let v_z = f.new_val(Ty::V128);
+        let v_eq = f.new_val(Ty::V128);
+        f.params.push((AbiReg::Fpr(0), Ty::V128, v_in));
+        f.blocks[bb0.index()].insts = vec![
+            Inst::Param { dst: v_in, ty: Ty::V128, reg: AbiReg::Fpr(0) },
+            Inst::VecConst { dst: v_80, lo: 0x8080_8080_8080_8080, hi: 0x8080_8080_8080_8080 },
+            Inst::VecBin { dst: v_ge, elem: VecElem::I8, op: VecBinOp::CmGeU, lhs: v_in, rhs: v_80 },
+            Inst::VecConst { dst: v_z, lo: 0, hi: 0 },
+            Inst::VecBin { dst: v_eq, elem: VecElem::I32, op: VecBinOp::CmEq, lhs: v_ge, rhs: v_z },
+        ];
+        f.blocks[bb0.index()].term = Terminator::Ret(vec![(AbiReg::Fpr(0), Ty::V128, v_eq)]);
+
+        let mf = crate::isel::select_fn(&f).expect("isel vec cmp zero");
+        let ins = &mf.blocks[0].insts;
+        assert!(
+            !ins.iter().any(|i| matches!(i, MInst::VecMovi { .. })),
+            "CmGeU #0x80 and CmEq #0 must fuse away both VecMovi constants: {ins:?}"
+        );
+        assert!(
+            ins.iter().any(|i| matches!(i, MInst::Neon1 { word: 0x4E20_A800, .. })),
+            "CmGeU(I8, 0x80) must emit cmlt.16b #0 (0x4E20_A800): {ins:?}"
+        );
+        assert!(
+            ins.iter().any(|i| matches!(i, MInst::Neon1 { word: 0x4EA0_9800, .. })),
+            "CmEq(I32, 0) must emit cmeq.4s #0 (0x4EA0_9800): {ins:?}"
+        );
     }
 }

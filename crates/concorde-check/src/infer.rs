@@ -171,6 +171,19 @@ impl Infer {
         self.shallow_chain(tcx, t, b)
     }
 
+    /// Read-only `shallow` without path compression (for shared-borrow predicates such as `Tcx::any_node`).
+    #[inline]
+    pub fn shallow_ro(&self, tcx: &Tcx, mut t: u32) -> u32 {
+        while let Some((v, _)) = tcx.as_infer(t) {
+            let b = self.ivar[v as usize];
+            if b == UNSET {
+                break;
+            }
+            t = b;
+        }
+        t
+    }
+
     #[cold]
     fn shallow_chain(&mut self, tcx: &Tcx, start: u32, mut t: u32) -> u32 {
         let mut n = 1u32;

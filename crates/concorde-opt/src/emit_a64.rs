@@ -7623,11 +7623,12 @@ pub(crate) mod tests {
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ccmp, false, true);
         let b0_ins = &mf_ccmp.blocks[0].insts;
+        let bconds = b0_ins.iter().filter(|i| matches!(i, MInst::BCond { .. })).count();
         assert!(
             b0_ins.iter().any(|i| matches!(i, MInst::CCmpReg { .. }))
                 && b0_ins.iter().filter(|i| matches!(i, MInst::CCmpImm { .. })).count() >= 2
-                && b0_ins.iter().filter(|i| matches!(i, MInst::BCond { .. })).count() == 1,
-            "all 4 conditions (imm12=200 + Tbz + TstImm) must collapse into 1 BCond in bb0: {b0_ins:?}"
+                && (bconds == 1 || (bconds == 0 && b0_ins.iter().any(|i| matches!(i, MInst::Cset { .. })))),
+            "4 conditions (imm12=200 + Tbz + TstImm) must fold to <=1 BCond or branchless Cset: {b0_ins:?}"
         );
         let nf_ccmp = emit_mfunc_for_target(&mf_ccmp, A64Target::Macos).expect("emit ccmp chain");
 

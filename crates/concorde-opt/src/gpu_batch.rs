@@ -11,6 +11,7 @@
 //! `FlatSsaBatch` buffers run through a bit-identical CPU reference implementation.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use concorde_codegen::ir::{NativeFn, NativeUnwind};
@@ -18,28 +19,36 @@ use concorde_cpu::shared_pool;
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, ensure_cap};
 
 use crate::ir::{
-    AbiReg, Block, BlockId, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, Phi, SlotId, SsaFn,
-    Terminator, Ty, Val,
+    AbiReg, AtomicOrd, Block, BlockId, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, Phi, SlotId,
+    SsaFn, Terminator, Ty, Val,
 };
 
-/// Maximum basic blocks per GPU-eligible small acyclic function.
+/// Maximum basic blocks per GPU-eligible small acyclic function (Stage-3 optimizer).
 pub const MAX_BLOCKS: usize = 4;
-/// Maximum total instructions per GPU-eligible function.
+/// Maximum basic blocks per Phase-3 GPU ARM64 codegen acyclic function.
+pub const MAX_CG_BLOCKS: usize = 8;
+/// Maximum total instructions per Stage-3 GPU-eligible function.
 pub const MAX_INSTS: usize = 64;
+/// Maximum total instructions per Phase-3 GPU ARM64 codegen function.
+pub const MAX_CG_INSTS: usize = 128;
 /// Maximum SSA values per GPU-eligible function (fits liveness + const masks in a single `u64`).
 pub const MAX_VALS: usize = 64;
-/// Maximum `Phi` nodes per GPU-eligible function.
+/// Maximum `Phi` nodes per Stage-3 GPU-eligible function.
 pub const MAX_PHIS: usize = 16;
+/// Maximum `Phi` nodes per Phase-3 GPU ARM64 codegen function.
+pub const MAX_CG_PHIS: usize = 24;
 /// Maximum incoming predecessor edges per `Phi` node.
 pub const MAX_PHI_ARGS: usize = 4;
 /// Maximum return values per `Terminator::Ret`.
 pub const MAX_RETS: usize = 2;
 /// Maximum ARM64 `u32` instruction words emitted per leaf function by `arm64_codegen_small_fns`.
 pub const MAX_CODEGEN_WORDS: usize = 256;
+/// Minimum module function count before [`prewarm_async_for_module`] spawns background shader builds.
+pub const MIN_PREWARM_FUNCS: usize = 8_192;
 /// Minimum eligible small functions required before the live `-O3` pipeline pays a cold shader build.
-pub const MIN_PIPELINE_BATCH: usize = 2048;
+pub const MIN_PIPELINE_BATCH: usize = 4_096;
 /// Minimum eligible small functions once the Metal library & PSOs are already warm (`~0 ms` build cost).
-pub const MIN_WARM_PIPELINE_BATCH: usize = 256;
+pub const MIN_WARM_PIPELINE_BATCH: usize = 1_024;
 /// Minimum batch size before `pack`/`unpack` fan out across `concorde_cpu::shared_pool()`.
 const PAR_PACK_THRESHOLD: usize = 256;
 
@@ -82,6 +91,10 @@ const OP_STORE: u8 = 19;
 const OP_STORE_IDX: u8 = 20;
 const OP_SLOT_LOAD: u8 = 21;
 const OP_SLOT_STORE: u8 = 22;
+const OP_MADD: u8 = 23;
+const OP_ATOMIC_LOAD: u8 = 24;
+const OP_ATOMIC_STORE: u8 = 25;
+const OP_FENCE: u8 = 26;
 
 // --- FlatInst flags ---
 const INST_FLAG_DEAD: u32 = 1 << 0;
@@ -539,8 +552,8 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
 }
 
 /// Starts compiling `SPEC_OPT` and `SPEC_CODEGEN` asynchronously on `concorde-gpu` background boot
-/// threads (non-blocking, `< 0.01 ms`). Call at the start of `optimize_module_with_hook` (Stage 1)
-/// so both Metal libraries + all 4 PSOs are 100% warm (`0 ms` build cost!) by Stage 3 & Stage 5.
+/// threads (non-blocking, `< 0.01 ms`). Call [`prewarm_async_for_module`] from the live optimizer
+/// driver so small single-shot crates (`n_funcs < MIN_PREWARM_FUNCS`) pay zero shader compile tax.
 pub fn prewarm_async() {
     if !gpu_batch_pipeline_enabled() {
         return;
@@ -549,6 +562,17 @@ pub fn prewarm_async() {
         concorde_gpu::boot::prewarm(&[SPEC_OPT, SPEC_CODEGEN]);
     } else {
         concorde_gpu::boot::prewarm(&[SPEC_OPT]);
+    }
+}
+
+/// Module-size-gated version of [`prewarm_async`] for Stage 1 of `optimize_module_with_hook`.
+///
+/// Skips background Metal shader compilation on small modules (`n_funcs < MIN_PREWARM_FUNCS`) so
+/// `MTLCompilerService` never contends with CPU P-cores on sub-second builds, while large builds
+/// (`rustc-main`, `syn`, `splat-workbench`) overlap shader warmup behind Stage 1+2 for `0 ms` cost.
+pub fn prewarm_async_for_module(n_funcs: usize) {
+    if n_funcs >= MIN_PREWARM_FUNCS {
+        prewarm_async();
     }
 }
 
@@ -958,198 +982,530 @@ pub fn is_eligible(f: &SsaFn) -> bool {
     count_eligible(f).is_some()
 }
 
-/// Single-pass eligibility + count scan for `arm64_codegen_small_fns`.
-///
-/// Accepts `1..=4`-block strictly forward-DAG acyclic frameless leaf functions with pure scalar
-/// GPR ops, `Load`/`Store`/`PtrIdx`/`LoadIdx`/`StoreIdx`, `Phi`s, and `Jump`/`BrIf`/`BrICmp`/
-/// `BrICmpImm`/`Ret`/`Trap`/`Unreachable`. Returns `(bb_len, inst_len, phi_len, val_len)`.
-fn count_codegen_leaf_eligible(f: &SsaFn) -> Option<(u32, u32, u32, u32)> {
-    let n_blocks = f.blocks.len();
-    if n_blocks == 0 || n_blocks > MAX_BLOCKS || f.has_sret || !f.slots.iter().all(|s| s.dead) {
-        return None;
-    }
-    if !f.params.iter().all(|&(reg, ty, _)| matches!(reg, AbiReg::Gpr(r) if r < 8) && ty.is_scalar_gpr()) {
-        return None;
-    }
-    let n_vals = f.val_ty.len();
-    if n_vals == 0 || n_vals > MAX_VALS {
-        return None;
-    }
-    let mut total_insts = 0usize;
-    let mut total_phis = 0usize;
-    let mut seen_param_regs = 0u8;
+/// Zero-heap-alloc open-addressing map compacting referenced `Val` IDs into dense `0..MAX_VALS`.
+struct DenseValMap {
+    keys: [u32; 128],
+    vals: [u8; 128],
+    orig_vals: [u32; MAX_VALS],
+    len: u8,
+}
 
-    for (bb_idx, bb) in f.blocks.iter().enumerate() {
-        total_insts += bb.insts.len();
-        total_phis += bb.phis.len();
-        if total_insts > MAX_INSTS || total_phis > MAX_PHIS {
+impl DenseValMap {
+    #[inline]
+    fn new() -> Self {
+        Self { keys: [u32::MAX; 128], vals: [0; 128], orig_vals: [0; MAX_VALS], len: 0 }
+    }
+
+    #[inline]
+    fn intern(&mut self, v: Val, n_fn_vals: usize) -> Option<u16> {
+        if v.index() >= n_fn_vals {
             return None;
         }
-        for phi in &bb.phis {
-            if phi.args.len() > MAX_PHI_ARGS || !phi.ty.is_scalar_gpr() || phi.dst.index() >= n_vals {
-                return None;
+        let k = v.0;
+        let mut slot = ((k.wrapping_mul(0x9E37_79B1)) >> 25) as usize & 127;
+        loop {
+            let cur = self.keys[slot];
+            if cur == k {
+                return Some(self.vals[slot] as u16);
             }
-            for &(pred, v) in &phi.args {
-                if pred.index() >= bb_idx || v.index() >= n_vals {
+            if cur == u32::MAX {
+                if (self.len as usize) >= MAX_VALS {
                     return None;
                 }
+                let id = self.len;
+                self.len += 1;
+                self.keys[slot] = k;
+                self.vals[slot] = id;
+                self.orig_vals[id as usize] = k;
+                return Some(id as u16);
+            }
+            slot = (slot + 1) & 127;
+        }
+    }
+}
+
+/// Topological order of reachable blocks in a `1..=MAX_CG_BLOCKS` acyclic CFG.
+struct AcyclicTopo {
+    order: [u8; MAX_CG_BLOCKS],
+    old_to_new: [u8; MAX_CG_BLOCKS],
+    n_reach: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CgReject {
+    Blocks = 0,
+    Cycle = 1,
+    Sret = 2,
+    Slots = 3,
+    Params = 4,
+    Vals = 5,
+    Insts = 6,
+    Phis = 7,
+    Ret = 8,
+    Call = 9,
+    TailCall = 10,
+    Switch = 11,
+    GlobalAddr = 12,
+    StackAddr = 13,
+    Float = 14,
+    Simd = 15,
+    I128 = 16,
+    AtomicRmw = 17,
+    IntOvf = 18,
+    Other = 19,
+}
+
+const NUM_CG_REJECT: usize = 20;
+
+struct CgRejectStats {
+    counts: [AtomicUsize; NUM_CG_REJECT],
+    eligible: AtomicUsize,
+}
+
+impl CgRejectStats {
+    fn new() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| AtomicUsize::new(0)),
+            eligible: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn bump(&self, r: CgReject) {
+        self.counts[r as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn print(&self, compiled: usize, spilled: usize, overflow: usize, gpu_ms: f64) {
+        let names = [
+            "blocks>8", "cycle", "sret", "slots", "params", "vals>64", "insts>128", "phis>24",
+            "ret", "call", "tail_call", "switch", "global_addr", "stack_addr", "float", "simd",
+            "i128", "atomic_rmw", "int_ovf", "other",
+        ];
+        let mut parts = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let c = self.counts[i].load(Ordering::Relaxed);
+            if c > 0 {
+                parts.push(format!("{name}={c}"));
             }
         }
+        eprintln!(
+            "[gpu_cg_stats] eligible={} compiled={} spilled={} overflow={} gpu_ms={gpu_ms:.3} | rejects: {}",
+            self.eligible.load(Ordering::Relaxed),
+            compiled,
+            spilled,
+            overflow,
+            parts.join(" "),
+        );
+    }
+}
+
+#[inline]
+fn cg_gpr_reg(reg: AbiReg) -> Option<u8> {
+    match reg {
+        AbiReg::Gpr(r) | AbiReg::GprSext(r) if r < ALLOC_GPRS => Some(r),
+        _ => None,
+    }
+}
+
+fn topo_sort_acyclic_blocks(f: &SsaFn) -> Result<AcyclicTopo, CgReject> {
+    let n_blocks = f.blocks.len();
+    if n_blocks == 0 || n_blocks > MAX_CG_BLOCKS {
+        return Err(CgReject::Blocks);
+    }
+
+    // 1. Reachability BFS from entry block 0, validating terminators along the way.
+    let mut reach_mask: u8 = 1u8;
+    let mut queue = [0u8; MAX_CG_BLOCKS];
+    let mut q_head = 0usize;
+    let mut q_tail = 1usize;
+    let mut succs = [[INVALID_BB; 2]; MAX_CG_BLOCKS];
+
+    while q_head < q_tail {
+        let b = queue[q_head] as usize;
+        q_head += 1;
+        match &f.blocks[b].term {
+            Terminator::Jump(t) => {
+                let s0 = t.index();
+                if s0 >= n_blocks {
+                    return Err(CgReject::Other);
+                }
+                succs[b][0] = s0 as u8;
+                if (reach_mask & (1u8 << s0)) == 0 {
+                    reach_mask |= 1u8 << s0;
+                    queue[q_tail] = s0 as u8;
+                    q_tail += 1;
+                }
+            }
+            Terminator::BrIf { then_bb, else_bb, .. }
+            | Terminator::BrICmp { then_bb, else_bb, .. }
+            | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                let s0 = then_bb.index();
+                let s1 = else_bb.index();
+                if s0 >= n_blocks || s1 >= n_blocks {
+                    return Err(CgReject::Other);
+                }
+                succs[b][0] = s0 as u8;
+                if s1 != s0 {
+                    succs[b][1] = s1 as u8;
+                }
+                for s in [s0, s1] {
+                    if (reach_mask & (1u8 << s)) == 0 {
+                        reach_mask |= 1u8 << s;
+                        queue[q_tail] = s as u8;
+                        q_tail += 1;
+                    }
+                }
+            }
+            Terminator::Ret(_) | Terminator::Trap | Terminator::Unreachable => {}
+            Terminator::Switch { .. } => return Err(CgReject::Switch),
+            Terminator::TailCall { .. } => return Err(CgReject::TailCall),
+        }
+    }
+
+    // 2. Compute in-degrees over reachable subgraph & run deterministic Kahn topological sort.
+    let mut indeg = [0u8; MAX_CG_BLOCKS];
+    for b in 0..n_blocks {
+        if (reach_mask & (1u8 << b)) == 0 {
+            continue;
+        }
+        for s in succs[b] {
+            if s != INVALID_BB {
+                indeg[s as usize] += 1;
+            }
+        }
+    }
+    if indeg[0] != 0 {
+        return Err(CgReject::Cycle);
+    }
+
+    let mut order = [0u8; MAX_CG_BLOCKS];
+    let mut old_to_new = [INVALID_BB; MAX_CG_BLOCKS];
+    let mut emitted = 0usize;
+    let mut rem_mask = reach_mask;
+    while rem_mask != 0 {
+        let mut picked = INVALID_BB;
+        for b in 0..n_blocks {
+            if (rem_mask & (1u8 << b)) != 0 && indeg[b] == 0 {
+                picked = b as u8;
+                break;
+            }
+        }
+        if picked == INVALID_BB {
+            return Err(CgReject::Cycle);
+        }
+        rem_mask &= !(1u8 << picked);
+        order[emitted] = picked;
+        old_to_new[picked as usize] = emitted as u8;
+        emitted += 1;
+        for s in succs[picked as usize] {
+            if s != INVALID_BB {
+                indeg[s as usize] -= 1;
+            }
+        }
+    }
+    if emitted != q_tail || order[0] != 0 {
+        return Err(CgReject::Cycle);
+    }
+    Ok(AcyclicTopo { order, old_to_new, n_reach: emitted as u8 })
+}
+
+#[inline]
+fn classify_inst_reject(inst: &Inst) -> CgReject {
+    match inst {
+        Inst::Call(_) => CgReject::Call,
+        Inst::GlobalAddr { .. } => CgReject::GlobalAddr,
+        Inst::StackAddr { .. } | Inst::ParamAddr { .. } | Inst::SlotLoad { .. }
+        | Inst::SlotStore { .. } | Inst::SlotCopy { .. } => CgReject::StackAddr,
+        Inst::FltBin { .. } | Inst::FltUn { .. } | Inst::FCmp { .. } | Inst::IntToFlt { .. }
+        | Inst::FltToInt { .. } | Inst::FpExt { .. } | Inst::FpTrunc { .. } => CgReject::Float,
+        Inst::VecSplat { .. } | Inst::VecConst { .. } | Inst::VecLoad { .. }
+        | Inst::VecStore { .. } | Inst::VecBin { .. } | Inst::VecUn { .. }
+        | Inst::VecBsl { .. } | Inst::VecExtract { .. } | Inst::VecInsert { .. }
+        | Inst::VecLow { .. } | Inst::VecReduceAdd { .. } | Inst::VecReduce { .. }
+        | Inst::VecAnyTrue { .. } | Inst::VecFirstTrue { .. } | Inst::VecExt { .. }
+        | Inst::VecTbl { .. } => CgReject::Simd,
+        Inst::Const128 { .. } => CgReject::I128,
+        Inst::AtomicRmw { .. } | Inst::AtomicCas { .. } => CgReject::AtomicRmw,
+        Inst::IntOvf { .. } => CgReject::IntOvf,
+        _ => {
+            let mut is_i128 = false;
+            let mut is_flt = false;
+            match *inst {
+                Inst::Const { ty, .. }
+                | Inst::Copy { ty, .. }
+                | Inst::Param { ty, .. }
+                | Inst::IntBin { ty, .. }
+                | Inst::IntBinImm { ty, .. }
+                | Inst::IntUn { ty, .. }
+                | Inst::MAdd { ty, .. }
+                | Inst::ICmp { ty, .. }
+                | Inst::ICmpImm { ty, .. }
+                | Inst::Select { ty, .. }
+                | Inst::Load { ty, .. }
+                | Inst::LoadIdx { ty, .. }
+                | Inst::Store { ty, .. }
+                | Inst::StoreIdx { ty, .. }
+                | Inst::AtomicLoad { ty, .. }
+                | Inst::AtomicStore { ty, .. } => {
+                    is_i128 = ty == Ty::I128;
+                    is_flt = ty.is_float();
+                }
+                Inst::ZExt { dst_ty, src_ty, .. }
+                | Inst::SExt { dst_ty, src_ty, .. }
+                | Inst::Trunc { dst_ty, src_ty, .. } => {
+                    is_i128 = dst_ty == Ty::I128 || src_ty == Ty::I128;
+                }
+                Inst::Bitcast { dst_ty, .. } => {
+                    is_i128 = dst_ty == Ty::I128;
+                    is_flt = dst_ty.is_float();
+                }
+                _ => {}
+            }
+            if is_i128 {
+                CgReject::I128
+            } else if is_flt {
+                CgReject::Float
+            } else {
+                CgReject::Other
+            }
+        }
+    }
+}
+
+/// Single-pass eligibility + count scan for `arm64_codegen_small_fns`.
+///
+/// Accepts `1..=8`-block acyclic frameless leaf functions (any block ordering -> topologically
+/// sorted during packing; unbounded `f.val_ty.len()` -> compacted to `<= 64` live dense vals),
+/// full `trace_alloc` GPRs (`x0..=x13`), pure scalar GPR ALU, `MAdd`, `Load`/`Store`/`PtrIdx`/
+/// `LoadIdx`/`StoreIdx`, `AtomicLoad`/`AtomicStore`/`Fence`/`Prefetch`, `Phi`s, and `Jump`/`BrIf`/
+/// `BrICmp`/`BrICmpImm`/`Ret`/`Trap`/`Unreachable`.
+fn check_codegen_leaf_eligible(f: &SsaFn) -> Result<(u32, u32, u32, u32), CgReject> {
+    if f.has_sret {
+        return Err(CgReject::Sret);
+    }
+    if !f.slots.iter().all(|s| s.dead) {
+        return Err(CgReject::Slots);
+    }
+    if !f.params.iter().all(|&(reg, ty, _)| cg_gpr_reg(reg).is_some() && ty.is_scalar_gpr()) {
+        return Err(CgReject::Params);
+    }
+    let topo = topo_sort_acyclic_blocks(f)?;
+    let n_fn_vals = f.val_ty.len();
+    let mut vmap = DenseValMap::new();
+    let mut total_insts = 0usize;
+    let mut total_phis = 0usize;
+    let mut seen_param_regs = 0u16;
+
+    for new_b in 0..(topo.n_reach as usize) {
+        let old_b = topo.order[new_b] as usize;
+        let bb = &f.blocks[old_b];
+        total_phis += bb.phis.len();
+        if total_phis > MAX_CG_PHIS {
+            return Err(CgReject::Phis);
+        }
+        for phi in &bb.phis {
+            if !phi.ty.is_scalar_gpr() {
+                return Err(if phi.ty == Ty::I128 { CgReject::I128 } else { CgReject::Float });
+            }
+            if vmap.intern(phi.dst, n_fn_vals).is_none() {
+                return Err(CgReject::Vals);
+            }
+            let mut n_reach_args = 0usize;
+            for &(pred, v) in &phi.args {
+                let p_old = pred.index();
+                if p_old >= f.blocks.len() {
+                    return Err(CgReject::Other);
+                }
+                let p_new = topo.old_to_new[p_old];
+                if p_new == INVALID_BB {
+                    continue;
+                }
+                if (p_new as usize) >= new_b {
+                    return Err(CgReject::Cycle);
+                }
+                if vmap.intern(v, n_fn_vals).is_none() {
+                    return Err(CgReject::Vals);
+                }
+                n_reach_args += 1;
+            }
+            if n_reach_args == 0 || n_reach_args > MAX_PHI_ARGS {
+                return Err(CgReject::Phis);
+            }
+        }
+
         match &bb.term {
-            Terminator::Jump(b) => {
-                let s = b.index();
-                if s <= bb_idx || s >= n_blocks {
-                    return None;
+            Terminator::Jump(_) | Terminator::Trap | Terminator::Unreachable => {}
+            Terminator::BrIf { cond, .. } => {
+                if cond.index() >= n_fn_vals || !f.val_ty[cond.index()].is_scalar_gpr() {
+                    return Err(CgReject::Other);
+                }
+                if vmap.intern(*cond, n_fn_vals).is_none() {
+                    return Err(CgReject::Vals);
                 }
             }
-            Terminator::BrIf { cond, then_bb, else_bb } => {
-                let t = then_bb.index();
-                let e = else_bb.index();
-                if cond.index() >= n_vals || !f.val_ty[cond.index()].is_scalar_gpr() {
-                    return None;
+            Terminator::BrICmp { ty, lhs, rhs, .. } => {
+                if !ty.is_scalar_gpr() {
+                    return Err(if *ty == Ty::I128 { CgReject::I128 } else { CgReject::Other });
                 }
-                if t <= bb_idx || t >= n_blocks || e <= bb_idx || e >= n_blocks {
-                    return None;
+                if vmap.intern(*lhs, n_fn_vals).is_none() || vmap.intern(*rhs, n_fn_vals).is_none() {
+                    return Err(CgReject::Vals);
                 }
             }
-            Terminator::BrICmp { ty, lhs, rhs, then_bb, else_bb, .. } => {
-                let t = then_bb.index();
-                let e = else_bb.index();
-                if !ty.is_scalar_gpr() || lhs.index() >= n_vals || rhs.index() >= n_vals {
-                    return None;
+            Terminator::BrICmpImm { ty, lhs, .. } => {
+                if !ty.is_scalar_gpr() {
+                    return Err(if *ty == Ty::I128 { CgReject::I128 } else { CgReject::Other });
                 }
-                if t <= bb_idx || t >= n_blocks || e <= bb_idx || e >= n_blocks {
-                    return None;
-                }
-            }
-            Terminator::BrICmpImm { ty, lhs, then_bb, else_bb, .. } => {
-                let t = then_bb.index();
-                let e = else_bb.index();
-                if !ty.is_scalar_gpr() || lhs.index() >= n_vals {
-                    return None;
-                }
-                if t <= bb_idx || t >= n_blocks || e <= bb_idx || e >= n_blocks {
-                    return None;
+                if vmap.intern(*lhs, n_fn_vals).is_none() {
+                    return Err(CgReject::Vals);
                 }
             }
             Terminator::Ret(vals) if vals.len() <= MAX_RETS => {
-                let mut seen_regs = 0u8;
+                let mut seen_regs = 0u16;
                 for &(reg, ty, v) in vals {
-                    if !ty.is_scalar_gpr() || v.index() >= n_vals {
-                        return None;
+                    if !ty.is_scalar_gpr() {
+                        let r = if ty == Ty::I128 {
+                            CgReject::I128
+                        } else if ty.is_float() {
+                            CgReject::Float
+                        } else {
+                            CgReject::Ret
+                        };
+                        return Err(r);
                     }
-                    match reg {
-                        AbiReg::Gpr(r) if r < 2 => {
-                            let bit = 1u8 << r;
-                            if (seen_regs & bit) != 0 {
-                                return None;
-                            }
-                            seen_regs |= bit;
-                        }
-                        _ => return None,
+                    let Some(r) = cg_gpr_reg(reg) else {
+                        return Err(CgReject::Ret);
+                    };
+                    let bit = 1u16 << r;
+                    if (seen_regs & bit) != 0 {
+                        return Err(CgReject::Ret);
+                    }
+                    seen_regs |= bit;
+                    if vmap.intern(v, n_fn_vals).is_none() {
+                        return Err(CgReject::Vals);
                     }
                 }
             }
-            Terminator::Trap | Terminator::Unreachable => {}
-            _ => return None,
+            Terminator::Ret(_) => return Err(CgReject::Ret),
+            Terminator::Switch { .. } => return Err(CgReject::Switch),
+            Terminator::TailCall { .. } => return Err(CgReject::TailCall),
         }
 
-        let mut seen_non_param = bb_idx != 0;
         for inst in &bb.insts {
-            let mut ok = true;
-            inst.for_each_def(|v| {
-                if v.index() >= n_vals {
-                    ok = false;
+            if let Inst::Prefetch { ptr, .. } = *inst {
+                if ptr.index() >= n_fn_vals {
+                    return Err(CgReject::Other);
                 }
-            });
-            inst.for_each_use(|v| {
-                if v.index() >= n_vals {
-                    ok = false;
-                }
-            });
-            if !ok {
-                return None;
+                continue;
+            }
+            total_insts += 1;
+            if total_insts > MAX_CG_INSTS {
+                return Err(CgReject::Insts);
             }
             match *inst {
-                Inst::Param { ty, reg: AbiReg::Gpr(r), .. }
-                    if !seen_non_param && ty.is_scalar_gpr() && r < 8 =>
-                {
-                    let bit = 1u8 << r;
+                Inst::Param { ty, reg, .. } => {
+                    if new_b != 0 || !ty.is_scalar_gpr() {
+                        return Err(CgReject::Params);
+                    }
+                    let Some(r) = cg_gpr_reg(reg) else {
+                        return Err(CgReject::Params);
+                    };
+                    let bit = 1u16 << r;
                     if (seen_param_regs & bit) != 0 {
-                        return None;
+                        return Err(CgReject::Params);
                     }
                     seen_param_regs |= bit;
                 }
-                Inst::Param { .. } => return None,
                 Inst::Const { ty, .. } | Inst::Copy { ty, .. } | Inst::Select { ty, .. } => {
-                    seen_non_param = true;
                     if !ty.is_scalar_gpr() {
-                        return None;
+                        return Err(classify_inst_reject(inst));
                     }
                 }
                 Inst::IntBin { ty, op, .. } | Inst::IntBinImm { ty, op, .. } => {
-                    seen_non_param = true;
                     if !ty.is_scalar_gpr() {
-                        return None;
+                        return Err(classify_inst_reject(inst));
                     }
                     if matches!(op, IntBinOp::MulHU | IntBinOp::MulHS)
                         && !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr)
                     {
-                        return None;
+                        return Err(CgReject::Other);
                     }
                 }
                 Inst::IntUn { ty, op, .. } => {
-                    seen_non_param = true;
                     if !ty.is_scalar_gpr() || op == IntUnOp::Popcnt {
-                        return None;
+                        return Err(classify_inst_reject(inst));
+                    }
+                }
+                Inst::MAdd { ty, .. } => {
+                    if !ty.is_scalar_gpr() {
+                        return Err(classify_inst_reject(inst));
                     }
                 }
                 Inst::ICmp { ty, .. } | Inst::ICmpImm { ty, .. } => {
-                    seen_non_param = true;
                     if !ty.is_scalar_gpr() {
-                        return None;
+                        return Err(classify_inst_reject(inst));
                     }
                 }
                 Inst::ZExt { dst_ty, src_ty, .. }
                 | Inst::SExt { dst_ty, src_ty, .. }
                 | Inst::Trunc { dst_ty, src_ty, .. } => {
-                    seen_non_param = true;
                     if !dst_ty.is_scalar_gpr() || !src_ty.is_scalar_gpr() {
-                        return None;
+                        return Err(classify_inst_reject(inst));
                     }
                 }
                 Inst::Bitcast { dst_ty, src, .. } => {
-                    seen_non_param = true;
-                    if !dst_ty.is_scalar_gpr() || !f.val_ty[src.index()].is_scalar_gpr() {
-                        return None;
+                    if !dst_ty.is_scalar_gpr()
+                        || src.index() >= n_fn_vals
+                        || !f.val_ty[src.index()].is_scalar_gpr()
+                    {
+                        return Err(classify_inst_reject(inst));
                     }
                 }
                 Inst::PtrIdx { scale, .. } => {
-                    seen_non_param = true;
                     if scale > 4 {
-                        return None;
+                        return Err(CgReject::Other);
                     }
                 }
-                Inst::Load { ty, .. } | Inst::Store { ty, .. } => {
-                    seen_non_param = true;
+                Inst::Load { ty, .. }
+                | Inst::Store { ty, .. }
+                | Inst::AtomicLoad { ty, .. }
+                | Inst::AtomicStore { ty, .. } => {
                     if !ty.is_scalar_gpr() {
-                        return None;
+                        return Err(classify_inst_reject(inst));
                     }
                 }
                 Inst::LoadIdx { ty, scale, .. } | Inst::StoreIdx { ty, scale, .. } => {
-                    seen_non_param = true;
                     if !ty.is_scalar_gpr() || scale > 4 {
-                        return None;
+                        return Err(classify_inst_reject(inst));
                     }
                 }
-                _ => return None,
+                Inst::Fence { .. } => {}
+                _ => return Err(classify_inst_reject(inst)),
+            }
+            let mut val_ok = true;
+            inst.for_each_def(|v| {
+                if vmap.intern(v, n_fn_vals).is_none() {
+                    val_ok = false;
+                }
+            });
+            inst.for_each_use(|v| {
+                if vmap.intern(v, n_fn_vals).is_none() {
+                    val_ok = false;
+                }
+            });
+            if !val_ok {
+                return Err(CgReject::Vals);
             }
         }
     }
-    Some((n_blocks as u32, total_insts as u32, total_phis as u32, n_vals as u32))
+    Ok((topo.n_reach as u32, total_insts as u32, total_phis as u32, vmap.len as u32))
 }
 
-/// Returns `true` if `f` is a frameless `1..=4`-block acyclic scalar GPR leaf function eligible
+#[inline]
+fn count_codegen_leaf_eligible(f: &SsaFn) -> Option<(u32, u32, u32, u32)> {
+    check_codegen_leaf_eligible(f).ok()
+}
+
+/// Returns `true` if `f` is a frameless `1..=8`-block acyclic scalar GPR leaf function eligible
 /// for direct Apple Silicon Metal GPU ARM64 machine-code emission (`arm64_codegen_small_fns`).
 pub fn is_codegen_leaf_eligible(f: &SsaFn) -> bool {
     count_codegen_leaf_eligible(f).is_some()
@@ -1494,6 +1850,320 @@ fn pack_one_fn_at(
     }
 }
 
+fn pack_codegen_inst(inst: &Inst, vmap: &mut DenseValMap, n_fn_vals: usize) -> FlatInst {
+    let mut fi = FlatInst {
+        imm: 0,
+        aux: 0,
+        flags: if inst.has_side_effects() { INST_FLAG_SIDE_EFFECT } else { 0 },
+        dst: INVALID_VAL,
+        a: INVALID_VAL,
+        b: INVALID_VAL,
+        c: INVALID_VAL,
+        opcode: 0,
+        subop: 0,
+        ty: 0,
+        src_ty: 0,
+    };
+    let mut m = |v: Val| vmap.intern(v, n_fn_vals).expect("validated dense val");
+    match *inst {
+        Inst::Const { dst, ty, val } => {
+            fi.opcode = OP_CONST;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.imm = val;
+        }
+        Inst::Copy { dst, ty, src } => {
+            fi.opcode = OP_COPY;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(src);
+        }
+        Inst::Param { dst, ty, reg } => {
+            fi.opcode = OP_PARAM;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.aux = encode_abi_reg(reg).unwrap_or(0) as u64;
+        }
+        Inst::IntBin { dst, ty, op, lhs, rhs } => {
+            fi.opcode = OP_INT_BIN;
+            fi.subop = encode_int_bin(op);
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(lhs);
+            fi.b = m(rhs);
+        }
+        Inst::IntBinImm { dst, ty, op, lhs, imm } => {
+            fi.opcode = OP_INT_BIN_IMM;
+            fi.subop = encode_int_bin(op);
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(lhs);
+            fi.imm = imm;
+        }
+        Inst::IntUn { dst, ty, op, src } => {
+            fi.opcode = OP_INT_UN;
+            fi.subop = encode_int_un(op);
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(src);
+        }
+        Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub } => {
+            fi.opcode = OP_MADD;
+            fi.subop = u8::from(is_sub);
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(lhs);
+            fi.b = m(rhs);
+            fi.c = m(acc);
+        }
+        Inst::ICmp { dst, ty, op, lhs, rhs } => {
+            fi.opcode = OP_ICMP;
+            fi.subop = encode_icmp(op);
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(lhs);
+            fi.b = m(rhs);
+        }
+        Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+            fi.opcode = OP_ICMP_IMM;
+            fi.subop = encode_icmp(op);
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(lhs);
+            fi.imm = imm;
+        }
+        Inst::Select { dst, ty, cond, tval, fval } => {
+            fi.opcode = OP_SELECT;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(cond);
+            fi.b = m(tval);
+            fi.c = m(fval);
+        }
+        Inst::ZExt { dst, dst_ty, src_ty, src } => {
+            fi.opcode = OP_ZEXT;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(dst_ty);
+            fi.src_ty = encode_ty(src_ty);
+            fi.a = m(src);
+        }
+        Inst::SExt { dst, dst_ty, src_ty, src } => {
+            fi.opcode = OP_SEXT;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(dst_ty);
+            fi.src_ty = encode_ty(src_ty);
+            fi.a = m(src);
+        }
+        Inst::Trunc { dst, dst_ty, src_ty, src } => {
+            fi.opcode = OP_TRUNC;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(dst_ty);
+            fi.src_ty = encode_ty(src_ty);
+            fi.a = m(src);
+        }
+        Inst::Bitcast { dst, dst_ty, src } => {
+            fi.opcode = OP_BITCAST;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(dst_ty);
+            fi.a = m(src);
+        }
+        Inst::PtrIdx { dst, base, idx, scale } => {
+            fi.opcode = OP_PTR_IDX;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(Ty::Ptr);
+            fi.a = m(base);
+            fi.b = m(idx);
+            fi.subop = scale;
+        }
+        Inst::Load { dst, ty, ptr, off } => {
+            fi.opcode = OP_LOAD;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(ptr);
+            fi.imm = off as i64 as u64;
+        }
+        Inst::LoadIdx { dst, ty, base, idx, scale } => {
+            fi.opcode = OP_LOAD_IDX;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(base);
+            fi.b = m(idx);
+            fi.subop = scale;
+        }
+        Inst::Store { ty, ptr, off, val } => {
+            fi.opcode = OP_STORE;
+            fi.ty = encode_ty(ty);
+            fi.a = m(ptr);
+            fi.b = m(val);
+            fi.imm = off as i64 as u64;
+        }
+        Inst::StoreIdx { ty, base, idx, scale, val } => {
+            fi.opcode = OP_STORE_IDX;
+            fi.ty = encode_ty(ty);
+            fi.a = m(base);
+            fi.b = m(idx);
+            fi.c = m(val);
+            fi.subop = scale;
+        }
+        Inst::AtomicLoad { dst, ty, ord, ptr } => {
+            fi.opcode = OP_ATOMIC_LOAD;
+            fi.dst = m(dst);
+            fi.ty = encode_ty(ty);
+            fi.a = m(ptr);
+            fi.subop = u8::from(ord != AtomicOrd::Relaxed);
+        }
+        Inst::AtomicStore { ty, ord, ptr, val } => {
+            fi.opcode = OP_ATOMIC_STORE;
+            fi.ty = encode_ty(ty);
+            fi.a = m(ptr);
+            fi.b = m(val);
+            fi.subop = u8::from(ord != AtomicOrd::Relaxed);
+        }
+        Inst::Fence { ord } => {
+            fi.opcode = OP_FENCE;
+            fi.subop = if ord == AtomicOrd::Acquire { 0x9 } else { 0xB };
+        }
+        _ => unreachable!("pack_codegen_inst called on ineligible instruction"),
+    }
+    fi
+}
+
+/// Packs a Phase-3 codegen-eligible function into topological `1..=8`-block order with dense
+/// `0..MAX_VALS` SSA value compaction (never unpacked back to `SsaFn`).
+fn pack_one_codegen_fn_at(
+    f: &SsaFn,
+    desc: FlatFnDesc,
+    bb_out: &DisjointPtr<FlatBlock>,
+    inst_out: &DisjointPtr<FlatInst>,
+    phi_out: &DisjointPtr<FlatPhi>,
+    val_out: &DisjointPtr<u8>,
+) {
+    let topo = topo_sort_acyclic_blocks(f).expect("validated acyclic codegen fn");
+    let n_fn_vals = f.val_ty.len();
+    let mut vmap = DenseValMap::new();
+    let mut cur_bb = desc.bb_off as usize;
+    let mut cur_inst = desc.inst_off as usize;
+    let mut cur_phi = desc.phi_off as usize;
+
+    for new_b in 0..(topo.n_reach as usize) {
+        let old_b = topo.order[new_b] as usize;
+        let bb = &f.blocks[old_b];
+
+        let bb_phi_off = cur_phi;
+        for phi in &bb.phis {
+            let mut fp = FlatPhi {
+                folded_const: 0,
+                arg_val: [INVALID_VAL; MAX_PHI_ARGS],
+                pred_bb: [INVALID_BB; MAX_PHI_ARGS],
+                dst: vmap.intern(phi.dst, n_fn_vals).expect("validated phi dst"),
+                ty: encode_ty(phi.ty),
+                n_args: 0,
+                flags: 0,
+                _pad: [0; 7],
+            };
+            let mut k = 0usize;
+            for &(pred, val) in &phi.args {
+                let p_new = topo.old_to_new[pred.index()];
+                if p_new == INVALID_BB {
+                    continue;
+                }
+                fp.pred_bb[k] = p_new;
+                fp.arg_val[k] = vmap.intern(val, n_fn_vals).expect("validated phi arg");
+                k += 1;
+            }
+            fp.n_args = k as u8;
+            // SAFETY: `cur_phi` lies strictly within `desc.phi_off..desc.phi_off+desc.phi_len`.
+            unsafe { phi_out.write(cur_phi, fp) };
+            cur_phi += 1;
+        }
+
+        let bb_inst_off = cur_inst;
+        for inst in &bb.insts {
+            if matches!(inst, Inst::Prefetch { .. }) {
+                continue;
+            }
+            let fi = pack_codegen_inst(inst, &mut vmap, n_fn_vals);
+            // SAFETY: `cur_inst` lies strictly within `desc.inst_off..desc.inst_off+desc.inst_len`.
+            unsafe { inst_out.write(cur_inst, fi) };
+            cur_inst += 1;
+        }
+
+        let mut fb = FlatBlock {
+            term_imm: 0,
+            inst_off: bb_inst_off as u32,
+            inst_len: (cur_inst - bb_inst_off) as u32,
+            phi_off: bb_phi_off as u32,
+            phi_len: (cur_phi - bb_phi_off) as u32,
+            term_kind: TERM_UNREACHABLE,
+            term_ty: 0,
+            term_op: 0,
+            ret_len: 0,
+            succ0: INVALID_BB,
+            succ1: INVALID_BB,
+            reachable: 1,
+            flags: if bb.is_cold { BB_FLAG_COLD } else { 0 },
+            term_a: INVALID_VAL,
+            term_b: INVALID_VAL,
+            ret_vals: [INVALID_VAL; MAX_RETS],
+            ret_regs: [0; MAX_RETS],
+            ret_tys: [0; MAX_RETS],
+            loop_depth: bb.loop_depth,
+        };
+        match &bb.term {
+            Terminator::Jump(target) => {
+                fb.term_kind = TERM_JUMP;
+                fb.succ0 = topo.old_to_new[target.index()];
+            }
+            Terminator::BrIf { cond, then_bb, else_bb } => {
+                fb.term_kind = TERM_BR_IF;
+                fb.term_a = vmap.intern(*cond, n_fn_vals).expect("validated cond");
+                fb.succ0 = topo.old_to_new[then_bb.index()];
+                fb.succ1 = topo.old_to_new[else_bb.index()];
+            }
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
+                fb.term_kind = TERM_BR_ICMP;
+                fb.term_ty = encode_ty(*ty);
+                fb.term_op = encode_icmp(*op);
+                fb.term_a = vmap.intern(*lhs, n_fn_vals).expect("validated lhs");
+                fb.term_b = vmap.intern(*rhs, n_fn_vals).expect("validated rhs");
+                fb.succ0 = topo.old_to_new[then_bb.index()];
+                fb.succ1 = topo.old_to_new[else_bb.index()];
+            }
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
+                fb.term_kind = TERM_BR_ICMP_IMM;
+                fb.term_ty = encode_ty(*ty);
+                fb.term_op = encode_icmp(*op);
+                fb.term_a = vmap.intern(*lhs, n_fn_vals).expect("validated lhs");
+                fb.term_imm = *imm;
+                fb.succ0 = topo.old_to_new[then_bb.index()];
+                fb.succ1 = topo.old_to_new[else_bb.index()];
+            }
+            Terminator::Ret(vals) => {
+                fb.term_kind = TERM_RET;
+                fb.ret_len = vals.len() as u8;
+                for (k, &(reg, ty, v)) in vals.iter().enumerate() {
+                    fb.ret_regs[k] = encode_abi_reg(reg).unwrap_or(0);
+                    fb.ret_tys[k] = encode_ty(ty);
+                    fb.ret_vals[k] = vmap.intern(v, n_fn_vals).expect("validated ret");
+                }
+            }
+            Terminator::Trap => fb.term_kind = TERM_TRAP,
+            Terminator::Unreachable => fb.term_kind = TERM_UNREACHABLE,
+            _ => unreachable!("pack_one_codegen_fn_at saw ineligible terminator"),
+        }
+        // SAFETY: `cur_bb` lies strictly within `desc.bb_off..desc.bb_off+desc.bb_len`.
+        unsafe { bb_out.write(cur_bb, fb) };
+        cur_bb += 1;
+    }
+
+    let val_base = desc.val_off as usize;
+    for dense_id in 0..(vmap.len as usize) {
+        let orig_v = vmap.orig_vals[dense_id] as usize;
+        // SAFETY: `val_base + dense_id` lies strictly within `desc.val_off..desc.val_off+desc.val_len`.
+        unsafe { val_out.write(val_base + dense_id, encode_ty(f.val_ty[orig_v])) };
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct FnPackMeta {
     bb_len: u8,
@@ -1612,15 +2282,25 @@ pub fn pack_small_fns_into(
     Ok(())
 }
 
-/// Packs eligible functions from `&[Option<SsaFn>]` directly into `scratch` (zero clones, parallel).
-fn pack_opt_fns_into(
-    ctx: &MetalContext,
+struct ScannedOptMeta {
+    meta: Vec<FnPackMeta>,
+    orig_indices: Vec<usize>,
+    pure_flags: Vec<bool>,
+    total_blocks: usize,
+    total_insts: usize,
+    total_phis: usize,
+    total_vals: usize,
+}
+
+/// Pure-CPU parallel eligibility scan over `&[Option<SsaFn>]` (ZERO `MetalContext` / GPU lock!).
+/// Returns `None` immediately when fewer than `min_batch` functions qualify.
+fn scan_opt_fns_meta(
     fns: &[Option<SsaFn>],
-    scratch: &mut ScratchBatch,
     leaf_codegen_only: bool,
     allow_fid: &(dyn Fn(usize) -> bool + Sync),
     min_batch: usize,
-) -> Result<bool, String> {
+    cg_stats: Option<&CgRejectStats>,
+) -> Option<ScannedOptMeta> {
     let n = fns.len();
     let mut meta = vec![FnPackMeta::default(); n];
     if n >= PAR_PACK_THRESHOLD {
@@ -1633,19 +2313,29 @@ fn pack_opt_fns_into(
                 return;
             }
             if leaf_codegen_only {
-                if let Some((b, i, p, v)) = count_codegen_leaf_eligible(f) {
-                    // SAFETY: `idx` is uniquely claimed.
-                    unsafe {
-                        meta_ptr.write(
-                            idx,
-                            FnPackMeta {
-                                bb_len: b as u8,
-                                inst_len: i as u8,
-                                phi_len: p as u8,
-                                val_len: v as u8,
-                                flags: 3,
-                            },
-                        );
+                match check_codegen_leaf_eligible(f) {
+                    Ok((b, i, p, v)) => {
+                        if let Some(st) = cg_stats {
+                            st.eligible.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // SAFETY: `idx` is uniquely claimed.
+                        unsafe {
+                            meta_ptr.write(
+                                idx,
+                                FnPackMeta {
+                                    bb_len: b as u8,
+                                    inst_len: i as u8,
+                                    phi_len: p as u8,
+                                    val_len: v as u8,
+                                    flags: 3,
+                                },
+                            );
+                        }
+                    }
+                    Err(r) => {
+                        if let Some(st) = cg_stats {
+                            st.bump(r);
+                        }
                     }
                 }
             } else if let Some((b, i, p, v, pure)) = count_eligible(f) {
@@ -1668,14 +2358,24 @@ fn pack_opt_fns_into(
                 continue;
             }
             if leaf_codegen_only {
-                if let Some((b, i, p, v)) = count_codegen_leaf_eligible(f) {
-                    meta[idx] = FnPackMeta {
-                        bb_len: b as u8,
-                        inst_len: i as u8,
-                        phi_len: p as u8,
-                        val_len: v as u8,
-                        flags: 3,
-                    };
+                match check_codegen_leaf_eligible(f) {
+                    Ok((b, i, p, v)) => {
+                        if let Some(st) = cg_stats {
+                            st.eligible.fetch_add(1, Ordering::Relaxed);
+                        }
+                        meta[idx] = FnPackMeta {
+                            bb_len: b as u8,
+                            inst_len: i as u8,
+                            phi_len: p as u8,
+                            val_len: v as u8,
+                            flags: 3,
+                        };
+                    }
+                    Err(r) => {
+                        if let Some(st) = cg_stats {
+                            st.bump(r);
+                        }
+                    }
                 }
             } else if let Some((b, i, p, v, pure)) = count_eligible(f) {
                 meta[idx] = FnPackMeta {
@@ -1689,16 +2389,16 @@ fn pack_opt_fns_into(
         }
     }
 
-    scratch.orig_indices.clear();
-    scratch.pure_flags.clear();
+    let mut orig_indices = Vec::new();
+    let mut pure_flags = Vec::new();
     let mut total_blocks = 0usize;
     let mut total_insts = 0usize;
     let mut total_phis = 0usize;
     let mut total_vals = 0usize;
     for (idx, m) in meta.iter().enumerate() {
         if (m.flags & 1) != 0 {
-            scratch.orig_indices.push(idx);
-            scratch.pure_flags.push((m.flags & 2) != 0);
+            orig_indices.push(idx);
+            pure_flags.push((m.flags & 2) != 0);
             total_blocks += m.bb_len as usize;
             total_insts += m.inst_len as usize;
             total_phis += m.phi_len as usize;
@@ -1706,15 +2406,41 @@ fn pack_opt_fns_into(
         }
     }
 
-    let n_fns = scratch.orig_indices.len();
+    let n_fns = orig_indices.len();
     if n_fns < min_batch || n_fns == 0 {
-        scratch.n_fns = 0;
-        scratch.orig_indices.clear();
-        scratch.pure_flags.clear();
-        return Ok(false);
+        return None;
     }
 
-    scratch.ensure_opt_buffers(ctx, n_fns, total_blocks, total_insts, total_phis, total_vals)?;
+    Some(ScannedOptMeta {
+        meta,
+        orig_indices,
+        pure_flags,
+        total_blocks,
+        total_insts,
+        total_phis,
+        total_vals,
+    })
+}
+
+/// Packs pre-scanned eligible functions from `&[Option<SsaFn>]` into `scratch` (zero clones, parallel).
+fn pack_scanned_opt_fns_into(
+    ctx: &MetalContext,
+    fns: &[Option<SsaFn>],
+    scratch: &mut ScratchBatch,
+    leaf_codegen_only: bool,
+    scanned: ScannedOptMeta,
+) -> Result<(), String> {
+    let n_fns = scanned.orig_indices.len();
+    scratch.orig_indices = scanned.orig_indices;
+    scratch.pure_flags = scanned.pure_flags;
+    scratch.ensure_opt_buffers(
+        ctx,
+        n_fns,
+        scanned.total_blocks,
+        scanned.total_insts,
+        scanned.total_phis,
+        scanned.total_vals,
+    )?;
     if leaf_codegen_only {
         scratch.ensure_codegen_buffers(ctx, n_fns)?;
     }
@@ -1725,7 +2451,7 @@ fn pack_opt_fns_into(
     let mut cur_phi = 0u32;
     let mut cur_val = 0u32;
     for (slot, &orig_idx) in scratch.orig_indices.iter().enumerate() {
-        let m = meta[orig_idx];
+        let m = scanned.meta[orig_idx];
         fn_s[slot] = FlatFnDesc {
             inst_off: cur_inst,
             inst_len: m.inst_len as u32,
@@ -1753,19 +2479,145 @@ fn pack_opt_fns_into(
     if n_fns >= PAR_PACK_THRESHOLD {
         shared_pool().for_each_claimed(n_fns, 64, |slot| {
             let f = fns[orig_ref[slot]].as_ref().expect("packed fn present");
-            pack_one_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            if leaf_codegen_only {
+                pack_one_codegen_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            } else {
+                pack_one_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            }
             // SAFETY: `slot` is uniquely claimed.
             unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
         });
     } else {
         for slot in 0..n_fns {
             let f = fns[orig_ref[slot]].as_ref().expect("packed fn present");
-            pack_one_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            if leaf_codegen_only {
+                pack_one_codegen_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            } else {
+                pack_one_fn_at(f, fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            }
             // SAFETY: single-threaded loop over `0..n_fns`.
             unsafe { stat_ptr.write(slot, FlatOptStats::default()) };
         }
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Packs every Phase-3 codegen-eligible `1..=8`-block acyclic leaf function in `fns` (with
+/// topological block ordering and dense live `Val` compaction) into unified-memory SoA buffers.
+pub fn pack_codegen_fns(ctx: &MetalContext, fns: &[SsaFn]) -> Result<FlatSsaBatch, String> {
+    let n = fns.len();
+    let mut meta = vec![FnPackMeta::default(); n];
+    if n >= PAR_PACK_THRESHOLD {
+        let meta_ptr = DisjointPtr::new(&mut meta);
+        shared_pool().for_each_claimed(n, 64, |idx| {
+            if let Some((b, i, p, v)) = count_codegen_leaf_eligible(&fns[idx]) {
+                // SAFETY: `idx` is uniquely claimed.
+                unsafe {
+                    meta_ptr.write(
+                        idx,
+                        FnPackMeta {
+                            bb_len: b as u8,
+                            inst_len: i as u8,
+                            phi_len: p as u8,
+                            val_len: v as u8,
+                            flags: 3,
+                        },
+                    );
+                }
+            }
+        });
+    } else {
+        for (idx, f) in fns.iter().enumerate() {
+            if let Some((b, i, p, v)) = count_codegen_leaf_eligible(f) {
+                meta[idx] = FnPackMeta {
+                    bb_len: b as u8,
+                    inst_len: i as u8,
+                    phi_len: p as u8,
+                    val_len: v as u8,
+                    flags: 3,
+                };
+            }
+        }
+    }
+
+    let mut orig_indices = Vec::new();
+    let mut total_blocks = 0usize;
+    let mut total_insts = 0usize;
+    let mut total_phis = 0usize;
+    let mut total_vals = 0usize;
+    for (idx, m) in meta.iter().enumerate() {
+        if (m.flags & 1) != 0 {
+            orig_indices.push(idx);
+            total_blocks += m.bb_len as usize;
+            total_insts += m.inst_len as usize;
+            total_phis += m.phi_len as usize;
+            total_vals += m.val_len as usize;
+        }
+    }
+
+    let n_fns = orig_indices.len();
+    let mut fn_buf = ctx.alloc_buffer::<FlatFnDesc>(n_fns.max(1))?;
+    let mut bb_buf = ctx.alloc_buffer::<FlatBlock>(total_blocks.max(1))?;
+    let mut inst_buf = ctx.alloc_buffer::<FlatInst>(total_insts.max(1))?;
+    let mut phi_buf = ctx.alloc_buffer::<FlatPhi>(total_phis.max(1))?;
+    let mut val_buf = ctx.alloc_buffer::<u8>(total_vals.max(1))?;
+    let mut stat_buf = ctx.alloc_buffer::<FlatOptStats>(n_fns.max(1))?;
+    fn_buf.truncate(n_fns);
+    bb_buf.truncate(total_blocks);
+    inst_buf.truncate(total_insts);
+    phi_buf.truncate(total_phis);
+    val_buf.truncate(total_vals);
+    stat_buf.truncate(n_fns);
+
+    if n_fns > 0 {
+        let fn_s = fn_buf.as_mut_slice();
+        let mut cur_bb = 0u32;
+        let mut cur_inst = 0u32;
+        let mut cur_phi = 0u32;
+        let mut cur_val = 0u32;
+        for (slot, &orig_idx) in orig_indices.iter().enumerate() {
+            let m = meta[orig_idx];
+            fn_s[slot] = FlatFnDesc {
+                inst_off: cur_inst,
+                inst_len: m.inst_len as u32,
+                bb_off: cur_bb,
+                bb_len: m.bb_len as u32,
+                phi_off: cur_phi,
+                phi_len: m.phi_len as u32,
+                val_off: cur_val,
+                val_len: m.val_len as u32,
+            };
+            cur_bb += m.bb_len as u32;
+            cur_inst += m.inst_len as u32;
+            cur_phi += m.phi_len as u32;
+            cur_val += m.val_len as u32;
+        }
+        let fn_descs = fn_buf.as_slice();
+        let bb_ptr = DisjointPtr::new(bb_buf.as_mut_slice());
+        let inst_ptr = DisjointPtr::new(inst_buf.as_mut_slice());
+        let phi_ptr = DisjointPtr::new(phi_buf.as_mut_slice());
+        let val_ptr = DisjointPtr::new(val_buf.as_mut_slice());
+        let orig_ref: &[usize] = &orig_indices;
+        if n_fns >= PAR_PACK_THRESHOLD {
+            shared_pool().for_each_claimed(n_fns, 64, |slot| {
+                pack_one_codegen_fn_at(&fns[orig_ref[slot]], fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            });
+        } else {
+            for slot in 0..n_fns {
+                pack_one_codegen_fn_at(&fns[orig_ref[slot]], fn_descs[slot], &bb_ptr, &inst_ptr, &phi_ptr, &val_ptr);
+            }
+        }
+    }
+
+    Ok(FlatSsaBatch {
+        fns: fn_buf,
+        blocks: bb_buf,
+        insts: inst_buf,
+        phis: phi_buf,
+        val_tys: val_buf,
+        stats: stat_buf,
+        orig_indices,
+    })
 }
 
 /// Packs every eligible small acyclic function in `fns` directly into zero-copy unified-memory
@@ -3485,19 +4337,19 @@ pub fn begin_small_fns_gpu_with_min(
         return None;
     }
 
-    let release_on_bail = ReleaseGpuLockGuard;
     let t_total = Instant::now();
+    let t_pack = Instant::now();
+    let allow_all = |_: usize| true;
+    // Pure-CPU parallel eligibility scan BEFORE touching `MetalContext` or `concorde-gpu.lock`!
+    let scanned = scan_opt_fns_meta(fns, false, &allow_all, min_batch, None)?;
+
+    let release_on_bail = ReleaseGpuLockGuard;
     let res = with_gpu_session(|sess| {
         if !sess.ctx.has_device() {
             return Ok(None);
         }
-        let t_pack = Instant::now();
-        let allow_all = |_: usize| true;
-        let ready = pack_opt_fns_into(&sess.ctx, fns, &mut sess.scratch, false, &allow_all, min_batch)?;
+        pack_scanned_opt_fns_into(&sess.ctx, fns, &mut sess.scratch, false, scanned)?;
         let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
-        if !ready {
-            return Ok(None);
-        }
 
         let pending = dispatch_scratch_gpu_async(&mut sess.ctx, &sess.scratch)?;
         sess.opt_warm = true;
@@ -4115,7 +4967,7 @@ fn codegen_leaf_fn_cpu(
         status: CODEGEN_STATUS_INELIGIBLE,
     };
     let bb_len = desc.bb_len as usize;
-    if bb_len == 0 || bb_len > MAX_BLOCKS || desc.val_len as usize > MAX_VALS {
+    if bb_len == 0 || bb_len > MAX_CG_BLOCKS || desc.val_len as usize > MAX_VALS {
         return ineligible();
     }
     let bb_base = desc.bb_off as usize;
@@ -4123,8 +4975,8 @@ fn codegen_leaf_fn_cpu(
 
     // 1. Validate forward-DAG CFG + compute exact reachable block mask & linear instruction positions.
     let mut reach_mask: u8 = 1u8;
-    let mut bb_inst_pos = [0u8; MAX_BLOCKS];
-    let mut bb_term_pos = [0u8; MAX_BLOCKS];
+    let mut bb_inst_pos = [0u8; MAX_CG_BLOCKS];
+    let mut bb_term_pos = [0u8; MAX_CG_BLOCKS];
     let mut cur_pos: u32 = 0;
     for b in 0..bb_len {
         let fb = &blocks[bb_base + b];
@@ -4222,7 +5074,7 @@ fn codegen_leaf_fn_cpu(
                     mark_at(&mut last_use, v, tpos);
                     if v < MAX_VALS as u16 && ret_pref[v as usize] == INVALID_BB {
                         let r = (fb.ret_regs[k] & 0xFF) as u8;
-                        if r < 2 {
+                        if r < ALLOC_GPRS {
                             ret_pref[v as usize] = r;
                         }
                     }
@@ -4246,12 +5098,12 @@ fn codegen_leaf_fn_cpu(
             let pos = bb_inst_pos[b] + local_i as u8;
             match fi.opcode {
                 OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
-                | OP_BITCAST | OP_LOAD => mark_at(&mut last_use, fi.a, pos),
-                OP_INT_BIN | OP_ICMP | OP_PTR_IDX | OP_LOAD_IDX | OP_STORE => {
+                | OP_BITCAST | OP_LOAD | OP_ATOMIC_LOAD => mark_at(&mut last_use, fi.a, pos),
+                OP_INT_BIN | OP_ICMP | OP_PTR_IDX | OP_LOAD_IDX | OP_STORE | OP_ATOMIC_STORE => {
                     mark_at(&mut last_use, fi.a, pos);
                     mark_at(&mut last_use, fi.b, pos);
                 }
-                OP_SELECT | OP_STORE_IDX => {
+                OP_SELECT | OP_STORE_IDX | OP_MADD => {
                     mark_at(&mut last_use, fi.a, pos);
                     mark_at(&mut last_use, fi.b, pos);
                     mark_at(&mut last_use, fi.c, pos);
@@ -4271,7 +5123,7 @@ fn codegen_leaf_fn_cpu(
             continue;
         }
         let r = (fi.aux & 0xFF) as u8;
-        if r >= 8 || fi.dst >= MAX_VALS as u16 {
+        if r >= ALLOC_GPRS || fi.dst >= MAX_VALS as u16 {
             return ineligible();
         }
         if last_use[fi.dst as usize] != INVALID_BB {
@@ -4281,10 +5133,10 @@ fn codegen_leaf_fn_cpu(
     }
 
     let mut em = A64Emit { out: words_out, len: 0, clobber_mask: 0, overflow: false };
-    let mut bb_start_word = [0u16; MAX_BLOCKS];
-    let mut fixup_pos = [0u16; 8];
-    let mut fixup_bb = [0u8; 8];
-    let mut fixup_uncond = [false; 8];
+    let mut bb_start_word = [0u16; MAX_CG_BLOCKS];
+    let mut fixup_pos = [0u16; 16];
+    let mut fixup_bb = [0u8; 16];
+    let mut fixup_uncond = [false; 16];
     let mut n_fixups: usize = 0;
 
     // 4. Forward block-by-block linear-scan allocation + direct ARM64 emission with forward fixups.
@@ -4349,20 +5201,20 @@ fn codegen_leaf_fn_cpu(
             };
             match fi.opcode {
                 OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
-                | OP_BITCAST | OP_LOAD => {
+                | OP_BITCAST | OP_LOAD | OP_ATOMIC_LOAD => {
                     if ra >= ALLOC_GPRS as u32 {
                         return ineligible();
                     }
                     release_if_last(fi.a);
                 }
-                OP_INT_BIN | OP_ICMP | OP_PTR_IDX | OP_LOAD_IDX | OP_STORE => {
+                OP_INT_BIN | OP_ICMP | OP_PTR_IDX | OP_LOAD_IDX | OP_STORE | OP_ATOMIC_STORE => {
                     if ra >= ALLOC_GPRS as u32 || rb >= ALLOC_GPRS as u32 {
                         return ineligible();
                     }
                     release_if_last(fi.a);
                     release_if_last(fi.b);
                 }
-                OP_SELECT | OP_STORE_IDX => {
+                OP_SELECT | OP_STORE_IDX | OP_MADD => {
                     if ra >= ALLOC_GPRS as u32 || rb >= ALLOC_GPRS as u32 || rc >= ALLOC_GPRS as u32 {
                         return ineligible();
                     }
@@ -4370,7 +5222,7 @@ fn codegen_leaf_fn_cpu(
                     release_if_last(fi.b);
                     release_if_last(fi.c);
                 }
-                OP_CONST => {}
+                OP_CONST | OP_FENCE => {}
                 _ => return ineligible(),
             }
 
@@ -4551,6 +5403,42 @@ fn codegen_leaf_fn_cpu(
                     em.mark(TMP0);
                     em.emit_mem_imm(true, fi.ty, rc, TMP0, 0);
                 }
+                OP_MADD => {
+                    let base = if fi.subop != 0 { 0x1B00_8000 } else { 0x1B00_0000 };
+                    em.push((sf << 31) | base | (rb << 16) | (rc << 10) | (ra << 5) | rd);
+                    em.mark(rd);
+                }
+                OP_ATOMIC_LOAD => {
+                    if fi.subop == 0 {
+                        em.emit_mem_imm(false, fi.ty, rd, ra, 0);
+                    } else {
+                        let sz: u32 = match fi.ty {
+                            0 => 0,
+                            1 => 1,
+                            2 => 2,
+                            _ => 3,
+                        };
+                        em.push((sz << 30) | 0x08DF_FC00 | (ra << 5) | rd);
+                        em.mark(rd);
+                    }
+                }
+                OP_ATOMIC_STORE => {
+                    if fi.subop == 0 {
+                        em.emit_mem_imm(true, fi.ty, rb, ra, 0);
+                    } else {
+                        let sz: u32 = match fi.ty {
+                            0 => 0,
+                            1 => 1,
+                            2 => 2,
+                            _ => 3,
+                        };
+                        em.push((sz << 30) | 0x089F_FC00 | (ra << 5) | rb);
+                    }
+                }
+                OP_FENCE => {
+                    let crm = (fi.subop as u32) & 0xF;
+                    em.push(0xD503_30BF | (crm << 8));
+                }
                 _ => return ineligible(),
             }
         }
@@ -4709,47 +5597,40 @@ fn codegen_leaf_fn_cpu(
             TERM_RET => {
                 if fb.ret_len == 1 {
                     let v0 = fb.ret_vals[0];
-                    if v0 >= MAX_VALS as u16 || val_reg[v0 as usize] >= ALLOC_GPRS {
+                    let d0 = (fb.ret_regs[0] & 0xFF) as u32;
+                    if v0 >= MAX_VALS as u16 || val_reg[v0 as usize] >= ALLOC_GPRS || d0 >= ALLOC_GPRS as u32 {
                         return ineligible();
                     }
-                    let dst = (fb.ret_regs[0] & 0xFF) as u32;
-                    em.ext_for_ret(fb.ret_tys[0], dst, val_reg[v0 as usize] as u32);
+                    em.ext_for_ret(fb.ret_tys[0], d0, val_reg[v0 as usize] as u32);
                 } else if fb.ret_len == 2 {
                     let v0 = fb.ret_vals[0];
                     let v1 = fb.ret_vals[1];
+                    let d0 = (fb.ret_regs[0] & 0xFF) as u32;
+                    let d1 = (fb.ret_regs[1] & 0xFF) as u32;
                     if v0 >= MAX_VALS as u16
                         || v1 >= MAX_VALS as u16
                         || val_reg[v0 as usize] >= ALLOC_GPRS
                         || val_reg[v1 as usize] >= ALLOC_GPRS
+                        || d0 >= ALLOC_GPRS as u32
+                        || d1 >= ALLOC_GPRS as u32
+                        || d0 == d1
                     {
                         return ineligible();
                     }
-                    let r0 = (fb.ret_regs[0] & 0xFF) as u32;
-                    let (s0, t0, s1, t1) = if r0 == 0 {
-                        (
-                            val_reg[v0 as usize] as u32,
-                            fb.ret_tys[0],
-                            val_reg[v1 as usize] as u32,
-                            fb.ret_tys[1],
-                        )
+                    let s0 = val_reg[v0 as usize] as u32;
+                    let s1 = val_reg[v1 as usize] as u32;
+                    let t0 = fb.ret_tys[0];
+                    let t1 = fb.ret_tys[1];
+                    if s0 == d1 && s1 == d0 {
+                        em.mov_reg(true, TMP0, s1);
+                        em.ext_for_ret(t0, d0, s0);
+                        em.ext_for_ret(t1, d1, TMP0);
+                    } else if s1 == d0 {
+                        em.ext_for_ret(t1, d1, s1);
+                        em.ext_for_ret(t0, d0, s0);
                     } else {
-                        (
-                            val_reg[v1 as usize] as u32,
-                            fb.ret_tys[1],
-                            val_reg[v0 as usize] as u32,
-                            fb.ret_tys[0],
-                        )
-                    };
-                    if s0 == 1 && s1 == 0 {
-                        em.mov_reg(true, TMP0, 0);
-                        em.ext_for_ret(t0, 0, 1);
-                        em.ext_for_ret(t1, 1, TMP0);
-                    } else if s1 == 0 {
-                        em.ext_for_ret(t1, 1, 0);
-                        em.ext_for_ret(t0, 0, s0);
-                    } else {
-                        em.ext_for_ret(t0, 0, s0);
-                        em.ext_for_ret(t1, 1, s1);
+                        em.ext_for_ret(t0, d0, s0);
+                        em.ext_for_ret(t1, d1, s1);
                     }
                 }
                 em.push(0xD65F_03C0);
@@ -4886,15 +5767,35 @@ pub fn codegen_small_leaf_fns_pipeline_with_min(
     min_batch: usize,
 ) -> GpuCodegenPipelineResult {
     let n_total = fns.len();
-    if !gpu_codegen_pipeline_enabled() || n_total < min_batch {
+    let log_stats = std::env::var_os("CONCORDE_GPU_CG_STATS").is_some();
+    if !gpu_codegen_pipeline_enabled() || (!log_stats && n_total < min_batch) {
         return GpuCodegenPipelineResult {
             report: GpuCodegenReport { total_fns: n_total, ..Default::default() },
             compiled: Vec::new(),
         };
     }
 
-    let _release_lock = ReleaseGpuLockGuard;
     let t_total = Instant::now();
+    let t_pack = Instant::now();
+    let cg_stats = log_stats.then(CgRejectStats::new);
+    // Pure-CPU parallel eligibility scan BEFORE touching `MetalContext` or `concorde-gpu.lock`!
+    let Some(scanned) = scan_opt_fns_meta(fns, true, &allow_fid, min_batch, cg_stats.as_ref()) else {
+        let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+        if let Some(st) = cg_stats.as_ref() {
+            st.print(0, 0, 0, 0.0);
+        }
+        return GpuCodegenPipelineResult {
+            report: GpuCodegenReport {
+                total_fns: n_total,
+                pack_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+                ..Default::default()
+            },
+            compiled: Vec::new(),
+        };
+    };
+
+    let _release_lock = ReleaseGpuLockGuard;
     let res = with_gpu_session(|sess| {
         if !sess.ctx.has_device() {
             return Ok(GpuCodegenPipelineResult {
@@ -4902,20 +5803,8 @@ pub fn codegen_small_leaf_fns_pipeline_with_min(
                 compiled: Vec::new(),
             });
         }
-        let t_pack = Instant::now();
-        let ready = pack_opt_fns_into(&sess.ctx, fns, &mut sess.scratch, true, &allow_fid, min_batch)?;
+        pack_scanned_opt_fns_into(&sess.ctx, fns, &mut sess.scratch, true, scanned)?;
         let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
-        if !ready {
-            return Ok(GpuCodegenPipelineResult {
-                report: GpuCodegenReport {
-                    total_fns: n_total,
-                    pack_ms,
-                    total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
-                    ..Default::default()
-                },
-                compiled: Vec::new(),
-            });
-        }
 
         let eligible_fns = sess.scratch.num_fns();
         let exec_ms = dispatch_scratch_arm64_codegen_gpu(&mut sess.ctx, &mut sess.scratch)?;
@@ -4928,6 +5817,9 @@ pub fn codegen_small_leaf_fns_pipeline_with_min(
         let (compiled, spilled_fns, overflow_fns, total_words) =
             unpack_codegen_results(&sess.scratch.orig_indices, descs, words);
         let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
+        if let Some(st) = cg_stats.as_ref() {
+            st.print(compiled.len(), spilled_fns, overflow_fns, exec_ms);
+        }
 
         Ok(GpuCodegenPipelineResult {
             report: GpuCodegenReport {
@@ -4962,6 +5854,7 @@ const GPU_BATCH_COMMON_METAL: &str = r#"
 using namespace metal;
 
 constant uint MAX_BLOCKS = 4u;
+constant uint MAX_CG_BLOCKS = 8u;
 constant uint MAX_VALS = 64u;
 constant uint MAX_PHI_ARGS = 4u;
 constant uint16_t INVALID_VAL = 0xFFFFu;
@@ -4985,6 +5878,10 @@ constant uint8_t OP_LOAD_IDX = 18u;
 constant uint8_t OP_STORE = 19u;
 constant uint8_t OP_STORE_IDX = 20u;
 constant uint8_t OP_SLOT_STORE = 22u;
+constant uint8_t OP_MADD = 23u;
+constant uint8_t OP_ATOMIC_LOAD = 24u;
+constant uint8_t OP_ATOMIC_STORE = 25u;
+constant uint8_t OP_FENCE = 26u;
 
 constant uint32_t INST_FLAG_DEAD = 1u << 0u;
 constant uint32_t INST_FLAG_SIDE_EFFECT = 1u << 1u;
@@ -6604,7 +7501,7 @@ kernel void arm64_codegen_small_fns(
     FlatFnDesc desc = fns[tid];
     uint32_t word_off = tid * MAX_CODEGEN_WORDS;
     uint32_t bb_len = desc.bb_len;
-    if (bb_len == 0u || bb_len > MAX_BLOCKS || desc.val_len > MAX_VALS) {
+    if (bb_len == 0u || bb_len > MAX_CG_BLOCKS || desc.val_len > MAX_VALS) {
         cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
         return;
     }
@@ -6612,8 +7509,8 @@ kernel void arm64_codegen_small_fns(
     uint32_t val_base = desc.val_off;
 
     uint8_t reach_mask = 1u;
-    uint8_t bb_inst_pos[MAX_BLOCKS];
-    uint8_t bb_term_pos[MAX_BLOCKS];
+    uint8_t bb_inst_pos[MAX_CG_BLOCKS];
+    uint8_t bb_term_pos[MAX_CG_BLOCKS];
     uint32_t cur_pos = 0u;
     for (uint b = 0u; b < bb_len; ++b) {
         device const FlatBlock& fb = blocks[bb_base + b];
@@ -6705,7 +7602,7 @@ kernel void arm64_codegen_small_fns(
                     if (last_use[v] == INVALID_BB) last_use[v] = tpos;
                     if (ret_pref[v] == INVALID_BB) {
                         uint8_t r = uint8_t(fb.ret_regs[k] & 0xFFu);
-                        if (r < 2u) ret_pref[v] = r;
+                        if (r < ALLOC_GPRS) ret_pref[v] = r;
                     }
                 }
             }
@@ -6730,6 +7627,7 @@ kernel void arm64_codegen_small_fns(
                 case OP_TRUNC:
                 case OP_BITCAST:
                 case OP_LOAD:
+                case OP_ATOMIC_LOAD:
                     if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
                     break;
                 case OP_INT_BIN:
@@ -6737,11 +7635,13 @@ kernel void arm64_codegen_small_fns(
                 case OP_PTR_IDX:
                 case OP_LOAD_IDX:
                 case OP_STORE:
+                case OP_ATOMIC_STORE:
                     if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
                     if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
                     break;
                 case OP_SELECT:
                 case OP_STORE_IDX:
+                case OP_MADD:
                     if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
                     if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
                     if (fi.c < MAX_VALS && last_use[fi.c] == INVALID_BB) last_use[fi.c] = pos;
@@ -6758,7 +7658,7 @@ kernel void arm64_codegen_small_fns(
         device const FlatInst& fi = insts[fb0.inst_off + li];
         if ((fi.flags & INST_FLAG_DEAD) != 0u || fi.opcode != OP_PARAM) continue;
         uint8_t r = uint8_t(fi.aux & 0xFFull);
-        if (r >= 8u || fi.dst >= MAX_VALS) {
+        if (r >= ALLOC_GPRS || fi.dst >= MAX_VALS) {
             cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
             return;
         }
@@ -6774,10 +7674,10 @@ kernel void arm64_codegen_small_fns(
     em.clobber_mask = 0u;
     em.overflow = false;
 
-    uint16_t bb_start_word[MAX_BLOCKS];
-    uint16_t fixup_pos[8];
-    uint8_t fixup_bb[8];
-    bool fixup_uncond[8];
+    uint16_t bb_start_word[MAX_CG_BLOCKS];
+    uint16_t fixup_pos[16];
+    uint8_t fixup_bb[16];
+    bool fixup_uncond[16];
     uint32_t n_fixups = 0u;
 
     for (uint b = 0u; b < bb_len; ++b) {
@@ -6829,6 +7729,7 @@ kernel void arm64_codegen_small_fns(
                 case OP_TRUNC:
                 case OP_BITCAST:
                 case OP_LOAD:
+                case OP_ATOMIC_LOAD:
                     if (ra >= ALLOC_GPRS) {
                         cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                         return;
@@ -6842,6 +7743,7 @@ kernel void arm64_codegen_small_fns(
                 case OP_PTR_IDX:
                 case OP_LOAD_IDX:
                 case OP_STORE:
+                case OP_ATOMIC_STORE:
                     if (ra >= ALLOC_GPRS || rb >= ALLOC_GPRS) {
                         cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                         return;
@@ -6855,6 +7757,7 @@ kernel void arm64_codegen_small_fns(
                     break;
                 case OP_SELECT:
                 case OP_STORE_IDX:
+                case OP_MADD:
                     if (ra >= ALLOC_GPRS || rb >= ALLOC_GPRS || rc >= ALLOC_GPRS) {
                         cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                         return;
@@ -6870,6 +7773,7 @@ kernel void arm64_codegen_small_fns(
                     }
                     break;
                 case OP_CONST:
+                case OP_FENCE:
                     break;
                 default:
                     cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
@@ -7030,6 +7934,28 @@ kernel void arm64_codegen_small_fns(
                 cg_push(em, 0x8B000000u | (rb << 16u) | (uint32_t(fi.subop) << 10u) | (ra << 5u) | TMP0);
                 cg_mark(em, TMP0);
                 cg_emit_mem_imm(em, true, fi.ty, rc, TMP0, 0);
+            } else if (opc == OP_MADD) {
+                uint32_t base = (fi.subop != 0u) ? 0x1B008000u : 0x1B000000u;
+                cg_push(em, (sf << 31u) | base | (rb << 16u) | (rc << 10u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else if (opc == OP_ATOMIC_LOAD) {
+                if (fi.subop == 0u) {
+                    cg_emit_mem_imm(em, false, fi.ty, rd, ra, 0);
+                } else {
+                    uint32_t sz = (fi.ty == 0u) ? 0u : ((fi.ty == 1u) ? 1u : ((fi.ty == 2u) ? 2u : 3u));
+                    cg_push(em, (sz << 30u) | 0x08DFFC00u | (ra << 5u) | rd);
+                    cg_mark(em, rd);
+                }
+            } else if (opc == OP_ATOMIC_STORE) {
+                if (fi.subop == 0u) {
+                    cg_emit_mem_imm(em, true, fi.ty, rb, ra, 0);
+                } else {
+                    uint32_t sz = (fi.ty == 0u) ? 0u : ((fi.ty == 1u) ? 1u : ((fi.ty == 2u) ? 2u : 3u));
+                    cg_push(em, (sz << 30u) | 0x089FFC00u | (ra << 5u) | rb);
+                }
+            } else if (opc == OP_FENCE) {
+                uint32_t crm = uint32_t(fi.subop) & 0xFu;
+                cg_push(em, 0xD50330BFu | (crm << 8u));
             } else {
                 cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                 return;
@@ -7174,44 +8100,37 @@ kernel void arm64_codegen_small_fns(
         } else if (fb.term_kind == TERM_RET) {
             if (fb.ret_len == 1u) {
                 uint16_t v0 = fb.ret_vals[0];
-                if (v0 >= MAX_VALS || val_reg[v0] >= ALLOC_GPRS) {
+                uint32_t d0 = uint32_t(fb.ret_regs[0] & 0xFFu);
+                if (v0 >= MAX_VALS || val_reg[v0] >= ALLOC_GPRS || d0 >= ALLOC_GPRS) {
                     cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                     return;
                 }
-                uint32_t dst = uint32_t(fb.ret_regs[0] & 0xFFu);
-                cg_ext_for_ret(em, fb.ret_tys[0], dst, uint32_t(val_reg[v0]));
+                cg_ext_for_ret(em, fb.ret_tys[0], d0, uint32_t(val_reg[v0]));
             } else if (fb.ret_len == 2u) {
                 uint16_t v0 = fb.ret_vals[0];
                 uint16_t v1 = fb.ret_vals[1];
+                uint32_t d0 = uint32_t(fb.ret_regs[0] & 0xFFu);
+                uint32_t d1 = uint32_t(fb.ret_regs[1] & 0xFFu);
                 if (v0 >= MAX_VALS || v1 >= MAX_VALS ||
-                    val_reg[v0] >= ALLOC_GPRS || val_reg[v1] >= ALLOC_GPRS) {
+                    val_reg[v0] >= ALLOC_GPRS || val_reg[v1] >= ALLOC_GPRS ||
+                    d0 >= ALLOC_GPRS || d1 >= ALLOC_GPRS || d0 == d1) {
                     cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                     return;
                 }
-                uint32_t r0 = uint32_t(fb.ret_regs[0] & 0xFFu);
-                uint32_t s0, s1;
-                uint8_t t0, t1;
-                if (r0 == 0u) {
-                    s0 = uint32_t(val_reg[v0]);
-                    t0 = fb.ret_tys[0];
-                    s1 = uint32_t(val_reg[v1]);
-                    t1 = fb.ret_tys[1];
+                uint32_t s0 = uint32_t(val_reg[v0]);
+                uint32_t s1 = uint32_t(val_reg[v1]);
+                uint8_t t0 = fb.ret_tys[0];
+                uint8_t t1 = fb.ret_tys[1];
+                if (s0 == d1 && s1 == d0) {
+                    cg_mov_reg(em, true, TMP0, s1);
+                    cg_ext_for_ret(em, t0, d0, s0);
+                    cg_ext_for_ret(em, t1, d1, TMP0);
+                } else if (s1 == d0) {
+                    cg_ext_for_ret(em, t1, d1, s1);
+                    cg_ext_for_ret(em, t0, d0, s0);
                 } else {
-                    s0 = uint32_t(val_reg[v1]);
-                    t0 = fb.ret_tys[1];
-                    s1 = uint32_t(val_reg[v0]);
-                    t1 = fb.ret_tys[0];
-                }
-                if (s0 == 1u && s1 == 0u) {
-                    cg_mov_reg(em, true, TMP0, 0u);
-                    cg_ext_for_ret(em, t0, 0u, 1u);
-                    cg_ext_for_ret(em, t1, 1u, TMP0);
-                } else if (s1 == 0u) {
-                    cg_ext_for_ret(em, t1, 1u, 0u);
-                    cg_ext_for_ret(em, t0, 0u, s0);
-                } else {
-                    cg_ext_for_ret(em, t0, 0u, s0);
-                    cg_ext_for_ret(em, t1, 1u, s1);
+                    cg_ext_for_ret(em, t0, d0, s0);
+                    cg_ext_for_ret(em, t1, d1, s1);
                 }
             }
             cg_push(em, 0xD65F03C0u);
@@ -8860,6 +9779,234 @@ mod tests {
             "[gpu_batch] W133 1..=4-block CFG + Phi + Mem LIVE M5 MAP_JIT 100% BIT-EXACT! \
              fns={n_total} words={total_words} cfg_calls={cfg_checks} mem_calls={mem_checks} \
              (used_gpu={used_gpu}, {gpu_ms:.3} ms)"
+        );
+    }
+
+    #[test]
+    fn arm64_gpu_codegen_w134_8block_topo_dense_vals_trace_alloc_madd_atomics_live_map_jit() {
+        use crate::emit_a64;
+        use concorde_codegen::patch::sym_hash;
+
+        // 0. Module-size prewarm gate + zero-GPU-lock early return below `MIN_PIPELINE_BATCH`.
+        concorde_gpu::release_lock_when_idle();
+        prewarm_async_for_module(1500);
+        let small_nones: Vec<Option<SsaFn>> = vec![None; 64];
+        assert!(begin_small_fns_gpu(&small_nones).is_none());
+        assert!(concorde_gpu::lock_held().now.is_zero(), "below-threshold begin leaked lock");
+
+        // 1. Out-of-order 8-block acyclic CFG (with unreachable dead block 7) + 180 dead unused
+        //    Vals (`f.val_ty.len() > 200`, compacted to <= 64 dense vals!) + Phis across reordered blocks!
+        let mut f_8blk = SsaFn::new(0, "_w134_8blk_topo".to_string());
+        for _ in 0..180 {
+            let _dead = f_8blk.new_val(Ty::I64);
+        }
+        let p0 = f_8blk.new_val(Ty::I64);
+        let p1 = f_8blk.new_val(Ty::I64);
+        f_8blk.params.push((AbiReg::Gpr(0), Ty::I64, p0));
+        f_8blk.params.push((AbiReg::Gpr(1), Ty::I64, p1));
+        assert!(f_8blk.val_ty.len() > 180);
+
+        // Scrambled BlockIds: 0 -> (6, 4); 6 -> (2, 5); 4 -> (5, 3); 2 -> 1; 5 -> 1; 3 -> 1; 7 dead!
+        let mut b0 = Block::empty();
+        b0.insts.push(Inst::Const { dst: f_8blk.new_val(Ty::I64), ty: Ty::I64, val: 99 }); // before Param!
+        b0.insts.push(Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        b0.insts.push(Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(1) });
+        b0.term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: p0,
+            imm: 100,
+            then_bb: BlockId(6),
+            else_bb: BlockId(4),
+        };
+
+        let mut b6 = Block::empty();
+        let v6 = f_8blk.new_val(Ty::I64);
+        b6.insts.push(Inst::MAdd { dst: v6, ty: Ty::I64, lhs: p0, rhs: p1, acc: p0, is_sub: false });
+        b6.term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p1,
+            imm: 0,
+            then_bb: BlockId(2),
+            else_bb: BlockId(5),
+        };
+
+        let mut b4 = Block::empty();
+        let v4 = f_8blk.new_val(Ty::I64);
+        b4.insts.push(Inst::MAdd { dst: v4, ty: Ty::I64, lhs: p0, rhs: p1, acc: p1, is_sub: true });
+        b4.term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::UGt,
+            lhs: p0,
+            rhs: p1,
+            then_bb: BlockId(5),
+            else_bb: BlockId(3),
+        };
+
+        let mut b2 = Block::empty();
+        let v2 = f_8blk.new_val(Ty::I64);
+        b2.insts.push(Inst::IntBinImm { dst: v2, ty: Ty::I64, op: IntBinOp::Add, lhs: v6, imm: 11 });
+        b2.term = Terminator::Jump(BlockId(1));
+
+        let mut b5 = Block::empty();
+        let phi5 = f_8blk.new_val(Ty::I64);
+        let v5 = f_8blk.new_val(Ty::I64);
+        b5.phis.push(Phi { dst: phi5, ty: Ty::I64, args: vec![(BlockId(6), v6), (BlockId(4), v4)] });
+        b5.insts.push(Inst::IntBinImm { dst: v5, ty: Ty::I64, op: IntBinOp::Xor, lhs: phi5, imm: 0x5A });
+        b5.term = Terminator::Jump(BlockId(1));
+
+        let mut b3 = Block::empty();
+        let v3 = f_8blk.new_val(Ty::I64);
+        b3.insts.push(Inst::IntBinImm { dst: v3, ty: Ty::I64, op: IntBinOp::Sub, lhs: v4, imm: 7 });
+        b3.term = Terminator::Jump(BlockId(1));
+
+        let mut b1 = Block::empty();
+        let phi1 = f_8blk.new_val(Ty::I64);
+        b1.phis.push(Phi {
+            dst: phi1,
+            ty: Ty::I64,
+            args: vec![(BlockId(2), v2), (BlockId(5), v5), (BlockId(3), v3)],
+        });
+        b1.term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, phi1)]);
+
+        let mut b7 = Block::empty(); // Unreachable dead block!
+        b7.term = Terminator::Trap;
+
+        f_8blk.blocks = vec![b0, b1, b2, b3, b4, b5, b6, b7];
+        f_8blk.verify().unwrap();
+        assert!(is_codegen_leaf_eligible(&f_8blk));
+
+        // 2. Empty void function (`f.val_ty.len() == 0`) -> 1-word `ret`!
+        let mut f_void = SsaFn::new(1, "_w134_void".to_string());
+        let mut bv = Block::empty();
+        bv.term = Terminator::Ret(vec![]);
+        f_void.blocks = vec![bv];
+        f_void.verify().unwrap();
+        assert!(is_codegen_leaf_eligible(&f_void));
+
+        // 3. `AtomicLoad` + `AtomicStore` + `Fence` + `Prefetch` + `MAdd(I32)`.
+        let mut f_atom = SsaFn::new(2, "_w134_atom".to_string());
+        let a_ptr = f_atom.new_val(Ty::Ptr);
+        let a_val = f_atom.new_val(Ty::I64);
+        f_atom.params.push((AbiReg::Gpr(0), Ty::Ptr, a_ptr));
+        f_atom.params.push((AbiReg::Gpr(1), Ty::I64, a_val));
+        let mut ba = Block::empty();
+        let old = f_atom.new_val(Ty::I64);
+        let c3 = f_atom.new_val(Ty::I64);
+        let next = f_atom.new_val(Ty::I64);
+        ba.insts.extend([
+            Inst::Param { dst: a_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: a_val, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Prefetch { ptr: a_ptr, off: 0, write: true, locality: 3 },
+            Inst::AtomicLoad { dst: old, ty: Ty::I64, ord: AtomicOrd::Acquire, ptr: a_ptr },
+            Inst::Fence { ord: AtomicOrd::Acquire },
+            Inst::Const { dst: c3, ty: Ty::I64, val: 3 },
+            Inst::MAdd { dst: next, ty: Ty::I64, lhs: old, rhs: c3, acc: a_val, is_sub: false },
+            Inst::AtomicStore { ty: Ty::I64, ord: AtomicOrd::Release, ptr: a_ptr, val: next },
+            Inst::Fence { ord: AtomicOrd::Release },
+        ]);
+        ba.term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, next)]);
+        f_atom.blocks = vec![ba];
+        f_atom.verify().unwrap();
+        assert!(is_codegen_leaf_eligible(&f_atom));
+
+        // 4. `trace_alloc` custom GPR ABI (`Param` in x5, x8 -> swap-return in x8, x5!).
+        let mut f_ta = SsaFn::new(3, "_w134_ta_custom_regs".to_string());
+        let ta0 = f_ta.new_val(Ty::I64);
+        let ta1 = f_ta.new_val(Ty::I64);
+        f_ta.params.push((AbiReg::Gpr(5), Ty::I64, ta0));
+        f_ta.params.push((AbiReg::Gpr(8), Ty::I64, ta1));
+        let mut bta = Block::empty();
+        let s0 = f_ta.new_val(Ty::I64);
+        bta.insts.extend([
+            Inst::Param { dst: ta0, ty: Ty::I64, reg: AbiReg::Gpr(5) },
+            Inst::Param { dst: ta1, ty: Ty::I64, reg: AbiReg::Gpr(8) },
+            Inst::IntBinImm { dst: s0, ty: Ty::I64, op: IntBinOp::Add, lhs: ta0, imm: 5 },
+        ]);
+        bta.term = Terminator::Ret(vec![
+            (AbiReg::Gpr(8), Ty::I64, s0),
+            (AbiReg::Gpr(5), Ty::I64, ta1),
+        ]);
+        f_ta.blocks = vec![bta];
+        f_ta.verify().unwrap();
+        assert!(is_codegen_leaf_eligible(&f_ta));
+
+        let fns = vec![f_8blk, f_void, f_atom, f_ta];
+        let host = MetalContext::host_only();
+        let cpu_batch = pack_codegen_fns(&host, &fns).unwrap();
+        let (cpu_out, _) = codegen_batch_cpu(&host, &cpu_batch).unwrap();
+
+        let mut ctx = MetalContext::empty().expect("MetalContext::empty");
+        let (active_out, used_gpu) = if ctx.has_device() {
+            let gpu_batch = pack_codegen_fns(&ctx, &fns).unwrap();
+            let (gpu_out, _) = dispatch_arm64_codegen_gpu(&mut ctx, &gpu_batch).expect("W134 GPU codegen");
+            assert_eq!(gpu_out.descs.as_slice(), cpu_out.descs.as_slice(), "W134 descs GPU != CPU");
+            for (i, d) in gpu_out.descs.as_slice().iter().enumerate() {
+                assert_eq!(d.status, CODEGEN_STATUS_OK, "fn {i} failed codegen: {d:?}");
+                let s = d.word_off as usize;
+                let e = s + d.word_len as usize;
+                assert_eq!(
+                    &gpu_out.words.as_slice()[s..e],
+                    &cpu_out.words.as_slice()[s..e],
+                    "W134 fn {i} words GPU != CPU"
+                );
+            }
+            (gpu_out, true)
+        } else {
+            (cpu_out, false)
+        };
+
+        let (compiled, spilled, overflow, _) = unpack_codegen_results(
+            &cpu_batch.orig_indices,
+            active_out.descs.as_slice(),
+            active_out.words.as_slice(),
+        );
+        assert_eq!(spilled, 0);
+        assert_eq!(overflow, 0);
+        assert_eq!(compiled.len(), 4);
+        assert_eq!(compiled[1].1.words, vec![0xD65F_03C0], "void fn must emit 1-word ret");
+
+        // Live Apple M5 Pro MAP_JIT verification for 8-block topo + dense vals, void, and atomics!
+        let a64_8blk = emit_a64::compile_fn(&fns[0]).expect("emit_a64 8blk");
+        let a64_atom = emit_a64::compile_fn(&fns[2]).expect("emit_a64 atom");
+        let mut jit = emit_a64::tests::load_native_jit(vec![
+            ("_g_8blk", compiled[0].1.clone()),
+            ("_a_8blk", a64_8blk),
+            ("_g_void", compiled[1].1.clone()),
+            ("_g_atom", compiled[2].1.clone()),
+            ("_a_atom", a64_atom),
+        ]);
+
+        for &(x, y) in &[(0u64, 0u64), (50, 0), (50, 7), (200, 10), (100, 300), (999, 999)] {
+            let g = jit.call_i64(sym_hash("_g_8blk"), x as i64, y as i64).unwrap() as u64;
+            let a = jit.call_i64(sym_hash("_a_8blk"), x as i64, y as i64).unwrap() as u64;
+            let want = match interp::run_with(&fns[0], &[x, y], 16, |_, _| {}).end {
+                interp::End::Ret(ref vs) => vs[0],
+                other => panic!("unexpected interp end: {other:?}"),
+            };
+            assert_eq!(g, want, "8blk GPU != interp on ({x}, {y})");
+            assert_eq!(g, a, "8blk GPU != emit_a64 on ({x}, {y})");
+        }
+
+        let void_fn: extern "C" fn() =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_g_void")).unwrap() as usize) };
+        void_fn();
+
+        let g_atom_fn: extern "C" fn(*mut u64, u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_g_atom")).unwrap() as usize) };
+        let a_atom_fn: extern "C" fn(*mut u64, u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_a_atom")).unwrap() as usize) };
+        let mut cell_g = 41u64;
+        let mut cell_a = 41u64;
+        let rg = g_atom_fn(&mut cell_g as *mut u64, 19);
+        let ra = a_atom_fn(&mut cell_a as *mut u64, 19);
+        assert_eq!(rg, 41 * 3 + 19);
+        assert_eq!(rg, ra);
+        assert_eq!(cell_g, cell_a);
+        eprintln!(
+            "[gpu_batch] W134 8-blk topo + dense vals + void + trace_alloc + MAdd + Atomics \
+             LIVE M5 MAP_JIT PASS (used_gpu={used_gpu})!"
         );
     }
 }

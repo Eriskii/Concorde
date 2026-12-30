@@ -2351,6 +2351,18 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
     // Reserve lazy emergency save-slot offsets (allocated into `cur_off` ONLY if any instruction needs them!).
     let emer_gpr_base = cur_off.next_multiple_of(8);
     let emer_xmm_base = (emer_gpr_base + 24).next_multiple_of(16);
+    let mut borrowable_gpr: u16 = 0;
+    for &r in CALLER_GPRS {
+        borrowable_gpr |= 1u16 << r;
+    }
+    for (bit, &r) in CALLEE_GPRS.iter().enumerate() {
+        if (used_callee_gpr & (1u16 << bit)) != 0 {
+            borrowable_gpr |= 1u16 << r;
+        }
+    }
+    borrowable_gpr &=
+        !((1u16 << RSP) | (1u16 << RBP) | (1u16 << SCRATCH_GPR) | reserved_gpr_mask | mf.pinned_entry_gpr_mask);
+    let borrowable_xmm: u16 = ((1u16 << 15) - 1) & !(1u16 << SCRATCH_XMM);
     let mut emer_state = EmerState {
         gpr_base: emer_gpr_base as i32,
         xmm_base: emer_xmm_base as i32,
@@ -2362,12 +2374,54 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
     };
 
     // 7. Rewrite every instruction: virtual -> physical regs, 2-address lowering, `ParCopy` resolution, spills!
+    //    Track exact per-instruction dead physical GPR/XMM masks so `take_temp` / `emit_loc_move` borrow dead
+    //    registers at that program point with ZERO emergency stack save/restore traffic!
+    let (phys_out_gpr, phys_out_xmm) = compute_fixed_phys_live_out(mf);
     let features = mf.features;
-    for blk in &mut mf.blocks {
+    let mut free_gpr_at: Vec<u16> = Vec::new();
+    let mut free_xmm_at: Vec<u16> = Vec::new();
+    for (bi, blk) in mf.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut blk.insts);
+        let mut exit_gpr = phys_out_gpr[bi];
+        let mut exit_xmm = phys_out_xmm[bi];
+        let row = &live_out[bi * n_words..(bi + 1) * n_words];
+        for (wi, &word) in row.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let b = w.trailing_zeros() as usize;
+                let v = wi * 64 + b;
+                if v < n_vregs
+                    && let Some(Loc::Reg(p)) = alloc[v]
+                {
+                    if mf.vreg_class[v] == X64RegClass::Gpr {
+                        exit_gpr |= 1u16 << p;
+                    } else {
+                        exit_xmm |= 1u16 << p;
+                    }
+                }
+                w &= w - 1;
+            }
+        }
+        free_gpr_at.clear();
+        free_gpr_at.resize(old.len(), !ever_used_gpr);
+        free_xmm_at.clear();
+        free_xmm_at.resize(old.len(), !ever_used_xmm);
+        let mut cur_gpr = exit_gpr;
+        let mut cur_xmm = exit_xmm;
+        for ii in (0..old.len()).rev() {
+            let after_gpr = cur_gpr;
+            let after_xmm = cur_xmm;
+            let (ug, dg, ux, dx) = inst_alloc_phys_rw(&old[ii], alloc, &mf.vreg_class);
+            cur_gpr = (cur_gpr & !dg) | ug;
+            cur_xmm = (cur_xmm & !dx) | ux;
+            free_gpr_at[ii] = (borrowable_gpr & !(after_gpr | cur_gpr | dg)) | (!ever_used_gpr);
+            free_xmm_at[ii] = (borrowable_xmm & !(after_xmm | cur_xmm | dx)) | (!ever_used_xmm);
+        }
         let mut new_insts = Vec::with_capacity(old.len() + 4);
-        for inst in old {
-            rewrite_inst(inst, &alloc, &mf.vreg_class, features, &mut emer_state, &mut new_insts);
+        for (ii, inst) in old.into_iter().enumerate() {
+            emer_state.free_temp_gpr = free_gpr_at[ii];
+            emer_state.free_temp_xmm = free_xmm_at[ii];
+            rewrite_inst(inst, alloc, &mf.vreg_class, features, &mut emer_state, &mut new_insts);
         }
         blk.insts = new_insts;
     }
@@ -2376,6 +2430,12 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
         cur_off = emer_xmm_base + emer_state.max_xmm * 16;
     } else if emer_state.max_gpr > 0 {
         cur_off = emer_gpr_base + emer_state.max_gpr * 8;
+    }
+
+    // 7b. Promote `U64` spill slots inside compact call-free hot loop cycles into dead borrowable GPRs
+    //     (live-range splitting across cold/nested high-pressure branches, e.g. `memmem` / `bstr` fast loops!).
+    if cur_off > 0 && borrowable_gpr != 0 {
+        promote_hot_loop_spills(mf, borrowable_gpr);
     }
 
     // 8. Finalize SysV AMD64 stack frame layout (`rsp % 16 == 0` at every `call` and for every 16B spill/slot!).
@@ -3459,7 +3519,8 @@ pub(super) fn can_fold_vec_bin_mem(features: super::X64Features, elem: crate::ir
         | (VecBinOp::MinS | VecBinOp::MaxS, VecElem::I16 | VecElem::F32 | VecElem::F64)
         | (VecBinOp::FMin | VecBinOp::FMax, VecElem::F32 | VecElem::F64)
         | (VecBinOp::MinU | VecBinOp::MaxU, VecElem::I8)
-        | (VecBinOp::FAdd | VecBinOp::FSub | VecBinOp::FMul | VecBinOp::FDiv, VecElem::F32 | VecElem::F64) => true,
+        | (VecBinOp::FAdd | VecBinOp::FSub | VecBinOp::FMul | VecBinOp::FDiv, VecElem::F32 | VecElem::F64)
+        | (VecBinOp::ZipLo | VecBinOp::ZipHi, _) => true,
         (VecBinOp::Mul, VecElem::I32)
         | (VecBinOp::CmEq, VecElem::I64)
         | (VecBinOp::MinS | VecBinOp::MaxS, VecElem::I8 | VecElem::I32)
@@ -4214,6 +4275,728 @@ fn rewrite_inst(
     cx.flush(rewritten, out);
 }
 
+/// Computes block-exit liveness of fixed physical registers (e.g., landing-pad `RAX`/`RDX` or cross-block ABI regs)
+/// before virtual-to-physical rewriting so per-instruction dead-register borrowing never clobbers a live physical reg.
+fn compute_fixed_phys_live_out(mf: &X64Func) -> (Vec<u16>, Vec<u16>) {
+    let nb = mf.blocks.len();
+    let mut use_g = vec![0u16; nb];
+    let mut def_g = vec![0u16; nb];
+    let mut use_x = vec![0u16; nb];
+    let mut def_x = vec![0u16; nb];
+    let mut lpads: Vec<usize> = Vec::new();
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        let (mut ug, mut dg, mut ux, mut dx) = (0u16, 0u16, 0u16, 0u16);
+        for inst in &blk.insts {
+            if let X64Inst::Call { lpad: Some(lp), .. } = *inst {
+                lpads.push(lp as usize);
+            }
+            for_each_phys_use(inst, |is_gpr, r| {
+                let b = 1u16 << r;
+                if is_gpr {
+                    ug |= b & !dg;
+                } else {
+                    ux |= b & !dx;
+                }
+            });
+            for_each_phys_def(inst, |is_gpr, r| {
+                let b = 1u16 << r;
+                if is_gpr {
+                    dg |= b;
+                } else {
+                    dx |= b;
+                }
+            });
+            dg |= inst.clobber_gpr_mask();
+            dx |= inst.clobber_xmm_mask();
+        }
+        use_g[bi] = ug;
+        def_g[bi] = dg;
+        use_x[bi] = ux;
+        def_x[bi] = dx;
+    }
+    for lp in lpads {
+        if lp < nb {
+            use_g[lp] |= (1u16 << RAX) | (1u16 << RDX);
+        }
+    }
+    let mut in_g = use_g.clone();
+    let mut out_g = vec![0u16; nb];
+    let mut in_x = use_x.clone();
+    let mut out_x = vec![0u16; nb];
+    let mut converged = false;
+    for _ in 0..32 {
+        let mut ch = false;
+        for bi in (0..nb).rev() {
+            let (mut og, mut ox) = (0u16, 0u16);
+            for &s in &mf.blocks[bi].succs {
+                let si = s as usize;
+                if si < nb {
+                    og |= in_g[si];
+                    ox |= in_x[si];
+                }
+            }
+            for inst in &mf.blocks[bi].insts {
+                if let X64Inst::Call { lpad: Some(lp), .. } = *inst {
+                    let li = lp as usize;
+                    if li < nb {
+                        og |= in_g[li];
+                        ox |= in_x[li];
+                    }
+                }
+            }
+            let ng = use_g[bi] | (og & !def_g[bi]);
+            let nx = use_x[bi] | (ox & !def_x[bi]);
+            if og != out_g[bi] || ng != in_g[bi] || ox != out_x[bi] || nx != in_x[bi] {
+                out_g[bi] = og;
+                in_g[bi] = ng;
+                out_x[bi] = ox;
+                in_x[bi] = nx;
+                ch = true;
+            }
+        }
+        if !ch {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        out_g.fill(0xFFFF);
+        out_x.fill(0xFFFF);
+    }
+    (out_g, out_x)
+}
+
+/// Returns `(use_gpr, def_gpr, use_xmm, def_xmm)` physical masks for pre-rewrite instruction `inst` given `alloc`.
+fn inst_alloc_phys_rw(inst: &X64Inst, alloc: &[Option<Loc>], classes: &[X64RegClass]) -> (u16, u16, u16, u16) {
+    let (mut ug, mut dg, mut ux, mut dx) = (0u16, 0u16, 0u16, 0u16);
+    if let X64Inst::ParCopy(moves) = inst {
+        for m in moves {
+            if let Loc::Reg(r) = loc_of(m.src, alloc) {
+                if m.class == X64RegClass::Gpr {
+                    ug |= 1u16 << r;
+                } else {
+                    ux |= 1u16 << r;
+                }
+            }
+            if let Loc::Reg(r) = loc_of(m.dst, alloc) {
+                if m.class == X64RegClass::Gpr {
+                    dg |= 1u16 << r;
+                } else {
+                    dx |= 1u16 << r;
+                }
+            }
+        }
+        return (ug, dg, ux, dx);
+    }
+    for_each_phys_use(inst, |is_gpr, r| {
+        if is_gpr {
+            ug |= 1u16 << r;
+        } else {
+            ux |= 1u16 << r;
+        }
+    });
+    for_each_phys_def(inst, |is_gpr, r| {
+        if is_gpr {
+            dg |= 1u16 << r;
+        } else {
+            dx |= 1u16 << r;
+        }
+    });
+    inst.for_each_use(|v| {
+        if !v.is_phys() && v.is_valid() && let Some(Loc::Reg(r)) = alloc[v.index()] {
+            if classes[v.index()] == X64RegClass::Gpr {
+                ug |= 1u16 << r;
+            } else {
+                ux |= 1u16 << r;
+            }
+        }
+    });
+    inst.for_each_def(|v| {
+        if !v.is_phys() && v.is_valid() && let Some(Loc::Reg(r)) = alloc[v.index()] {
+            if classes[v.index()] == X64RegClass::Gpr {
+                dg |= 1u16 << r;
+            } else {
+                dx |= 1u16 << r;
+            }
+        }
+    });
+    dg |= inst.clobber_gpr_mask();
+    dx |= inst.clobber_xmm_mask();
+    (ug, dg, ux, dx)
+}
+
+#[inline]
+fn mem_size_bytes(sz: X64MemSize) -> i32 {
+    match sz {
+        X64MemSize::U8 | X64MemSize::S8 => 1,
+        X64MemSize::U16 | X64MemSize::S16 => 2,
+        X64MemSize::U32 | X64MemSize::S32 | X64MemSize::F32 => 4,
+        X64MemSize::U64 | X64MemSize::F64 => 8,
+        X64MemSize::V128 => 16,
+    }
+}
+
+/// If `inst` references an `X64Mem::Spill { off }`, returns `(off, byte_len, is_write, is_clean_u64_promotable)`.
+fn spill_access_info(inst: &X64Inst) -> Option<(i32, i32, bool, bool)> {
+    match *inst {
+        X64Inst::Load { size, mem: X64Mem::Spill { off }, .. } => {
+            Some((off, mem_size_bytes(size), false, size == X64MemSize::U64))
+        }
+        X64Inst::Store { size, mem: X64Mem::Spill { off }, .. } => {
+            Some((off, mem_size_bytes(size), true, size == X64MemSize::U64))
+        }
+        X64Inst::CmpMem { is64, mem: X64Mem::Spill { off }, .. } => Some((off, if is64 { 8 } else { 4 }, false, is64)),
+        X64Inst::CmpMemImm { size, mem: X64Mem::Spill { off }, .. } => {
+            Some((off, mem_size_bytes(size), false, size == X64MemSize::U64))
+        }
+        X64Inst::AluMem { is64, mem: X64Mem::Spill { off }, .. } => Some((off, if is64 { 8 } else { 4 }, false, is64)),
+        X64Inst::CMovMem { is64, mem: X64Mem::Spill { off }, .. } => {
+            Some((off, if is64 { 8 } else { 4 }, false, is64))
+        }
+        X64Inst::Lea { mem: X64Mem::Spill { off }, .. } => Some((off, 8, false, false)),
+        X64Inst::AluToMem { size, mem: X64Mem::Spill { off }, .. }
+        | X64Inst::AluToMemImm { size, mem: X64Mem::Spill { off }, .. }
+        | X64Inst::StoreImm { size, mem: X64Mem::Spill { off }, .. } => Some((off, mem_size_bytes(size), true, false)),
+        X64Inst::TestMemImm { size, mem: X64Mem::Spill { off }, .. } => {
+            Some((off, mem_size_bytes(size), false, false))
+        }
+        X64Inst::ImulMem { is64, mem: X64Mem::Spill { off }, .. }
+        | X64Inst::ImulMemImm { is64, mem: X64Mem::Spill { off }, .. }
+        | X64Inst::FltBinMem { is64, mem: X64Mem::Spill { off }, .. }
+        | X64Inst::FltMinMaxMem { is64, mem: X64Mem::Spill { off }, .. }
+        | X64Inst::UComiMem { is64, mem: X64Mem::Spill { off }, .. } => {
+            Some((off, if is64 { 8 } else { 4 }, false, false))
+        }
+        X64Inst::VecBinMem { mem: X64Mem::Spill { off }, .. } => Some((off, 16, false, false)),
+        X64Inst::Prefetch { mem: X64Mem::Spill { off }, .. } => Some((off, 8, false, false)),
+        _ => None,
+    }
+}
+
+fn can_redirect_from(blk: &super::mir::X64Block, target: u32) -> bool {
+    !blk.insts.iter().any(|i| match *i {
+        X64Inst::JmpTable { .. } => true,
+        X64Inst::Call { lpad: Some(lp), .. } => lp == target,
+        _ => false,
+    })
+}
+
+fn redirect_block_edge(blk: &mut super::mir::X64Block, old_t: u32, new_t: u32) {
+    let mut patched = false;
+    for inst in &mut blk.insts {
+        match inst {
+            X64Inst::Jmp(tgt) | X64Inst::Jcc { target: tgt, .. } | X64Inst::JmpFcc { target: tgt, .. }
+                if *tgt == old_t =>
+            {
+                *tgt = new_t;
+                patched = true;
+            }
+            _ => {}
+        }
+    }
+    if !patched && blk.succs.contains(&old_t) {
+        blk.insts.push(X64Inst::Jmp(new_t));
+    }
+    for s in &mut blk.succs {
+        if *s == old_t {
+            *s = new_t;
+        }
+    }
+}
+
+/// Promotes `U64` spill slots accessed inside compact call-free hot loop cycles into dead borrowable GPRs
+/// (caller-saved or already-saved callee-saved), loading on cycle entry edges and storing back on exit edges
+/// for written slots. Eliminates inner-loop stack traffic when outer loop variables were evicted by cold/nested
+/// high-pressure regions elsewhere in the same function (e.g. `memmem::searcher_kind_sse2`, `bstr::utf8::fast`).
+fn promote_hot_loop_spills(mf: &mut X64Func, borrowable_gpr: u16) {
+    if mf.blocks.len() < 2 || mf.blocks.len() > 2048 {
+        return;
+    }
+    if !mf.blocks.iter().any(|b| {
+        b.loop_depth >= 1 && !b.is_cold && b.insts.iter().any(|i| spill_access_info(i).is_some())
+    }) {
+        return;
+    }
+
+    let mut claimed: Vec<bool> = vec![false; mf.blocks.len()];
+    for _round in 0..4 {
+        let nb = mf.blocks.len();
+        if claimed.len() < nb {
+            claimed.resize(nb, true); // Never re-enter newly synthesized entry/exit stubs.
+        }
+
+        // 1. Exact physical GPR liveness + touched mask + landing pads + predecessors on current `mf`.
+        let mut is_lpad = vec![false; nb];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        let mut use_g = vec![0u16; nb];
+        let mut def_g = vec![0u16; nb];
+        let mut touched_g = vec![0u16; nb];
+        let mut bad_blk = vec![false; nb];
+        for (bi, blk) in mf.blocks.iter().enumerate() {
+            if blk.is_cold || blk.insts.len() > 64 {
+                bad_blk[bi] = true;
+            }
+            for &s in &blk.succs {
+                let si = s as usize;
+                if si < nb {
+                    preds[si].push(bi);
+                }
+            }
+            let (mut ug, mut dg, mut tg) = (0u16, 0u16, 0u16);
+            for inst in &blk.insts {
+                match *inst {
+                    X64Inst::Call { lpad, .. } => {
+                        bad_blk[bi] = true;
+                        if let Some(lp) = lpad {
+                            let li = lp as usize;
+                            if li < nb {
+                                is_lpad[li] = true;
+                                preds[li].push(bi);
+                            }
+                        }
+                    }
+                    X64Inst::TailCall { .. }
+                    | X64Inst::Ret { .. }
+                    | X64Inst::Trap
+                    | X64Inst::ParCopy(_) => {
+                        bad_blk[bi] = true;
+                    }
+                    X64Inst::JmpTable { ref targets, .. } => {
+                        bad_blk[bi] = true;
+                        for &t in targets {
+                            let ti = t as usize;
+                            if ti < nb {
+                                preds[ti].push(bi);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let (rm, wm) = super::check::phys_rw_masks(inst, true);
+                let clob = super::check::clobbers(inst) as u16;
+                let r = rm as u16;
+                let w = wm as u16 | clob;
+                ug |= r & !dg;
+                dg |= w;
+                tg |= r | w;
+            }
+            use_g[bi] = ug;
+            def_g[bi] = dg;
+            touched_g[bi] = tg;
+        }
+        for bi in 0..nb {
+            if is_lpad[bi] {
+                bad_blk[bi] = true;
+                use_g[bi] |= (1u16 << RAX) | (1u16 << RDX);
+            }
+            preds[bi].sort_unstable();
+            preds[bi].dedup();
+        }
+        let mut live_in = use_g.clone();
+        let mut live_out = vec![0u16; nb];
+        let mut converged = false;
+        for _ in 0..64 {
+            let mut ch = false;
+            for bi in (0..nb).rev() {
+                let mut out = 0u16;
+                for &s in &mf.blocks[bi].succs {
+                    let si = s as usize;
+                    if si < nb {
+                        out |= live_in[si];
+                    }
+                }
+                for inst in &mf.blocks[bi].insts {
+                    if let X64Inst::Call { lpad: Some(lp), .. } = *inst {
+                        let li = lp as usize;
+                        if li < nb {
+                            out |= live_in[li];
+                        }
+                    }
+                }
+                let nin = use_g[bi] | (out & !def_g[bi]);
+                if out != live_out[bi] || nin != live_in[bi] {
+                    live_out[bi] = out;
+                    live_in[bi] = nin;
+                    ch = true;
+                }
+            }
+            if !ch {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return;
+        }
+
+        // 2. Find the first unclaimed compact call-free hot cycle (`1..=6` blocks) that has promotable spills and
+        //    at least one dead borrowable GPR across the entire cycle.
+        let mut did_promote = false;
+        for h in 1..nb {
+            if claimed[h] || bad_blk[h] || mf.blocks[h].loop_depth == 0 {
+                continue;
+            }
+            if !mf.blocks[h].insts.iter().any(|i| spill_access_info(i).is_some_and(|x| x.3)) {
+                continue;
+            }
+            let depth = mf.blocks[h].loop_depth;
+            // Bounded BFS for the shortest eligible cycle `h -> ... -> h` (`<= 6` blocks).
+            let mut parent = vec![usize::MAX; nb];
+            let mut dist = vec![u8::MAX; nb];
+            let mut queue: Vec<usize> = Vec::with_capacity(16);
+            dist[h] = 0;
+            queue.push(h);
+            let mut qi = 0usize;
+            let mut latch: Option<usize> = None;
+            while qi < queue.len() && latch.is_none() {
+                let u = queue[qi];
+                qi += 1;
+                if dist[u] >= 5 {
+                    continue;
+                }
+                for &s in &mf.blocks[u].succs {
+                    let v = s as usize;
+                    if v == h {
+                        latch = Some(u);
+                        break;
+                    }
+                    if v < nb
+                        && v != 0
+                        && !claimed[v]
+                        && !bad_blk[v]
+                        && mf.blocks[v].loop_depth == depth
+                        && dist[v] == u8::MAX
+                    {
+                        dist[v] = dist[u] + 1;
+                        parent[v] = u;
+                        queue.push(v);
+                    }
+                }
+            }
+            let Some(mut cur) = latch else { continue };
+            let mut cycle = vec![cur];
+            while cur != h {
+                cur = parent[cur];
+                cycle.push(cur);
+            }
+            cycle.reverse();
+            let mut in_cycle = vec![false; nb];
+            for &b in &cycle {
+                in_cycle[b] = true;
+            }
+
+            // Collect dead borrowable GPRs across the entire cycle.
+            let mut busy = 0u16;
+            for &b in &cycle {
+                busy |= live_in[b] | live_out[b] | touched_g[b];
+            }
+            let free_gprs = borrowable_gpr & !busy;
+            if free_gprs == 0 {
+                continue;
+            }
+
+            // Collect entry edges `(p -> t)` (`p ∉ cycle, t ∈ cycle`) and exit edges `(u -> w)`.
+            let mut entry_edges: Vec<(usize, usize)> = Vec::new();
+            let mut exit_edges: Vec<(usize, usize)> = Vec::new();
+            let mut ok_edges = true;
+            for &t in &cycle {
+                for &p in &preds[t] {
+                    if !in_cycle[p] {
+                        if !can_redirect_from(&mf.blocks[p], t as u32) {
+                            ok_edges = false;
+                            break;
+                        }
+                        entry_edges.push((p, t));
+                    }
+                }
+                if !ok_edges {
+                    break;
+                }
+                for &s in &mf.blocks[t].succs {
+                    let w = s as usize;
+                    if w < nb && !in_cycle[w] {
+                        exit_edges.push((t, w));
+                    }
+                }
+            }
+            if !ok_edges || entry_edges.is_empty() {
+                continue;
+            }
+            entry_edges.sort_unstable();
+            entry_edges.dedup();
+            exit_edges.sort_unstable();
+            exit_edges.dedup();
+
+            // Gather candidate `U64` spill slots accessed inside `cycle`.
+            let mut cands: Vec<(i32, u32, bool)> = Vec::new(); // (off, ref_cnt, is_written)
+            let mut bad_offs: Vec<i32> = Vec::new();
+            for &b in &cycle {
+                for inst in &mf.blocks[b].insts {
+                    if let Some((off, len, is_write, is_clean)) = spill_access_info(inst) {
+                        if !is_clean || len != 8 || (off & 7) != 0 {
+                            bad_offs.push(off);
+                            continue;
+                        }
+                        if let Some(slot) = cands.iter_mut().find(|c| c.0 == off) {
+                            slot.1 += 1;
+                            slot.2 |= is_write;
+                        } else {
+                            cands.push((off, 1, is_write));
+                        }
+                    }
+                }
+            }
+            cands.retain(|c| !bad_offs.contains(&c.0));
+            if cands.is_empty() {
+                continue;
+            }
+
+            // Disqualify any candidate offset that overlaps a non-8B or misaligned spill access anywhere in `mf`.
+            let mut valid = vec![true; cands.len()];
+            for blk in &mf.blocks {
+                for inst in &blk.insts {
+                    if let Some((off, len, _, _)) = spill_access_info(inst) {
+                        for (ci, &(coff, _, _)) in cands.iter().enumerate() {
+                            if valid[ci] && off < coff + 8 && off + len > coff && !(off == coff && len == 8) {
+                                valid[ci] = false;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut filtered: Vec<(i32, u32, bool)> =
+                cands.into_iter().enumerate().filter(|&(i, _)| valid[i]).map(|(_, c)| c).collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            filtered.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+            filtered.truncate(16);
+
+            // Forward must-def dataflow on the `<= 16` candidate spill offsets: require every promoted slot to be
+            // guaranteed defined on EVERY entry predecessor `p` (matches `x64/check.rs` 100%!).
+            let mut def_in: Vec<Option<u16>> = vec![None; nb];
+            let mut def_out: Vec<Option<u16>> = vec![None; nb];
+            def_in[0] = Some(0);
+            let mut work = vec![0usize];
+            while let Some(bi) = work.pop() {
+                let mut cur = def_in[bi].unwrap();
+                for inst in &mf.blocks[bi].insts {
+                    if let X64Inst::Call { lpad: Some(lp), .. } = *inst {
+                        let li = lp as usize;
+                        if li < nb {
+                            let next = match def_in[li] {
+                                None => Some(cur),
+                                Some(old) => Some(old & cur),
+                            };
+                            if next != def_in[li] {
+                                def_in[li] = next;
+                                work.push(li);
+                            }
+                        }
+                    }
+                    if let Some((off, 8, true, true)) = spill_access_info(inst)
+                        && let Some(k) = filtered.iter().position(|c| c.0 == off)
+                    {
+                        cur |= 1u16 << k;
+                    }
+                }
+                def_out[bi] = Some(cur);
+                for &s in &mf.blocks[bi].succs {
+                    let si = s as usize;
+                    if si < nb {
+                        let next = match def_in[si] {
+                            None => Some(cur),
+                            Some(old) => Some(old & cur),
+                        };
+                        if next != def_in[si] {
+                            def_in[si] = next;
+                            work.push(si);
+                        }
+                    }
+                }
+                for inst in &mf.blocks[bi].insts {
+                    if let X64Inst::JmpTable { ref targets, .. } = *inst {
+                        for &t in targets {
+                            let ti = t as usize;
+                            if ti < nb {
+                                let next = match def_in[ti] {
+                                    None => Some(cur),
+                                    Some(old) => Some(old & cur),
+                                };
+                                if next != def_in[ti] {
+                                    def_in[ti] = next;
+                                    work.push(ti);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut entry_must_def = u16::MAX;
+            let mut all_entries_reachable = true;
+            for &(p, _) in &entry_edges {
+                if let Some(m) = def_out[p] {
+                    entry_must_def &= m;
+                } else {
+                    all_entries_reachable = false;
+                    break;
+                }
+            }
+            if !all_entries_reachable {
+                continue;
+            }
+
+            let mut avail_regs: Vec<u8> = Vec::with_capacity(13);
+            for &r in CALLER_GPRS {
+                if (free_gprs & (1u16 << r)) != 0 {
+                    avail_regs.push(r);
+                }
+            }
+            for &r in CALLEE_GPRS {
+                if (free_gprs & (1u16 << r)) != 0 {
+                    avail_regs.push(r);
+                }
+            }
+
+            let mut promoted: Vec<(i32, u8, bool)> = Vec::new(); // (off, phys_reg, is_written)
+            for (k, &(off, _, is_written)) in filtered.iter().enumerate() {
+                if (entry_must_def & (1u16 << k)) == 0 {
+                    continue;
+                }
+                if promoted.len() >= avail_regs.len() {
+                    break;
+                }
+                promoted.push((off, avail_regs[promoted.len()], is_written));
+            }
+            if promoted.is_empty() {
+                continue;
+            }
+
+            // 3. Apply the promotion cleanly:
+            //    (a) Entry loads on every `(p -> t)` edge entering `cycle`.
+            for &(p, t) in &entry_edges {
+                let single_jmp_pred = mf.blocks[p].succs.len() == 1
+                    && mf.blocks[p].succs[0] as usize == t
+                    && matches!(mf.blocks[p].insts.last(), Some(X64Inst::Jmp(tgt)) if *tgt == t as u32)
+                    && !mf.blocks[p]
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, X64Inst::Call { lpad: Some(_), .. }));
+                if single_jmp_pred {
+                    let jmp = mf.blocks[p].insts.pop().unwrap();
+                    for &(off, r, _) in &promoted {
+                        mf.blocks[p].insts.push(X64Inst::Load {
+                            dst: X64Reg::phys(r),
+                            size: X64MemSize::U64,
+                            mem: X64Mem::Spill { off },
+                        });
+                    }
+                    mf.blocks[p].insts.push(jmp);
+                } else {
+                    let stub_id = mf.blocks.len() as u32;
+                    let mut insts = Vec::with_capacity(promoted.len() + 1);
+                    for &(off, r, _) in &promoted {
+                        insts.push(X64Inst::Load {
+                            dst: X64Reg::phys(r),
+                            size: X64MemSize::U64,
+                            mem: X64Mem::Spill { off },
+                        });
+                    }
+                    insts.push(X64Inst::Jmp(t as u32));
+                    let stub_depth = mf.blocks[p].loop_depth.min(mf.blocks[t].loop_depth);
+                    mf.blocks.push(super::mir::X64Block {
+                        insts,
+                        succs: vec![t as u32],
+                        loop_depth: stub_depth,
+                        is_cold: mf.blocks[p].is_cold,
+                    });
+                    redirect_block_edge(&mut mf.blocks[p], t as u32, stub_id);
+                }
+            }
+
+            //    (b) Exit stores on every `(u -> w)` edge leaving `cycle` for written spill slots.
+            if promoted.iter().any(|p| p.2) {
+                for &(u, w) in &exit_edges {
+                    let stub_id = mf.blocks.len() as u32;
+                    let mut insts = Vec::with_capacity(promoted.len() + 1);
+                    for &(off, r, is_written) in &promoted {
+                        if is_written {
+                            insts.push(X64Inst::Store {
+                                src: X64Reg::phys(r),
+                                size: X64MemSize::U64,
+                                mem: X64Mem::Spill { off },
+                            });
+                        }
+                    }
+                    insts.push(X64Inst::Jmp(w as u32));
+                    let stub_depth = mf.blocks[u].loop_depth.min(mf.blocks[w].loop_depth);
+                    mf.blocks.push(super::mir::X64Block {
+                        insts,
+                        succs: vec![w as u32],
+                        loop_depth: stub_depth,
+                        is_cold: mf.blocks[w].is_cold,
+                    });
+                    redirect_block_edge(&mut mf.blocks[u], w as u32, stub_id);
+                }
+            }
+
+            //    (c) Rewrite all promoted spill accesses inside `cycle` to pure register ops (`peep.rs` folds Movs!).
+            let lookup = |off: i32| promoted.iter().find(|p| p.0 == off).map(|p| X64Reg::phys(p.1));
+            for &b in &cycle {
+                claimed[b] = true;
+                let old = std::mem::take(&mut mf.blocks[b].insts);
+                let mut out = Vec::with_capacity(old.len());
+                for inst in old {
+                    match inst {
+                        X64Inst::Load { dst, size: X64MemSize::U64, mem: X64Mem::Spill { off } }
+                            if let Some(pr) = lookup(off) =>
+                        {
+                            if dst != pr {
+                                out.push(X64Inst::Mov { dst, src: pr, class: X64RegClass::Gpr });
+                            }
+                        }
+                        X64Inst::Store { src, size: X64MemSize::U64, mem: X64Mem::Spill { off } }
+                            if let Some(pr) = lookup(off) =>
+                        {
+                            if src != pr {
+                                out.push(X64Inst::Mov { dst: pr, src, class: X64RegClass::Gpr });
+                            }
+                        }
+                        X64Inst::CmpMem { is64: true, lhs, mem: X64Mem::Spill { off } }
+                            if let Some(pr) = lookup(off) =>
+                        {
+                            out.push(X64Inst::Cmp { is64: true, lhs, rhs: pr });
+                        }
+                        X64Inst::CmpMemImm { size: X64MemSize::U64, mem: X64Mem::Spill { off }, imm }
+                            if let Some(pr) = lookup(off) =>
+                        {
+                            out.push(X64Inst::CmpImm { is64: true, lhs: pr, imm });
+                        }
+                        X64Inst::AluMem { dst, is64: true, op, lhs, mem: X64Mem::Spill { off } }
+                            if let Some(pr) = lookup(off) =>
+                        {
+                            out.push(X64Inst::Alu { dst, is64: true, op, lhs, rhs: pr });
+                        }
+                        X64Inst::CMovMem { dst, is64: true, cc, fval, mem: X64Mem::Spill { off } }
+                            if let Some(pr) = lookup(off) =>
+                        {
+                            out.push(X64Inst::CMov { dst, is64: true, cc, fval, tval: pr });
+                        }
+                        other => out.push(other),
+                    }
+                }
+                mf.blocks[b].insts = out;
+            }
+            did_promote = true;
+            break;
+        }
+        if !did_promote {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4864,5 +5647,105 @@ mod tests {
         assert_all_phys_and_tied(&mf_tc);
         assert_eq!(super::super::check::dead_after_terminator(&mf_tc), None);
         assert!(super::super::emit::emit_fn(&mf_tc).is_some(), "emit_fn must accept spilled indirect TailCall");
+    }
+
+    #[test]
+    fn wave134_point_precise_dead_gpr_borrowing_and_hot_cycle_spill_promotion() {
+        // 1. Hot call-free depth-1 loop (`b1`) whose loop-carried `cur` and invariant `off`/`end` are evicted by
+        //    a nested depth-3 high-pressure match branch (`b2`), while `b1` itself has abundant dead GPRs.
+        //    `promote_hot_loop_spills` + point-precise dead-GPR borrowing must eliminate ALL spill ops in `b1`!
+        let mut mf = empty_fn();
+        let cur = mf.new_vreg(X64RegClass::Gpr);
+        let off = mf.new_vreg(X64RegClass::Gpr);
+        let end = mf.new_vreg(X64RegClass::Gpr);
+        let byte_v = mf.new_vreg(X64RegClass::Gpr);
+        let next_cur = mf.new_vreg(X64RegClass::Gpr);
+        let acc = mf.new_vreg(X64RegClass::Gpr);
+        let mut inner = Vec::new();
+        for _ in 0..14 {
+            inner.push(mf.new_vreg(X64RegClass::Gpr));
+        }
+
+        // b0 (entry, depth 0): initialize cur, off, end, acc
+        let b0 = X64Block {
+            insts: vec![
+                X64Inst::Mov { dst: cur, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
+                X64Inst::Mov { dst: off, src: X64Reg::phys(RSI), class: X64RegClass::Gpr },
+                X64Inst::Mov { dst: end, src: X64Reg::phys(RDX), class: X64RegClass::Gpr },
+                X64Inst::MovImm { dst: acc, is64: true, val: 0 },
+                X64Inst::Jmp(1),
+            ],
+            succs: vec![1],
+            loop_depth: 0,
+            is_cold: false,
+        };
+        // b1 (hot depth-1 loop): load [cur + off], branch to rare b2 if byte == 42, else cur += 1, loop if cur < end
+        let b1 = X64Block {
+            insts: vec![
+                X64Inst::Load {
+                    dst: byte_v,
+                    size: X64MemSize::U8,
+                    mem: X64Mem::Sib { base: cur, idx: off, scale: 1, disp: 0 },
+                },
+                X64Inst::CmpImm { is64: false, lhs: byte_v, imm: 42 },
+                X64Inst::Jcc { cc: X64Cc::E, target: 2 },
+                X64Inst::Jmp(3),
+            ],
+            succs: vec![2, 3],
+            loop_depth: 1,
+            is_cold: false,
+        };
+        // b2 (depth-3 high-pressure match region that uses 14 simultaneous GPRs to force eviction of cur/off/end)
+        let mut b2_insts = Vec::new();
+        for (k, &v) in inner.iter().enumerate() {
+            b2_insts.push(X64Inst::Load {
+                dst: v,
+                size: X64MemSize::U64,
+                mem: X64Mem::BaseDisp { base: cur, disp: (k as i32) * 8 },
+            });
+        }
+        for &v in &inner {
+            b2_insts.push(X64Inst::Alu { dst: acc, is64: true, op: X64AluOp::Xor, lhs: acc, rhs: v });
+        }
+        b2_insts.push(X64Inst::CmpImm { is64: true, lhs: acc, imm: 0 });
+        b2_insts.push(X64Inst::Jcc { cc: X64Cc::E, target: 2 });
+        b2_insts.push(X64Inst::Jmp(3));
+        let b2 = X64Block { insts: b2_insts, succs: vec![2, 3], loop_depth: 3, is_cold: false };
+        // b3 (hot depth-1 latch): cur = cur + 1; if cur < end goto b1 else b4
+        let b3 = X64Block {
+            insts: vec![
+                X64Inst::Lea { dst: next_cur, mem: X64Mem::BaseDisp { base: cur, disp: 1 } },
+                X64Inst::ParCopy(vec![X64CopyMove { dst: cur, src: next_cur, class: X64RegClass::Gpr }]),
+                X64Inst::Cmp { is64: true, lhs: cur, rhs: end },
+                X64Inst::Jcc { cc: X64Cc::B, target: 1 },
+                X64Inst::Jmp(4),
+            ],
+            succs: vec![1, 4],
+            loop_depth: 1,
+            is_cold: false,
+        };
+        // b4 (exit): return acc + cur
+        let b4 = X64Block {
+            insts: vec![
+                X64Inst::Alu { dst: acc, is64: true, op: X64AluOp::Add, lhs: acc, rhs: cur },
+                X64Inst::Mov { dst: X64Reg::phys(RAX), src: acc, class: X64RegClass::Gpr },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+            ],
+            succs: Vec::new(),
+            loop_depth: 0,
+            is_cold: false,
+        };
+        mf.blocks = vec![b0, b1, b2, b3, b4];
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        assert_eq!(super::super::check::undefined_read(&mf), None);
+        assert_eq!(super::super::check::lost_flags(&mf), None);
+        let b1_spills = mf.blocks[1].insts.iter().filter(|i| spill_access_info(i).is_some()).count();
+        let b3_spills = mf.blocks[3].insts.iter().filter(|i| spill_access_info(i).is_some()).count();
+        assert_eq!(b1_spills + b3_spills, 0, "hot cycle b1/b3 must have 0 spill ops after promotion");
+        super::super::peep::run(&mut mf);
+        assert_eq!(super::super::check::undefined_read(&mf), None);
+        assert_eq!(super::super::check::lost_flags(&mf), None);
+        assert!(super::super::emit::emit_fn(&mf).is_some());
     }
 }

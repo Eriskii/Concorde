@@ -178,6 +178,8 @@ pub struct Scratch {
     pub(super) loop_depth: Vec<u8>,
     /// Clean scalar slot head offsets discovered in Pass A (avoids O(`max_off`) fills/scans in Passes C & D2).
     pub(super) clean_heads: Vec<u32>,
+    /// Reusable Pass D1.5 (`compact_clean_scalar_slots`) scratch buffers (zero per-function heap allocations).
+    compact: compact::CompactScratch,
 }
 
 impl Scratch {
@@ -641,6 +643,7 @@ pub(crate) fn optimize_and_prune_reachable_ex(
 
     let may_unwind: Vec<bool> =
         if do_prune_lsda && plan.live.iter().zip(&plan.pads).any(|(&l, &p)| l && p) {
+            let _s = concorde_cpu::trace::span("peephole: compute_may_unwind");
             compute_may_unwind(&m.ops.as_slice()[..n_ops], plan)
         } else {
             Vec::new()
@@ -869,6 +872,7 @@ pub(crate) fn optimize_and_prune_reachable_ex(
         static PEEP_SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
     }
     let (total_delta, all_ms_fallback) = {
+        let _s = concorde_cpu::trace::span("peephole: parallel run_range");
         let pool = concorde_cpu::shared_pool();
         if todo.len() <= 16 || pool.threads() <= 1 {
             let (mut d, mut mu) = (0i64, Vec::new());

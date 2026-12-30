@@ -1867,7 +1867,7 @@ fn default_returns_constant(f: &SsaFn, from_bb: BlockId, target_bb: BlockId, ret
 /// Returns `Some(const_val)` iff `bb` unconditionally returns a compile-time constant without reading memory/params.
 fn block_returns_constant(f: &SsaFn, bb: BlockId, ret_ty: Ty) -> Option<u64> {
     let b = f.blocks.get(bb.index())?;
-    if !b.phis.is_empty() {
+    if !b.phis.is_empty() || !b.insts.iter().all(|i| matches!(i, Inst::Const { .. })) {
         return None;
     }
     let Terminator::Ret(rets) = &b.term else { return None };
@@ -1876,10 +1876,10 @@ fn block_returns_constant(f: &SsaFn, bb: BlockId, ret_ty: Ty) -> Option<u64> {
     }
     let rv = rets[0].2;
     for inst in b.insts.iter().rev() {
-        match *inst {
-            Inst::Const { dst, ty, val } if dst == rv => return Some(val & ty.mask_u64()),
-            Inst::Const { .. } => {}
-            _ => return None,
+        if let Inst::Const { dst, ty, val } = *inst
+            && dst == rv
+        {
+            return Some(val & ty.mask_u64());
         }
     }
     // Also check if `rv` is a `Const` defined in the entry block.
@@ -4988,6 +4988,9 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
             _ => continue,
         };
+        if f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(c) if c.lpad.is_some())) {
+            continue;
+        }
         let mask_ty = sw_ty.mask_u64();
         let Some(min_case) = cases.iter().map(|&(c, _)| c & mask_ty).min() else { continue };
         let Some(max_case) = cases.iter().map(|&(c, _)| c & mask_ty).max() else { continue };
@@ -5401,6 +5404,55 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                 continue;
             }
             if !arm_set.contains(&default_bb) { arm_set.push(default_bb); }
+        }
+        // Wave 134 (`#4054`, optfuzz Seed 348): Every arm in `arm_set` will be bypassed and deleted;
+        // reject folding if ANY value defined inside an arm block is used outside `arm_set` other than
+        // as its own `(arm, v)` incoming argument in `merge_bb`'s Phis!
+        if !arm_set.is_empty() {
+            let mut arm_defs: Vec<Val> = Vec::new();
+            for &arm in &arm_set {
+                for inst in &f.blocks[arm.index()].insts {
+                    inst.for_each_def(|d| arm_defs.push(d));
+                }
+            }
+            if !arm_defs.is_empty() {
+                let mut escapes = false;
+                'chk_esc: for (obi, ob) in f.blocks.iter().enumerate() {
+                    let ob_id = BlockId(obi as u32);
+                    if arm_set.contains(&ob_id) {
+                        continue;
+                    }
+                    for phi in &ob.phis {
+                        for &(p, v) in &phi.args {
+                            if arm_defs.contains(&v) && !(ob_id == merge_bb && arm_set.contains(&p)) {
+                                escapes = true;
+                                break 'chk_esc;
+                            }
+                        }
+                    }
+                    for inst in &ob.insts {
+                        inst.for_each_use(|u| {
+                            if arm_defs.contains(&u) {
+                                escapes = true;
+                            }
+                        });
+                        if escapes {
+                            break 'chk_esc;
+                        }
+                    }
+                    ob.term.for_each_use(|u| {
+                        if arm_defs.contains(&u) {
+                            escapes = true;
+                        }
+                    });
+                    if escapes {
+                        break 'chk_esc;
+                    }
+                }
+                if escapes {
+                    continue;
+                }
+            }
         }
         let rewrite_merge_phi = |phi: &mut crate::ir::Phi, pred_bb: BlockId, arm_set: &[BlockId], res: Val| {
             phi.args.retain(|&(p, _)| p != pred_bb && !arm_set.contains(&p));
@@ -7408,6 +7460,7 @@ pub(crate) fn eradicate_static_table_loads_in_fn(
         // Merge trivial single-predecessor `Jump(target)` fallthrough blocks (respecting `Call.lpad`!).
         for _ in 0..f.blocks.len() {
             let mut pred_cnt = vec![0u32; f.blocks.len()];
+            let mut is_lpad = vec![false; f.blocks.len()];
             for b in &f.blocks {
                 match &b.term {
                     Terminator::Jump(t) => pred_cnt[t.index()] += 1,
@@ -7430,14 +7483,29 @@ pub(crate) fn eradicate_static_table_loads_in_fn(
                         && let Some(lp) = ci.lpad
                     {
                         pred_cnt[lp.index()] += 1;
+                        is_lpad[lp.index()] = true;
                     }
                 }
             }
             let merge = f.blocks.iter().enumerate().find_map(|(bi, b)| {
                 let Terminator::Jump(tbb) = b.term else { return None };
                 let ti = tbb.index();
-                (ti != bi && tbb != BlockId::ENTRY && pred_cnt[ti] == 1 && f.blocks[ti].phis.is_empty())
-                    .then_some((bi, ti))
+                if ti == bi
+                    || tbb == BlockId::ENTRY
+                    || is_lpad[ti]
+                    || pred_cnt[ti] != 1
+                    || !f.blocks[ti].phis.is_empty()
+                    || b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()))
+                {
+                    return None;
+                }
+                let src_bb = BlockId(bi as u32);
+                let dup_phi_pred = f.blocks.iter().any(|ob| {
+                    ob.phis.iter().any(|p| {
+                        p.args.iter().any(|&(pr, _)| pr == src_bb) && p.args.iter().any(|&(pr, _)| pr == tbb)
+                    })
+                });
+                (!dup_phi_pred).then_some((bi, ti))
             });
             let Some((bi, ti)) = merge else { break };
             let src_bb = BlockId(bi as u32);
@@ -15726,10 +15794,25 @@ fn fold_one_const_rodata_loop(
                     }
                 }
             }
+            let mut is_lpad = vec![false; f.blocks.len()];
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Inst::Call(ci) = inst
+                        && let Some(lp_bb) = ci.lpad
+                    {
+                        is_lpad[lp_bb.index()] = true;
+                    }
+                }
+            }
             if let Some((bi, ti)) = f.blocks.iter().enumerate().find_map(|(bi, b)| {
                 let Terminator::Jump(tbb) = b.term else { return None };
                 let ti = tbb.index();
-                if ti == bi || tbb == BlockId::ENTRY || pred_cnt[ti] != 1 {
+                if ti == bi
+                    || tbb == BlockId::ENTRY
+                    || is_lpad[ti]
+                    || pred_cnt[ti] != 1
+                    || b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()))
+                {
                     return None;
                 }
                 let src_bb = BlockId(bi as u32);
@@ -21623,5 +21706,115 @@ mod tests {
         let mut fns = vec![Some(f)];
         let _ = run_pre_stage3_for_target(&mut fns, None, Some(&ro), None, false, OptTarget::Arm64Macos);
         fns[0].as_ref().unwrap().verify().expect("valid SSA after");
+    }
+
+    /// Wave 134 (`#4054`, optfuzz Seed 348): `fold_const_switches_in_fn` must NEVER bypass an arm block
+    /// whose `Inst::Const` definition is directly used live-out inside `merge_bb` (outside `merge_bb`'s Phis)!
+    #[test]
+    fn wave134_p0_seed348_switch_fold_preserves_live_out_arm_const() {
+        let mut f = SsaFn::new(0, "_w134_seed348_live_out_const".into());
+        let p_sw = f.new_val(Ty::I64);
+        let p_c = f.new_val(Ty::I8);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p_sw));
+        f.params.push((AbiReg::Gpr(1), Ty::I8, p_c));
+        let b0 = f.new_block();
+        let b_arm = f.new_block();
+        let b_merge = f.new_block();
+        let b_ret = f.new_block();
+
+        let c_init = f.new_val(Ty::I64);
+        let c_arm = f.new_val(Ty::I64);
+        let phi_v = f.new_val(Ty::I64);
+        let sel_v = f.new_val(Ty::I64);
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_sw, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_c, ty: Ty::I8, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c_init, ty: Ty::I64, val: 7 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Switch {
+            val: p_sw,
+            ty: Ty::I64,
+            default: b_arm,
+            cases: vec![(0, b_arm), (1, b_arm), (2, b_arm), (3, b_arm)],
+        };
+        f.blocks[b_arm.index()].insts = vec![Inst::Const { dst: c_arm, ty: Ty::I64, val: 3 }];
+        f.blocks[b_arm.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b_merge.index()].phis = vec![Phi {
+            dst: phi_v,
+            ty: Ty::I64,
+            args: vec![(b_arm, c_init), (b_merge, sel_v)],
+        }];
+        f.blocks[b_merge.index()].insts = vec![Inst::Select {
+            dst: sel_v,
+            ty: Ty::I64,
+            cond: p_c,
+            tval: c_arm,
+            fval: phi_v,
+        }];
+        f.blocks[b_merge.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::UGt,
+            lhs: c_arm,
+            imm: 5,
+            then_bb: b_ret,
+            else_bb: b_merge,
+        };
+        f.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sel_v)]);
+        f.verify().expect("valid SSA before");
+
+        let mut fns = vec![Some(f)];
+        let _ = run_pre_stage3_for_target(&mut fns, None, None, None, true, OptTarget::X86_64Macos);
+        fns[0].as_ref().unwrap().verify().expect("Seed 348: live-out arm Const must remain defined!");
+    }
+
+    /// Wave 134 (`#4063`, optfuzz Seed 373): `block_returns_constant` must NEVER return `Some(c)` for a
+    /// block that contains a `Store` / `StoreIdx` / `Call` before its trailing `Const; Ret`!
+    #[test]
+    fn wave134_p0_seed373_block_returns_constant_preserves_side_effects() {
+        let mut f = SsaFn::new(0, "_w134_seed373_side_effect_arm".into());
+        let p_sw = f.new_val(Ty::I64);
+        let p_ptr = f.new_val(Ty::Ptr);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p_sw));
+        f.params.push((AbiReg::Gpr(1), Ty::Ptr, p_ptr));
+        let b0 = f.new_block();
+        let b_se = f.new_block();
+        let b_pure = f.new_block();
+        let c42 = f.new_val(Ty::I64);
+        let c101 = f.new_val(Ty::I64);
+        let c7 = f.new_val(Ty::I64);
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_sw, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        ];
+        f.blocks[b0.index()].term = Terminator::Switch {
+            val: p_sw,
+            ty: Ty::I64,
+            default: b_pure,
+            cases: vec![(0, b_se), (1, b_pure), (2, b_pure)],
+        };
+        f.blocks[b_se.index()].insts = vec![
+            Inst::Const { dst: c42, ty: Ty::I64, val: 42 },
+            Inst::Store { ty: Ty::I64, ptr: p_ptr, off: 0, val: c42 },
+            Inst::Const { dst: c101, ty: Ty::I64, val: 101 },
+        ];
+        f.blocks[b_se.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c101)]);
+        f.blocks[b_pure.index()].insts = vec![Inst::Const { dst: c7, ty: Ty::I64, val: 7 }];
+        f.blocks[b_pure.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c7)]);
+        f.verify().expect("valid SSA before");
+
+        assert_eq!(block_returns_constant(&f, b_se, Ty::I64), None, "arm with Store must not fold as constant!");
+        assert_eq!(block_returns_constant(&f, b_pure, Ty::I64), Some(7));
+
+        let mut fns = vec![Some(f)];
+        let _ = run_pre_stage3_for_target(&mut fns, None, None, None, true, OptTarget::Arm64Macos);
+        let after = fns[0].as_ref().unwrap();
+        after.verify().expect("valid SSA after");
+        let has_store = after
+            .blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Store { .. })));
+        assert!(has_store, "Seed 373: Store inside Switch arm must NOT be deleted!");
     }
 }

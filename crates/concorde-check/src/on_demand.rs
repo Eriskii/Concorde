@@ -82,6 +82,10 @@ pub(crate) struct ShardCheckCache<'w> {
     q1: Vec<Query>,
     q1_at: Vec<u32>,
     is_path: FxMap<u32, u32>,
+    /// Per-shard negative cache of `(module_scope, sym)` pairs already proven NOT to resolve to a
+    /// pattern-item def (`dk::CONST | dk::ASSOC_CONST | dk::STATIC | unit STRUCT/VARIANT`) in bodies
+    /// without local item declarations (`b.n_items == 0`).
+    pat_ident_miss: concorde_cpu::FxSet<(u32, u32)>,
     q2: Vec<Query>,
     syn: Option<Syn>,
     exp_scr: ExpandScratch,
@@ -861,23 +865,34 @@ enum ChkAttempt {
 fn resolve_one_cpu(prov: &Provider<'_>, facts: &Facts, sworld: &World, b: &mut Body, cache: &mut ShardCheckCache<'_>) {
     let arena = prov.refs.corpus.input().arena;
     let scope = prov.dump.defs[b.def as usize].module;
+    let cache_miss_ok = b.n_items == 0;
     cache.q1.clear();
     cache.q1_at.clear();
     for n in 0..b.len() as u32 {
         if b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0 {
             let sym = b.payload[n as usize];
             if !(0x1000_0000..0x2000_0000).contains(&sym) {
+                if cache_miss_ok && cache.pat_ident_miss.contains(&(scope, sym)) {
+                    continue;
+                }
                 cache.q1.push(Query { segs: vec![sym], scope, def: b.def, ns: NS_VALUE });
                 cache.q1_at.push(n);
             }
         }
     }
-    cache.is_path.clear();
+    if !cache.is_path.is_empty() {
+        cache.is_path.clear();
+    }
     if !cache.q1.is_empty() {
         let r1 = prov.refs.resolved.query_cpu(&arena, &cache.q1);
         for (i, &n) in cache.q1_at.iter().enumerate() {
             if bodies::is_pat_item_def(sworld, facts, r1[i]) {
                 cache.is_path.insert(n, r1[i].res);
+            } else if cache_miss_ok
+                && (r1[i].res == 0 || sworld.gen_total.get(b.def as usize).copied().unwrap_or(1) == 0)
+                && cache.pat_ident_miss.len() < 16_384
+            {
+                cache.pat_ident_miss.insert((scope, b.payload[n as usize]));
             }
         }
     }

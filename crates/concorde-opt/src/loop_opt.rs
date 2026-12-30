@@ -430,7 +430,8 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     //    strictly serial `Mul` + `Xor`/`Ror`/`Shift` recurrence!). On Apple Silicon the 4-5 cycle serial `Mul` chain
     //    already hides the single branch for free, while 4x `group()` unrolling adds +15 setup/remainder insns +
     //    callee-saved register spills on short `len = 1..3` slice hashes!
-    let speed_o2 = matches!(cfg.opt_mode, 2 | 3 | 4);
+    let pgo_cold = crate::pgo_profile::active_profile().is_some_and(|p| p.is_cold_func(&f.name));
+    let speed_o2 = matches!(cfg.opt_mode, 2 | 3 | 4) && !pgo_cold;
     let mut cfg_dirty = false;
     if speed_o2 {
         let mut done = std::mem::take(&mut f.vec_done);

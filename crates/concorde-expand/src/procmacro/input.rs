@@ -46,16 +46,17 @@ impl Expander {
         PmSpan { lo, hi: self.toks.hi[i], ctx, file }
     }
 
-    /// The span of token `i` using a 1-entry `(file_idx, start, end)` cache and a 1-entry `(ext_lo, ext_hi, ext_sp)`
-    /// cache to avoid repeating binary searches on consecutive tokens from the same file or proc-macro output run.
+    /// The span of token `i` in `t` using a 1-entry `(file_idx, start, end)` cache and a 1-entry
+    /// `(ext_lo, ext_hi, ext_sp)` cache to avoid repeating binary searches on consecutive tokens.
     #[inline]
-    fn pm_span_cached(
+    fn pm_span_cached_in(
         &self,
+        t: &Toks,
         i: usize,
         file_cache: &mut (u32, u32, u32),
         ext_cache: &mut (u32, u32, Option<PmSpan>),
     ) -> PmSpan {
-        let (lo, ctx) = (self.toks.lo[i], self.toks.ctx[i]);
+        let (lo, ctx) = (t.lo[i], t.ctx[i]);
         // A token a proc macro made keeps the span it was given.
         if lo >= EXT_BASE {
             let sp = if lo >= ext_cache.0 && lo < ext_cache.1 {
@@ -77,7 +78,7 @@ impl Expander {
             if let Some(sp) = sp {
                 return PmSpan { ctx, ..sp };
             }
-            return PmSpan { lo, hi: self.toks.hi[i], ctx, file: NO_FILE };
+            return PmSpan { lo, hi: t.hi[i], ctx, file: NO_FILE };
         }
         let file = if lo >= file_cache.1 && lo < file_cache.2 {
             file_cache.0
@@ -90,20 +91,20 @@ impl Expander {
             *file_cache = (idx as u32, start, end);
             idx as u32
         };
-        PmSpan { lo, hi: self.toks.hi[i], ctx, file }
+        PmSpan { lo, hi: t.hi[i], ctx, file }
     }
 
-    /// Token `i` for the host, with its spacing and cached file/ext span computed in one pass.
-    fn pm_tok(
+    /// Token `i` of `t` for the host, with its spacing and cached file/ext span computed in one pass.
+    fn pm_tok_in(
         &self,
+        t: &Toks,
         i: usize,
         file_cache: &mut (u32, u32, u32),
         ext_cache: &mut (u32, u32, Option<PmSpan>),
     ) -> PmTok {
-        let t = &self.toks;
         let (kd, fl, aux) = (t.kind[i], t.flags[i], t.aux[i]);
         let (tlo, thi) = (t.lo[i], t.hi[i]);
-        let span = self.pm_span_cached(i, file_cache, ext_cache);
+        let span = self.pm_span_cached_in(t, i, file_cache, ext_cache);
         let spacing = self.spacing_after(tlo, thi);
         match kd {
             kind::IDENT => {
@@ -190,15 +191,16 @@ impl Expander {
         let mut out = Vec::with_capacity(cap);
         let mut file_cache = (NO_FILE, u32::MAX, 0u32);
         let mut ext_cache: (u32, u32, Option<PmSpan>) = (u32::MAX, 0, None);
-        let append = |out: &mut Vec<PmTok>,
-                      lo: usize,
-                      hi: usize,
-                      file_cache: &mut (u32, u32, u32),
-                      ext_cache: &mut (u32, u32, Option<PmSpan>)| {
+        let push_toks = |out: &mut Vec<PmTok>,
+                         t: &Toks,
+                         lo: usize,
+                         hi: usize,
+                         file_cache: &mut (u32, u32, u32),
+                         ext_cache: &mut (u32, u32, Option<PmSpan>)| {
             for i in lo..hi {
-                let tok = self.pm_tok(i, file_cache, ext_cache);
+                let tok = self.pm_tok_in(t, i, file_cache, ext_cache);
                 let span = tok.span;
-                let flags = if tok.tag == tag::DOC { 0 } else { self.toks.flags[i] };
+                let flags = if tok.tag == tag::DOC { 0 } else { t.flags[i] };
                 if flags & F_EXPR_OPEN != 0 {
                     out.push(PmTok { tag: tag::OPEN, kind: delim::NONE, span, ..Default::default() });
                 }
@@ -208,12 +210,37 @@ impl Expander {
                 }
             }
         };
+        let append = |out: &mut Vec<PmTok>,
+                      lo: usize,
+                      hi: usize,
+                      file_cache: &mut (u32, u32, u32),
+                      ext_cache: &mut (u32, u32, Option<PmSpan>)| {
+            let mut d_idx = self.deferred.partition_point(|d| (d.tok as usize) < lo);
+            if d_idx >= self.deferred.len() || (self.deferred[d_idx].tok as usize) >= hi {
+                push_toks(out, &self.toks, lo, hi, file_cache, ext_cache);
+                return;
+            }
+            let mut i = lo;
+            while i < hi {
+                if d_idx < self.deferred.len() && (self.deferred[d_idx].tok as usize) == i {
+                    let dr = self.deferred[d_idx];
+                    let skip = dr.tokens() as usize;
+                    d_idx += 1;
+                    if i + skip <= hi && self.emit_deferred_pm_tokens(d_idx - 1, out, file_cache, ext_cache) {
+                        i += skip;
+                        continue;
+                    }
+                }
+                push_toks(out, &self.toks, i, i + 1, file_cache, ext_cache);
+                i += 1;
+            }
+        };
         for p in pieces {
             match *p {
                 Piece::Run(lo, hi) => append(&mut out, lo, hi, &mut file_cache, &mut ext_cache),
                 Piece::Attr { pound, content: (lo, hi) } => {
                     // `#[content]`, with the `#`'s span (rustc gives the attribute it makes the `cfg_attr`'s).
-                    let span = self.pm_span_cached(pound, &mut file_cache, &mut ext_cache);
+                    let span = self.pm_span_cached_in(&self.toks, pound, &mut file_cache, &mut ext_cache);
                     out.push(PmTok {
                         tag: tag::OP,
                         text: "#".to_owned(),
@@ -234,6 +261,89 @@ impl Expander {
             }
         }
         out
+    }
+
+    /// Read-only materialization of deferred body `d` directly into `out` when a proc macro (`#[async_trait]`,
+    /// `#[tracing::instrument]`, etc.) inspects an item emitted by `macro_rules!` or `#[derive]` whose fn body was
+    /// deferred (`DeferKind::{Rules, Derive}`).
+    fn emit_deferred_pm_tokens(
+        &self,
+        d: usize,
+        out: &mut Vec<PmTok>,
+        file_cache: &mut (u32, u32, u32),
+        ext_cache: &mut (u32, u32, Option<PmSpan>),
+    ) -> bool {
+        let emit_range = |out: &mut Vec<PmTok>,
+                          t: &Toks,
+                          lo: usize,
+                          hi: usize,
+                          file_cache: &mut (u32, u32, u32),
+                          ext_cache: &mut (u32, u32, Option<PmSpan>)| {
+            for i in lo..hi {
+                let tok = self.pm_tok_in(t, i, file_cache, ext_cache);
+                let span = tok.span;
+                let flags = if tok.tag == tag::DOC { 0 } else { t.flags[i] };
+                if flags & F_EXPR_OPEN != 0 {
+                    out.push(PmTok { tag: tag::OPEN, kind: delim::NONE, span, ..Default::default() });
+                }
+                out.push(tok);
+                if flags & F_EXPR_CLOSE != 0 {
+                    out.push(PmTok { tag: tag::CLOSE, span, ..Default::default() });
+                }
+            }
+        };
+        if let Some(&(mlo, mhi)) = self.materialized.get(&(d as u32)) {
+            emit_range(out, &self.toks, mlo as usize, mhi as usize, file_cache, ext_cache);
+            return true;
+        }
+        let dr = self.deferred[d];
+        let e = self.expansions[dr.exp as usize];
+        match dr.kind {
+            crate::driver::DeferKind::Rules { pc, n, depth, stack } => {
+                let rec = crate::plan::DeferRec { out_off: 0, pc, n, depth, stack: 0 };
+                let st = &self.defer_stack[stack as usize..(stack + 2 * depth) as usize];
+                let mut local = Toks::default();
+                let res = crate::expand::with_worker_scratch(|scr| {
+                    crate::expand::expand_region_into_local(
+                        &self.prog,
+                        e.arm,
+                        &self.toks,
+                        &self.src,
+                        (e.args.0 as usize, e.args.1 as usize),
+                        e.ctx_base,
+                        scr,
+                        &rec,
+                        st,
+                        &mut local,
+                    )
+                });
+                if res.is_ok() {
+                    emit_range(out, &local, 0, local.len(), file_cache, ext_cache);
+                    true
+                } else {
+                    false
+                }
+            }
+            crate::driver::DeferKind::Derive { item, list_idx } => {
+                let Ok((text, crate_marker)) = self.derive_body_text(item, list_idx) else {
+                    return false;
+                };
+                let span = self.pm_span_cached_in(&self.toks, dr.tok as usize, file_cache, ext_cache);
+                if let Some(Ok(mut toks)) = super::services::lex_toks_ascii_fast(&text, span) {
+                    if !crate_marker.is_empty() {
+                        for t in &mut toks {
+                            if t.tag == tag::IDENT && t.text == crate_marker.as_ref() {
+                                "$crate".clone_into(&mut t.text);
+                            }
+                        }
+                    }
+                    out.extend(toks);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     /// The spacing of a token whose text is `lo..hi` in the sources, from the text after it: `Alone` before

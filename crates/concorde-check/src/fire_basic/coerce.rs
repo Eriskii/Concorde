@@ -478,6 +478,17 @@ impl Chk<'_> {
         {
             return Fire::Wait;
         }
+        // Drain this body's queued equalities before checking projections or earlier live coercions targeting `to`,
+        // because an earlier call in the same round (`vec!` -> `write_box_via_move`) may have queued `?elem == ?T`
+        // while keeping `?T` an inference variable.
+        let mut to = to;
+        if (self.phase == 0 || self.pat_hold) && may_coerce {
+            self.inf.drain_own(&mut self.s.tcx);
+            to = self.shallow(p.b);
+            if !self.is_infer(to) {
+                return self.fire_coerce(i);
+            }
+        }
         // A target a pending projection decides (an input `<<T::A as Tr2>::B as Tr3>::C` that normalizes to `fn()
         // -> u8`, or `&[]` in `opt.map_or(&[], |xs| &xs[..])` unsizing to `&[T]`): rustc has normalized the signature
         // before it coerces. For array refs (`&[]`), also wait in phase 0 for a closure's `FnOnce::Output` or live
@@ -494,17 +505,25 @@ impl Chk<'_> {
         } else {
             self.non_closure_proj_decides(p.body, to)
         };
-        if self.phase == 0
+        let targets_to = |s: &mut Self, t: u32| {
+            let st = s.shallow(t);
+            st == to
+                || (!s.is_infer(st)
+                    && s.s.tcx.any_node(st, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| {
+                        tcx.kind(y) == tk::INFER && s.inf.shallow_ro(tcx, y) == to
+                    }))
+        };
+        if (self.phase == 0 || self.pat_hold)
             && may_coerce
-            && (target_proj
+            && ((self.phase == 0 && target_proj)
                 || self.has_live_pend(p.body, |s, j, q| {
-                    j != i && q.kind == pk::COERCE && q.node < p.node && s.shallow(q.b) == to
+                    j != i && q.kind == pk::COERCE && q.node < p.node && targets_to(s, q.b)
                 }))
         {
             return Fire::Wait;
         }
-        // Drain this body's queued equalities before letting the source decide an unknown target.
-        if self.phase == 0 && self.drain_own_resolves(p.b) {
+        // Drain this body's queued equalities before letting a non-coercing source decide an unknown target.
+        if self.phase == 0 && !may_coerce && self.drain_own_resolves(p.b) {
             return self.fire_coerce(i);
         }
         self.mark_coerce_if_adj(p.node, p.b);

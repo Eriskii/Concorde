@@ -740,6 +740,14 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
     }
     let ops = &v.ops[fn_start..fn_end];
     let len = ops.len();
+    // Bail out early on gigantic auto-generated/table functions (e.g. `rustc` mega-init tables with 100k–700k ops
+    // / 35k blocks): lifting them into full SSA blows up Stage-1 compile time and peak RSS (`#4103`/`#4104`) while
+    // stencil codegen compiles them in milliseconds with negligible runtime impact.
+    const MAX_LIFT_OPS: usize = 65_536;
+    const MAX_LIFT_BLOCKS: usize = 4_096;
+    if len > MAX_LIFT_OPS {
+        return None;
+    }
     if ops[0].code != OP_PROLOGUE {
         return None;
     }
@@ -1111,8 +1119,10 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 rec(op.b.checked_add(ts)?, ts, &mut intervals, &mut max_byte)?;
             }
             OP_SIMD64 => {
-                let is_16b =
-                    (op.ty == TY_I128 && sub <= 7) || (op.ty == TY_I8 && sub <= 4) || (op.ty == TY_I16 && sub <= 2);
+                let is_16b = (op.ty == TY_I128 && sub <= 7)
+                    || (op.ty == TY_I8 && sub <= 4)
+                    || (op.ty == TY_I16 && sub <= 2)
+                    || (op.ty == TY_I32 && sub <= 7);
                 if is_16b {
                     rec(op.d, 8, &mut intervals, &mut max_byte)?;
                     rec(op.d.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
@@ -1714,8 +1724,74 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
 
     let mut max_out_args = 0u32;
 
+    // Compute CFG reachability from entry block `0` (branches, fallthroughs, and unwinding `lpad` edges).
+    // Strictly unreachable blocks (e.g. dead cleanup pads left by MIR lowering whose `invoke` was simplified away,
+    // starting with an orphan `OP_RETVAL`) can never execute; emitting `Terminator::Unreachable` without lifting
+    // their dead ops preserves exact semantics while avoiding spurious bailouts.
+    let mut reachable_bb = vec![false; n_real_bbs];
+    let mut n_reach_bbs = 0usize;
+    if n_real_bbs > 0 {
+        reachable_bb[0] = true;
+        n_reach_bbs = 1;
+        let mut work = vec![0usize];
+        while let Some(bi) = work.pop() {
+            let (b_start, b_end) = bb_ranges[bi];
+            let mut falls_through = true;
+            let enqueue = |dst: Option<BlockId>, reach: &mut [bool], work: &mut Vec<usize>, cnt: &mut usize| {
+                if let Some(bb) = dst {
+                    let idx = bb.index();
+                    if idx < n_real_bbs && !reach[idx] {
+                        reach[idx] = true;
+                        *cnt += 1;
+                        work.push(idx);
+                    }
+                }
+            };
+            for &op in &ops[b_start..b_end] {
+                match op.code {
+                    OP_CALL | OP_CALLEXT | OP_CALLIND => {
+                        let raw_lp = op.b & !LPAD_CATCH;
+                        if raw_lp != 0 {
+                            enqueue(resolve_bb(raw_lp - 1), &mut reachable_bb, &mut work, &mut n_reach_bbs);
+                        }
+                    }
+                    OP_BR => {
+                        enqueue(resolve_bb(op.a), &mut reachable_bb, &mut work, &mut n_reach_bbs);
+                        falls_through = false;
+                        break;
+                    }
+                    OP_JMPNZ | OP_JMPZ | OP_BR_OVF => {
+                        enqueue(resolve_bb(op.b), &mut reachable_bb, &mut work, &mut n_reach_bbs);
+                        break;
+                    }
+                    OP_JMP_EQ..=OP_JMP_SLE => {
+                        enqueue(resolve_bb(op.d), &mut reachable_bb, &mut work, &mut n_reach_bbs);
+                        break;
+                    }
+                    OP_RET | OP_RETI | OP_TAILCALL | OP_TAILCALLIND | OP_TRAP => {
+                        falls_through = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if falls_through && bi + 1 < n_real_bbs && !reachable_bb[bi + 1] {
+                reachable_bb[bi + 1] = true;
+                n_reach_bbs += 1;
+                work.push(bi + 1);
+            }
+        }
+    }
+    if n_reach_bbs > MAX_LIFT_BLOCKS {
+        return None;
+    }
+
     // Pass 2: Lift every basic block's ops into typed SSA instructions & terminator.
     for (bi, &(b_start, b_end)) in bb_ranges.iter().enumerate() {
+        if !reachable_bb[bi] {
+            f.blocks[bi].term = Terminator::Unreachable;
+            continue;
+        }
         let mut cur_bb = bi;
         if is_lpad_head[b_start] {
             f.blocks[cur_bb].is_cold = true;
@@ -2317,13 +2393,16 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 OP_SIMD64
                     if (op.ty == TY_I128 && sub <= 7)
                         || (op.ty == TY_I8 && sub <= 4)
-                        || (op.ty == TY_I16 && sub <= 2) =>
+                        || (op.ty == TY_I16 && sub <= 2)
+                        || (op.ty == TY_I32 && sub <= 7) =>
                 {
                     // 16-byte x86 SSE2/SSSE3/AVX2 lane ops:
                     // - `TY_I128`: `0: pshufb`, `1: psubusb`, `2: pmaddubsw`, `3: pmaddwd`,
                     //              `4: pavgb`, `5: pmulhuw`, `6: paddusb`, `7: psubsb`.
                     // - `TY_I8`:   `0: paddsb`, `1: paddb`, `2: pcmpgtb`, `3: pcmpeqb`, `4: psubb`.
                     // - `TY_I16`:  `0: pmullw`, `1: paddw`, `2: psubw`.
+                    // - `TY_I32`:  `0: punpckldq`, `1: punpckhdq`, `2: punpcklbw`, `3: punpckhbw`,
+                    //              `4: punpcklwd`, `5: punpckhwd`, `6: punpcklqdq`, `7: punpckhqdq`.
                     let a_lo = emit_slot_load(&mut f, cur_bb, op.a, Ty::I64)?;
                     let a_hi = emit_slot_load(&mut f, cur_bb, op.a + 8, Ty::I64)?;
                     let b_lo = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
@@ -2371,7 +2450,15 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                             (TY_I8, _) => (VecElem::I8, VecBinOp::Sub),
                             (TY_I16, 0) => (VecElem::I16, VecBinOp::Mul),
                             (TY_I16, 1) => (VecElem::I16, VecBinOp::Add),
-                            _ => (VecElem::I16, VecBinOp::Sub),
+                            (TY_I16, _) => (VecElem::I16, VecBinOp::Sub),
+                            (TY_I32, 0) => (VecElem::I32, VecBinOp::ZipLo),
+                            (TY_I32, 1) => (VecElem::I32, VecBinOp::ZipHi),
+                            (TY_I32, 2) => (VecElem::I8, VecBinOp::ZipLo),
+                            (TY_I32, 3) => (VecElem::I8, VecBinOp::ZipHi),
+                            (TY_I32, 4) => (VecElem::I16, VecBinOp::ZipLo),
+                            (TY_I32, 5) => (VecElem::I16, VecBinOp::ZipHi),
+                            (TY_I32, 6) => (VecElem::I64, VecBinOp::ZipLo),
+                            _ => (VecElem::I64, VecBinOp::ZipHi),
                         };
                         f.blocks[cur_bb].insts.push(Inst::VecBin { dst: res, elem, op: bop, lhs: va, rhs: vb });
                     }
@@ -2843,6 +2930,12 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
         }
     }
 
+    // Hoist all entry-block `Inst::Param`s to the front of `bb0` (stable order) so `SsaFn::verify()` holds
+    // immediately out of `lift_fn_from_view` with zero `SlotStore`/other ops interleaved between `Param`s (`#4052`).
+    if !f.blocks.is_empty() && f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Param { .. })) {
+        f.blocks[0].insts.sort_by_key(|i| !matches!(i, Inst::Param { .. }));
+    }
+
     f.out_args = max_out_args.next_multiple_of(16);
     match crate::check::nonnull_switch() {
         0 => {}
@@ -2912,6 +3005,30 @@ fn try_rewrite_x86_stdarch_widening_intrinsic(f: &mut SsaFn) {
         ("16__mm256_min_epu32", true, VecElem::I32, VecBinOp::MinU),
         ("13__mm_max_epu32", false, VecElem::I32, VecBinOp::MaxU),
         ("16__mm256_max_epu32", true, VecElem::I32, VecBinOp::MaxU),
+        ("17__mm_unpacklo_epi8", false, VecElem::I8, VecBinOp::ZipLo),
+        ("20__mm256_unpacklo_epi8", true, VecElem::I8, VecBinOp::ZipLo),
+        ("17__mm_unpackhi_epi8", false, VecElem::I8, VecBinOp::ZipHi),
+        ("20__mm256_unpackhi_epi8", true, VecElem::I8, VecBinOp::ZipHi),
+        ("18__mm_unpacklo_epi16", false, VecElem::I16, VecBinOp::ZipLo),
+        ("21__mm256_unpacklo_epi16", true, VecElem::I16, VecBinOp::ZipLo),
+        ("18__mm_unpackhi_epi16", false, VecElem::I16, VecBinOp::ZipHi),
+        ("21__mm256_unpackhi_epi16", true, VecElem::I16, VecBinOp::ZipHi),
+        ("18__mm_unpacklo_epi32", false, VecElem::I32, VecBinOp::ZipLo),
+        ("21__mm256_unpacklo_epi32", true, VecElem::I32, VecBinOp::ZipLo),
+        ("18__mm_unpackhi_epi32", false, VecElem::I32, VecBinOp::ZipHi),
+        ("21__mm256_unpackhi_epi32", true, VecElem::I32, VecBinOp::ZipHi),
+        ("18__mm_unpacklo_epi64", false, VecElem::I64, VecBinOp::ZipLo),
+        ("21__mm256_unpacklo_epi64", true, VecElem::I64, VecBinOp::ZipLo),
+        ("18__mm_unpackhi_epi64", false, VecElem::I64, VecBinOp::ZipHi),
+        ("21__mm256_unpackhi_epi64", true, VecElem::I64, VecBinOp::ZipHi),
+        ("15__mm_unpacklo_ps", false, VecElem::F32, VecBinOp::ZipLo),
+        ("18__mm256_unpacklo_ps", true, VecElem::F32, VecBinOp::ZipLo),
+        ("15__mm_unpackhi_ps", false, VecElem::F32, VecBinOp::ZipHi),
+        ("18__mm256_unpackhi_ps", true, VecElem::F32, VecBinOp::ZipHi),
+        ("15__mm_unpacklo_pd", false, VecElem::F64, VecBinOp::ZipLo),
+        ("18__mm256_unpacklo_pd", true, VecElem::F64, VecBinOp::ZipLo),
+        ("15__mm_unpackhi_pd", false, VecElem::F64, VecBinOp::ZipHi),
+        ("18__mm256_unpackhi_pd", true, VecElem::F64, VecBinOp::ZipHi),
     ];
     const VSIMD_TABLE: &[(&str, bool, VecElem, VecBinOp)] = &[
         ("10u8x16_avgr", false, VecElem::I8, VecBinOp::AvgU),
@@ -5361,6 +5478,114 @@ mod tests {
             fn_avg(out.as_mut_ptr(), a.as_ptr(), b.as_ptr());
             let want: [u8; 32] = std::array::from_fn(|i| (((a[i] as u16) + (b[i] as u16) + 1) >> 1) as u8);
             assert_eq!(out, want, "_mm256_avg_epu8 rewritten V128 AvgU live JIT mismatch");
+        }
+    }
+
+    /// Wave 134 (`#4043`): An unreachable cleanup block starting with an orphan `OP_RETVAL` (from MIR lowering after
+    /// its unwinding `invoke` was eliminated, e.g. `MirPatch::new` / `core::hint::must_use::<String>`) must lift
+    /// cleanly as `Terminator::Unreachable`, while a *reachable* non-lpad orphan `OP_RETVAL` must still bail out.
+    #[test]
+    fn wave134_unreachable_cleanup_block_with_orphan_op_retval_lifts_cleanly() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 16 }).unwrap();
+        let f_unreach = m.declare_func();
+        let f_reach = m.declare_func();
+        m.names = vec!["_w134_unreach_orphan_retval".into(), "_w134_reach_orphan_retval".into()];
+        {
+            let mut b = FuncBuilder::new(&mut m, f_unreach, 0);
+            let x = b.param(TY_I64, 0);
+            let y = b.param(TY_I64, 1);
+            let exc = b.slot(TY_PTR);
+            let dead = b.new_block();
+            let sum = b.bin_new(OP_ADD, TY_I64, x, y);
+            b.ret_val(TY_I64, sum);
+            b.place(dead);
+            b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+            b.trap();
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, f_reach, 0);
+            let x = b.param(TY_I64, 0);
+            let exc = b.slot(TY_PTR);
+            let live = b.new_block();
+            b.br(live);
+            b.place(live);
+            b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+            b.ret_val(TY_I64, x);
+            b.finish();
+        }
+        let view = LiftView::from_module(&m);
+        let ssa = lift_fn_from_view(&view, f_unreach.0).expect("unreachable orphan OP_RETVAL must lift cleanly");
+        ssa.verify().expect("lifted SSA with unreachable cleanup block must verify");
+        assert!(matches!(ssa.blocks[1].term, Terminator::Unreachable));
+        assert!(
+            lift_fn_from_view(&view, f_reach.0).is_none(),
+            "reachable non-lpad orphan OP_RETVAL must still bail out"
+        );
+    }
+
+    /// Wave 134 (`#4103`/`#4104`): Monster auto-generated functions exceeding `MAX_LIFT_OPS` (`65_536`) or
+    /// `MAX_LIFT_BLOCKS` (`4_096`) must bail out early so Stage-1 `lift`/`inl`/`mid` and peak RSS stay bounded.
+    #[test]
+    fn wave134_giant_fn_bails_out_early() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 70_000, funcs: 2, blocks: 8 }).unwrap();
+        let fid = m.declare_func();
+        m.names = vec!["_w134_giant_ops".into()];
+        let mut b = FuncBuilder::new(&mut m, fid, 0);
+        let x = b.param(TY_I64, 0);
+        for _ in 0..66_000 {
+            b.op(OP_NOP, TY_I8, 0, 0, 0, 0);
+        }
+        b.ret_val(TY_I64, x);
+        b.finish();
+        assert!(lift_fn(&m, fid.0).is_none(), ">65_536 ops must bail out early to stencil path");
+    }
+
+    /// Wave 134 (`#4045`/`#4057`): All 8 `OP_SIMD64(TY_I32, 0..=7)` x86_64 SSE2 `punpck{l,h}{dq,bw,wd,qdq}` ops
+    /// lift cleanly to `Inst::VecBin { op: ZipLo | ZipHi }` and verify!
+    #[test]
+    fn wave134_op_simd64_ty_i32_unpack_lifts_to_zip_lo_hi() {
+        let cases = [
+            (0u16, VecElem::I32, VecBinOp::ZipLo),
+            (1, VecElem::I32, VecBinOp::ZipHi),
+            (2, VecElem::I8, VecBinOp::ZipLo),
+            (3, VecElem::I8, VecBinOp::ZipHi),
+            (4, VecElem::I16, VecBinOp::ZipLo),
+            (5, VecElem::I16, VecBinOp::ZipHi),
+            (6, VecElem::I64, VecBinOp::ZipLo),
+            (7, VecElem::I64, VecBinOp::ZipHi),
+        ];
+        for (sub, want_elem, want_op) in cases {
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+            let fid = m.declare_func();
+            m.names = vec![format!("_w134_unpack_{sub}").into()];
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let sa = b.slot_bytes(16, 16);
+            let sb = b.slot_bytes(16, 16);
+            let sd = b.slot_bytes(16, 16);
+            let a0 = b.param(TY_I64, 0);
+            let a1 = b.param(TY_I64, 1);
+            let b0 = b.param(TY_I64, 2);
+            let b1 = b.param(TY_I64, 3);
+            b.copy(TY_I64, sa, a0);
+            b.copy(TY_I64, sa + 8, a1);
+            b.copy(TY_I64, sb, b0);
+            b.copy(TY_I64, sb + 8, b1);
+            b.op(OP_SIMD64, TY_I32, sub, sd, sa, sb);
+            b.ret_val(TY_I64, sd);
+            b.finish();
+            let ssa = lift_fn(&m, fid.0).expect("lift OP_SIMD64(TY_I32)");
+            ssa.verify().unwrap();
+            assert!(
+                ssa.blocks[0]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, Inst::VecBin { elem, op, .. } if *elem == want_elem && *op == want_op)),
+                "sub={sub} must lift to VecBin({want_elem:?}, {want_op:?})"
+            );
         }
     }
 }

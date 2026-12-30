@@ -81,6 +81,7 @@ pub(crate) fn plan_chunks(
     struct Acc {
         collect_gpu: bool,
         ranges: Vec<std::ops::Range<usize>>,
+        heavy_scored: Vec<(u8, usize, usize)>,
         gpu_meta: Vec<(u32, u32)>,
         gpu_meta_ranges: Vec<std::ops::Range<usize>>,
         any_gpu_cand: bool,
@@ -95,7 +96,11 @@ pub(crate) fn plan_chunks(
             if self.count == 0 {
                 return;
             }
+            let c = self.ranges.len();
             self.ranges.push(self.start..self.start + self.count);
+            if !self.all_small && self.nodes >= GIANT_BODY_NODES {
+                self.heavy_scored.push((1, self.nodes, c));
+            }
             if self.collect_gpu {
                 let need = (self.count / 2).max(1);
                 if self.all_small && self.gpu_meta.len() - self.meta_lo >= need {
@@ -112,6 +117,7 @@ pub(crate) fn plan_chunks(
     let mut acc = Acc {
         collect_gpu,
         ranges: Vec::with_capacity(bodies.len() / 48 + 16),
+        heavy_scored: Vec::new(),
         gpu_meta: if collect_gpu { Vec::with_capacity(bodies.len() / 2) } else { Vec::new() },
         gpu_meta_ranges: if collect_gpu { Vec::with_capacity(bodies.len() / 48 + 16) } else { Vec::new() },
         any_gpu_cand: false,
@@ -121,7 +127,6 @@ pub(crate) fn plan_chunks(
         all_small: true,
         meta_lo: 0,
     };
-    let mut heavy_scored: Vec<(bool, u32, usize, usize)> = Vec::new();
     let mut ck = None;
 
     for (i, b) in bodies.iter().enumerate() {
@@ -132,7 +137,7 @@ pub(crate) fn plan_chunks(
             let c = acc.ranges.len();
             acc.ranges.push(i..i + 1);
             if bl >= GIANT_BODY_NODES {
-                heavy_scored.push((bl >= 4096, bk.unwrap_or(u32::MAX), bl, c));
+                acc.heavy_scored.push((2, bl, c));
             }
             if collect_gpu {
                 acc.gpu_meta_ranges.push(0..0);
@@ -153,22 +158,31 @@ pub(crate) fn plan_chunks(
         ck = bk;
         acc.count += 1;
         acc.nodes += bl;
-        if collect_gpu && acc.all_small {
-            if bl > GPU_MAX_BODY {
-                acc.all_small = false;
+        if bl > GPU_MAX_BODY {
+            acc.all_small = false;
+            if collect_gpu {
                 acc.gpu_meta.truncate(acc.meta_lo);
-            } else if bl > 0 && b.n_unexpanded == 0 && !b.wk && b.ret_override != concorde_ty::consts::UNSET {
-                acc.gpu_meta.push((b.def, b.ret_override));
             }
+        } else if collect_gpu
+            && acc.all_small
+            && bl > 0
+            && b.n_unexpanded == 0
+            && !b.wk
+            && b.ret_override != concorde_ty::consts::UNSET
+        {
+            acc.gpu_meta.push((b.def, b.ret_override));
         }
     }
     acc.flush();
-    heavy_scored.sort_unstable_by(|a, b| {
+    // Schedule solo mega-bodies (`tier 2`) strictly largest-first from `t = 0`, followed by complex multi-body
+    // chunks (`tier 1`, `>= 2048` nodes, non-small) largest-first and top-of-DAG (late crate) first so heavy
+    // workspace/rustc chunks never cluster at the tail of `type check (T4)`.
+    acc.heavy_scored.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| if a.0 { b.2.cmp(&a.2) } else { a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) })
-            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| if a.0 == 2 { a.2.cmp(&b.2) } else { b.2.cmp(&a.2) })
     });
-    let heavy = heavy_scored.into_iter().map(|x| x.3).collect();
+    let heavy = acc.heavy_scored.into_iter().map(|x| x.2).collect();
     ChunkPlan {
         ranges: acc.ranges,
         heavy,
@@ -539,6 +553,31 @@ mod tests {
         assert!(plan.gpu_meta_ranges[1].is_empty());
         assert!(plan.gpu_meta_ranges[2].is_empty());
         assert!(plan.gpu_meta_ranges[3].is_empty());
+    }
+
+    #[test]
+    fn plan_chunks_lpt_prioritizes_giants_then_heavy_late_chunks() {
+        use super::plan_chunks;
+        // Chunk 0 (crate 0): heavy multi-body (3 * 900 = 2700 nodes, non-small)
+        // Chunk 1 (crate 1): solo giant (2600 nodes)
+        // Chunk 2 (crate 2): heavy multi-body (3 * 900 = 2700 nodes, non-small, later crate)
+        // Chunk 3 (crate 3): larger solo giant (3900 nodes, later crate)
+        let krate = vec![0, 0, 0, 1, 2, 2, 2, 3];
+        let bodies = vec![
+            sized_body(0, 900),
+            sized_body(1, 900),
+            sized_body(2, 900),
+            sized_body(3, 2600),
+            sized_body(4, 900),
+            sized_body(5, 900),
+            sized_body(6, 900),
+            sized_body(7, 3900),
+        ];
+        let plan = plan_chunks(&bodies, &krate, 4000, 64, false);
+        assert_eq!(plan.ranges, vec![0..3, 3..4, 4..7, 7..8]);
+        // Solo giants first (3900 before 2600 regardless of crate), then heavy multi-body chunks
+        // (late crate 2 before 0).
+        assert_eq!(plan.heavy, vec![3, 1, 2, 0]);
     }
 
     #[test]

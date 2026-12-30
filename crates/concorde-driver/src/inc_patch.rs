@@ -144,10 +144,12 @@ impl BckCache {
 }
 
 /// Incremental sidecar artifacts already written/computed in parallel with `codegen` (`back.rs`) so
-/// `record_success_with_capture` avoids repeating `ast-*.ccast`, `fp-*.ccfp`, or `stamp_files_parallel` post-codegen.
+/// `record_success_with_capture` avoids repeating `ast-*.ccast`, `checked-*.cckp`, `prior-*.ccpr`, `fp-*.ccfp`,
+/// or `stamp_files_parallel` post-codegen.
 pub struct PreSavedInc {
     pub sig_arena_path: Option<PathBuf>,
     pub checked_pack_path: Option<PathBuf>,
+    pub prior_pack_path: Option<PathBuf>,
     pub fp_saved: bool,
     pub stamped_inputs: Option<Vec<crate::inc::FileStamp>>,
 }

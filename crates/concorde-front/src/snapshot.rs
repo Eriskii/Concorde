@@ -663,6 +663,7 @@ impl FrontSnapshot {
             (0, 0)
         };
         configure_extended(self, extra_libs, user_opts, &map, &mut ex);
+        ex.set_attr_scan_floor(prefix_arena_len);
 
         let prefix_bodies_ready =
             self.header.bodies && (!self.header.lazy_std_bodies || user_opts.lazy_std_bodies);
@@ -848,6 +849,7 @@ pub fn run_from_snapshot_with<R: Send>(
         (0, 0, 0)
     };
     configure_extended(snapshot, extra_libs, user_opts, &map, &mut ex);
+    ex.set_attr_scan_floor(prefix_arena_len);
     tm.adapt = ms(t_adapt);
 
     let caps = concorde_cpu::Capabilities::global();

@@ -759,7 +759,9 @@ impl X64Inst {
                 | VecBinOp::FMul
                 | VecBinOp::FDiv
                 | VecBinOp::FMin
-                | VecBinOp::FMax,
+                | VecBinOp::FMax
+                | VecBinOp::ZipLo
+                | VecBinOp::ZipHi,
                 _,
             ) => false,
             _ => true,

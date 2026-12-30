@@ -4724,6 +4724,48 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         changed = true;
                         continue;
                     } else if op == IntBinOp::Sub
+                        && matches!(ty, Ty::I64 | Ty::Ptr)
+                        && let lhs_u = strip_bc64(lhs, &defs, &f.val_ty)
+                        && let rhs_u = strip_bc64(rhs, &defs, &f.val_ty)
+                        && let Some(DefInfo::Add(aty, a, b)) = defs.get(lhs_u.index()).copied()
+                        && matches!(aty, Ty::I64 | Ty::Ptr)
+                        && (strip_bc64(a, &defs, &f.val_ty) == rhs_u
+                            || strip_bc64(b, &defs, &f.val_ty) == rhs_u)
+                    {
+                        let other = if strip_bc64(a, &defs, &f.val_ty) == rhs_u { b } else { a };
+                        if f.val_ty(other) == ty {
+                            repl[dst.index()] = other;
+                            changed = true;
+                            continue;
+                        }
+                        inst = Inst::Bitcast { dst, dst_ty: ty, src: other };
+                        changed = true;
+                    } else if op == IntBinOp::Sub
+                        && matches!(ty, Ty::I64 | Ty::Ptr)
+                        && let lhs_u = strip_bc64(lhs, &defs, &f.val_ty)
+                        && let rhs_u = strip_bc64(rhs, &defs, &f.val_ty)
+                        && let Some(DefInfo::PtrIdx(base, idx, scale)) = defs.get(lhs_u.index()).copied()
+                        && strip_bc64(base, &defs, &f.val_ty) == rhs_u
+                        && (scale == 0 || (scale < 64 && ty == Ty::I64 && f.val_ty(idx) == Ty::I64))
+                    {
+                        if scale == 0 {
+                            if f.val_ty(idx) == ty {
+                                repl[dst.index()] = idx;
+                                changed = true;
+                                continue;
+                            }
+                            inst = Inst::Bitcast { dst, dst_ty: ty, src: idx };
+                        } else {
+                            inst = Inst::IntBinImm {
+                                dst,
+                                ty: Ty::I64,
+                                op: IntBinOp::Shl,
+                                lhs: idx,
+                                imm: scale as u64,
+                            };
+                        }
+                        changed = true;
+                    } else if op == IntBinOp::Sub
                         && let Some(DefInfo::Sub(sty, a, b)) = defs.get(rhs.index()).copied()
                         && sty == ty
                         && a == lhs
@@ -4735,8 +4777,23 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         && ty.is_scalar_gpr()
                         && let Some(c_fold) = {
                             let m = ty.mask_u64();
-                            let ld = defs.get(lhs.index()).copied();
-                            let rd = defs.get(rhs.index()).copied();
+                            let ld = defs
+                                .get(if matches!(ty, Ty::I64 | Ty::Ptr) {
+                                    strip_bc64(lhs, &defs, &f.val_ty).index()
+                                } else {
+                                    lhs.index()
+                                })
+                                .copied();
+                            let rd = defs
+                                .get(if matches!(ty, Ty::I64 | Ty::Ptr) {
+                                    strip_bc64(rhs, &defs, &f.val_ty).index()
+                                } else {
+                                    rhs.index()
+                                })
+                                .copied();
+                            let ty_compat = |t: Ty| {
+                                t == ty || (matches!(ty, Ty::I64 | Ty::Ptr) && matches!(t, Ty::I64 | Ty::Ptr))
+                            };
                             let same_base = |a: Val, b: Val| -> bool {
                                 a == b
                                     || (matches!(ty, Ty::I64 | Ty::Ptr)
@@ -4747,29 +4804,29 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 // Wave 132: `(x + k) - x == k` and `(x - k) - x == -k` (eliminates
                                 // `slice[i..i+N].try_into().unwrap()` length checks in `flate2` / `miniz_oxide`!).
                                 (Some(DefInfo::BinImm(t1, IntBinOp::Add, b1, c1)), _)
-                                    if t1 == ty && same_base(b1, rhs) =>
+                                    if ty_compat(t1) && same_base(b1, rhs) =>
                                 {
                                     Some(c1 & m)
                                 }
                                 (Some(DefInfo::BinImm(t1, IntBinOp::Sub, b1, c1)), _)
-                                    if t1 == ty && same_base(b1, rhs) =>
+                                    if ty_compat(t1) && same_base(b1, rhs) =>
                                 {
                                     Some(c1.wrapping_neg() & m)
                                 }
                                 (_, Some(DefInfo::BinImm(t2, IntBinOp::Add, b2, c2)))
-                                    if t2 == ty && same_base(b2, lhs) =>
+                                    if ty_compat(t2) && same_base(b2, lhs) =>
                                 {
                                     Some(c2.wrapping_neg() & m)
                                 }
                                 (_, Some(DefInfo::BinImm(t2, IntBinOp::Sub, b2, c2)))
-                                    if t2 == ty && same_base(b2, lhs) =>
+                                    if ty_compat(t2) && same_base(b2, lhs) =>
                                 {
                                     Some(c2 & m)
                                 }
                                 (
                                     Some(DefInfo::BinImm(t1, IntBinOp::Sub, b1, c1)),
                                     Some(DefInfo::BinImm(t2, IntBinOp::Sub, b2, c2)),
-                                ) if t1 == ty && t2 == ty && same_base(b1, b2) => {
+                                ) if ty_compat(t1) && ty_compat(t2) && same_base(b1, b2) => {
                                     Some(c2.wrapping_sub(c1) & m)
                                 }
                                 (
@@ -8520,6 +8577,13 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
     let mut ko = std::mem::take(&mut scratch.kb_ko);
     ko.clear();
     ko.resize(nv, 0u64);
+    let mut u_min: Vec<u64> = vec![0u64; nv];
+    let mut u_max: Vec<u64> = (0..nv)
+        .map(|i| {
+            let ty = f.val_ty[i];
+            if ty.is_scalar_gpr() { ty.mask_u64() } else { u64::MAX }
+        })
+        .collect();
 
     #[inline]
     fn known_bits_add(lz: u64, lo: u64, rz: u64, ro: u64, m: u64) -> (u64, u64) {
@@ -8727,7 +8791,127 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
         }
     };
 
-    // Pass 1: RPO baseline `(kz, ko)` + `defs` + `is_lpad`.
+    let eff_urange = |mut v: Val,
+                      ty: Ty,
+                      defs: &[DefInfo],
+                      kz: &[u64],
+                      ko: &[u64],
+                      u_min: &[u64],
+                      u_max: &[u64]|
+     -> (u64, u64) {
+        if !v.is_valid() || !ty.is_scalar_gpr() {
+            return (0, ty.mask_u64());
+        }
+        let m = ty.mask_u64();
+        let mut lo = u_min[v.index()].max(ko[v.index()] & m);
+        let mut hi = u_max[v.index()].min((!kz[v.index()]) & m);
+        for _ in 0..3 {
+            match defs.get(v.index()).copied().unwrap_or(DefInfo::None) {
+                DefInfo::ZExt(src_ty, inner) if src_ty.is_scalar_gpr() && inner.is_valid() => {
+                    let sm = src_ty.mask_u64();
+                    let ilo = u_min[inner.index()].max(ko[inner.index()] & sm);
+                    let ihi = u_max[inner.index()].min((!kz[inner.index()]) & sm);
+                    lo = lo.max(ilo);
+                    hi = hi.min(ihi);
+                    v = inner;
+                }
+                DefInfo::Bitcast(inner)
+                    if inner.is_valid() && val_ty_ref[inner.index()].bytes() == ty.bytes() =>
+                {
+                    let ilo = u_min[inner.index()].max(ko[inner.index()] & m);
+                    let ihi = u_max[inner.index()].min((!kz[inner.index()]) & m);
+                    lo = lo.max(ilo);
+                    hi = hi.min(ihi);
+                    v = inner;
+                }
+                _ => break,
+            }
+        }
+        if lo > hi { (0, m) } else { (lo, hi) }
+    };
+
+    let compute_inst_urange = |inst: &Inst,
+                               defs: &[DefInfo],
+                               kz: &[u64],
+                               ko: &[u64],
+                               u_min: &[u64],
+                               u_max: &[u64]|
+     -> Option<(Val, u64, u64)> {
+        match *inst {
+            Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
+                let c = val & ty.mask_u64();
+                Some((dst, c, c))
+            }
+            Inst::ICmp { dst, .. } | Inst::ICmpImm { dst, .. } | Inst::FCmp { dst, .. } => {
+                Some((dst, 0, 1))
+            }
+            Inst::ZExt { dst, dst_ty, src_ty, src }
+                if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+            {
+                let (lo, hi) = eff_urange(src, src_ty, defs, kz, ko, u_min, u_max);
+                Some((dst, lo, hi))
+            }
+            Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => {
+                let (lo, hi) = eff_urange(src, ty, defs, kz, ko, u_min, u_max);
+                Some((dst, lo, hi))
+            }
+            Inst::Bitcast { dst, dst_ty, src }
+                if dst_ty.is_scalar_gpr() && val_ty_ref[src.index()].bytes() == dst_ty.bytes() =>
+            {
+                let (lo, hi) = eff_urange(src, dst_ty, defs, kz, ko, u_min, u_max);
+                Some((dst, lo, hi))
+            }
+            Inst::Trunc { dst, dst_ty, src_ty, src }
+                if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+            {
+                let m = dst_ty.mask_u64();
+                let (lo, hi) = eff_urange(src, src_ty, defs, kz, ko, u_min, u_max);
+                if hi <= m { Some((dst, lo, hi)) } else { Some((dst, 0, m)) }
+            }
+            Inst::Select { dst, ty, tval, fval, .. } if ty.is_scalar_gpr() => {
+                let (tlo, thi) = eff_urange(tval, ty, defs, kz, ko, u_min, u_max);
+                let (flo, fhi) = eff_urange(fval, ty, defs, kz, ko, u_min, u_max);
+                Some((dst, tlo.min(flo), thi.max(fhi)))
+            }
+            Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+                let m = ty.mask_u64();
+                let k = imm & m;
+                let (lo, hi) = eff_urange(lhs, ty, defs, kz, ko, u_min, u_max);
+                match op {
+                    IntBinOp::And => Some((dst, ko[dst.index()] & m, hi.min(k).min((!kz[dst.index()]) & m))),
+                    IntBinOp::Add => {
+                        let nhi = hi.checked_add(k)?;
+                        (nhi <= m).then_some((dst, lo + k, nhi))
+                    }
+                    IntBinOp::Sub => (lo >= k).then(|| (dst, lo - k, hi - k)),
+                    IntBinOp::LShr if k < ty.bits() as u64 => Some((dst, lo >> k, hi >> k)),
+                    IntBinOp::Shl if k < ty.bits() as u64 => {
+                        (hi <= (m >> k)).then(|| (dst, lo << k, hi << k))
+                    }
+                    IntBinOp::URem if k > 0 => Some((dst, 0, hi.min(k - 1))),
+                    IntBinOp::UDiv if k > 0 => Some((dst, lo / k, hi / k)),
+                    _ => None,
+                }
+            }
+            Inst::IntBin { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+                let m = ty.mask_u64();
+                let (llo, lhi) = eff_urange(lhs, ty, defs, kz, ko, u_min, u_max);
+                let (rlo, rhi) = eff_urange(rhs, ty, defs, kz, ko, u_min, u_max);
+                match op {
+                    IntBinOp::Add => {
+                        let nhi = lhi.checked_add(rhi)?;
+                        (nhi <= m).then(|| (dst, llo + rlo, nhi))
+                    }
+                    IntBinOp::Sub => (llo >= rhi).then(|| (dst, llo - rhi, lhi - rlo)),
+                    IntBinOp::And => Some((dst, ko[dst.index()] & m, lhi.min(rhi).min((!kz[dst.index()]) & m))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+
+    // Pass 1: RPO baseline `(kz, ko)` + `(u_min, u_max)` + `defs` + `is_lpad`.
     for (pos, &b) in dom.rpo.iter().enumerate() {
         let bi = b.index();
         for phi in &f.blocks[bi].phis {
@@ -8739,14 +8923,23 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                 if all_earlier {
                     let mut pz = u64::MAX;
                     let mut po = u64::MAX;
+                    let mut pmin = u64::MAX;
+                    let mut pmax = 0u64;
                     for &(_, v) in &phi.args {
                         pz &= kz[v.index()];
                         po &= ko[v.index()];
+                        let (vlo, vhi) = eff_urange(v, phi.ty, &defs, &kz, &ko, &u_min, &u_max);
+                        pmin = pmin.min(vlo);
+                        pmax = pmax.max(vhi);
                     }
                     kz[phi.dst.index()] = (pz & m) | !m;
                     ko[phi.dst.index()] = po & m;
+                    u_min[phi.dst.index()] = pmin.max(po & m);
+                    u_max[phi.dst.index()] = pmax.min((!pz) & m);
                 } else {
                     kz[phi.dst.index()] = !m;
+                    u_min[phi.dst.index()] = 0;
+                    u_max[phi.dst.index()] = m;
                 }
             }
         }
@@ -8760,6 +8953,8 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                     if rty.is_scalar_gpr() && f.ret_bool_vals.contains(rv) {
                         kz[rv.index()] = !1u64;
                         ko[rv.index()] = 0;
+                        u_min[rv.index()] = 0;
+                        u_max[rv.index()] = 1;
                     }
                 }
             }
@@ -8768,6 +8963,15 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
             {
                 kz[dst.index()] = z;
                 ko[dst.index()] = o;
+                let m = val_ty_ref[dst.index()].mask_u64();
+                u_min[dst.index()] = u_min[dst.index()].max(o & m);
+                u_max[dst.index()] = u_max[dst.index()].min((!z) & m);
+            }
+            if let Some((dst, lo, hi)) = compute_inst_urange(inst, &defs, &kz, &ko, &u_min, &u_max)
+                && lo <= hi
+            {
+                u_min[dst.index()] = u_min[dst.index()].max(lo);
+                u_max[dst.index()] = u_max[dst.index()].min(hi);
             }
         }
     }
@@ -9092,28 +9296,172 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
         }
     }
 
+    #[inline]
+    fn tighten_urange(
+        v: Val,
+        ty: Ty,
+        new_lo: u64,
+        new_hi: u64,
+        u_min: &mut [u64],
+        u_max: &mut [u64],
+        kz: &mut [u64],
+        ko: &mut [u64],
+        undo: &mut Vec<(u32, u64, u64)>,
+        range_undo: &mut Vec<(u32, u64, u64)>,
+    ) {
+        if !v.is_valid() || !ty.is_scalar_gpr() {
+            return;
+        }
+        let m = ty.mask_u64();
+        let i = v.index();
+        let lo = u_min[i].max(new_lo & m);
+        let hi = u_max[i].min(new_hi & m);
+        if lo > hi {
+            return;
+        }
+        if lo != u_min[i] || hi != u_max[i] {
+            range_undo.push((v.0, u_min[i], u_max[i]));
+            u_min[i] = lo;
+            u_max[i] = hi;
+        }
+        let hi_z = if hi == 0 {
+            m
+        } else {
+            let top = 64 - hi.leading_zeros();
+            if top >= 64 { 0 } else { m & !((1u64 << top) - 1) }
+        };
+        if hi_z != 0 {
+            tighten(v, hi_z, 0, kz, ko, undo);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_urange_fact(
+        v: Val,
+        ty: Ty,
+        op: ICmpOp,
+        ck: u64,
+        defs: &[DefInfo],
+        u_min: &mut [u64],
+        u_max: &mut [u64],
+        kz: &mut [u64],
+        ko: &mut [u64],
+        undo: &mut Vec<(u32, u64, u64)>,
+        range_undo: &mut Vec<(u32, u64, u64)>,
+        depth: u8,
+    ) {
+        if depth == 0 || !v.is_valid() || !ty.is_scalar_gpr() {
+            return;
+        }
+        let m = ty.mask_u64();
+        let (lo, hi) = match op {
+            ICmpOp::Eq => (ck, ck),
+            ICmpOp::ULt if ck > 0 => (0, ck - 1),
+            ICmpOp::ULe => (0, ck),
+            ICmpOp::UGe => (ck, m),
+            ICmpOp::UGt if ck < m => (ck + 1, m),
+            _ => return,
+        };
+        tighten_urange(v, ty, lo, hi, u_min, u_max, kz, ko, undo, range_undo);
+        match defs.get(v.index()).copied().unwrap_or(DefInfo::None) {
+            DefInfo::ZExt(src_ty, inner) if src_ty.is_scalar_gpr() => {
+                let sm = src_ty.mask_u64();
+                if lo <= sm {
+                    tighten_urange(inner, src_ty, lo, hi.min(sm), u_min, u_max, kz, ko, undo, range_undo);
+                }
+            }
+            DefInfo::Bitcast(inner) => {
+                apply_urange_fact(
+                    inner, ty, op, ck, defs, u_min, u_max, kz, ko, undo, range_undo, depth - 1,
+                );
+            }
+            DefInfo::BinImm(bty, bop @ (IntBinOp::Sub | IntBinOp::Add), base, k)
+                if bty == ty && matches!(op, ICmpOp::ULt | ICmpOp::ULe) =>
+            {
+                let sub_k = match bop {
+                    IntBinOp::Sub => k & m,
+                    IntBinOp::Add => (k & m).wrapping_neg() & m,
+                    _ => unreachable!(),
+                };
+                if let Some(base_hi) = sub_k.checked_add(hi)
+                    && base_hi <= m
+                {
+                    tighten_urange(base, ty, sub_k, base_hi, u_min, u_max, kz, ko, undo, range_undo);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn eval_urange_icmp(ty: Ty, op: ICmpOp, llo: u64, lhi: u64, rlo: u64, rhi: u64) -> Option<bool> {
+        if !ty.is_scalar_gpr() || llo > lhi || rlo > rhi {
+            return None;
+        }
+        match op {
+            ICmpOp::Eq => {
+                if lhi < rlo || llo > rhi {
+                    Some(false)
+                } else if llo == lhi && rlo == rhi && llo == rlo {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            ICmpOp::Ne => {
+                if lhi < rlo || llo > rhi {
+                    Some(true)
+                } else if llo == lhi && rlo == rhi && llo == rlo {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpOp::ULt => {
+                if lhi < rlo { Some(true) } else if llo >= rhi { Some(false) } else { None }
+            }
+            ICmpOp::ULe => {
+                if lhi <= rlo { Some(true) } else if llo > rhi { Some(false) } else { None }
+            }
+            ICmpOp::UGt => {
+                if llo > rhi { Some(true) } else if lhi <= rlo { Some(false) } else { None }
+            }
+            ICmpOp::UGe => {
+                if llo >= rhi { Some(true) } else if lhi < rlo { Some(false) } else { None }
+            }
+            _ => None,
+        }
+    }
+
     let mut changed = false;
     let mut cfg_changed = false;
     let mut undo: Vec<(u32, u64, u64)> = Vec::new();
+    let mut range_undo: Vec<(u32, u64, u64)> = Vec::new();
     enum Step {
         Enter(Option<BlockId>, BlockId),
-        Leave(usize),
+        Leave(usize, usize),
     }
     let mut work: Vec<Step> = Vec::with_capacity(nb * 2);
     work.push(Step::Enter(None, BlockId::ENTRY));
 
     while let Some(step) = work.pop() {
         match step {
-            Step::Leave(mark) => {
+            Step::Leave(mark, rmark) => {
                 while undo.len() > mark {
                     let (vi, old_z, old_o) = undo.pop().unwrap();
                     kz[vi as usize] = old_z;
                     ko[vi as usize] = old_o;
                 }
+                while range_undo.len() > rmark {
+                    let (vi, old_lo, old_hi) = range_undo.pop().unwrap();
+                    u_min[vi as usize] = old_lo;
+                    u_max[vi as usize] = old_hi;
+                }
             }
             Step::Enter(parent_opt, blk) => {
                 let mark = undo.len();
-                work.push(Step::Leave(mark));
+                let rmark = range_undo.len();
+                work.push(Step::Leave(mark, rmark));
                 let bi = blk.index();
 
                 if let Some(parent) = parent_opt
@@ -9134,32 +9482,25 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                                 let m = ty.mask_u64();
                                 let ck = imm & m;
                                 match eff_op {
-                                    ICmpOp::Eq => apply_eq_fact(lhs, ty, ck, &defs, &mut kz, &mut ko, &mut undo, 4),
+                                    ICmpOp::Eq => {
+                                        apply_eq_fact(lhs, ty, ck, &defs, &mut kz, &mut ko, &mut undo, 4);
+                                        apply_urange_fact(
+                                            lhs, ty, eff_op, ck, &defs, &mut u_min, &mut u_max, &mut kz,
+                                            &mut ko, &mut undo, &mut range_undo, 3,
+                                        );
+                                    }
                                     ICmpOp::Ne if ck == 0 => {
-                                        apply_ne_zero_fact(lhs, ty, &defs, &mut kz, &mut ko, &mut undo, 4)
+                                        apply_ne_zero_fact(lhs, ty, &defs, &mut kz, &mut ko, &mut undo, 4);
+                                        tighten_urange(
+                                            lhs, ty, 1, m, &mut u_min, &mut u_max, &mut kz, &mut ko,
+                                            &mut undo, &mut range_undo,
+                                        );
                                     }
-                                    ICmpOp::ULt if ck > 0 => {
-                                        let max_v = ck - 1;
-                                        let hi_bits = if max_v == 0 {
-                                            m
-                                        } else {
-                                            let top = 64 - max_v.leading_zeros();
-                                            if top >= 64 { 0 } else { m & !((1u64 << top) - 1) }
-                                        };
-                                        if hi_bits != 0 {
-                                            tighten(lhs, hi_bits, 0, &mut kz, &mut ko, &mut undo);
-                                        }
-                                    }
-                                    ICmpOp::ULe => {
-                                        let hi_bits = if ck == 0 {
-                                            m
-                                        } else {
-                                            let top = 64 - ck.leading_zeros();
-                                            if top >= 64 { 0 } else { m & !((1u64 << top) - 1) }
-                                        };
-                                        if hi_bits != 0 {
-                                            tighten(lhs, hi_bits, 0, &mut kz, &mut ko, &mut undo);
-                                        }
+                                    ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe => {
+                                        apply_urange_fact(
+                                            lhs, ty, eff_op, ck, &defs, &mut u_min, &mut u_max, &mut kz,
+                                            &mut ko, &mut undo, &mut range_undo, 3,
+                                        );
                                     }
                                     _ => {}
                                 }
@@ -9176,13 +9517,28 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                             if let Some(t) = is_then {
                                 if let Some(DefInfo::ICmpImm(ty, op, lhs, imm)) = defs.get(cond.index()).copied() {
                                     let eff_op = if t { op } else { op.invert() };
-                                    let ck = imm & ty.mask_u64();
+                                    let m = ty.mask_u64();
+                                    let ck = imm & m;
                                     match eff_op {
                                         ICmpOp::Eq => {
-                                            apply_eq_fact(lhs, ty, ck, &defs, &mut kz, &mut ko, &mut undo, 4)
+                                            apply_eq_fact(lhs, ty, ck, &defs, &mut kz, &mut ko, &mut undo, 4);
+                                            apply_urange_fact(
+                                                lhs, ty, eff_op, ck, &defs, &mut u_min, &mut u_max,
+                                                &mut kz, &mut ko, &mut undo, &mut range_undo, 3,
+                                            );
                                         }
                                         ICmpOp::Ne if ck == 0 => {
-                                            apply_ne_zero_fact(lhs, ty, &defs, &mut kz, &mut ko, &mut undo, 4)
+                                            apply_ne_zero_fact(lhs, ty, &defs, &mut kz, &mut ko, &mut undo, 4);
+                                            tighten_urange(
+                                                lhs, ty, 1, m, &mut u_min, &mut u_max, &mut kz, &mut ko,
+                                                &mut undo, &mut range_undo,
+                                            );
+                                        }
+                                        ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe => {
+                                            apply_urange_fact(
+                                                lhs, ty, eff_op, ck, &defs, &mut u_min, &mut u_max,
+                                                &mut kz, &mut ko, &mut undo, &mut range_undo, 3,
+                                            );
                                         }
                                         _ => {}
                                     }
@@ -9209,6 +9565,10 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                                 && let Some(k) = unique_k
                             {
                                 apply_eq_fact(val, ty, k, &defs, &mut kz, &mut ko, &mut undo, 4);
+                                tighten_urange(
+                                    val, ty, k, k, &mut u_min, &mut u_max, &mut kz, &mut ko,
+                                    &mut undo, &mut range_undo,
+                                );
                             }
                         }
                         _ => {}
@@ -9218,6 +9578,13 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                 for inst in &mut f.blocks[bi].insts {
                     if let Some((dst, z, o)) = compute_inst_bits(inst, &kz, &ko) {
                         tighten(dst, z, o, &mut kz, &mut ko, &mut undo);
+                    }
+                    if let Some((dst, lo, hi)) = compute_inst_urange(inst, &defs, &kz, &ko, &u_min, &u_max) {
+                        let dty = val_ty_ref[dst.index()];
+                        tighten_urange(
+                            dst, dty, lo, hi, &mut u_min, &mut u_max, &mut kz, &mut ko,
+                            &mut undo, &mut range_undo,
+                        );
                     }
                     match *inst {
                         Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm } if ty.is_scalar_gpr() => {
@@ -9248,8 +9615,10 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                             }
                         }
                         Inst::ICmpImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
-                            if let Some(res) =
-                                eval_known_bits_icmp(ty, op, kz[lhs.index()], ko[lhs.index()], imm)
+                            let ck = imm & ty.mask_u64();
+                            let (llo, lhi) = eff_urange(lhs, ty, &defs, &kz, &ko, &u_min, &u_max);
+                            if let Some(res) = eval_known_bits_icmp(ty, op, kz[lhs.index()], ko[lhs.index()], imm)
+                                .or_else(|| eval_urange_icmp(ty, op, llo, lhi, ck, ck))
                             {
                                 let c = u64::from(res);
                                 *inst = Inst::Const { dst, ty: Ty::I8, val: c };
@@ -9258,6 +9627,8 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                             }
                         }
                         Inst::ICmp { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+                            let (llo, lhi) = eff_urange(lhs, ty, &defs, &kz, &ko, &u_min, &u_max);
+                            let (rlo, rhi) = eff_urange(rhs, ty, &defs, &kz, &ko, &u_min, &u_max);
                             if let Some(res) = eval_known_bits_icmp2(
                                 ty,
                                 op,
@@ -9265,7 +9636,9 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                                 ko[lhs.index()],
                                 kz[rhs.index()],
                                 ko[rhs.index()],
-                            ) {
+                            )
+                            .or_else(|| eval_urange_icmp(ty, op, llo, lhi, rlo, rhi))
+                            {
                                 let c = u64::from(res);
                                 *inst = Inst::Const { dst, ty: Ty::I8, val: c };
                                 tighten(dst, (!c) | !1u64, c, &mut kz, &mut ko, &mut undo);
@@ -9330,13 +9703,19 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
 
                 match f.blocks[bi].term {
                     Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if then_bb != else_bb => {
-                        if let Some(res) = eval_known_bits_icmp(ty, op, kz[lhs.index()], ko[lhs.index()], imm) {
+                        let ck = imm & ty.mask_u64();
+                        let (llo, lhi) = eff_urange(lhs, ty, &defs, &kz, &ko, &u_min, &u_max);
+                        if let Some(res) = eval_known_bits_icmp(ty, op, kz[lhs.index()], ko[lhs.index()], imm)
+                            .or_else(|| eval_urange_icmp(ty, op, llo, lhi, ck, ck))
+                        {
                             f.blocks[bi].term = Terminator::Jump(if res { then_bb } else { else_bb });
                             changed = true;
                             cfg_changed = true;
                         }
                     }
                     Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != else_bb => {
+                        let (llo, lhi) = eff_urange(lhs, ty, &defs, &kz, &ko, &u_min, &u_max);
+                        let (rlo, rhi) = eff_urange(rhs, ty, &defs, &kz, &ko, &u_min, &u_max);
                         if let Some(res) = eval_known_bits_icmp2(
                             ty,
                             op,
@@ -9344,7 +9723,9 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                             ko[lhs.index()],
                             kz[rhs.index()],
                             ko[rhs.index()],
-                        ) {
+                        )
+                        .or_else(|| eval_urange_icmp(ty, op, llo, lhi, rlo, rhi))
+                        {
                             f.blocks[bi].term = Terminator::Jump(if res { then_bb } else { else_bb });
                             changed = true;
                             cfg_changed = true;
@@ -18035,6 +18416,139 @@ mod tests {
             let pair = [1234u64, 5678u64];
             let end_ptr = unsafe { pair.as_ptr().add(2) as u64 };
             assert_eq!(fn_mem(end_ptr), 1234 + 5678);
+        }
+    }
+
+    #[test]
+    fn wave134_deflate_urange_bce_and_ptr_sub_add_cancel_live_jit() {
+        // Part 1 (`miniz_oxide::compress_normal::find_match`):
+        // Dominating `(best_len - 1) <u 0x102` + `idx = (pos & 0x7fff) + best_len - 1`
+        // proves `idx <= 0x8100 < 0x8102` -> dead bounds check MUST fold to unconditional Jump!
+        let mut f_bce = SsaFn::new(0, "_w134_urange_bce".into());
+        let [b0, b_in, b_ok, b_panic, b_exit] = new_blocks(&mut f_bce);
+        let [pos, best_len, len_m1, masked, sum, idx, c0] = new_vals(&mut f_bce, Ty::I64);
+        f_bce.params = vec![(AbiReg::Gpr(0), Ty::I64, pos), (AbiReg::Gpr(1), Ty::I64, best_len)];
+        f_bce.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: pos, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: best_len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: len_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: best_len, imm: 1 },
+        ];
+        f_bce.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::UGe,
+            lhs: len_m1,
+            imm: 0x102,
+            then_bb: b_exit,
+            else_bb: b_in,
+        };
+        f_bce.blocks[b_in.index()].insts = vec![
+            Inst::IntBinImm { dst: masked, ty: Ty::I64, op: IntBinOp::And, lhs: pos, imm: 0x7fff },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: masked, rhs: best_len },
+            Inst::IntBinImm { dst: idx, ty: Ty::I64, op: IntBinOp::Sub, lhs: sum, imm: 1 },
+        ];
+        f_bce.blocks[b_in.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::UGe,
+            lhs: idx,
+            imm: 0x8102,
+            then_bb: b_panic,
+            else_bb: b_ok,
+        };
+        f_bce.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, idx)]);
+        f_bce.blocks[b_panic.index()].term = Terminator::Trap;
+        f_bce.blocks[b_exit.index()].insts = vec![Inst::Const { dst: c0, ty: Ty::I64, val: 0 }];
+        f_bce.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        assert!(run(&mut f_bce, 3));
+        f_bce.verify().unwrap();
+        let has_trap = f_bce.blocks.iter().any(|b| matches!(b.term, Terminator::Trap));
+        assert!(!has_trap, "provably dead bounds check `idx >= 0x8102` must be eliminated!");
+
+        // Negative soundness guard: if bound is `0x8100` (too tight: `0x7fff + 0x102 - 1 = 0x8100 >= 0x8100`!),
+        // the panic branch MUST NOT be eliminated!
+        let mut f_neg = SsaFn::new(1, "_w134_urange_neg".into());
+        let [nb0, nb_in, nb_ok, nb_panic, nb_exit] = new_blocks(&mut f_neg);
+        let [npos, nlen, nm1, nmask, nsum, nidx, nc0] = new_vals(&mut f_neg, Ty::I64);
+        f_neg.params = vec![(AbiReg::Gpr(0), Ty::I64, npos), (AbiReg::Gpr(1), Ty::I64, nlen)];
+        f_neg.blocks[nb0.index()].insts = vec![
+            Inst::Param { dst: npos, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: nlen, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: nm1, ty: Ty::I64, op: IntBinOp::Sub, lhs: nlen, imm: 1 },
+        ];
+        f_neg.blocks[nb0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::UGe,
+            lhs: nm1,
+            imm: 0x102,
+            then_bb: nb_exit,
+            else_bb: nb_in,
+        };
+        f_neg.blocks[nb_in.index()].insts = vec![
+            Inst::IntBinImm { dst: nmask, ty: Ty::I64, op: IntBinOp::And, lhs: npos, imm: 0x7fff },
+            Inst::IntBin { dst: nsum, ty: Ty::I64, op: IntBinOp::Add, lhs: nmask, rhs: nlen },
+            Inst::IntBinImm { dst: nidx, ty: Ty::I64, op: IntBinOp::Sub, lhs: nsum, imm: 1 },
+        ];
+        f_neg.blocks[nb_in.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::UGe,
+            lhs: nidx,
+            imm: 0x8100,
+            then_bb: nb_panic,
+            else_bb: nb_ok,
+        };
+        f_neg.blocks[nb_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, nidx)]);
+        f_neg.blocks[nb_panic.index()].term = Terminator::Trap;
+        f_neg.blocks[nb_exit.index()].insts = vec![Inst::Const { dst: nc0, ty: Ty::I64, val: 0 }];
+        f_neg.blocks[nb_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, nc0)]);
+        run(&mut f_neg, 3);
+        f_neg.verify().unwrap();
+        assert!(
+            f_neg.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "exact boundary `0x8100 >= 0x8100` is reachable and MUST keep Trap!"
+        );
+
+        // Part 2 (`encoding_rs` `Zip<ChunksExact>::len()`):
+        // `Sub(I64, Bitcast(PtrIdx(base, n, 4)), Bitcast(base))` -> `Shl(n, 4)`!
+        let mut f_zip = SsaFn::new(2, "_w134_zip_ptr_sub".into());
+        let zb0 = f_zip.new_block();
+        let [base, end_p] = new_vals(&mut f_zip, Ty::Ptr);
+        let [n, end_i, base_i, diff] = new_vals(&mut f_zip, Ty::I64);
+        f_zip.params = vec![(AbiReg::Gpr(0), Ty::Ptr, base), (AbiReg::Gpr(1), Ty::I64, n)];
+        f_zip.blocks[zb0.index()].insts = vec![
+            Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::PtrIdx { dst: end_p, base, idx: n, scale: 4 },
+            Inst::Bitcast { dst: end_i, dst_ty: Ty::I64, src: end_p },
+            Inst::Bitcast { dst: base_i, dst_ty: Ty::I64, src: base },
+            Inst::IntBin { dst: diff, ty: Ty::I64, op: IntBinOp::Sub, lhs: end_i, rhs: base_i },
+        ];
+        f_zip.blocks[zb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, diff)]);
+        assert!(run(&mut f_zip, 3));
+        f_zip.verify().unwrap();
+        let has_sub_or_ptridx = f_zip.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::IntBin { op: IntBinOp::Sub, .. } | Inst::PtrIdx { .. }));
+        assert!(!has_sub_or_ptridx, "Bitcast(PtrIdx(base, n, 4)) - Bitcast(base) must fold to n << 4!");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf_bce = crate::emit_a64::compile_fn(&f_bce).expect("compile _w134_urange_bce");
+            let nf_zip = crate::emit_a64::compile_fn(&f_zip).expect("compile _w134_zip_ptr_sub");
+            let jit = jit_load_natives(vec![
+                ("_w134_urange_bce", nf_bce),
+                ("_w134_zip_ptr_sub", nf_zip),
+            ]);
+            let fb: extern "C" fn(u64, u64) -> u64 = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w134_urange_bce")).unwrap() as usize)
+            };
+            assert_eq!(fb(0x7fff, 0x102), 0x8100);
+            assert_eq!(fb(0x7fff, 0), 0);
+            assert_eq!(fb(0x7fff, 0x103), 0);
+            let fz: extern "C" fn(u64, u64) -> u64 = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w134_zip_ptr_sub")).unwrap() as usize)
+            };
+            assert_eq!(fz(0x1000_0000, 17), 17 << 4);
         }
     }
 }

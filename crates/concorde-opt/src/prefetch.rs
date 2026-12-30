@@ -4169,6 +4169,16 @@ pub fn emit_ssa_prefetches_for_fn_with_features(
     if !features.has(crate::FnFeatures::HAS_CYCLE) || !features.has(crate::FnFeatures::HAS_MEM_OP) {
         return SsaPrefetchPassStats::default();
     }
+    if let Some(prof) = crate::pgo_profile::active_profile() {
+        if prof.is_cold_func(&f.name) {
+            return SsaPrefetchPassStats::default();
+        }
+        if prof.is_hot_func(&f.name) {
+            let mut hot_cfg = *cfg;
+            hot_cfg.max_loop_insts = cfg.max_loop_insts.saturating_mul(3) / 2;
+            return emit_ssa_prefetches_for_fn(f, &hot_cfg, attrs, make_prefetch);
+        }
+    }
     emit_ssa_prefetches_for_fn(f, cfg, attrs, make_prefetch)
 }
 
@@ -5958,6 +5968,28 @@ pub fn analyze_context_pinning_with_slab(
     regs: &[PinnedAbiReg],
     slab_meta: Option<SlabPinMeta>,
 ) -> ContextPinPlan {
+    let active_pgo = crate::pgo_profile::active_profile();
+    analyze_context_pinning_with_slab_and_profile(
+        pool,
+        fns,
+        extra_exports,
+        extra_addr_taken,
+        regs,
+        slab_meta,
+        active_pgo.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_context_pinning_with_slab_and_profile(
+    pool: Option<&Pool>,
+    fns: &[Option<SsaFn>],
+    extra_exports: &[u32],
+    extra_addr_taken: &[u32],
+    regs: &[PinnedAbiReg],
+    slab_meta: Option<SlabPinMeta>,
+    pgo_ref: Option<&crate::pgo_profile::ProfileData>,
+) -> ContextPinPlan {
     let primary_reg = regs.first().copied().unwrap_or(PinnedAbiReg::Arm64X28);
     let n = fns.len();
     let mut plan = ContextPinPlan {
@@ -6003,11 +6035,13 @@ pub fn analyze_context_pinning_with_slab(
     }
     let mut forbidden = global_forbidden.clone();
 
+    let has_pgo = pgo_ref.is_some();
     let mut ctx_params: Vec<[Option<Val>; CTX_PARAM_SLOTS]> = vec![[None; CTX_PARAM_SLOTS]; n];
     let mut fn_has_calls = vec![false; n];
     let mut fn_ctx_live_across_call = vec![0u8; n]; // bitmask: bit `s` = `ctx_params[fid][s]` live across a Call!
     let mut fn_is_cold_vec = vec![false; n];
     let mut fn_is_tiny_vec = vec![false; n];
+    let mut fn_pgo_heat = vec![0u32; n];
     let mut chunk_out: Vec<ChunkScan> = (0..n_chunks).map(|_| ChunkScan::default()).collect();
 
     {
@@ -6018,6 +6052,7 @@ pub fn analyze_context_pinning_with_slab(
         let raw_live = DisjointMut::new(&mut fn_ctx_live_across_call);
         let raw_cold = DisjointMut::new(&mut fn_is_cold_vec);
         let raw_tiny = DisjointMut::new(&mut fn_is_tiny_vec);
+        let raw_heat = DisjointMut::new(&mut fn_pgo_heat);
         let raw_chunks = DisjointMut::new(&mut chunk_out);
 
         let scan_chunk = |ci: usize| {
@@ -6041,6 +6076,13 @@ pub fn analyze_context_pinning_with_slab(
                 if f.is_cold {
                     // SAFETY: exclusive ownership of `fid`.
                     unsafe { *raw_cold.get_mut(fid) = true };
+                }
+                if let Some(prof) = pgo_ref {
+                    let h = prof.heat_score(&f.name).min(u64::from(u32::MAX)) as u32;
+                    if h > 0 {
+                        // SAFETY: exclusive ownership of `fid`.
+                        unsafe { *raw_heat.get_mut(fid) = h };
+                    }
                 }
                 if f.blocks.len() == 1 && f.blocks[0].insts.len() <= 3 {
                     // Tiny 1-block wrapper (`<= 3` insts): guarded against paying extra callee-save spills
@@ -6325,16 +6367,22 @@ pub fn analyze_context_pinning_with_slab(
     drop(adj_nodes);
 
     // Score each candidate component ONCE (`O(sum |comp|)` instead of recomputing `ptr_cnt` on every sort compare!)
-    // and process highest-value components first.
-    let mut scored_comps: Vec<((usize, usize, u32), Vec<(u32, u8)>)> = raw_comps
+    // and process highest-value components first. Under active PGO, rank components covering hot profiled
+    // `rustc` functions strictly first so the real hottest clusters (`TyCtxt`/`EvalCtxt`/`Session`) win `x28`..`x26`!
+    let mut scored_comps: Vec<((u64, usize, usize, u32), Vec<(u32, u8)>)> = raw_comps
         .into_iter()
         .map(|c| {
             let ptr_cnt =
                 c.iter().filter(|&&(fid, s)| node_is_ptr[CTX_PARAM_SLOTS * fid as usize + s as usize]).count();
+            let pgo_sum: u64 = if has_pgo {
+                c.iter().map(|&(fid, _)| u64::from(fn_pgo_heat[fid as usize])).sum()
+            } else {
+                0
+            };
             // Weight `Ty::Ptr` 4× over plain `Ty::I64` so real context pointers (`TyCtxt`/`Session`) always win
             // over incidental `u64` pass-through arguments!
             let w = ptr_cnt * 4 + (c.len() - ptr_cnt);
-            ((w, c.len(), u32::MAX - c[0].0), c)
+            ((pgo_sum, w, c.len(), u32::MAX - c[0].0), c)
         })
         .collect();
     scored_comps.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -6450,9 +6498,13 @@ pub fn analyze_context_pinning_with_slab(
                     if su_u8 != u8::MAX {
                         if !e.pt[su_u8 as usize][sg] {
                             let ci = e.caller as usize;
+                            let pgo_prefer = has_pgo && fn_pgo_heat[gi] > fn_pgo_heat[ci];
+                            let pgo_forbid = has_pgo && fn_pgo_heat[ci] > fn_pgo_heat[gi];
                             let prefer_evict_caller = !e.is_tail
                                 && e.caller != g
-                                && ((fn_is_cold_vec[ci] && !fn_is_cold_vec[gi])
+                                && !pgo_forbid
+                                && (pgo_prefer
+                                    || (fn_is_cold_vec[ci] && !fn_is_cold_vec[gi])
                                     || (!fn_is_cold_vec[gi] && pt_in_deg[ci] < pt_in_deg[gi]));
                             if prefer_evict_caller {
                                 evict_caller = Some(e.caller);
@@ -6534,6 +6586,8 @@ pub fn analyze_context_pinning_with_slab(
         let mut pinned_ctx_live = 0usize;
         let mut hot_boundary_sites = 0usize;
         let mut loop_hot_boundary_sites = 0usize;
+        let mut pgo_savings = 0u64;
+        let mut pgo_boundary_cost = 0u64;
 
         for (&g, &sv) in members.iter().zip(member_slots.iter()) {
             let gi = g as usize;
@@ -6541,6 +6595,9 @@ pub fn analyze_context_pinning_with_slab(
                 pinned_with_calls += 1;
                 if (fn_ctx_live_across_call[gi] & (1u8 << sv)) != 0 {
                     pinned_ctx_live += 1;
+                    if has_pgo {
+                        pgo_savings = pgo_savings.saturating_add(u64::from(fn_pgo_heat[gi]).saturating_mul(2));
+                    }
                 }
             }
             for &ei in &in_edges[in_off[gi] as usize..in_off[gi + 1] as usize] {
@@ -6555,6 +6612,10 @@ pub fn analyze_context_pinning_with_slab(
                             loop_pt_edges += 1;
                         }
                     }
+                    if has_pgo {
+                        let ew = u64::from(fn_pgo_heat[ci]).saturating_mul(if e.in_loop { 3 } else { 1 });
+                        pgo_savings = pgo_savings.saturating_add(ew);
+                    }
                     if su != sv {
                         cross_slot_edges += 1;
                     }
@@ -6562,12 +6623,20 @@ pub fn analyze_context_pinning_with_slab(
                     if broot_stamp[ci] != broot_gen {
                         broot_stamp[ci] = broot_gen;
                         boundary_roots_buf.push(e.caller);
+                        if has_pgo {
+                            pgo_boundary_cost =
+                                pgo_boundary_cost.saturating_add(u64::from(fn_pgo_heat[ci]).saturating_mul(2));
+                        }
                     }
                     if !fn_is_cold_vec[ci] {
                         hot_boundary_sites += 1;
                         if e.in_loop {
                             loop_hot_boundary_sites += 1;
                         }
+                    }
+                    if has_pgo {
+                        let sw = u64::from(fn_pgo_heat[ci]).saturating_mul(if e.in_loop { 3 } else { 1 });
+                        pgo_boundary_cost = pgo_boundary_cost.saturating_add(sw);
                     }
                     boundary_sites_buf.push((e.caller, e.block, e.inst_idx, e.callee, sv, arg));
                 }
@@ -6585,12 +6654,16 @@ pub fn analyze_context_pinning_with_slab(
         //     across a call (eliminating `stp + mov x19, x_slot + ldp`!).
         //   - Each hot `BoundaryRoot` pays `stp/ldp` prologue cost (`2`) + setup move (`1`, weighted `3×` if inside a
         //     hot loop so we never hoist setup moves into hot loops unless the pinned subgraph below wins big!).
+        //   - Under active PGO, reject clusters that hurt PGO-hot boundary roots (`pgo_boundary_cost > pgo_savings`)
+        //     while admitting clusters whose internal PGO savings decisively exceed boundary cost!
         let boundary_sites = boundary_sites_buf.len();
         let hot_boundary_roots = boundary_roots_buf.iter().filter(|&&r| !fn_is_cold_vec[r as usize]).count();
         let cold_boundary_roots = boundary_roots_buf.len() - hot_boundary_roots;
         let gross_savings = pt_edges + hot_pt_edges + 3 * loop_pt_edges + 2 * pinned_with_calls + pinned_ctx_live;
         let setup_cost = hot_boundary_sites + 2 * loop_hot_boundary_sites + 2 * hot_boundary_roots + cold_boundary_roots;
-        if pt_edges == 0 || gross_savings <= setup_cost {
+        let pgo_veto = has_pgo && pgo_boundary_cost > 0 && pgo_savings <= pgo_boundary_cost;
+        let pgo_boost = has_pgo && pgo_savings >= 16 && pgo_savings >= pgo_boundary_cost.saturating_mul(2);
+        if pt_edges == 0 || pgo_veto || (!pgo_boost && gross_savings <= setup_cost) {
             continue;
         }
 
@@ -6683,6 +6756,7 @@ pub fn analyze_context_pinning_with_slab(
             &global_forbidden,
             &fn_is_cold_vec,
             &fn_is_tiny_vec,
+            &fn_pgo_heat,
             &in_off,
             &in_edges,
             &out_off,
@@ -6908,7 +6982,7 @@ pub struct GlobalBasePinStats {
 
 /// Whole-program plan for pinning hot repeated `GlobalAddr(Data | Rodata | Tls)` base pointers (including MT-TLS
 /// slab banks!) into spare callee-saved registers (`x26`/`r13`) without colliding with [`ContextPinPlan`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GlobalBasePinPlan {
     pub roles: Vec<GlobalBaseRole>,
     pub clusters: Vec<GlobalBaseCluster>,
@@ -6935,6 +7009,7 @@ fn run_global_base_pinning_csr(
     global_forbidden: &[bool],
     fn_is_cold: &[bool],
     fn_is_tiny: &[bool],
+    fn_pgo_heat: &[u32],
     in_off: &[u32],
     in_edges: &[u32],
     out_off: &[u32],
@@ -6957,14 +7032,20 @@ fn run_global_base_pinning_csr(
     // Collect ALL uses of each global (including `global_forbidden` / exported `BoundaryRoot`s so we credit
     // roots that ALREADY materialize `gk` instead of double-charging them `insns_per_mat`!).
     let mut global_uses: FxMap<GlobalKind, Vec<(u32, u32, u32)>> = FxMap::default();
-    let mut eligible_cnt: FxMap<GlobalKind, (usize, usize, usize)> = FxMap::default(); // (elig_fns, elig_mats, elig_loop_mats)
+    let mut eligible_cnt: FxMap<GlobalKind, (usize, usize, usize, u64)> = FxMap::default();
     for &(fid, gk, cnt, lcnt) in global_uses_flat {
         global_uses.entry(gk).or_default().push((fid, cnt, lcnt));
-        if !global_forbidden[fid as usize] && !fn_is_cold[fid as usize] {
+        let fi = fid as usize;
+        if !global_forbidden[fi] && !fn_is_cold[fi] {
             let e = eligible_cnt.entry(gk).or_default();
             e.0 += 1;
             e.1 += cnt as usize;
             e.2 += lcnt as usize;
+            let h = u64::from(fn_pgo_heat.get(fi).copied().unwrap_or(0));
+            if h > 0 {
+                let uses_w = u64::from(cnt).saturating_add(u64::from(lcnt).saturating_mul(3));
+                e.3 = e.3.saturating_add(h.saturating_mul(uses_w));
+            }
         }
     }
 
@@ -6972,32 +7053,32 @@ fn run_global_base_pinning_csr(
     //   - Tier 2 (`8×` weight): `I-07` MT-TLS slab bank (`SlabPinMeta::tls_bank_tlv`) ALWAYS gets FIRST pick of
     //     spare `x26`/`r13` ahead of every other global (eliminating Darwin ARM64 `__tlv_get_addr` calls!).
     //   - Tier 1 (`4×` weight): `I-07` `SlabState` (`SlabPinMeta::state_data_off`) gets first pick in ST slab mode.
-    //   - Tier 0 (`2×` for other `Tls`, `1×` + `3×` loop-body bonus for `Data`/`Rodata`): hot `.rodata` lookup
-    //     tables accessed inside loops rank strictly above cold one-shot literals!
+    //   - Tier 0 (`2×` for other `Tls`, `1×` + `3×` loop-body bonus for `Data`/`Rodata`): under active PGO,
+    //     prioritize globals weighted by real PGO heat (e.g. `rustc_span::SESSION_GLOBALS` TLS!).
     let slab_tls_kind = slab_meta.and_then(|m| m.tls_bank_tlv).map(GlobalKind::Tls);
     let slab_state_kind = slab_meta.map(|m| GlobalKind::Data(m.state_data_off));
 
-    let mut ranked: Vec<(GlobalKind, Vec<(u32, u32, u32)>, (u8, usize))> = global_uses
+    let mut ranked: Vec<(GlobalKind, Vec<(u32, u32, u32)>, (u8, u64, usize))> = global_uses
         .into_iter()
         .filter_map(|(gk, list)| {
-            let &(elig_fns, tot, loop_tot) = eligible_cnt.get(&gk)?;
+            let &(elig_fns, tot, loop_tot, pgo_heat) = eligible_cnt.get(&gk)?;
             if elig_fns < 2 {
                 return None;
             }
             let is_slab_tls = slab_tls_kind == Some(gk);
             let is_slab_state = slab_state_kind == Some(gk);
             let eff_tot = tot + loop_tot * 3;
-            let (tier, weight) = if is_slab_tls {
-                (2u8, eff_tot * 8)
+            let (tier, pgo_w, weight) = if is_slab_tls {
+                (2u8, pgo_heat.saturating_mul(8), eff_tot * 8)
             } else if is_slab_state {
-                (1u8, eff_tot * 4)
+                (1u8, pgo_heat.saturating_mul(4), eff_tot * 4)
             } else if matches!(gk, GlobalKind::Tls(_)) {
-                (0u8, eff_tot * 2)
+                (0u8, pgo_heat.saturating_mul(2), eff_tot * 2)
             } else {
-                (0u8, eff_tot)
+                (0u8, pgo_heat, eff_tot)
             };
             let min_ok = tot >= 3 || (tot >= 2 && (matches!(gk, GlobalKind::Tls(_)) || is_slab_state || loop_tot > 0));
-            min_ok.then_some((gk, list, (tier, weight)))
+            min_ok.then_some((gk, list, (tier, pgo_w, weight)))
         })
         .collect();
     ranked.sort_unstable_by(|a, b| {
@@ -12302,5 +12383,133 @@ mod tests {
         let nf = crate::emit_a64::compile_fn(&f).expect("emit_a64 must compile cleanly");
         let has_direct_prfm = nf.words.iter().any(|&w| (w & 0xFFC0_0000) == 0xF980_0000);
         assert!(has_direct_prfm, "ARM64 codegen must emit direct 1-insn PRFM: {:08x?}", nf.words);
+    }
+
+    #[test]
+    fn wave134_pgo_guided_i02_cluster_priority_picks_hot_rustc_cluster_over_larger_cold_cluster() {
+        use crate::ir::{AbiReg, CallInfo, CallTarget, Inst, Terminator, Ty};
+        use crate::pgo_profile::{FuncProfile, ProfileData};
+
+        // Shared exported `BoundaryRoot` (fn 0) calls TWO competing context subgraphs for 1 register (`x28`):
+        // - Larger cold cluster (3 fns: 1 -> 2 -> 3, 0 PGO samples)
+        // - Smaller hot cluster (2 fns: 4 -> 5, 250 PGO self samples)
+        let make_passthrough = |id: u32, name: &str, callee: Option<u32>| -> SsaFn {
+            let mut f = SsaFn::new(id, name.into());
+            let b0 = f.new_block();
+            let p = f.new_val(Ty::Ptr);
+            let r = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+            f.blocks[b0.index()].insts.push(Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) });
+            if let Some(c) = callee {
+                f.blocks[b0.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(c),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+                let v2 = f.new_val(Ty::I64);
+                let out = f.new_val(Ty::I64);
+                f.blocks[b0.index()].insts.push(Inst::Load { dst: v2, ty: Ty::I64, ptr: p, off: 0 });
+                f.blocks[b0.index()].insts.push(Inst::IntBin {
+                    dst: out,
+                    ty: Ty::I64,
+                    op: IntBinOp::Add,
+                    lhs: r,
+                    rhs: v2,
+                });
+                f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+            } else {
+                f.blocks[b0.index()].insts.push(Inst::Load { dst: r, ty: Ty::I64, ptr: p, off: 0 });
+                f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+            }
+            f.verify().unwrap();
+            f
+        };
+
+        let mut f0 = SsaFn::new(0, "_root".into());
+        f0.is_exported = true;
+        {
+            let b0 = f0.new_block();
+            let p_cold = f0.new_val(Ty::Ptr);
+            let p_hot = f0.new_val(Ty::Ptr);
+            let r1 = f0.new_val(Ty::I64);
+            let r2 = f0.new_val(Ty::I64);
+            let out = f0.new_val(Ty::I64);
+            f0.params.push((AbiReg::Gpr(0), Ty::Ptr, p_cold));
+            f0.params.push((AbiReg::Gpr(1), Ty::Ptr, p_hot));
+            f0.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: p_cold, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p_hot, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_cold)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(4),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_hot)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: r2 },
+            ]);
+            f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+            f0.verify().unwrap();
+        }
+        let fns = vec![
+            Some(f0),
+            Some(make_passthrough(1, "_cold_a", Some(2))),
+            Some(make_passthrough(2, "_cold_b", Some(3))),
+            Some(make_passthrough(3, "_cold_c", None)),
+            Some(make_passthrough(4, "_hot_tcx_a", Some(5))),
+            Some(make_passthrough(5, "_hot_tcx_b", None)),
+        ];
+
+        // Without PGO, the larger 3-fn cluster (1,2,3) wins the single register `x28`.
+        let no_pgo = analyze_context_pinning_with_slab_and_profile(
+            None,
+            &fns,
+            &[0],
+            &[],
+            &[PinnedAbiReg::Arm64X28],
+            None,
+            None,
+        );
+        verify_context_pin_plan(&fns, &[0], &[], &no_pgo).expect("sound no-pgo plan");
+        assert!(no_pgo.pinned_callee_slot(1).is_some(), "larger cold cluster wins without PGO");
+        assert!(no_pgo.pinned_callee_slot(4).is_none());
+
+        // With PGO (`_hot_tcx_a`/`_hot_tcx_b` have 250 self samples!), the hot cluster wins `x28`!
+        let mut prof = ProfileData::new();
+        prof.flags = crate::pgo_profile::FLAG_SAMPLE_BASED;
+        let mut h4 = FuncProfile::new("_hot_tcx_a");
+        h4.total_samples = 150;
+        h4.entry_count = 160;
+        prof.add_func(h4);
+        let mut h5 = FuncProfile::new("_hot_tcx_b");
+        h5.total_samples = 100;
+        h5.entry_count = 100;
+        prof.add_func(h5);
+        prof.finalize();
+        assert_eq!(prof.cold_threshold_samples, 0);
+        assert!(prof.heat_score("_hot_tcx_a") > prof.heat_score("_cold_a"));
+
+        let with_pgo = analyze_context_pinning_with_slab_and_profile(
+            None,
+            &fns,
+            &[0],
+            &[],
+            &[PinnedAbiReg::Arm64X28],
+            None,
+            Some(&prof),
+        );
+        verify_context_pin_plan(&fns, &[0], &[], &with_pgo).expect("sound pgo plan");
+        assert!(with_pgo.pinned_callee_slot(4).is_some(), "hot cluster must win x28 under PGO");
+        assert!(with_pgo.pinned_callee_slot(5).is_some(), "hot leaf must win x28 under PGO");
+        assert!(with_pgo.pinned_callee_slot(1).is_none(), "cold cluster must yield x28 to hot cluster");
     }
 }

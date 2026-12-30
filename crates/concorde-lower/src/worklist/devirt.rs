@@ -6,7 +6,7 @@
 //!   at the tail of `ModuleBuf::ops` so no other function's op indices shift and `strip::Funcs::reachable` automatically
 //!   strips the orphaned pre-rewrite copy.
 
-use concorde_codegen::ir::{ModuleBuf, Op, RelocTarget, op_bound};
+use concorde_codegen::ir::{FN_HINT_INLINE_NEVER, ModuleBuf, Op, RelocTarget, op_bound};
 use concorde_codegen::opcodes::{
     OP_ARG, OP_ARGF, OP_ARGS, OP_ARGSTK, OP_BR, OP_CALL, OP_CALLIND, OP_FUNCADDR, OP_JMP_EQ, OP_PARAM, OP_PARAMF,
     OP_PARAMSTK, OP_PROLOGUE, OP_RET, OP_RETI, OP_RETVAL, OP_RETVALF, OP_TAILCALL, OP_TAILCALLIND, TY_I8, TY_I64,
@@ -379,7 +379,11 @@ pub(crate) fn devirt_vtable_calls_live(
 
     {
         let ffo = &m.func_first_op.as_slice()[..n_funcs];
+        let fn_hints = &m.fn_hints;
         let ops = &mut m.ops.as_mut_slice()[..n_ops];
+        let all_inline_never = |fids: &[u32]| {
+            fids.iter().all(|&f| (fn_hints.get(f as usize).copied().unwrap_or(0) & FN_HINT_INLINE_NEVER) != 0)
+        };
 
         let mut get_sig = |fid: u32, ops_ro: &[Op]| -> Option<CalleeAbiSig> {
             *callee_sigs.entry(fid).or_insert_with(|| {
@@ -425,7 +429,7 @@ pub(crate) fn devirt_vtable_calls_live(
                     rewritten_1 += 1;
                     forget_ops.push(idx);
                 }
-                TargetSet::Two(f0, f1) if allow_poly && !site.has_sarg => {
+                TargetSet::Two(f0, f1) if allow_poly && !site.has_sarg && !all_inline_never(&[f0, f1]) => {
                     let n_arg_ops = site.ci - site.arg_lo;
                     if n_arg_ops > 8 || site.call_stk_count > 2 {
                         continue;
@@ -445,7 +449,7 @@ pub(crate) fn devirt_vtable_calls_live(
                         targets: [f0, f1, 0, 0],
                     });
                 }
-                TargetSet::Three(f0, f1, f2) if allow_poly && !site.has_sarg => {
+                TargetSet::Three(f0, f1, f2) if allow_poly && !site.has_sarg && !all_inline_never(&[f0, f1, f2]) => {
                     let n_arg_ops = site.ci - site.arg_lo;
                     if n_arg_ops > 8 || site.call_stk_count > 2 {
                         continue;
@@ -465,7 +469,9 @@ pub(crate) fn devirt_vtable_calls_live(
                         targets: [f0, f1, f2, 0],
                     });
                 }
-                TargetSet::Four(f0, f1, f2, f3) if allow_poly && !site.has_sarg => {
+                TargetSet::Four(f0, f1, f2, f3)
+                    if allow_poly && !site.has_sarg && !all_inline_never(&[f0, f1, f2, f3]) =>
+                {
                     let n_arg_ops = site.ci - site.arg_lo;
                     if n_arg_ops > 8 || site.call_stk_count > 2 {
                         continue;
@@ -1429,5 +1435,91 @@ mod tests {
         assert_eq!(jit.call_i64(sym_hash("_devirt4_entry"), 3, 10).unwrap(), 110);
         assert_eq!(jit.call_i64(sym_hash("_devirt_fp_entry"), 0, 10).unwrap(), 15);
         assert_eq!(jit.call_i64(sym_hash("_devirt_fp_entry"), 1, 10).unwrap(), 30);
+    }
+
+    #[test]
+    fn wave134_devirt_skips_poly_when_all_targets_inline_never_but_keeps_single_impl() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Caps, FN_HINT_INLINE_NEVER, Reloc};
+        use concorde_codegen::opcodes::{OP_ARG, OP_PROLOGUE, OP_RETVAL};
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 10, blocks: 32 }).expect("ModuleBuf");
+        let mk_impl = |m: &mut ModuleBuf, k: u64| {
+            let f = m.declare_func();
+            let mut b = FuncBuilder::new(m, f, 192);
+            let p = b.params(&[TY_I64])[0];
+            let c = b.konst_new(TY_I64, k);
+            let r = b.bin_new(concorde_codegen::opcodes::OP_ADD, TY_I64, p, c);
+            b.ret_val(TY_I64, r);
+            b.finish();
+            f
+        };
+        let f_mono = mk_impl(&mut m, 1);
+        let f_a = mk_impl(&mut m, 2);
+        let f_b = mk_impl(&mut m, 3);
+        let f_c = mk_impl(&mut m, 4);
+        let f_inlinable = mk_impl(&mut m, 5);
+        for f in [f_mono, f_a, f_b, f_c] {
+            m.set_fn_hint(f.0, FN_HINT_INLINE_NEVER);
+        }
+
+        // Vtable relocs for 3 distinct methods:
+        // - meth 100: 1-impl (`f_mono`, `#[inline(never)]`) -> MUST still rewrite `OP_CALLIND -> OP_CALL`.
+        // - meth 101: 3-impl (`f_a, f_b, f_c`, ALL `#[inline(never)]`) -> MUST skip poly devirt.
+        // - meth 102: 3-impl (`f_a, f_b, f_inlinable`, 1 inlinable) -> MUST still poly devirt.
+        let mut at = 0u32;
+        for (meth, sig, f) in [
+            (100u32, 0x100u64, f_mono),
+            (101, 0x101, f_a),
+            (101, 0x101, f_b),
+            (101, 0x101, f_c),
+            (102, 0x102, f_a),
+            (102, 0x102, f_b),
+            (102, 0x102, f_inlinable),
+        ] {
+            m.relocs.push(Reloc { at, target: RelocTarget::Func(f), addend: 0 });
+            m.vtable_method_sigs.push((at, meth, sig));
+            at += 8;
+        }
+
+        let mk_caller = |m: &mut ModuleBuf, meth: u32, sig: u64| {
+            let f = m.declare_func();
+            let mut b = FuncBuilder::new(m, f, 192);
+            let ps = b.params(&[TY_PTR, TY_I64]);
+            b.op(OP_ARG, TY_I64, 0, 0, ps[1], 0);
+            let ci = b.m.n_ops as u32;
+            b.op(OP_CALLIND, TY_I64, 0, 0, ps[0], 0);
+            let r = b.slot(TY_I64);
+            b.op(OP_RETVAL, TY_I64, 0, r, 0, 0);
+            b.ret_val(TY_I64, r);
+            b.finish();
+            m.virt_call_sites.push((ci, meth, sig));
+            (f, ci)
+        };
+        let (c_mono, ci_mono) = mk_caller(&mut m, 100, 0x100);
+        let (c_all_noinl, _) = mk_caller(&mut m, 101, 0x101);
+        let (c_mixed, _) = mk_caller(&mut m, 102, 0x102);
+
+        let empty_ceval = concorde_cpu::FxSet::default();
+        assert_eq!(devirt_vtable_calls(&mut m, |_| false, &empty_ceval, true), 2);
+        // 1. Single-impl `#[inline(never)]` still rewrote in place to direct `OP_CALL`.
+        assert_eq!(m.ops()[ci_mono as usize].code, OP_CALL);
+        assert_eq!(m.ops()[ci_mono as usize].a, f_mono.0);
+        let has_callind = |m: &ModuleBuf, fid: u32| {
+            let s = m.func_first_op.as_slice()[fid as usize] as usize;
+            let mut e = s + 1;
+            while e < m.n_ops && m.ops()[e].code != OP_PROLOGUE {
+                if m.ops()[e].code == OP_CALLIND {
+                    return true;
+                }
+                e += 1;
+            }
+            false
+        };
+        assert!(!has_callind(&m, c_mono.0));
+        assert!(has_callind(&m, c_all_noinl.0), "all-inline(never) 3-impl site must keep direct blr (OP_CALLIND)");
+        assert!(!has_callind(&m, c_mixed.0), "3-impl site with an inlinable impl must still poly-devirt");
     }
 }

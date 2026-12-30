@@ -943,6 +943,7 @@ pub struct Evaluator {
     gpu_init_tried: bool,
     gpu_init_err: Option<String>,
     gpu: Option<Session>,
+    wait_until: Option<std::time::Instant>,
     gpu_dispatches: u64,
     gpu_cands_eval: u64,
 }
@@ -954,6 +955,7 @@ impl Evaluator {
             gpu_init_tried: false,
             gpu_init_err: None,
             gpu: None,
+            wait_until: None,
             gpu_dispatches: 0,
             gpu_cands_eval: 0,
         }
@@ -1005,14 +1007,17 @@ impl Evaluator {
         }
         self.gpu_init_tried = true;
         match if twin_by_env() { Ok(Session::twin()) } else { Session::new() } {
-            Ok(sess) => self.gpu = Some(sess),
+            Ok(mut sess) => {
+                sess.until = self.wait_until;
+                self.gpu = Some(sess);
+            }
             Err(e) => self.gpu_init_err = Some(e),
         }
     }
 
     /// No batch waits longer than this for a GPU that another process has.
     pub fn wait_until(&mut self, until: Option<std::time::Instant>) {
-        self.ensure_gpu();
+        self.wait_until = until;
         if let Some(gpu) = &mut self.gpu {
             gpu.until = until;
         }

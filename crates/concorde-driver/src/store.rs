@@ -214,7 +214,7 @@ impl Store {
     /// Removes all cached artifacts (`world`, `tw`, `typeworld`, `ccs`, `std`, `pm`, `bs`) under `self.root`.
     pub fn clear(&self) -> Result<u64, String> {
         let before = self.stats().total_bytes;
-        for sub in ["world", "tw", "typeworld", "ccs", "std", "pm", "bs"] {
+        for sub in STORE_SUBDIRS {
             let p = self.root.join(sub);
             if p.exists() {
                 std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -222,7 +222,203 @@ impl Store {
         }
         Ok(before)
     }
+
+    /// Enforces the configured global LRU disk cap (`CONCORDE_STORE_MAX_MB`, default 4096 MiB = 4 GiB) across all
+    /// store subdirs while preserving every entry in `protect`. Non-blocking: skips if `.gc.lock` is held.
+    pub(crate) fn enforce_budget(&self, protect: &[&Path]) {
+        let Some(max_bytes) = store_max_bytes() else {
+            return;
+        };
+        let (evicted, freed) = self.enforce_budget_bytes(max_bytes, protect);
+        if evicted > 0 && std::env::var_os("CONCORDE_STORE_DEBUG").is_some() {
+            eprintln!(
+                "[store-gc] evicted {evicted} stale cache unit(s), freed {:.1} MiB (cap {:.1} MiB)",
+                freed as f64 / (1024.0 * 1024.0),
+                max_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
+
+    /// Deterministic core of [`Self::enforce_budget`]: sweeps stale `.tmp.`/`.lock` files (> 10 min old) and evicts
+    /// oldest-mtime non-protected logical cache units across all store subdirs until `total_bytes <= max_bytes`.
+    pub(crate) fn enforce_budget_bytes(&self, max_bytes: u64, protect: &[&Path]) -> (usize, u64) {
+        let lock_path = self.root.join(".gc.lock");
+        let Ok(Some(_guard)) = crate::inc::FileLock::try_acquire(&lock_path) else {
+            return (0, 0);
+        };
+        let protect_keys: Vec<PathBuf> = protect.iter().map(|p| logical_unit_key(p)).collect();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        const STALE_TMP_NS: u128 = 600 * 1_000_000_000;
+        let mut units: concorde_cpu::FxMap<PathBuf, StoreUnit> = concorde_cpu::FxMap::default();
+        for sub in STORE_SUBDIRS {
+            collect_store_units(&self.root.join(sub), now_ns, STALE_TMP_NS, &protect_keys, &mut units);
+        }
+        let mut total_bytes: u64 = units.values().map(|u| u.bytes).sum();
+        if total_bytes <= max_bytes {
+            return (0, 0);
+        }
+        let mut victims: Vec<(u128, PathBuf, StoreUnit)> = units
+            .into_iter()
+            .filter(|(_, u)| !u.protected)
+            .map(|(k, u)| (u.newest_mtime_ns, k, u))
+            .collect();
+        victims.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut evicted = 0usize;
+        let mut freed = 0u64;
+        for (_, _, unit) in victims {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            for f in &unit.files {
+                let _ = std::fs::remove_file(f);
+                if let Some(parent) = f.parent()
+                    && parent != self.root
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+            total_bytes = total_bytes.saturating_sub(unit.bytes);
+            freed = freed.saturating_add(unit.bytes);
+            evicted += 1;
+        }
+        (evicted, freed)
+    }
 }
+
+const STORE_SUBDIRS: [&str; 7] = ["world", "tw", "typeworld", "ccs", "std", "pm", "bs"];
+
+/// Default global `~/.concorde/store` LRU disk cap in MiB (`CONCORDE_STORE_MAX_MB`, `0` disables).
+pub const DEFAULT_STORE_MAX_MB: u64 = 4096;
+
+/// Default single-entry size cap in MiB for non-`.ccw` artifacts (`ccs`/`tw`/`std`/`bs`/`pm`;
+/// configurable via `CONCORDE_STORE_MAX_ENTRY_MB`, `0` disables).
+pub const DEFAULT_NON_WORLD_MAX_ENTRY_MB: u64 = 512;
+
+fn parse_store_mb_env(var: &str, default_mb: u64) -> Option<u64> {
+    let mb = std::env::var(var).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_mb);
+    (mb > 0).then(|| mb.saturating_mul(1 << 20))
+}
+
+pub(crate) fn store_max_bytes() -> Option<u64> {
+    parse_store_mb_env("CONCORDE_STORE_MAX_MB", DEFAULT_STORE_MAX_MB)
+}
+
+pub(crate) fn non_world_max_entry_bytes() -> Option<u64> {
+    parse_store_mb_env("CONCORDE_STORE_MAX_ENTRY_MB", DEFAULT_NON_WORLD_MAX_ENTRY_MB)
+}
+
+/// Groups companion cache files (`*.ccs`+`*.meta`, `*.bin`+`*.meta`, `*.host`+`*.meta`, `*.cpack`+`*.cpack.front`)
+/// into one logical unit key so LRU eviction never leaves dangling metadata or orphaned sidecars.
+pub(crate) fn logical_unit_key(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let stripped = s
+        .strip_suffix(".cpack.front")
+        .or_else(|| s.strip_suffix(".cpack"))
+        .or_else(|| s.strip_suffix(".meta"))
+        .or_else(|| s.strip_suffix(".ccs"))
+        .or_else(|| s.strip_suffix(".bin"))
+        .or_else(|| s.strip_suffix(".host"))
+        .or_else(|| s.strip_suffix(".ccw"))
+        .or_else(|| s.strip_suffix(".cctw"))
+        .unwrap_or(&s);
+    PathBuf::from(stripped)
+}
+
+struct StoreUnit {
+    newest_mtime_ns: u128,
+    bytes: u64,
+    files: Vec<PathBuf>,
+    protected: bool,
+}
+
+fn is_transient_store_file(name: &str) -> bool {
+    name.ends_with(".lock") || name.contains(".tmp.")
+}
+
+fn file_mtime_ns(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn collect_store_units(
+    dir: &Path,
+    now_ns: u128,
+    stale_tmp_ns: u128,
+    protect_keys: &[PathBuf],
+    out: &mut concorde_cpu::FxMap<PathBuf, StoreUnit>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_store_units(&p, now_ns, stale_tmp_ns, protect_keys, out);
+        } else if ft.is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime_ns = file_mtime_ns(&meta);
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if is_transient_store_file(&name) {
+                if now_ns.saturating_sub(mtime_ns) >= stale_tmp_ns {
+                    let _ = std::fs::remove_file(&p);
+                }
+                continue;
+            }
+            let key = logical_unit_key(&p);
+            let is_prot = protect_keys.iter().any(|pk| pk == &key);
+            let unit = out.entry(key).or_insert_with(|| StoreUnit {
+                newest_mtime_ns: 0,
+                bytes: 0,
+                files: Vec::new(),
+                protected: false,
+            });
+            unit.newest_mtime_ns = unit.newest_mtime_ns.max(mtime_ns);
+            unit.bytes = unit.bytes.saturating_add(meta.len());
+            unit.protected |= is_prot;
+            unit.files.push(p);
+        }
+    }
+}
+
+/// Refreshes `mtime`/`atime` of a hot cache artifact without opening it for write (`mmap`- & `ETXTBSY`-safe).
+/// Rate-limited to skip syscalls when the file was already touched within the last 60 seconds.
+pub(crate) fn touch_mtime(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    if now_ns.saturating_sub(file_mtime_ns(&meta)) < 60 * 1_000_000_000 {
+        return;
+    }
+    touch_mtime_now(path);
+}
+
+#[cfg(unix)]
+pub(crate) fn touch_mtime_now(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path` is NUL-terminated; passing null `times` sets both atime and mtime to current time.
+    unsafe {
+        let _ = libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), std::ptr::null(), 0);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn touch_mtime_now(_path: &Path) {}
 
 fn walk_dir_stats(dir: &Path, count: &mut u64, total_bytes: &mut u64) {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -314,7 +510,9 @@ pub fn try_mount_std_world(
     if !snap.verify_prefix_header(opts) || snap.header.lazy_std_bodies != opts.lazy_std_bodies {
         return None;
     }
-    Some((snap, ws.image_path(&key)))
+    let img_path = ws.image_path(&key);
+    touch_mtime(&img_path);
+    Some((snap, img_path))
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1252,7 @@ pub(crate) fn try_mount_type_world(
                     ctx.prefix_lib_count
                 );
             }
+            touch_mtime(&tw_path);
             Some((std::sync::Arc::new(w), tw_path))
         }
         Ok(_) => {
@@ -1101,6 +1300,17 @@ pub(crate) fn publish_on_demand_type_world(
     match od.save_prefix_store(&tw_path, &key, cfg.target.triple, &ctx.crates, max_prefix_def, src_n_real, sworld) {
         Ok(0) => {}
         Ok(bytes) => {
+            if non_world_max_entry_bytes().is_some_and(|cap| (bytes as u64) > cap) {
+                let _ = std::fs::remove_file(&tw_path);
+                if debug {
+                    eprintln!(
+                        "[type-world] skipped oversized {} ({:.1} MiB > cap)",
+                        tw_path.display(),
+                        bytes as f64 / (1024.0 * 1024.0),
+                    );
+                }
+                return;
+            }
             if debug {
                 eprintln!(
                     "[type-world] SAVED {} ({:.1} KiB) in {:.1} ms",
@@ -1109,6 +1319,7 @@ pub(crate) fn publish_on_demand_type_world(
                     t0.elapsed().as_secs_f64() * 1e3
                 );
             }
+            store.enforce_budget(&[&tw_path]);
         }
         Err(e) => {
             if debug {
@@ -1327,6 +1538,8 @@ pub(crate) fn try_load_ccs_store(
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
+    touch_mtime(&ccs_path);
+    touch_mtime(&meta_path);
     Some((on_prior, base_mod, ccs_path))
 }
 
@@ -1345,9 +1558,10 @@ pub(crate) fn publish_ccs_store(
     let Some(store) = Store::open_default() else {
         return;
     };
-    // Skip publishing when a workspace static (`d >= max_prefix_def`) carries `#[no_mangle]`/`#[export_name]`
-    // (allocated on main `cx` before `shards::run`), while allowing prefix data exports (e.g. `ring`/`objc2`).
-    const WORKSPACE_EXPORT_STATIC_MASK: u32 = (1 << 20) | (1 << 21);
+    // Skip publishing when a workspace static (`d >= max_prefix_def`) carries `#[rustc_std_internal_symbol]` /
+    // `#[no_mangle]` / `#[export_name]`, while allowing prefix data exports (workspace-dominated graphs like
+    // `rustc-main` are already excluded by the 75% immutable prefix-ratio gate in `back.rs`).
+    const WORKSPACE_EXPORT_STATIC_MASK: u32 = (1 << 8) | (1 << 20) | (1 << 21);
     let has_ws_data_export = !base_mod.data_exports.is_empty()
         && (max_prefix_def..src_n_real).any(|d| {
             sworld.kind(d) == concorde_resolve::consts::dk::STATIC
@@ -1390,6 +1604,18 @@ pub(crate) fn publish_ccs_store(
         }
         return;
     }
+    let ccs_len = std::fs::metadata(&ccs_path).map_or(0, |m| m.len());
+    if non_world_max_entry_bytes().is_some_and(|cap| ccs_len > cap) {
+        let _ = std::fs::remove_file(&ccs_path);
+        if debug {
+            eprintln!(
+                "[ccs-store] skipped oversized {} ({:.1} MiB > cap)",
+                ccs_path.display(),
+                ccs_len as f64 / (1024.0 * 1024.0),
+            );
+        }
+        return;
+    }
     let meta_bytes = encode_ccs_meta(&meta);
     if let Err(e) = write_file_atomic(&meta_path, &meta_bytes) {
         let _ = std::fs::remove_file(&ccs_path);
@@ -1399,7 +1625,7 @@ pub(crate) fn publish_ccs_store(
         return;
     }
     if debug {
-        let sz = std::fs::metadata(&ccs_path).map_or(0, |m| m.len()) as f64 / 1024.0;
+        let sz = ccs_len as f64 / 1024.0;
         eprintln!(
             "[ccs-store] SAVED {} ({} funcs, {sz:.1} KiB) in {:.1} ms",
             ccs_path.display(),
@@ -1407,6 +1633,7 @@ pub(crate) fn publish_ccs_store(
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
+    store.enforce_budget(&[&ccs_path, &meta_path]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +1745,80 @@ fn decode_bs_meta(bytes: &[u8]) -> Option<(u64, u32, Vec<(PathBuf, [u8; 32])>)> 
     (off == body.len()).then_some((bin_len, bin_crc, files))
 }
 
+/// Computes topological content-addressed [`StoreKey`]s for every pure-Rust build-dependency in `graph.libs`
+/// (supporting both immutable registry and local workspace libs + proc-macros, while rejecting native links).
+fn compute_build_dep_keys(cfg: &Cfg, graph: &Graph) -> Option<Vec<StoreKey>> {
+    let n = graph.libs.len();
+    for m in &graph.libs {
+        if crate::inc::is_sysroot_crate_name(&m.name) || !m.link.is_empty() || !m.frameworks.is_empty() {
+            return None;
+        }
+    }
+    let tree_hashes: Vec<Option<[u8; 32]>> = if n >= 4 {
+        let slots: Vec<std::sync::Mutex<Option<[u8; 32]>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        concorde_cpu::shared_pool().for_each_claimed(n, 1, |i| {
+            if let Ok((h, _)) = hash_crate_tree_inner(&graph.libs[i].root, false) {
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+            }
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+    } else {
+        graph.libs.iter().map(|m| hash_crate_tree(&m.root).ok().map(|(h, _)| h)).collect()
+    };
+    let compiler_id = crate::inc::compiler_exe_id();
+    let mut keys: Vec<Option<StoreKey>> = vec![None; n];
+    let mut state: Vec<u8> = vec![0; n];
+
+    fn visit(
+        idx: usize,
+        cfg: &Cfg,
+        graph: &Graph,
+        tree_hashes: &[Option<[u8; 32]>],
+        compiler_id: u64,
+        keys: &mut [Option<StoreKey>],
+        state: &mut [u8],
+    ) -> Option<StoreKey> {
+        if state[idx] == 2 {
+            return keys[idx];
+        }
+        if state[idx] == 1 {
+            return None;
+        }
+        state[idx] = 1;
+        let m = &graph.libs[idx];
+        let th = tree_hashes[idx]?;
+        let mut dep_keys = Vec::with_capacity(graph.deps.get(idx).map_or(0, Vec::len));
+        if let Some(deps) = graph.deps.get(idx) {
+            for (ext_name, dep_idx) in deps {
+                let dk = visit(*dep_idx, cfg, graph, tree_hashes, compiler_id, keys, state)?;
+                dep_keys.push((ext_name.clone(), dk));
+            }
+        }
+        let k = StoreKeyInput {
+            abi_version: STORE_ABI_VERSION,
+            compiler_id,
+            target_triple: cfg.target.triple.to_string(),
+            opt_mode: cfg.opt_mode,
+            panic_abort: cfg.panic_abort,
+            crate_name: m.name.clone(),
+            edition: m.edition,
+            source_tree_hash: th,
+            cfgs: m.cfgs.clone(),
+            dep_keys,
+        }
+        .compute();
+        keys[idx] = Some(k);
+        state[idx] = 2;
+        Some(k)
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(visit(i, cfg, graph, &tree_hashes, compiler_id, &mut keys, &mut state)?);
+    }
+    Some(out)
+}
+
 fn build_script_store_key(cfg: &Cfg) -> Option<StoreKey> {
     if Store::is_disabled()
         || !crate::inc::is_cargo_build_script_cfg(cfg)
@@ -1603,26 +1904,17 @@ fn build_script_store_key(cfg: &Cfg) -> Option<StoreKey> {
     if !cfg.externs.is_empty() {
         let user_src = std::str::from_utf8(&src_bytes).ok();
         let graph = crate::libs::graph(&abs, user_src, cfg).ok()?;
-        for m in &graph.libs {
-            if !is_immutable_crate(&m.root)
-                || crate::inc::is_sysroot_crate_name(&m.name)
-                || crate::pm::is_pm(m)
-                || !m.link.is_empty()
-                || !m.frameworks.is_empty()
-            {
-                return None;
-            }
-        }
-        let dep_keys = compute_crate_keys(cfg, &graph);
-        let mut ext_entries: Vec<(String, StoreKey, Vec<(String, String)>)> = Vec::with_capacity(graph.libs.len());
+        let dep_keys = compute_build_dep_keys(cfg, &graph)?;
+        let mut ext_entries: Vec<(String, String, StoreKey, Vec<(String, String)>)> =
+            Vec::with_capacity(graph.libs.len());
         for (i, m) in graph.libs.iter().enumerate() {
-            let dk = dep_keys[i]?;
-            ext_entries.push((m.name.clone(), dk, sanitize_prefix_env(&m.env)));
+            ext_entries.push((m.name.clone(), m.crate_type.clone(), dep_keys[i], sanitize_prefix_env(&m.env)));
         }
-        ext_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ext_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
         h.update_u64(ext_entries.len() as u64);
-        for (name, dk, env) in &ext_entries {
+        for (name, ctype, dk, env) in &ext_entries {
             h.update_len_bytes(name.as_bytes());
+            h.update_len_bytes(ctype.as_bytes());
             h.update(&dk.0);
             h.update_u64(env.len() as u64);
             for (k, v) in env {
@@ -1632,8 +1924,7 @@ fn build_script_store_key(cfg: &Cfg) -> Option<StoreKey> {
         }
         let mut user_deps: Vec<(String, StoreKey)> = Vec::with_capacity(graph.user.len());
         for (alias, idx) in &graph.user {
-            let dk = dep_keys[*idx]?;
-            user_deps.push((alias.clone(), dk));
+            user_deps.push((alias.clone(), dep_keys[*idx]));
         }
         user_deps.sort_unstable();
         h.update_u64(user_deps.len() as u64);
@@ -1706,6 +1997,8 @@ pub(crate) fn lookup_build_script_store_in(
         }
         return BuildScriptLookup::Miss(key);
     }
+    touch_mtime(&bin_path);
+    touch_mtime(&meta_path);
     if debug {
         eprintln!("[bs-store] HIT {} -> {}", bin_path.display(), out_path.display());
     }
@@ -1737,6 +2030,9 @@ pub(crate) fn publish_build_script_store_in(store: &Store, key: StoreKey, bin_sr
         return;
     };
     let bin_len = bin_bytes.len() as u64;
+    if non_world_max_entry_bytes().is_some_and(|cap| bin_len > cap) {
+        return;
+    }
     let bin_crc = crc32c(&bin_bytes);
     let mut hashed_files = Vec::with_capacity(user_files.len());
     for p in user_files {
@@ -1751,7 +2047,9 @@ pub(crate) fn publish_build_script_store_in(store: &Store, key: StoreKey, bin_sr
     let meta = encode_bs_meta(bin_len, bin_crc, &hashed_files);
     if write_file_atomic(&meta_dst, &meta).is_err() {
         let _ = std::fs::remove_file(&bin_dst);
+        return;
     }
+    store.enforce_budget(&[&bin_dst, &meta_dst]);
 }
 
 /// Optional diagnostic hook logging immutable crate store keys when `CONCORDE_STORE_DEBUG=1` is set (0 ns when unset).
@@ -2341,5 +2639,112 @@ mod tests {
         assert!(!cached_bin.exists() && !cached_meta.exists(), "corrupt bs meta must be auto-evicted");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_script_store_caches_workspace_and_procmacro_extern_deps_and_invalidates_on_edit() {
+        let base = std::env::temp_dir().join(format!("concorde-store-bs-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws_dep = base.join("workspace/helper_rc/src/lib.rs");
+        let pm_dep = base.join("registry/src/index/rustversion-1.0.0/src/lib.rs");
+        let build_rs = base.join("workspace/app/build.rs");
+        let ws_rmeta = base.join("tgt/libhelper_rc.rmeta");
+        let pm_dylib = base.join("tgt/librustversion.dylib");
+        for (p, src) in [
+            (&ws_dep, "pub fn tag() -> u32 { 1 }\n"),
+            (&pm_dep, "pub fn pm_stub() -> u32 { 2 }\n"),
+            (&build_rs, "fn main() { let _ = helper_rc::tag(); }\n"),
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        }
+        std::fs::create_dir_all(ws_rmeta.parent().unwrap()).unwrap();
+        let ws_man = Manifest {
+            name: "helper_rc".into(),
+            crate_type: "lib".into(),
+            edition: 2021,
+            root: ws_dep.clone(),
+            ..Default::default()
+        };
+        let pm_man = Manifest {
+            name: "rustversion".into(),
+            crate_type: "proc-macro".into(),
+            edition: 2021,
+            root: pm_dep.clone(),
+            ..Default::default()
+        };
+        std::fs::write(&ws_rmeta, ws_man.to_text()).unwrap();
+        std::fs::write(&pm_dylib, pm_man.to_text()).unwrap();
+
+        let mut cfg = Cfg::default();
+        cfg.file = build_rs.to_string_lossy().into_owned();
+        cfg.out = base.join("tgt/build_script_build").to_string_lossy().into_owned();
+        cfg.crate_name = Some("build_script_build".into());
+        cfg.build_script = true;
+        cfg.externs.push(("helper_rc".into(), Some(ws_rmeta.to_string_lossy().into_owned())));
+        cfg.externs.push(("rustversion".into(), Some(pm_dylib.to_string_lossy().into_owned())));
+
+        let k1 = build_script_store_key(&cfg).expect("workspace + proc-macro build-deps must be cacheable");
+        assert_eq!(k1, build_script_store_key(&cfg).unwrap());
+
+        // 1-byte edit to workspace build-dep invalidates key immediately.
+        std::fs::write(&ws_dep, "pub fn tag() -> u32 { 9 }\n").unwrap();
+        let k2 = build_script_store_key(&cfg).expect("edited workspace build-dep key");
+        assert_ne!(k1, k2);
+
+        // 1-byte edit to proc-macro build-dep invalidates key immediately.
+        std::fs::write(&pm_dep, "pub fn pm_stub() -> u32 { 3 }\n").unwrap();
+        let k3 = build_script_store_key(&cfg).expect("edited proc-macro build-dep key");
+        assert_ne!(k2, k3);
+
+        // Native `-l` link in a build-dep is conservatively rejected.
+        let mut nat_man = ws_man.clone();
+        nat_man.link.push("z".into());
+        std::fs::write(&ws_rmeta, nat_man.to_text()).unwrap();
+        assert_eq!(build_script_store_key(&cfg), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_lru_budget_evicts_oldest_preserves_recently_hit_and_caps_total_bytes() {
+        let root = std::env::temp_dir().join(format!("concorde-store-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::at(root.clone());
+
+        let old_world = root.join("world/v1/aa/1111.ccw");
+        let hot_ccs = root.join("ccs/bb/2222.ccs");
+        let hot_meta = root.join("ccs/bb/2222.meta");
+        let mid_bs = root.join("bs/cc/3333.bin");
+        let mid_meta = root.join("bs/cc/3333.meta");
+        let new_tw = root.join("tw/dd/4444.cctw");
+
+        let payload_4k = vec![0xABu8; 4096];
+        write_file_atomic(&old_world, &payload_4k).unwrap();
+        write_file_atomic(&hot_ccs, &payload_4k).unwrap();
+        write_file_atomic(&hot_meta, b"meta-hot").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_file_atomic(&mid_bs, &payload_4k).unwrap();
+        write_file_atomic(&mid_meta, b"meta-mid").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        // Touch `hot_ccs` so it becomes newer than `mid_bs` and `old_world`.
+        touch_mtime_now(&hot_ccs);
+        touch_mtime_now(&hot_meta);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_file_atomic(&new_tw, &payload_4k).unwrap();
+
+        // Cap at 9000 B: fits 2× 4096 B units (`new_tw` + `hot_ccs`), must evict `old_world` and `mid_bs`+`mid_meta`.
+        let max_bytes = 9000u64;
+        let (evicted, freed) = store.enforce_budget_bytes(max_bytes, &[&new_tw]);
+        assert_eq!(evicted, 2, "must evict oldest 2 units");
+        assert!(freed >= 8192);
+        let st = store.stats();
+        assert!(st.total_bytes <= max_bytes, "total {} exceeded cap {max_bytes}", st.total_bytes);
+        assert!(new_tw.is_file(), "protected unit must survive");
+        assert!(hot_ccs.is_file() && hot_meta.is_file(), "recently-hit unit + meta must survive");
+        assert!(!old_world.exists(), "oldest world must be evicted");
+        assert!(!mid_bs.exists() && !mid_meta.exists(), "companion meta must be evicted atomically with bin");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

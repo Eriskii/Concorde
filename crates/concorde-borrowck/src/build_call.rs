@@ -635,6 +635,9 @@ impl B<'_, '_> {
     /// with no `'static` requirements — returning contained references without keeping the outer slot borrow.
     fn fn_item_reads_inner(&mut self, a: u32) -> bool {
         let e = self.cx.tys.ent(self.nty(a));
+        if e[0] == tk::FN_PTR {
+            return self.fn_ptr_reads_inner(a, e);
+        }
         if e[0] != tk::FN_DEF {
             return false;
         }
@@ -645,6 +648,101 @@ impl B<'_, '_> {
             && sig.static_inputs == 0
             && !sig.flows.is_empty()
             && sig.flows.iter().all(|&[i, sb, dst, _]| i == 0 && sb == INNER && dst == OUT)
+    }
+
+    /// Whether a 1-arg function pointer `for<'r> fn(&'r [mut] T) -> Ret` (`tk::FN_PTR`) drops the outer
+    /// higher-ranked input borrow `'r` (neither tying `'r` to a free lifetime nor leaking `'r` into `Ret`,
+    /// verified against both the GPU binder signature `e[2]` and the written `k::TY_FN` AST return type).
+    fn fn_ptr_reads_inner(&self, a: u32, e: [u32; 4]) -> bool {
+        let sig = self.cx.tys.list(e[1]);
+        if sig.len() != 3 || !matches!(self.cx.tys.kind(sig[1]), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        if e[2] == 0 || e[2] == concorde_ty::consts::UNSET {
+            return false;
+        }
+        let blist = self.cx.tys.list(e[2]);
+        if blist.is_empty() || blist[0] == concorde_ty::binder::OVERFLOW {
+            return false;
+        }
+        let ents = concorde_ty::binder::entries(blist);
+        let Some(&(var0, _)) = ents.iter().find(|&&(_, steps)| steps == [0, concorde_ty::binder::R]) else {
+            return false;
+        };
+        if ents.iter().any(|&(v, steps)| v == var0 && steps.first() == Some(&1)) {
+            return false;
+        }
+        let Some(fn_ty_node) = self.fn_ptr_ty_node(a) else {
+            return false;
+        };
+        let ar = &self.cx.ar;
+        if ar.flags(fn_ty_node) & k::F_HAS_RET == 0 {
+            return false;
+        }
+        let Some(ret_ast) = ar.kids(fn_ty_node).filter(|&c| crate::sig::is_ty(ar.kind(c))).last() else {
+            return false;
+        };
+        let mut binder_syms = SmallU32::default();
+        if let Some(bd) = ar.kids(fn_ty_node).find(|&c| ar.kind(c) == k::BINDER) {
+            for lp in ar.kids(bd) {
+                if ar.kind(lp) == k::LIFETIME_PARAM {
+                    binder_syms.push(ar.payload(lp));
+                }
+            }
+        }
+        fn_ptr_ret_closed(self.cx, ret_ast, sig[2], binder_syms.as_slice(), 0)
+    }
+
+    /// Resolves the written `k::TY_FN` header AST node for a field (`self.next`) or fn-parameter `tk::FN_PTR`.
+    fn fn_ptr_ty_node(&self, a: u32) -> Option<u32> {
+        let ar = &self.cx.ar;
+        let tnode = match self.kind(a) {
+            k::E_FIELD => {
+                let base = *self.kids(a).first()?;
+                let mut bt = self.nty(base);
+                while matches!(self.cx.tys.kind(bt), tk::REF | tk::REF_MUT) {
+                    bt = self.cx.tys.ent(bt)[1];
+                }
+                if self.cx.tys.kind(bt) != tk::ADT {
+                    return None;
+                }
+                let adt = self.cx.tys.ent(bt)[1];
+                let name = self.tb.body.payload[a as usize];
+                let fd = *self.cx.f.fields.get(&adt)?.iter().find(|&&f| self.cx.w.defs[f as usize].name == name)?;
+                let fnode = self.cx.w.defs[fd as usize].node;
+                if fnode == concorde_check::ast::NONE {
+                    return None;
+                }
+                if crate::sig::is_ty(ar.kind(fnode)) {
+                    fnode
+                } else {
+                    ar.kids(fnode).find(|&c| crate::sig::is_ty(ar.kind(c)))?
+                }
+            }
+            k::E_PATH => {
+                let r = self.tb.body.res.get(a as usize).copied().unwrap_or(0);
+                if concorde_resolve::consts::res::class(r) != concorde_resolve::consts::res::LOCAL {
+                    return None;
+                }
+                let b = crate::build::alias_root_in(&self.tb.body.alias, concorde_resolve::consts::res::payload(r));
+                let p = self.tb.body.parent.get(b as usize).copied().unwrap_or(concorde_check::ast::NONE);
+                if p == concorde_check::ast::NONE || self.kind(p) != k::PARAM {
+                    return None;
+                }
+                let ps = self.tb.body.parent[p as usize];
+                let idx = self.kids(ps).iter().filter(|&&c| self.kind(c) == k::PARAM).position(|&c| c == p)?;
+                let fn_node = self.cx.w.defs.get(self.tb.def as usize)?.node;
+                if fn_node == concorde_check::ast::NONE {
+                    return None;
+                }
+                let ar_ps = ar.kids(fn_node).find(|&c| ar.kind(c) == k::PARAMS)?;
+                let ar_p = ar.kids(ar_ps).filter(|&c| ar.kind(c) == k::PARAM).nth(idx)?;
+                ar.kids(ar_p).find(|&c| crate::sig::is_ty(ar.kind(c)))?
+            }
+            _ => return None,
+        };
+        let tnode = ar.strip_parens(tnode);
+        (ar.kind(tnode) == k::TY_FN).then_some(tnode)
     }
 
     /// Whether `t` is unsized: `str`, a slice, a trait object, or a struct whose last field is one of them.
@@ -1468,6 +1566,91 @@ fn assoc_item_drops_self_regions(
                 }
             }
             saw
+        }
+        _ => false,
+    }
+}
+
+/// Parallel `(ret_ast, ret_ty)` soundness check confirming `ret_ast` contains no elided (`'_`), bound (`binder_syms`),
+/// or alias-hidden lifetime slots that `concorde_ty::binder` skips.
+fn fn_ptr_ret_closed(cx: &crate::Cx<'_>, ast: u32, ty: u32, binder_syms: &[u32], depth: u8) -> bool {
+    if depth > 8 || !cx.tys.ok(ty) {
+        return false;
+    }
+    let ar = &cx.ar;
+    let n = ar.strip_parens(ast);
+    let te = cx.tys.ent(ty);
+    match (ar.kind(n), te[0]) {
+        (k::TY_NEVER, tk::NEVER) => true,
+        (k::TY_PATH, tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::STR | tk::NEVER | tk::PARAM) => {
+            let Some(seg) = ar.last_plain_seg(n) else { return false };
+            let (lts, tys) = ar.seg_lts_tys(seg);
+            lts.is_empty() && tys.is_empty() && !ar.kids(seg).any(|c| ar.kind(c) == k::ASSOC_BINDING)
+        }
+        (k::TY_TUPLE, tk::TUPLE) => {
+            let mut ast_kids = SmallU32::default();
+            for c in ar.kids(n).filter(|&c| crate::sig::is_ty(ar.kind(c))) {
+                ast_kids.push(c);
+            }
+            let ty_kids = cx.tys.list(te[1]);
+            ast_kids.len() == ty_kids.len()
+                && ast_kids
+                    .as_slice()
+                    .iter()
+                    .zip(ty_kids)
+                    .all(|(&a, &t)| fn_ptr_ret_closed(cx, a, t, binder_syms, depth + 1))
+        }
+        (k::TY_ARRAY, tk::ARRAY) | (k::TY_SLICE, tk::SLICE) | (k::TY_PTR, tk::PTR_CONST | tk::PTR_MUT) => ar
+            .kids(n)
+            .find(|&c| crate::sig::is_ty(ar.kind(c)))
+            .is_some_and(|c| fn_ptr_ret_closed(cx, c, te[1], binder_syms, depth + 1)),
+        (k::TY_REF, tk::REF | tk::REF_MUT) => {
+            let (Some(lt), Some(inner)) = ar.ref_parts(n) else { return false };
+            let sym = ar.payload(lt);
+            sym != ar.sym_anon
+                && !binder_syms.contains(&sym)
+                && fn_ptr_ret_closed(cx, inner, te[1], binder_syms, depth + 1)
+        }
+        (k::TY_PATH, tk::ADT) => {
+            let Some(seg) = ar.last_plain_seg(n) else { return false };
+            if ar.payload(seg) != cx.w.defs[te[1] as usize].name
+                || ar.kids(seg).any(|c| ar.kind(c) == k::ASSOC_BINDING)
+            {
+                return false;
+            }
+            let (lts, tys) = ar.seg_lts_tys(seg);
+            let need_lts = cx.tys.lifetimes.get(&te[1]).copied().unwrap_or(0) as usize;
+            if lts.len() != need_lts
+                || lts.as_slice().iter().any(|&lt| {
+                    let sym = ar.payload(lt);
+                    sym == ar.sym_anon || binder_syms.contains(&sym)
+                })
+            {
+                return false;
+            }
+            let ty_args = cx.tys.list(te[2]);
+            let mut ti = 0usize;
+            for &t in ty_args {
+                if t & concorde_ty::consts::CONST_TAG != 0 {
+                    continue;
+                }
+                if let Some(&a) = tys.as_slice().get(ti) {
+                    if !fn_ptr_ret_closed(cx, a, t, binder_syms, depth + 1) {
+                        return false;
+                    }
+                    ti += 1;
+                } else {
+                    // Only permit region-free defaulted trailing type arguments (e.g. `Global` in `Vec<T>`).
+                    if !cx.tys.ok(t)
+                        || cx.tys.kind(t) != tk::ADT
+                        || cx.tys.lifetimes.get(&cx.tys.ent(t)[1]).copied().unwrap_or(0) != 0
+                        || !cx.tys.list(cx.tys.ent(t)[2]).is_empty()
+                    {
+                        return false;
+                    }
+                }
+            }
+            ti == tys.len()
         }
         _ => false,
     }

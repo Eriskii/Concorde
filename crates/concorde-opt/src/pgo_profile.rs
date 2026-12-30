@@ -508,7 +508,11 @@ impl ProfileData {
                 passed_cold = true;
             }
         }
-        self.hot_threshold_samples = hot_cut.max(1);
+        self.hot_threshold_samples = if sample_self_mode && weights.len() >= 100 && sum >= 500 {
+            hot_cut.max(2)
+        } else {
+            hot_cut.max(1)
+        };
         if sample_self_mode {
             // Flat compiler/server profiles spread time across thousands of hot functions each
             // taking < 0.5% of total CPU; never apply a `sum / 200` floor, and never demote

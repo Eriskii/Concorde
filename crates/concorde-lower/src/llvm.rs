@@ -895,6 +895,50 @@ impl Fx<'_, '_, '_> {
                         } else {
                             self.zero(out, rtl.size);
                         }
+                    } else if self.cx.target.arch == concorde_load::Arch::X86_64
+                        && !self.cx.ceval.mode
+                        && esz == 4
+                        && matches!(rtl.size, 16 | 32)
+                    {
+                        // Emit `OP_SIMD64(TY_I8, 5..=7)` (`psrld`/`pslld`/`psrad`) per 16B lane so `lift.rs` lifts
+                        // straight to `VecUn(I32, UShrImm|ShlImm|SShrImm)` pre-inline (`blake3::{sse41,avx2}::round`).
+                        let sub = if link.contains("psll") {
+                            6u16
+                        } else if is_arith {
+                            7u16
+                        } else {
+                            5u16
+                        };
+                        let cnt_slot = self.b.slot_bytes(rtl.size, 16);
+                        self.fr_top = self.fr_top.max(cnt_slot.saturating_add(rtl.size));
+                        for lane in 0..(rtl.size / 16) {
+                            let base = lane * 16;
+                            let c_off = cnt_slot + base;
+                            self.b.op(OP_CONST, TY_I64, 0, c_off, k as u32, 0);
+                            self.b.op(OP_CONST, TY_I64, 0, c_off + 8, 0, 0);
+                            let a_pl = ap.at(base);
+                            let a_slot = if let crate::fx::Base::Fr(s) = a_pl.b
+                                && a_pl.meta.is_none()
+                            {
+                                s + a_pl.off
+                            } else {
+                                let tmp = self.b.slot_bytes(16, 16);
+                                self.fr_top = self.fr_top.max(tmp.saturating_add(16));
+                                self.copy(Pl { b: crate::fx::Base::Fr(tmp), off: 0, meta: None }, a_pl, 16);
+                                tmp
+                            };
+                            let d_pl = out.at(base);
+                            if let crate::fx::Base::Fr(s) = d_pl.b
+                                && d_pl.meta.is_none()
+                            {
+                                self.b.op(OP_SIMD64, TY_I8, sub, s + d_pl.off, a_slot, c_off);
+                            } else {
+                                let d_tmp = self.b.slot_bytes(16, 16);
+                                self.fr_top = self.fr_top.max(d_tmp.saturating_add(16));
+                                self.b.op(OP_SIMD64, TY_I8, sub, d_tmp, a_slot, c_off);
+                                self.copy(d_pl, Pl { b: crate::fx::Base::Fr(d_tmp), off: 0, meta: None }, 16);
+                            }
+                        }
                     } else {
                         for i in 0..(rtl.size / esz) {
                             let x = self.ld(ap.at(i * esz), ety);

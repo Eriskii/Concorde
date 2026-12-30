@@ -1197,13 +1197,16 @@ impl Fx<'_, '_, '_> {
             if self.cx.target.arch == concorde_load::Arch::X86_64
                 && !self.cx.ceval.mode
                 && matches!(vtl.size, 16 | 32)
-                && matches!(esz, 1 | 2)
+                && (matches!(esz, 1 | 2 | 4) || (esz == 8 && op == "add"))
             {
                 let (ir_ty, sub) = match (esz, op == "add") {
                     (1, true) => (TY_I8, 1u16),   // paddb
                     (1, false) => (TY_I8, 4u16),  // psubb
-                    (_, true) => (TY_I16, 1u16),  // paddw
-                    (_, false) => (TY_I16, 2u16), // psubw
+                    (2, true) => (TY_I16, 1u16),  // paddw
+                    (2, false) => (TY_I16, 2u16), // psubw
+                    (4, true) => (TY_I16, 3u16),  // paddd
+                    (4, false) => (TY_I16, 4u16), // psubd
+                    _ => (TY_I16, 7u16),          // paddq
                 };
                 let ap = self.v_place(vals[0].0, &vtl);
                 let bp = self.v_place(vals[1].0, &vtl);
@@ -1275,6 +1278,49 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_u64(d, &rtl)));
                 }
             }
+            if self.cx.target.arch == concorde_load::Arch::X86_64
+                && !self.cx.ceval.mode
+                && esz == 4
+                && matches!(vtl.size, 16 | 32)
+            {
+                let ap = self.v_place(vals[0].0, &vtl);
+                let bp = self.v_place(vals[1].0, &vtl);
+                let k_opt = if vtl.size == 16 {
+                    self.const_uniform_lane_of_vec(bp, 4, 4)
+                } else {
+                    match (self.const_uniform_lane_of_vec(bp, 4, 4), self.const_uniform_lane_of_vec(bp.at(16), 4, 4)) {
+                        (Some(k0), Some(k1)) if k0 == k1 => Some(k0),
+                        _ => None,
+                    }
+                };
+                if let Some(k) = k_opt {
+                    let sh = (k as u32) & 31;
+                    if sh == 0 {
+                        return Ok(Some(self.load_v(ap, &rtl)));
+                    }
+                    // Emit 16B constant count slot(s) directly before `OP_SIMD64(TY_I8, 5..=7)` (`psrld`/`pslld`/
+                    // `psrad`) so `lift.rs` lifts straight to `VecUn(I32, UShrImm|ShlImm|SShrImm)` pre-inline!
+                    let sub = if is_shl {
+                        6u16 // pslld
+                    } else if signed {
+                        7u16 // psrad
+                    } else {
+                        5u16 // psrld
+                    };
+                    let cnt_slot = self.b.slot_bytes(rtl.size, 16);
+                    self.fr_top = self.fr_top.max(cnt_slot.saturating_add(rtl.size));
+                    for lane in 0..(rtl.size / 16) {
+                        let c_off = cnt_slot + lane * 16;
+                        self.b.op(OP_CONST, TY_I64, 0, c_off, sh, 0);
+                        self.b.op(OP_CONST, TY_I64, 0, c_off + 8, 0, 0);
+                    }
+                    let cnt_pl = Pl { b: crate::fx::Base::Fr(cnt_slot), off: 0, meta: None };
+                    let out = self.obj(rtl.size, rtl.align);
+                    if let Some(v) = self.emit_x86_simd128_bin_ty(TY_I8, sub, ap, cnt_pl, out, &rtl) {
+                        return Ok(Some(v));
+                    }
+                }
+            }
             if vtl.size == 16 {
                 if self.cx.target.arch == concorde_load::Arch::Aarch64 && matches!(esz, 1 | 2 | 4) {
                     let ap = self.v_place(vals[0].0, &vtl);
@@ -1341,7 +1387,7 @@ impl Fx<'_, '_, '_> {
             if !float && rsz == esz && swar_masks(esz).is_some() {
                 if self.cx.target.arch == concorde_load::Arch::X86_64
                     && !self.cx.ceval.mode
-                    && esz == 1
+                    && matches!(esz, 1 | 4)
                     && vtl.size == rtl.size
                     && matches!(vtl.size, 16 | 32)
                     && (cmp == "eq" || (signed && matches!(cmp, "gt" | "lt")))
@@ -1349,12 +1395,15 @@ impl Fx<'_, '_, '_> {
                     let ap = self.v_place(vals[0].0, &vtl);
                     let bp = self.v_place(vals[1].0, &vtl);
                     let out = self.obj(rtl.size, rtl.align);
-                    let (sub, x, y) = match cmp {
-                        "eq" => (3u16, ap, bp), // pcmpeqb
-                        "gt" => (2u16, ap, bp), // pcmpgtb(a, b)
-                        _ => (2u16, bp, ap),    // pcmpgtb(b, a)
+                    let (ir_ty, sub, x, y) = match (esz, cmp) {
+                        (1, "eq") => (TY_I8, 3u16, ap, bp),  // pcmpeqb
+                        (1, "gt") => (TY_I8, 2u16, ap, bp),  // pcmpgtb(a, b)
+                        (1, _) => (TY_I8, 2u16, bp, ap),     // pcmpgtb(b, a)
+                        (_, "eq") => (TY_I16, 5u16, ap, bp), // pcmpeqd
+                        (_, "gt") => (TY_I16, 6u16, ap, bp), // pcmpgtd(a, b)
+                        _ => (TY_I16, 6u16, bp, ap),         // pcmpgtd(b, a)
                     };
-                    if let Some(v) = self.emit_x86_simd128_bin_ty(TY_I8, sub, x, y, out, &rtl) {
+                    if let Some(v) = self.emit_x86_simd128_bin_ty(ir_ty, sub, x, y, out, &rtl) {
                         return Ok(Some(v));
                     }
                 }

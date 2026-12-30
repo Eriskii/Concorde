@@ -24,7 +24,7 @@ use concorde_cpu::{FxMap, FxSet};
 
 pub(crate) use input::Piece;
 pub use input::literal_parts;
-pub(crate) use invoke::HeldItems;
+pub(crate) use invoke::{HeldItems, PreparedBodyPm};
 pub(crate) use output::StagedPmOut;
 pub use output::lit_text;
 pub use services::span_text;

@@ -884,6 +884,9 @@ fn run_with_all_data_pass(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>, r
     if fold_dom_deref_nonnull_branches(f) {
         changed = true;
         simplify_cfg(f);
+        if fold_dom_deref_nonnull_branches(f) {
+            simplify_cfg(f);
+        }
     }
     changed
 }
@@ -2273,7 +2276,7 @@ fn simplify_i128_halves(f: &mut SsaFn) -> bool {
                     let s = resolve_v(src, &repl);
                     let lo = if let Some(c) = i64_const[s.index()] {
                         Half64::Const(c & src_ty.mask_u64())
-                    } else if src_ty == Ty::I64 {
+                    } else if src_ty != Ty::I128 {
                         Half64::Val(s)
                     } else {
                         Half64::Unknown
@@ -2352,20 +2355,68 @@ fn simplify_i128_halves(f: &mut SsaFn) -> bool {
                             i64_const[dst.index()] = Some(v);
                             changed = true;
                         }
-                        Half64::Val(v) if dst_ty == Ty::I64 => {
+                        Half64::Val(v) => {
                             let r = resolve_v(v, &repl);
-                            if r != dst {
+                            let r_ty = f.val_ty[r.index()];
+                            if r_ty == dst_ty && r != dst {
                                 repl[dst.index()] = r;
                                 any_repl = true;
                                 changed = true;
+                            } else if dst_ty.bits() < r_ty.bits() && r_ty.is_scalar_gpr() && r_ty != Ty::I128 {
+                                *inst = Inst::Trunc { dst, dst_ty, src_ty: r_ty, src: r };
+                                changed = true;
+                            } else if dst_ty.bits() > r_ty.bits() && r_ty.is_scalar_gpr() && r_ty != Ty::I128 {
+                                *inst = Inst::ZExt { dst, dst_ty, src_ty: r_ty, src: r };
+                                changed = true;
                             }
                         }
-                        Half64::Val(v) if dst_ty.bits() < 64 => {
-                            let r = resolve_v(v, &repl);
-                            *inst = Inst::Trunc { dst, dst_ty, src_ty: Ty::I64, src: r };
-                            changed = true;
-                        }
                         _ => {}
+                    }
+                }
+                Inst::ICmp { dst, ty: Ty::I128, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, rhs } => {
+                    let ((a0, a1), (b0, b1)) = (halves[lhs.index()], halves[rhs.index()]);
+                    let folded_bool = match (a1, b1) {
+                        (Half64::Const(h1), Half64::Const(h2)) if h1 != h2 => Some(op == ICmpOp::Ne),
+                        _ if a1 == b1 && a1 != Half64::Unknown => match (a0, b0) {
+                            (Half64::Const(c1), Half64::Const(c2)) => {
+                                Some(if op == ICmpOp::Eq { c1 == c2 } else { c1 != c2 })
+                            }
+                            (Half64::Val(v), Half64::Const(c)) | (Half64::Const(c), Half64::Val(v)) => {
+                                let r = resolve_v(v, &repl);
+                                let r_ty = f.val_ty[r.index()];
+                                if r_ty.is_scalar_gpr() && r_ty != Ty::I128 {
+                                    if c > r_ty.mask_u64() {
+                                        Some(op == ICmpOp::Ne)
+                                    } else {
+                                        *inst = Inst::ICmpImm { dst, ty: r_ty, op, lhs: r, imm: c };
+                                        changed = true;
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            (Half64::Val(v1), Half64::Val(v2)) => {
+                                let (r1, r2) = (resolve_v(v1, &repl), resolve_v(v2, &repl));
+                                let r1_ty = f.val_ty[r1.index()];
+                                if r1 == r2 {
+                                    Some(op == ICmpOp::Eq)
+                                } else if r1_ty == f.val_ty[r2.index()] && r1_ty.is_scalar_gpr() && r1_ty != Ty::I128 {
+                                    *inst = Inst::ICmp { dst, ty: r1_ty, op, lhs: r1, rhs: r2 };
+                                    changed = true;
+                                    None
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(res) = folded_bool {
+                        *inst = Inst::Const { dst, ty: Ty::I8, val: u64::from(res) };
+                        i64_const[dst.index()] = Some(u64::from(res));
+                        changed = true;
                     }
                 }
                 Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Or | IntBinOp::Xor | IntBinOp::Add, lhs, rhs } => {
@@ -2384,6 +2435,54 @@ fn simplify_i128_halves(f: &mut SsaFn) -> bool {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Wave 135: Narrow `BrICmp(I128, Eq|Ne)` when both high halves are equal (e.g. `Option<V128>`/`Result<V128>`
+        // enum discriminants with `hi == 0` in `uuid-simd` & `base64-simd`!).
+        if let Terminator::BrICmp { ty: Ty::I128, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, rhs, then_bb, else_bb } =
+            f.blocks[b.index()].term
+        {
+            let ((a0, a1), (b0, b1)) = (halves[lhs.index()], halves[rhs.index()]);
+            let new_term = match (a1, b1) {
+                (Half64::Const(h1), Half64::Const(h2)) if h1 != h2 => {
+                    Some(Terminator::Jump(if op == ICmpOp::Ne { then_bb } else { else_bb }))
+                }
+                _ if a1 == b1 && a1 != Half64::Unknown => match (a0, b0) {
+                    (Half64::Const(c1), Half64::Const(c2)) => {
+                        let taken = if op == ICmpOp::Eq { c1 == c2 } else { c1 != c2 };
+                        Some(Terminator::Jump(if taken { then_bb } else { else_bb }))
+                    }
+                    (Half64::Val(v), Half64::Const(c)) | (Half64::Const(c), Half64::Val(v)) => {
+                        let r = resolve_v(v, &repl);
+                        let r_ty = f.val_ty[r.index()];
+                        if r_ty.is_scalar_gpr() && r_ty != Ty::I128 {
+                            if c > r_ty.mask_u64() {
+                                Some(Terminator::Jump(if op == ICmpOp::Ne { then_bb } else { else_bb }))
+                            } else {
+                                Some(Terminator::BrICmpImm { ty: r_ty, op, lhs: r, imm: c, then_bb, else_bb })
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    (Half64::Val(v1), Half64::Val(v2)) => {
+                        let (r1, r2) = (resolve_v(v1, &repl), resolve_v(v2, &repl));
+                        let r1_ty = f.val_ty[r1.index()];
+                        if r1 == r2 {
+                            Some(Terminator::Jump(if op == ICmpOp::Eq { then_bb } else { else_bb }))
+                        } else if r1_ty == f.val_ty[r2.index()] && r1_ty.is_scalar_gpr() && r1_ty != Ty::I128 {
+                            Some(Terminator::BrICmp { ty: r1_ty, op, lhs: r1, rhs: r2, then_bb, else_bb })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(nt) = new_term {
+                f.blocks[b.index()].term = nt;
+                changed = true;
             }
         }
     }
@@ -2643,10 +2742,10 @@ fn thread_phi_const_branches(f: &mut SsaFn) -> bool {
                 u
             });
 
-            // Exclusive non-`T` successor of `J` (only when 2-way branch and `preds[other] == [J]`!).
+            // Exclusive non-`T` successor of `J` (only when 2-way branch, `o != bb0`, and `preds[other] == [J]`!).
             let excl_other = two_way_succs.and_then(|(a, b)| {
                 let o = if a == t { b } else { a };
-                (o != t && preds[o.index()].len() == 1 && preds[o.index()][0] == j_id).then_some(o)
+                (o != t && o.index() != 0 && preds[o.index()].len() == 1 && preds[o.index()][0] == j_id).then_some(o)
             });
             let mut dom_ok = true;
             let check_def = |d: Val| -> bool {
@@ -2741,14 +2840,22 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
     }
     let is_int_eq_ty = |ty: Ty| matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
 
-    // Fast early exit: skip functions with no `Ptr|I64` zero/eq checks and no integer equality branches.
+    // Fast early exit: skip functions with no `Ptr|I64` zero/eq checks, integer eq branches, or bool branches.
     let mut has_zero_check = false;
     let mut has_int_eq_branch = false;
     let mut has_ptr_eq = false;
+    let mut has_bool_branch = false;
     for b in &f.blocks {
         match b.term {
             Terminator::BrICmpImm { ty: Ty::Ptr | Ty::I64, op: ICmpOp::Eq | ICmpOp::Ne, imm: 0, .. } => {
                 has_zero_check = true;
+                has_bool_branch = true;
+            }
+            Terminator::BrICmpImm { ty, op: ICmpOp::Eq | ICmpOp::Ne, imm: 0 | 1, .. } if is_int_eq_ty(ty) => {
+                has_bool_branch = true;
+            }
+            Terminator::BrIf { .. } => {
+                has_bool_branch = true;
             }
             Terminator::BrICmp { ty: Ty::Ptr, op: ICmpOp::Eq | ICmpOp::Ne, .. } => {
                 has_ptr_eq = true;
@@ -2772,11 +2879,11 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                 _ => {}
             }
         }
-        if has_zero_check && has_int_eq_branch && has_ptr_eq {
+        if has_zero_check && has_int_eq_branch && has_ptr_eq && has_bool_branch {
             break;
         }
     }
-    if !has_zero_check && !has_int_eq_branch && !has_ptr_eq {
+    if !has_zero_check && !has_int_eq_branch && !has_ptr_eq && !has_bool_branch {
         return false;
     }
 
@@ -2795,6 +2902,10 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
     // `(ty, cond, raw_val, fallback_const)` for `Select(cond, raw_val, Const(k))` (niche-discriminant pattern).
     let mut select_const_def: Vec<Option<(Ty, Val, Val, u64)>> =
         if has_int_eq_branch { vec![None; nv] } else { Vec::new() };
+    // Wave 135: Dominated bool01 (`ICmp`/`FCmp`/`IntOvf`) + `Select(cond, tval, fval)` substitution on
+    // sole-pred `cond == 0 / != 0` branch edges (kills dead `Option<V128>`/`Result<V128>` `csel` + 2nd tag check!).
+    let mut is_bool01: Vec<bool> = if has_bool_branch { vec![false; nv] } else { Vec::new() };
+    let mut select_by_cond: FxMap<Val, Vec<(Val, Val, Val)>> = FxMap::default();
 
     let strip_bc = |mut v: Val, bc: &[Val]| -> Val {
         for _ in 0..8 {
@@ -2870,6 +2981,25 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                     _ => {}
                 }
             }
+            if has_bool_branch {
+                match *inst {
+                    Inst::ICmp { dst, .. } | Inst::ICmpImm { dst, .. } | Inst::FCmp { dst, .. } => {
+                        is_bool01[dst.index()] = true;
+                    }
+                    Inst::IntOvf { dst_ovf, .. } if dst_ovf.is_valid() => {
+                        is_bool01[dst_ovf.index()] = true;
+                    }
+                    Inst::ZExt { dst, src, .. } if is_bool01[src.index()] => {
+                        is_bool01[dst.index()] = true;
+                    }
+                    Inst::Select { dst, cond, tval, fval, .. }
+                        if dst.is_valid() && cond.is_valid() && tval.is_valid() && fval.is_valid() =>
+                    {
+                        select_by_cond.entry(cond).or_default().push((dst, tval, fval));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -2897,6 +3027,8 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
     // Scoped integer-equality map (`from -> to`), plus niche-discriminant `Select` equivalence records.
     let mut eq_map: FxMap<Val, Val> = FxMap::default();
     let mut eq_undo: Vec<(Val, Option<Val>)> = Vec::new();
+    let mut bool_known: FxMap<Val, bool> = FxMap::default();
+    let mut bool_undo: Vec<(Val, Option<bool>)> = Vec::new();
     // `(cond_b, raw_b, fallback_k, canon_d1)` when `Select(cond_a, raw_a, K) == Select(cond_b, raw_b, K)` (`canon_d1`).
     let mut sel_xor_eqs: Vec<(Val, Val, u64, Val)> = Vec::new();
     // `(raw_a_narrow, raw_b_narrow, max_m, fallback_k, canon_d1)` for `ULe(raw, max_m)` niche pairs.
@@ -2929,7 +3061,7 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
 
     enum Step {
         Enter(BlockId),
-        Leave(usize, usize, usize, usize),
+        Leave(usize, usize, usize, usize, usize),
     }
 
     let mut stack: Vec<Step> = Vec::with_capacity(nb * 2);
@@ -2938,7 +3070,7 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
 
     while let Some(step) = stack.pop() {
         match step {
-            Step::Leave(nn_mark, eq_mark, sel_mark, niche_mark) => {
+            Step::Leave(nn_mark, eq_mark, bool_mark, sel_mark, niche_mark) => {
                 while undo.len() > nn_mark {
                     let k = undo.pop().unwrap();
                     active.remove(&k);
@@ -2951,6 +3083,14 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                         eq_map.remove(&k);
                     }
                 }
+                while bool_undo.len() > bool_mark {
+                    let (k, prev) = bool_undo.pop().unwrap();
+                    if let Some(old) = prev {
+                        bool_known.insert(k, old);
+                    } else {
+                        bool_known.remove(&k);
+                    }
+                }
                 sel_xor_eqs.truncate(sel_mark);
                 niche_pairs.truncate(niche_mark);
             }
@@ -2958,12 +3098,15 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                 let bi = b.index();
                 let nn_mark = undo.len();
                 let eq_mark = eq_undo.len();
+                let bool_mark = bool_undo.len();
                 let sel_mark = sel_xor_eqs.len();
                 let niche_mark = niche_pairs.len();
-                stack.push(Step::Leave(nn_mark, eq_mark, sel_mark, niche_mark));
+                stack.push(Step::Leave(nn_mark, eq_mark, bool_mark, sel_mark, niche_mark));
 
                 // Sole-predecessor branch edge facts (`preds[b] == [p]`):
-                if preds[bi].len() == 1 {
+                // Soundness: entry block `bb0` always has the implicit function-entry edge (not in `preds[0]`),
+                // so a loop backedge `p -> bb0` NEVER dominates `bb0` (`tokio::runtime::task::id::Id::next`!).
+                if bi != 0 && preds[bi].len() == 1 && preds[bi][0] != b {
                     let p = preds[bi][0];
                     if has_zero_check
                         && let Terminator::BrICmpImm {
@@ -2981,6 +3124,55 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                         push_nn((lp, 0), &mut active, &mut undo);
                         if let Some((root, d)) = base_off[lp.index()] {
                             push_nn((root, d), &mut active, &mut undo);
+                        }
+                    }
+
+                    if has_bool_branch {
+                        let bool_edge: Option<(Val, bool)> = match f.blocks[p.index()].term {
+                            Terminator::BrIf { cond, then_bb, else_bb } if then_bb != else_bb => {
+                                Some((cond, then_bb == b))
+                            }
+                            Terminator::BrICmpImm {
+                                ty,
+                                op: op @ (ICmpOp::Eq | ICmpOp::Ne),
+                                lhs,
+                                imm: 0,
+                                then_bb,
+                                else_bb,
+                            } if (is_int_eq_ty(ty) || ty == Ty::Ptr)
+                                && f.val_ty[lhs.index()] == ty
+                                && then_bb != else_bb =>
+                            {
+                                let is_zero = (op == ICmpOp::Eq && then_bb == b) || (op == ICmpOp::Ne && else_bb == b);
+                                Some((lhs, !is_zero))
+                            }
+                            Terminator::BrICmpImm {
+                                ty,
+                                op: op @ (ICmpOp::Eq | ICmpOp::Ne),
+                                lhs,
+                                imm: 1,
+                                then_bb,
+                                else_bb,
+                            } if is_int_eq_ty(ty)
+                                && f.val_ty[lhs.index()] == ty
+                                && then_bb != else_bb
+                                && is_bool01[lhs.index()] =>
+                            {
+                                let is_one = (op == ICmpOp::Eq && then_bb == b) || (op == ICmpOp::Ne && else_bb == b);
+                                Some((lhs, is_one))
+                            }
+                            _ => None,
+                        };
+                        if let Some((raw_cond, known_true)) = bool_edge {
+                            let cond = resolve_eq(raw_cond, &eq_map);
+                            let prev = bool_known.insert(cond, known_true);
+                            bool_undo.push((cond, prev));
+                            if let Some(sels) = select_by_cond.get(&cond) {
+                                for &(sdst, tval, fval) in sels {
+                                    let chosen = if known_true { tval } else { fval };
+                                    push_eq(sdst, chosen, &f.val_ty, &mut eq_map, &mut eq_undo);
+                                }
+                            }
                         }
                     }
 
@@ -3286,6 +3478,45 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                         f.blocks[bi].term = Terminator::Jump(if taken { then_bb } else { else_bb });
                         changed = true;
                         term_folded = true;
+                    }
+                }
+                if !term_folded && !bool_known.is_empty() {
+                    match f.blocks[bi].term {
+                        Terminator::BrIf { cond, then_bb, else_bb } => {
+                            if let Some(&k) = bool_known.get(&cond) {
+                                f.blocks[bi].term = Terminator::Jump(if k { then_bb } else { else_bb });
+                                changed = true;
+                                term_folded = true;
+                            }
+                        }
+                        Terminator::BrICmpImm {
+                            ty,
+                            op: op @ (ICmpOp::Eq | ICmpOp::Ne),
+                            lhs,
+                            imm,
+                            then_bb,
+                            else_bb,
+                        } if (is_int_eq_ty(ty) || ty == Ty::Ptr) && f.val_ty[lhs.index()] == ty => {
+                            let mask = ty.mask_u64();
+                            let imm_m = imm & mask;
+                            if let Some(&k) = bool_known.get(&lhs) {
+                                let taken = if !k {
+                                    Some(if op == ICmpOp::Eq { imm_m == 0 } else { imm_m != 0 })
+                                } else if imm_m == 0 {
+                                    Some(op == ICmpOp::Ne)
+                                } else if is_bool01[lhs.index()] {
+                                    Some(if op == ICmpOp::Eq { imm_m == 1 } else { imm_m != 1 })
+                                } else {
+                                    None
+                                };
+                                if let Some(t) = taken {
+                                    f.blocks[bi].term = Terminator::Jump(if t { then_bb } else { else_bb });
+                                    changed = true;
+                                    term_folded = true;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if !term_folded
@@ -7830,5 +8061,158 @@ mod tests {
             "p == p + 16 empty-slice guard must fold unconditionally to body: {:?}",
             f.blocks
         );
+    }
+
+    #[test]
+    fn wave135_sccp_i128_narrow_and_dom_select_eliminates_option_v128_tag_checks() {
+        let mut f = SsaFn::new(0, "opt_v128".into());
+        let b0 = f.new_block();
+        let b_chk1 = f.new_block();
+        let b_err = f.new_block();
+        let b_ok = f.new_block();
+        let p_in = f.new_val(Ty::I8);
+        let p_lo = f.new_val(Ty::I64);
+        let p_dst = f.new_val(Ty::Ptr);
+        let z0 = f.new_val(Ty::I64);
+        let cond = f.new_val(Ty::I8);
+        let sel = f.new_val(Ty::I64);
+        let z_cond = f.new_val(Ty::I128);
+        let z_zero = f.new_val(Ty::I128);
+        let hi_zero = f.new_val(Ty::I128);
+        let tag = f.new_val(Ty::I128);
+        let zero128 = f.new_val(Ty::I128);
+        let c1_64 = f.new_val(Ty::I64);
+        let z_one = f.new_val(Ty::I128);
+        let one128 = f.new_val(Ty::I128);
+        let r_err = f.new_val(Ty::I8);
+        let r_ok = f.new_val(Ty::I8);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I8, p_in),
+            (AbiReg::Gpr(1), Ty::I64, p_lo),
+            (AbiReg::Gpr(2), Ty::Ptr, p_dst),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_in, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_lo, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_dst, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            Inst::ICmpImm { dst: cond, ty: Ty::I8, op: ICmpOp::UGe, lhs: p_in, imm: 128 },
+            Inst::Select { dst: sel, ty: Ty::I64, cond, tval: z0, fval: p_lo },
+            Inst::ZExt { dst: z_cond, dst_ty: Ty::I128, src_ty: Ty::I8, src: cond },
+            Inst::ZExt { dst: z_zero, dst_ty: Ty::I128, src_ty: Ty::I64, src: z0 },
+            Inst::IntBinImm { dst: hi_zero, ty: Ty::I128, op: IntBinOp::Shl, lhs: z_zero, imm: 64 },
+            Inst::IntBin { dst: tag, ty: Ty::I128, op: IntBinOp::Or, lhs: z_cond, rhs: hi_zero },
+            Inst::IntBin { dst: zero128, ty: Ty::I128, op: IntBinOp::Or, lhs: z_zero, rhs: hi_zero },
+        ];
+        f.blocks[b0.index()].term =
+            Terminator::BrICmp { ty: Ty::I128, op: ICmpOp::Eq, lhs: tag, rhs: zero128, then_bb: b_ok, else_bb: b_chk1 };
+        f.blocks[b_chk1.index()].insts = vec![
+            Inst::Const { dst: c1_64, ty: Ty::I64, val: 1 },
+            Inst::ZExt { dst: z_one, dst_ty: Ty::I128, src_ty: Ty::I64, src: c1_64 },
+            Inst::IntBin { dst: one128, ty: Ty::I128, op: IntBinOp::Or, lhs: z_one, rhs: hi_zero },
+        ];
+        f.blocks[b_chk1.index()].term =
+            Terminator::BrICmp { ty: Ty::I128, op: ICmpOp::Ne, lhs: tag, rhs: one128, then_bb: b_ok, else_bb: b_err };
+        f.blocks[b_err.index()].insts = vec![Inst::Const { dst: r_err, ty: Ty::I8, val: 1 }];
+        f.blocks[b_err.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, r_err)]);
+        f.blocks[b_ok.index()].insts = vec![
+            Inst::Store { ty: Ty::I64, ptr: p_dst, off: 0, val: sel },
+            Inst::Const { dst: r_ok, ty: Ty::I8, val: 0 },
+        ];
+        f.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, r_ok)]);
+        f.verify().unwrap();
+
+        assert!(run(&mut f));
+        f.verify().unwrap();
+        assert_eq!(f.blocks.len(), 3, "dead second i128 tag check block must collapse: {:?}", f.blocks);
+        assert!(
+            matches!(f.blocks[0].term, Terminator::BrICmpImm { ty: Ty::I8, op: ICmpOp::Eq, imm: 0, .. }),
+            "i128 discriminant branch must narrow to I8 BrICmpImm: {:?}",
+            f.blocks[0].term
+        );
+        let ok_store = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| match *i {
+                Inst::Store { val, .. } => Some(val),
+                _ => None,
+            })
+            .expect("ok store present");
+        assert_eq!(ok_store, p_lo, "dominated ok-branch store must bypass Select directly to p_lo");
+    }
+
+    /// Wave 135 (`#4191`): Entry block `bb0` with a loop backedge (`preds[0] == [bb_loop]`) has an implicit
+    /// function-entry edge not recorded in `preds[0]`, so `fold_dom_deref_nonnull_branches` MUST NEVER treat the
+    /// backedge condition (`v == 0`) as dominating `bb0` (previously miscompiled `tokio::runtime::task::id::Id::next`
+    /// into an unconditional infinite loop!).
+    #[test]
+    fn wave135_sccp_entry_block_backedge_never_propagates_edge_facts_live_jit() {
+        use crate::ir::{AtomicOrd, AtomicRmwOp};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let ctr = AtomicU64::new(0);
+        let ctr_addr = (&ctr as *const AtomicU64) as u64;
+        let mut f = SsaFn::new(0, "_w135_id_next".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b_ret = f.new_block();
+        let p_ctr = f.new_val(Ty::Ptr);
+        let c1 = f.new_val(Ty::I64);
+        let old = f.new_val(Ty::I64);
+        // Zero-arg fn whose entry block `b0` is itself the loop header (`preds[0] == [b1]`), matching `Id::next`!
+        f.blocks[b0.index()].insts = vec![
+            Inst::Const { dst: p_ctr, ty: Ty::Ptr, val: ctr_addr },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b1);
+        f.blocks[b1.index()].insts = vec![Inst::AtomicRmw {
+            dst: old,
+            ty: Ty::I64,
+            op: AtomicRmwOp::Add,
+            ord: AtomicOrd::Relaxed,
+            ptr: p_ctr,
+            val: c1,
+        }];
+        // Mirrors `Id::next`: retry via backedge into entry `b0` iff fetched value == 0, else return `old`!
+        f.blocks[b1.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: old, imm: 0, then_bb: b0, else_bb: b_ret };
+        f.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, old)]);
+        f.verify().unwrap();
+
+        run(&mut f);
+        f.verify().unwrap();
+
+        assert!(
+            f.blocks.iter().any(|b| matches!(b.term, Terminator::Ret(_))),
+            "entry-block backedge must NOT fold exit branch into unconditional infinite loop: {:?}",
+            f.blocks
+        );
+        assert!(
+            f.blocks.iter().any(|b| matches!(b.term, Terminator::BrICmpImm { .. })),
+            "conditional retry branch must remain intact: {:?}",
+            f.blocks
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::Caps;
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut jm = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 4 }).unwrap();
+            jm.n_funcs = 1;
+            jm.names = vec!["_w135_id_next".into()];
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile_fn");
+            jm.native_fns = vec![Some(nf)];
+            let jit = JitImage::load(&jm, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let func: extern "C" fn() -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w135_id_next")).unwrap() as usize) };
+            // First fetch returns 0 (retries via backedge to b0), second fetch returns 1 (exits!).
+            assert_eq!(func(), 1);
+            assert_eq!(ctr.load(Ordering::Relaxed), 2);
+            // Next call fetches 2 and returns immediately without looping.
+            assert_eq!(func(), 2);
+            assert_eq!(ctr.load(Ordering::Relaxed), 3);
+        }
     }
 }

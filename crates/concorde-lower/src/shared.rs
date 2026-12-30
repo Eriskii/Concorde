@@ -33,6 +33,23 @@ pub mod bm {
     pub const KNOWN: u16 = 1 << 14;
 }
 
+/// Non-overlapping bit pairs packed in `Shared::needs_drop: Box<[AtomicU16]>` and shard-local `Cx::nd: FxMap<u32, u16>`
+/// (`ty.rs`, `ceval.rs`). Every query owns one disjoint `(KNOWN, VAL)` pair so caches never alias.
+pub mod tf_bit {
+    pub const DROP_KNOWN: u16 = 1 << 0;
+    pub const DROP_VAL: u16 = 1 << 1;
+    pub const COPY_KNOWN: u16 = 1 << 2;
+    pub const COPY_VAL: u16 = 1 << 3;
+    pub const FREEZE_KNOWN: u16 = 1 << 4;
+    pub const FREEZE_VAL: u16 = 1 << 5;
+    pub const UNEVAL_KNOWN: u16 = 1 << 6;
+    pub const UNEVAL_VAL: u16 = 1 << 7;
+    pub const UNPIN_KNOWN: u16 = 1 << 8;
+    pub const UNPIN_VAL: u16 = 1 << 9;
+    pub const UNSIZED_KNOWN: u16 = 1 << 10;
+    pub const UNSIZED_VAL: u16 = 1 << 11;
+}
+
 /// Attribute bits (`Shared::attr_bits`).
 pub mod ab {
     /// In the expander's arena (`Cx::has_attr`).
@@ -142,9 +159,9 @@ pub struct Shared {
     pub layouts: OnceLock<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
     /// Per base type (`t < shared_below`): `0` = unknown, `1` = `fix_shapes` made no edits, `2` = needed fix.
     pub clean_shapes: OnceLock<Box<[AtomicU8]>>,
-    /// Per base type (`t < shared_below`): bit-packed `AtomicU8` flags (`ty.rs`, `ceval.rs`):
-    /// bits 0..2 = `needs_drop`, bits 2..4 = `is_copy`, bits 4..6 = `freeze`, bits 6..8 = `has_uneval` (`KNOWN` + `VAL`).
-    pub needs_drop: OnceLock<Box<[AtomicU8]>>,
+    /// Per base type (`t < shared_below`): bit-packed `AtomicU16` flags (`tf_bit`, `ty.rs`, `ceval.rs`):
+    /// `needs_drop`, `is_copy`, `freeze`, `has_uneval`, `unpin_safe`, and `is_unsized` (`KNOWN` + `VAL` pairs).
+    pub needs_drop: OnceLock<Box<[AtomicU16]>>,
     /// 64-stripe shared layout cache for shard-local monomorphized types (`t >= shared_below`) keyed by canonical form.
     pub canon_layouts: Stripes<concorde_layout::L>,
     /// 64-stripe shared coroutine layout shape cache keyed by canonical coroutine type form (`coro.rs`).
@@ -801,5 +818,42 @@ mod tests {
                 assert_eq!(got.as_ref(), Some(want), "key {k} must be retrievable from cache or fallback");
             }
         }
+    }
+
+    #[test]
+    fn tf_bit_masks_are_strictly_disjoint_and_never_collide() {
+        use super::tf_bit::*;
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        let all = [
+            DROP_KNOWN,
+            DROP_VAL,
+            COPY_KNOWN,
+            COPY_VAL,
+            FREEZE_KNOWN,
+            FREEZE_VAL,
+            UNEVAL_KNOWN,
+            UNEVAL_VAL,
+            UNPIN_KNOWN,
+            UNPIN_VAL,
+            UNSIZED_KNOWN,
+            UNSIZED_VAL,
+        ];
+        let mut seen = 0u16;
+        for bit in all {
+            assert_eq!(bit.count_ones(), 1, "tf_bit mask {bit:#x} must be a single bit");
+            assert_eq!(seen & bit, 0, "tf_bit mask {bit:#x} collides with an existing bit");
+            seen |= bit;
+        }
+        // Regression lock: setting `unpin_safe = true` must never alias `has_uneval`, and vice versa.
+        let slot = AtomicU16::new(0);
+        slot.fetch_or(UNPIN_KNOWN | UNPIN_VAL, Ordering::Relaxed);
+        let v = slot.load(Ordering::Relaxed);
+        assert_eq!(v & UNEVAL_KNOWN, 0);
+        assert_eq!(v & UNSIZED_KNOWN, 0);
+        slot.fetch_or(UNEVAL_KNOWN, Ordering::Relaxed);
+        let v2 = slot.load(Ordering::Relaxed);
+        assert_eq!(v2 & (UNPIN_KNOWN | UNPIN_VAL), UNPIN_KNOWN | UNPIN_VAL);
+        assert_eq!(v2 & (UNEVAL_KNOWN | UNEVAL_VAL), UNEVAL_KNOWN);
     }
 }

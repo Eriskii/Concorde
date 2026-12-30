@@ -757,7 +757,7 @@ impl Expander {
         let n_jobs = jobs.len();
         let jobs_toks: usize = jobs.iter().map(|j| j.input.len() + j.attr.as_ref().map_or(0, Vec::len)).sum();
         let job_nodes: Vec<u32> = jobs.iter().map(|j| j.node).collect();
-        Expander::drop_pm_jobs_par(self.pool, jobs, jobs_toks);
+        self.drop_pm_jobs_bg(jobs, jobs_toks);
         if raw.len() != n_jobs {
             raw = (0..n_jobs).map(|_| Err("proc-macro host: outputs missing".into())).collect();
         }
@@ -770,27 +770,36 @@ impl Expander {
         results
     }
 
-    /// Commits one pre-executed body proc-macro call in exact serial call order: marks body-attribute targets dead
-    /// and appends its output tokens (`pm_begin` hygiene contexts were already allocated in `pm_run_body_batch`).
-    pub(crate) fn pm_commit_body_batched(
+    /// Commits one pre-executed body proc-macro call's side effects (`dead` marks, diagnostics, symbols, `src.ext`,
+    /// `ext_pos`) in exact serial call order without touching `self.toks`, returning either a staged token buffer for
+    /// deferred parallel flush or raw `PmTok`s when un-staged.
+    pub(crate) fn pm_prepare_body_batched(
         &mut self,
         node: u32,
         attr: u32,
-        decl: PmDecl,
+        decl: &PmDecl,
         out: Result<PmOut, String>,
         staged: Option<Result<output::StagedPmOut, String>>,
-    ) -> Result<(), String> {
+    ) -> Result<PreparedBodyPm, String> {
         if attr != NO_NODE {
             self.pm_kill_body_attr(node, attr);
         }
-        let toks = self.pm_received(node, &decl, out)?;
         if let Some(res) = staged {
-            return res.map(|st| {
-                self.pm_commit_staged(st);
-            });
+            self.pm_received_ref(node, decl, &out)?;
+            let st = res?;
+            let (toks, local_base, shift, has_local) = self.pm_prepare_staged(st);
+            return Ok(PreparedBodyPm::Staged(toks, local_base, shift, has_local));
         }
-        self.pm_append(&toks, self.crate_of(node)).map(|_| ())
+        let toks = self.pm_received(node, decl, out)?;
+        Ok(PreparedBodyPm::Raw(toks))
     }
+}
+
+/// Output of [`Expander::pm_prepare_body_batched`]: either a pre-staged `Toks` slice ready for deferred parallel copy
+/// in `flush_with`, or raw `PmTok`s when below the parallel staging threshold (or empty).
+pub(crate) enum PreparedBodyPm {
+    Staged(crate::tok::Toks, u32, u32, bool),
+    Raw(Vec<PmTok>),
 }
 
 #[cfg(test)]

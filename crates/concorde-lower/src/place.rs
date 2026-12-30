@@ -80,12 +80,9 @@ impl Fx<'_, '_, '_> {
             .as_mut()
             .filter(|c| c.flavor != crate::colour::COLOUR || (size > 16 && size < HUGE && align <= 16))
         {
-            if align > 16 {
-                c.too_aligned = true;
-            }
             let id = c.objs.len() as u32;
             let stmt = c.stmt_objs.len().checked_sub(1).map_or(u32::MAX, |d| d as u32);
-            c.objs.push(crate::fx::CoroObj { size, align: align.min(16), niche: None, stmt, scoped: false });
+            c.objs.push(crate::fx::CoroObj { size, align, niche: None, stmt, scoped: false });
             // Whatever a fresh object held before this point is dead.
             self.coro_event(crate::coro_live::EV_ALLOC, id);
             return Pl { b: Base::Obj(id), off: 0, meta: None };
@@ -99,7 +96,21 @@ impl Fx<'_, '_, '_> {
             self.huge_align = self.huge_align.max(a);
             return Pl { b: Base::Huge(o.min(u32::MAX as u64) as u32), off: 0, meta: None };
         }
-        if size > 32 || (size > 16 && (align > 16 || self.fr_top >= FR_SROA32_LIMIT || self.coro.is_some())) {
+        // Over-aligned stack locals (`align > 16`, e.g. `#[repr(align(64))]`): ABI only guarantees 16B `sp`, so
+        // over-allocate `size + (align - 1)` in `far` and compute the dynamically aligned `TY_PTR` inline here.
+        if align > 16 {
+            let raw_size = size.saturating_add(align - 1);
+            let o = (self.far_size + 15) & !15;
+            self.far_size = o + raw_size;
+            self.far_align = self.far_align.max(16);
+            if self.b.is_recording_frame_objs() {
+                self.far_objs.push((o, raw_size));
+            }
+            let ptr = self.tmp(TY_PTR);
+            self.emit_over_aligned_inline(ptr, o, align);
+            return Pl { b: Base::Ptr(ptr), off: 0, meta: None };
+        }
+        if size > 32 || (size > 16 && (self.fr_top >= FR_SROA32_LIMIT || self.coro.is_some())) {
             let a = align.max(8);
             let o = (self.far_size + a - 1) & !(a - 1);
             self.far_size = o + size;

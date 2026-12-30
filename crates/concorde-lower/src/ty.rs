@@ -871,18 +871,35 @@ impl Cx<'_> {
             self.prim_tls[t as usize] = Some(x.clone());
         } else {
             self.tls.insert(t, x.clone());
+            self.tl_fast[crate::cx::tl_fast_idx(t)] = (t, Some(x.clone()));
         }
         x
     }
 
+    #[inline]
     pub fn tl(&mut self, t: u32) -> R<Rc<TL>> {
         if t <= ty::UNIT {
             if let Some(x) = &self.prim_tls[t as usize] {
                 return Ok(x.clone());
             }
-        } else if let Some(x) = self.tls.get(&t) {
-            return Ok(x.clone());
+        } else {
+            let idx = crate::cx::tl_fast_idx(t);
+            let slot = &self.tl_fast[idx];
+            if slot.0 == t
+                && let Some(x) = &slot.1
+            {
+                return Ok(x.clone());
+            }
+            if let Some(x) = self.tls.get(&t) {
+                let x = x.clone();
+                self.tl_fast[idx] = (t, Some(x.clone()));
+                return Ok(x);
+            }
         }
+        self.tl_slow(t)
+    }
+
+    fn tl_slow(&mut self, t: u32) -> R<Rc<TL>> {
         let k = self.tkind(t);
         let compound = matches!(k, tk::ADT | tk::TUPLE | tk::ARRAY | tk::SLICE | tk::CLOSURE);
         // Fast-path: frozen base types already in shared `LayoutTable` with clean ADT shapes.
@@ -937,6 +954,7 @@ impl Cx<'_> {
                     let z = self.tcx().mk(tk::ARRAY, ty::UINT0 + 4, e[2]);
                     let x = self.tl(z)?;
                     self.tls.insert(t, x.clone());
+                    self.tl_fast[crate::cx::tl_fast_idx(t)] = (t, Some(x.clone()));
                     return Ok(x);
                 }
             }
@@ -1009,7 +1027,30 @@ impl Cx<'_> {
     pub fn is_unsized(&mut self, t: u32) -> bool {
         match self.tkind(t) {
             tk::SLICE | tk::STR | tk::DYN => true,
-            tk::ADT | tk::TUPLE => self.tl(t).map(|x| !x.l.is_sized()).unwrap_or(false) && !self.foreign_tail(t),
+            tk::ADT | tk::TUPLE => {
+                use crate::shared::tf_bit::{UNSIZED_KNOWN as KNOWN, UNSIZED_VAL as VAL};
+                let sh_idx = self.lc.tcx.shared_index(t);
+                if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
+                    return r;
+                }
+                if sh_idx.is_none()
+                    && let Some(r) = self.local_flag(t, KNOWN, VAL)
+                {
+                    return r;
+                }
+                let Ok(x) = self.tl(t) else {
+                    return false;
+                };
+                let r = !x.l.is_sized() && !self.foreign_tail(t);
+                if self.coro.placeholders.is_empty() {
+                    if sh_idx.is_some() {
+                        self.set_shared_flag(sh_idx, KNOWN, VAL, r);
+                    } else {
+                        self.set_local_flag(t, KNOWN, VAL, r);
+                    }
+                }
+                r
+            }
             _ => false,
         }
     }
@@ -1021,31 +1062,59 @@ impl Cx<'_> {
         }
     }
 
+    #[inline]
+    pub(crate) fn field_has_uneval(&mut self, f: u32) -> bool {
+        let f = self.lc.tcx.unpat(f);
+        if f < ty::N_PRESEEDED || f == u32::MAX || f & CONST_TAG != 0 || (f as usize) >= self.tcx().n_ents() {
+            return false;
+        }
+        !matches!(self.tkind(f), tk::FN_PTR | tk::FN_DEF) && self.has_uneval(f)
+    }
+
     pub fn kind_of(&mut self, t: u32) -> Kind<u32> {
-        self.lc.tcx.kind(t)
+        let k = self.lc.tcx.kind(t);
+        if let Kind::Adt(ref a) = k
+            && !self.shapes_seen.contains(&t)
+            && !self.shapes_fixing.contains(&t)
+            && !self
+                .sh
+                .clean_shapes
+                .get()
+                .and_then(|cs| cs.get(t as usize))
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == 1)
+            && a.variants.iter().flatten().any(|&f| self.field_has_uneval(f))
+        {
+            self.shapes_fixing.push(t);
+            let ok = self.prepare_compound_layout(t).is_ok();
+            self.shapes_fixing.pop();
+            if ok {
+                return self.lc.tcx.kind(t);
+            }
+        }
+        k
     }
 
     #[inline]
-    pub(crate) fn shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8) -> Option<bool> {
+    pub(crate) fn shared_flag(&self, sh_idx: Option<usize>, known: u16, val: u16) -> Option<bool> {
         let v = self.sh.needs_drop.get()?.get(sh_idx?)?.load(std::sync::atomic::Ordering::Relaxed);
         (v & known != 0).then(|| v & val != 0)
     }
 
     #[inline]
-    pub(crate) fn set_shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8, r: bool) {
+    pub(crate) fn set_shared_flag(&self, sh_idx: Option<usize>, known: u16, val: u16, r: bool) {
         if let Some(slot) = sh_idx.and_then(|i| self.sh.needs_drop.get()?.get(i)) {
             slot.fetch_or(known | if r { val } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     #[inline]
-    pub(crate) fn local_flag(&self, t: u32, known: u8, val: u8) -> Option<bool> {
+    pub(crate) fn local_flag(&self, t: u32, known: u16, val: u16) -> Option<bool> {
         let &v = self.nd.get(&t)?;
         (v & known != 0).then(|| v & val != 0)
     }
 
     #[inline]
-    pub(crate) fn set_local_flag(&mut self, t: u32, known: u8, val: u8, r: bool) {
+    pub(crate) fn set_local_flag(&mut self, t: u32, known: u16, val: u16, r: bool) {
         let bits = known | if r { val } else { 0 };
         self.nd.entry(t).and_modify(|v| *v = (*v & !val) | bits).or_insert(bits);
     }
@@ -1064,8 +1133,7 @@ impl Cx<'_> {
         if is_inert_prim_tk(self.tkind(t)) {
             return true;
         }
-        const KNOWN: u8 = 1 << 4;
-        const VAL: u8 = 1 << 5;
+        use crate::shared::tf_bit::{FREEZE_KNOWN as KNOWN, FREEZE_VAL as VAL};
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
             return r;
@@ -1114,8 +1182,7 @@ impl Cx<'_> {
         if is_inert_prim_tk(self.tkind(t)) {
             return true;
         }
-        const KNOWN: u8 = 1 << 6;
-        const VAL: u8 = 1 << 7;
+        use crate::shared::tf_bit::{UNPIN_KNOWN as KNOWN, UNPIN_VAL as VAL};
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
             return r;
@@ -1302,10 +1369,7 @@ impl Cx<'_> {
         if is_inert_prim_tk(k) {
             return true;
         }
-        const DROP_KNOWN: u8 = 1 << 0;
-        const DROP_VAL: u8 = 1 << 1;
-        const KNOWN: u8 = 1 << 2;
-        const VAL: u8 = 1 << 3;
+        use crate::shared::tf_bit::{COPY_KNOWN as KNOWN, COPY_VAL as VAL, DROP_KNOWN, DROP_VAL};
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
             return r;
@@ -1365,10 +1429,7 @@ impl Cx<'_> {
         if k == tk::DYN {
             return true;
         }
-        const KNOWN: u8 = 1 << 0;
-        const VAL: u8 = 1 << 1;
-        const COPY_KNOWN: u8 = 1 << 2;
-        const COPY_VAL: u8 = 1 << 3;
+        use crate::shared::tf_bit::{COPY_KNOWN, COPY_VAL, DROP_KNOWN as KNOWN, DROP_VAL as VAL};
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
             return r;

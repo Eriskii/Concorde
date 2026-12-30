@@ -97,6 +97,37 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(v));
             }
         }
+        // Direct SSE2/AVX2 128-bit lane lowering for Rust 1.99 `core::core_arch::x86` widening/saturating
+        // `const fn` intrinsics (`pavgb`/`pmulhuw`/`paddusb`/`psubusb`/`psubsb`): avoids 250+ scalar ops when
+        // AST-inlined into wrappers (`vsimd::Scalable::u8xn_avgr`, user code).
+        if vals.len() == 2
+            && args.is_empty()
+            && !self.cx.ceval.mode
+            && self.cx.target.arch == concorde_load::Arch::X86_64
+            && self.cx.in_core_or_alloc(def)
+            && self.tb.def != def
+        {
+            let sub = match self.cx.name_str(def) {
+                "_mm_subs_epu8" | "_mm256_subs_epu8" => Some(1u16),
+                "_mm_avg_epu8" | "_mm256_avg_epu8" => Some(4u16),
+                "_mm_mulhi_epu16" | "_mm256_mulhi_epu16" => Some(5u16),
+                "_mm_adds_epu8" | "_mm256_adds_epu8" => Some(6u16),
+                "_mm_subs_epi8" | "_mm256_subs_epi8" => Some(7u16),
+                _ => None,
+            };
+            if let Some(sub) = sub
+                && self.cx.path_str(def).starts_with("core::core_arch::x86")
+            {
+                let (rtl, at0, at1) = (self.tl(ret)?, self.tl(vals[0].1)?, self.tl(vals[1].1)?);
+                if rtl.size == at0.size && rtl.size == at1.size && matches!(rtl.size, 16 | 32) {
+                    let (ap, bp) = (self.v_place(vals[0].0, &at0), self.v_place(vals[1].0, &at1));
+                    let out = self.obj(rtl.size, rtl.align);
+                    if let Some(v) = self.emit_x86_simd128_bin(sub, ap, bp, out, &rtl) {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+        }
         // Depth-independent 0-block fast paths for zero-panic transparent `core` primitives (`NonNull`, `slice`,
         // `str`, `ptr::{metadata, read}`, `Borrow`, `IntoIterator`, `ManuallyDrop`, `MaybeUninit`, `From<narrow>`,
         // scalar `Clone`, `Option::unwrap_unchecked`, branchless primitive `Ord::cmp`/`PartialEq`/`PartialOrd`/

@@ -5449,8 +5449,18 @@ fn wave128_bottom_tested_is_ascii_16b_and_basic_latin_32b_direct_hit_live_jit() 
     assert_eq!(vectorize_loops(&mut v16, OptTarget::Arm64Macos, None, &mut |_, _, _| ()), 1);
     v8.verify().unwrap();
     v16.verify().unwrap();
-    assert!(v8.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. }))));
-    assert!(v16.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. }))));
+    assert!(
+        v8.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. })) && matches!(b.term, Terminator::Ret(_))),
+        "is_ascii fast path must return branchlessly directly from vec_bb"
+    );
+    assert!(
+        v16.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. })) && matches!(b.term, Terminator::Ret(_))),
+        "is_basic_latin fast path must return branchlessly directly from vec_bb"
+    );
     assert_eq!(crate::unroll::full(&mut v8, 3), 0, "vec_done must keep fallback scalar loop un-unrolled");
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

@@ -48,6 +48,11 @@ impl FormIndex {
     }
 
     #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    #[inline]
     pub(crate) fn push(&mut self, h: u64, g: u32) {
         debug_assert!(g & MULTI_TAG == 0);
         match self.map.entry(h) {
@@ -498,34 +503,103 @@ pub(crate) struct Kept {
     pub ext_calls: Vec<u32>,
 }
 
+/// Re-canonicalizes a single prior claim `g` relative to `prefix` using `local_tcx` (`local_tcx` extends the frozen
+/// `0..prefix` interner; any temporary `>= prefix` types are erased structurally by `canon_key`).
+#[inline]
+fn chain_one(on: &OnPrior, local_tcx: &mut Tcx, prefix: Prefix, g: usize) -> Option<(Arc<[u32]>, u64, u32)> {
+    let p = &on.prior;
+    let key = if on.same_world {
+        canon::decanon(local_tcx, &p.forms[g])?
+    } else {
+        let mut m = HostToHere { on, hit_unset: false };
+        let key = canon::decanon_with(local_tcx, &p.forms[g], &mut m)?;
+        if m.hit_unset {
+            return None;
+        }
+        key
+    };
+    let form = canon::canon_key(local_tcx, prefix, &key)?;
+    let h = crate::shards::form_hash(&form);
+    Some((Arc::from(form), h, p.fid[g]))
+}
+
 /// What a lowering kept on a prior lowering of the same world (`OnPrior::same_world`) keeps of the prior too, so that
 /// a later lowering finds the functions of both: the prior's claims, their forms written again relative to this
 /// lowering's prefix (read back into `tcx`, this lowering's main interner, which extends the prior's), its functions
 /// without arguments, and its reference logs after this lowering's (as the replay numbered them). The rest (statics,
 /// initializers, the replay's ranges, stubs and counts, `CallExt` ops) already covers both.
 pub(crate) fn chain(mut k: Kept, on: &OnPrior, tcx: &mut Tcx) -> Kept {
+    let _span = concorde_cpu::trace::span("lower: prior chain");
     let p = &on.prior;
     let (forms, by_hash, fid) = &mut k.claims;
-    // In the order of the functions (the claims' order is the shards' timing): what reading them back interns comes
-    // out the same on every run.
-    let mut order: Vec<usize> = (0..p.forms.len()).collect();
+    let n = p.forms.len();
+    // Deterministic order by merged `fid` (independent of shard completion timing).
+    let mut order: Vec<usize> = (0..n).collect();
     order.sort_unstable_by_key(|&g| p.fid[g]);
-    for g in order {
-        let key = if on.same_world {
-            let Some(key) = canon::decanon(tcx, &p.forms[g]) else { continue };
-            key
-        } else {
-            let mut m = HostToHere { on, hit_unset: false };
-            let Some(key) = canon::decanon_with(tcx, &p.forms[g], &mut m) else { continue };
-            if m.hit_unset {
-                continue;
+    // Freeze `tcx` so workers clone the read-only `0..k.prefix` base in O(1) (`Arc` clone) without polluting
+    // `Prior.tcx` with temporary `>= k.prefix` types that `canon_key` erases anyway.
+    tcx.freeze();
+    let pool = concorde_cpu::shared_pool();
+    if n >= 1024 && pool.threads() >= 2 {
+        const CHUNK: usize = 256;
+        let n_chunks = n.div_ceil(CHUNK);
+        let mut chunk_outs: Vec<Vec<(Arc<[u32]>, u64, u32)>> = (0..n_chunks).map(|_| Vec::new()).collect();
+        struct ChainCtx<'a> {
+            on: &'a OnPrior,
+            base_tcx: &'a Tcx,
+            order: &'a [usize],
+            prefix: Prefix,
+            out: *mut Vec<(Arc<[u32]>, u64, u32)>,
+        }
+        // SAFETY: `on` and frozen `base_tcx` are strictly read-only across workers, and each worker claims
+        // exclusive disjoint chunk indices `ci < n_chunks` and writes solely to `out.add(ci)`.
+        unsafe impl Sync for ChainCtx<'_> {}
+        let ctx = ChainCtx { on, base_tcx: tcx, order: &order, prefix: k.prefix, out: chunk_outs.as_mut_ptr() };
+        let ctx_ref = &ctx;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        pool.run(&|_| {
+            let mut local_tcx = ctx_ref.base_tcx.clone();
+            loop {
+                let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ci >= n_chunks {
+                    break;
+                }
+                let lo = ci * CHUNK;
+                let hi = (lo + CHUNK).min(n);
+                let mut batch = Vec::with_capacity(hi - lo);
+                for &g in &ctx_ref.order[lo..hi] {
+                    if let Some(entry) = chain_one(ctx_ref.on, &mut local_tcx, ctx_ref.prefix, g) {
+                        batch.push(entry);
+                    }
+                }
+                // SAFETY: `ci < n_chunks` is exclusively owned by this worker.
+                unsafe { *ctx_ref.out.add(ci) = batch };
             }
-            key
-        };
-        let Some(form) = canon::canon_key(tcx, k.prefix, &key) else { continue };
-        by_hash.push(crate::shards::form_hash(&form), forms.len() as u32);
-        forms.push(Arc::from(form));
-        fid.push(p.fid[g]);
+            drop(local_tcx);
+        });
+        let total: usize = chunk_outs.iter().map(Vec::len).sum();
+        by_hash.reserve(total);
+        forms.reserve(total);
+        fid.reserve(total);
+        for batch in chunk_outs {
+            for (form, h, f) in batch {
+                by_hash.push(h, forms.len() as u32);
+                forms.push(form);
+                fid.push(f);
+            }
+        }
+    } else {
+        let mut local_tcx = tcx.clone();
+        by_hash.reserve(n);
+        forms.reserve(n);
+        fid.reserve(n);
+        for g in order {
+            if let Some((form, h, f)) = chain_one(on, &mut local_tcx, k.prefix, g) {
+                by_hash.push(h, forms.len() as u32);
+                forms.push(form);
+                fid.push(f);
+            }
+        }
     }
     if on.same_world {
         k.roots.extend(p.items.iter().copied());

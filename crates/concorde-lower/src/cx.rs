@@ -117,6 +117,14 @@ where
     }
 }
 
+/// L1-resident direct-mapped layout cache size per shard (`1024 * 16 B = 16 KiB`).
+pub(crate) const TL_FAST_LEN: usize = 1024;
+
+#[inline(always)]
+pub(crate) fn tl_fast_idx(t: u32) -> usize {
+    ((t ^ (t >> 10)) as usize) & (TL_FAST_LEN - 1)
+}
+
 pub struct Cx<'a> {
     pub f: &'a Facts,
     pub w: &'a World,
@@ -124,10 +132,11 @@ pub struct Cx<'a> {
     pub prov: Option<Provider<'a>>,
     pub lc: LayoutCx<HeaderCx<'a>>,
     pub tls: FxMap<u32, Rc<TL>>,
+    pub tl_fast: Box<[(u32, Option<Rc<TL>>)]>,
     pub prim_tls: [Option<Rc<TL>>; concorde_ty::consts::ty::UNIT as usize + 1],
-    /// Shard-local bit-packed type query cache (`bits 0..2`: `needs_drop`, `bits 2..4`: `is_copy`,
-    /// `bits 4..6`: `freeze`, `bits 6..8`: `has_uneval`, matching `Shared::needs_drop`).
-    pub nd: FxMap<u32, u8>,
+    /// Shard-local bit-packed type query cache (`shared::tf_bit`: `needs_drop`, `is_copy`, `freeze`,
+    /// `has_uneval`, `unpin_safe`, `is_unsized`, matching `Shared::needs_drop`).
+    pub nd: FxMap<u32, u16>,
     pub nad: FxMap<u32, bool>,
     /// Per-def cached bitmask of non-escaping parameters eligible for selective `ArgAbi::{W24, W32}` (`fast_arg_mask`).
     pub fast_arg_masks: FxMap<u32, u16>,
@@ -177,6 +186,7 @@ pub struct Cx<'a> {
     pub evald: FxMap<(u32, u32), u32>,
     pub shapes_seen: concorde_cpu::FxSet<u32>,
     pub shapes_fixed: concorde_cpu::FxSet<u32>,
+    pub shapes_fixing: Vec<u32>,
     pub canon_buf: Vec<u32>,
     pub canon_again: FxMap<u32, u32>,
     pub bodies: usize,
@@ -317,12 +327,25 @@ impl Drop for CxGarbage {
 }
 
 impl<'a> Cx<'a> {
+    /// Evicts `t` from both `self.tls` and the direct-mapped L1 cache `self.tl_fast` (coroutine placeholder replay).
+    #[inline]
+    pub(crate) fn tl_invalidate(&mut self, t: u32) {
+        self.tls.remove(&t);
+        let slot = &mut self.tl_fast[tl_fast_idx(t)];
+        if slot.0 == t {
+            *slot = (u32::MAX, None);
+        }
+    }
+
     /// Extracts all heavy owned `'static` fields right before `self` is dropped so their deallocation can run on a
     /// `Qos::Utility` background thread without stalling the critical path.
     pub(crate) fn take_garbage(&mut self) -> CxGarbage {
-        // Release `ceval.installed`'s secondary `Rc<CVal>` clones before asserting unique ownership of `const_vals`
-        // (and before moving `const_vals` into `CxGarbage: Send`).
+        // Release `ceval.installed`'s secondary `Rc<CVal>` clones and `tl_fast`'s secondary `Rc<TL>` clones before
+        // asserting unique ownership (and before moving `tls`/`const_vals` into `CxGarbage: Send`).
         self.ceval.clear_installed();
+        for slot in self.tl_fast.iter_mut() {
+            *slot = (u32::MAX, None);
+        }
         debug_assert!(self.tls.values().all(|r| Rc::strong_count(r) == 1));
         debug_assert!(self.prim_tls.iter().flatten().all(|r| Rc::strong_count(r) == 1));
         debug_assert!(self.const_vals.values().all(|r| Rc::strong_count(r) == 1));
@@ -441,6 +464,7 @@ impl<'a> Cx<'a> {
             prov,
             lc: LayoutCx::new(hcx),
             tls: FxMap::default(),
+            tl_fast: vec![(u32::MAX, None); TL_FAST_LEN].into_boxed_slice(),
             prim_tls: [const { None }; concorde_ty::consts::ty::UNIT as usize + 1],
             nd: FxMap::default(),
             nad: FxMap::default(),
@@ -486,6 +510,7 @@ impl<'a> Cx<'a> {
             evald: FxMap::default(),
             shapes_seen: Default::default(),
             shapes_fixed: Default::default(),
+            shapes_fixing: Vec::new(),
             canon_buf: Vec::new(),
             canon_again: FxMap::default(),
             bodies: 0,
@@ -1130,7 +1155,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The user crate is built with `-C opt-level` above 0 (`LibKrate::optimize`).
-    #[inline]
+    #[inline(always)]
     pub fn optimize(&self) -> bool {
         if let Some(kt) = self.krate_table.as_deref() {
             return kt.user_optimize();
@@ -1140,7 +1165,7 @@ impl<'a> Cx<'a> {
 
     /// Centralized pass policy derived from `(self.opt_mode, self.is_pm_host)`, upgrading legacy `DEFAULT` callers
     /// that only toggled `LibKrate::optimize` to `O2` while always respecting explicit `FAST` / `O1..O3` / `OS` / `OZ`.
-    #[inline]
+    #[inline(always)]
     pub fn opt_policy(&self) -> crate::worklist::OptPolicy {
         let mode = if self.opt_mode == crate::worklist::opt_mode::DEFAULT && self.optimize() {
             crate::worklist::opt_mode::O2

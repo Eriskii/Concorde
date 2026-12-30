@@ -712,7 +712,7 @@ pub(crate) fn back(
         && taken.lowered.is_none()
         && shards > 1
         && tw_ctx.is_some_and(|c| c.prefix_lib_count > 0)
-        && tw_max_prefix_def.is_some_and(|mpd| (mpd as u64) * 2 >= (src_n_real as u64))
+        && tw_max_prefix_def.is_some_and(|mpd| (mpd as u64) * 4 >= (src_n_real as u64) * 3)
         && !crate::store::Store::is_disabled()
         && std::env::var_os("CONCORDE_NO_CCS").is_none();
     let mut ccs_loaded: Option<(concorde_lower::prior::OnPrior, ModuleBuf)> = None;
@@ -1676,7 +1676,7 @@ pub(crate) fn use_inc_patch_lower(capture_inc: bool, keep: bool) -> bool {
 
 /// Whether heavy incremental snapshot capture (`PriorPack`/`CheckedPack`/`PatchMap`) should run for this build:
 /// always honored when the user explicitly passed `--incremental`, and automatically active on workspaces up to
-/// `260_000` body defs (covering `rustc` ~210k and large workspaces) while skipping under high memory pressure
+/// `600_000` body defs (covering `rustc` ~210k and full 3D Bevy ~380k) while skipping under high memory pressure
 /// (`footprint >= 45%` of RSS watchdog limit) during automatic `concorde cargo` dev incremental so multi-hundred-crate
 /// builds stay well within RAM while still keeping lightweight `NoOp`/`CommentOnly` stamps and shared `std.cpack`.
 pub(crate) fn should_capture_heavy_inc(
@@ -1685,7 +1685,7 @@ pub(crate) fn should_capture_heavy_inc(
     over_rss_45: bool,
     build_script: bool,
 ) -> bool {
-    !build_script && (incremental_explicit || (total_body_defs <= 260_000 && !over_rss_45))
+    !build_script && (incremental_explicit || (total_body_defs <= 600_000 && !over_rss_45))
 }
 
 /// Post-lower RSS pressure relief: sheds automatic (non-explicit, on-disk) heavy incremental capture (`Prior`/`PatchMap`
@@ -1835,11 +1835,12 @@ mod tests {
         assert!(should_capture_heavy_inc(true, 10_000, false, false));
         assert!(!should_capture_heavy_inc(true, 10_000, false, true));
         assert!(!should_capture_heavy_inc(false, 10_000, false, true));
-        // Automatic `concorde cargo` dev incremental captures through `rustc`-scale worlds (`<= 260k`), skips above or under high RSS.
+        // Automatic `concorde cargo` dev incremental captures through 3D Bevy-scale worlds (`<= 600k`),
+        // skipping above or under high RSS.
         assert!(should_capture_heavy_inc(false, 60_000, false, false));
         assert!(should_capture_heavy_inc(false, 220_000, false, false));
-        assert!(should_capture_heavy_inc(false, 260_000, false, false));
-        assert!(!should_capture_heavy_inc(false, 260_001, false, false));
+        assert!(should_capture_heavy_inc(false, 600_000, false, false));
+        assert!(!should_capture_heavy_inc(false, 600_001, false, false));
         assert!(!should_capture_heavy_inc(false, 60_000, true, false));
         // Post-lower RSS pressure shed: sheds automatic on-disk capture at >= 65% RSS while preserving explicit/in-memory.
         assert!(should_shed_capture_inc(false, false, true));

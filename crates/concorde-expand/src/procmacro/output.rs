@@ -310,28 +310,18 @@ impl Expander {
         out
     }
 
-    /// Drops `jobs` (`Vec<PmJob>`, whose `input`/`attr` hold millions of `PmTok` heap `String`s) in parallel across
-    /// `pool` once `pm_expand_many` has returned so input token memory is reclaimed before output staging and parsing.
-    pub(crate) fn drop_pm_jobs_par(pool: &concorde_cpu::Pool, mut jobs: Vec<PmJob>, total_toks: usize) {
-        if total_toks < 8192 || jobs.len() < 4 || pool.threads() <= 1 {
+    /// Releases proc-macro input `jobs` (`Vec<PmJob>`, whose `input`/`attr` hold `PmTok` heap `String`s) on a
+    /// tracked `Qos::Utility` background thread once `pm_expand_many` returns, overlapping deallocation with
+    /// `pm_stage_outputs` instead of blocking the critical path.
+    pub(crate) fn drop_pm_jobs_bg(&mut self, jobs: Vec<PmJob>, total_toks: usize) {
+        if total_toks >= 8192 && !concorde_cpu::is_beside() {
+            self.push_bg_drop(std::thread::spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                drop(jobs);
+            }));
+        } else {
             drop(jobs);
-            return;
         }
-        let n = jobs.len();
-        let block = (n / (pool.threads() * 4)).clamp(1, 32);
-        let n_blocks = n.div_ceil(block);
-        let ptr = crate::driver::jobs::SyncSlotPtr::new(jobs.as_mut_ptr());
-        pool.for_each_claimed(n_blocks, 0, |b| {
-            let lo = b * block;
-            let hi = (lo + block).min(n);
-            for i in lo..hi {
-                // SAFETY: each block `b` exclusively owns `lo..hi` in `jobs`.
-                let job = unsafe { ptr.get_mut(i) };
-                job.input = Vec::new();
-                job.attr = None;
-            }
-        });
-        drop(jobs);
     }
 
     fn pm_stage_one<'a, 't>(
@@ -645,8 +635,10 @@ impl Expander {
         Ok(StagedPmOut { toks: out, ext_bytes, ext_pos, new_sym_texts, new_syms, new_sym_buf, local_base })
     }
 
-    /// Commits a pre-staged `StagedPmOut` into `self.{syms, src, pm, toks}` in exact deterministic order.
-    pub(crate) fn pm_commit_staged(&mut self, mut staged: StagedPmOut) -> (usize, usize) {
+    /// Commits a pre-staged `StagedPmOut`'s symbols, synthesized source bytes, and `ext_pos` spans in exact
+    /// deterministic order without touching `self.toks`, returning `(toks, local_base, shift, has_local)` for
+    /// deferred parallel copy into `self.toks`.
+    pub(crate) fn pm_prepare_staged(&mut self, mut staged: StagedPmOut) -> (Toks, u32, u32, bool) {
         staged.resolve_new_syms(&mut self.syms, &mut self.src);
         let local_base = staged.local_base;
         let shift = (EXT_BASE as usize + self.src.ext.len()).wrapping_sub(local_base as usize) as u32;
@@ -677,19 +669,26 @@ impl Expander {
                 }
             }
         }
+        (staged.toks, local_base, shift, has_local)
+    }
+
+    /// Commits a pre-staged `StagedPmOut` into `self.{syms, src, pm, toks}` in exact deterministic order.
+    #[cfg(test)]
+    pub(crate) fn pm_commit_staged(&mut self, staged: StagedPmOut) -> (usize, usize) {
+        let (toks, local_base, shift, has_local) = self.pm_prepare_staged(staged);
         let start = self.toks.len();
-        let n = staged.toks.len();
-        self.toks.kind.extend_from_slice(&staged.toks.kind);
-        self.toks.flags.extend_from_slice(&staged.toks.flags);
-        self.toks.aux.extend_from_slice(&staged.toks.aux);
-        self.toks.ctx.extend_from_slice(&staged.toks.ctx);
+        let n = toks.len();
+        self.toks.kind.extend_from_slice(&toks.kind);
+        self.toks.flags.extend_from_slice(&toks.flags);
+        self.toks.aux.extend_from_slice(&toks.aux);
+        self.toks.ctx.extend_from_slice(&toks.ctx);
         if shift == 0 || !has_local {
-            self.toks.lo.extend_from_col(&staged.toks.lo);
-            self.toks.hi.extend_from_col(&staged.toks.hi);
+            self.toks.lo.extend_from_col(&toks.lo);
+            self.toks.hi.extend_from_col(&toks.hi);
         } else {
             self.toks.lo.reserve(n);
             self.toks.hi.reserve(n);
-            for (&lo, &hi) in staged.toks.lo.iter().zip(staged.toks.hi.iter()) {
+            for (&lo, &hi) in toks.lo.iter().zip(toks.hi.iter()) {
                 let adj = if lo >= local_base { shift } else { 0 };
                 self.toks.lo.push(lo.wrapping_add(adj));
                 self.toks.hi.push(hi.wrapping_add(adj));

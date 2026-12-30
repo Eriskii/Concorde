@@ -626,16 +626,17 @@ pub(super) fn eval_const_item(
 }
 
 pub(super) fn last_path_seg(d: &Dump<'_>, n: u32) -> Option<u32> {
-    d.children(n).into_iter().rev().find(|&c| d.kind(c) == k::PATH_SEG)
+    super::kids_iter(d, n).filter(|&c| d.kind(c) == k::PATH_SEG).last()
 }
 
 pub(super) fn seg_type_args(d: &Dump<'_>, n: u32) -> Vec<u32> {
     last_path_seg(d, n)
-        .map(|s| d.children(s))
+        .map(|s| {
+            super::kids_iter(d, s)
+                .filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING))
+                .collect()
+        })
         .unwrap_or_default()
-        .into_iter()
-        .filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING))
-        .collect()
 }
 
 pub(super) fn paren_bound_tys(d: &Dump<'_>, seg: u32) -> (Vec<u32>, Option<u32>) {

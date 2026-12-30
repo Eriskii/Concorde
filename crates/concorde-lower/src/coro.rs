@@ -106,8 +106,9 @@ impl Cx<'_> {
                 self.coro.placeholders.remove(idx);
                 self.lc.tcx.coro_body.remove(&x);
                 if self.coro.placeholders.is_empty() {
-                    for pt in self.coro.placeholder_tls.drain(..).chain(std::iter::once(x)) {
-                        self.tls.remove(&pt);
+                    let pts = std::mem::take(&mut self.coro.placeholder_tls);
+                    for pt in pts.into_iter().chain(std::iter::once(x)) {
+                        self.tl_invalidate(pt);
                         self.lc.remove_cached(pt);
                         self.coro.seen.remove(&pt);
                     }
@@ -125,13 +126,13 @@ impl Cx<'_> {
             if used_placeholder.is_some() && self.coro.placeholders.is_empty() {
                 let evict = |cx: &mut Self| {
                     cx.lc.tcx.coro_body.remove(&x);
-                    cx.tls.remove(&x);
+                    cx.tl_invalidate(x);
                     cx.lc.remove_cached(x);
                 };
                 let mut converged = false;
                 for _ in 0..2 {
                     self.lc.tcx.coro_body.insert(x, shape.clone());
-                    self.tls.remove(&x);
+                    self.tl_invalidate(x);
                     self.lc.remove_cached(x);
                     self.coro.verifying = Some(x);
                     self.coro.last = None;

@@ -583,10 +583,15 @@ impl Fx<'_, '_, '_> {
                 Some(self.tb.body.litval[n as usize] != 0)
             }
             k::E_PAREN => self.try_const_bool(self.kids(n)[0]),
-            k::E_BLOCK if self.fl(n) & k::F_CONST != 0 => {
+            k::E_BLOCK if self.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_TRY | k::F_BLOCK_LABEL) == 0 => {
                 let kids = self.kids(n);
-                if kids.len() == 1 && self.nk(kids[0]) == k::STMT_EXPR {
-                    let sk = self.kids(kids[0]);
+                if let Some(&last) = kids.last()
+                    && self.nk(last) == k::STMT_EXPR
+                    && kids[..kids.len() - 1]
+                        .iter()
+                        .all(|&s| self.nk(s) == k::STMT_SEMI && self.kids(s).is_empty())
+                {
+                    let sk = self.kids(last);
                     if sk.len() == 1 {
                         return self.try_const_bool(sk[0]);
                     }

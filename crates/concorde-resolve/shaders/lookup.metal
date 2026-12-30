@@ -240,7 +240,7 @@ __attribute__((always_inline)) inline Walk walk_prefix(
         uint w = segw[off + i];
         if (roots) {
             if (i == 0u && w == SEG_ROOT) {
-                if (is2015) cur = t.croot[cr]; else ext_only = true;
+                if (!is2015) ext_only = true;
                 roots = false;
                 continue;
             }

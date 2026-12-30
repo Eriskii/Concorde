@@ -1687,15 +1687,26 @@ pub(crate) fn plan_native_layout_impl(
             es.sort_unstable();
             es.dedup();
         }
-        // 2. Detect any stencil-fallback near calls exceeding safe reach.
+        // 2. Detect any stencil-fallback near calls exceeding safe reach (parallel across `be.pool`).
         if any_stencil && m.n_ops > 0 {
+            use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
             let ops = m.ops();
-            let near_calls: u64 = order
-                .iter()
-                .filter(|&&fid| !m.native_fns.get(fid as usize).is_some_and(Option::is_some))
-                .filter_map(|&fid| stencil_op_range(ffo, ops, n_ops, fs, fid as usize))
-                .map(|(s, e)| ops[s..e].iter().filter(|op| is_near_call(op)).count() as u64)
-                .sum();
+            let near_total = AtomicU64::new(0);
+            par_chunks(be.pool, order.len(), 64, &|lo, hi| {
+                let mut local = 0u64;
+                for &fid in &order[lo..hi] {
+                    if native_fns.get(fid as usize).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    if let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, fid as usize) {
+                        local += ops[s..e].iter().filter(|op| is_near_call(op)).count() as u64;
+                    }
+                }
+                if local > 0 {
+                    near_total.fetch_add(local, Ordering::Relaxed);
+                }
+            });
+            let near_calls = near_total.load(Ordering::Relaxed);
             let safe_reach = safe_far_reach(be.far_threshold, near_calls);
             if safe_reach == 0 {
                 stencil_far_calls = true;
@@ -1703,23 +1714,34 @@ pub(crate) fn plan_native_layout_impl(
                 stencil_far_bits = vec![0u32; m.n_ops.div_ceil(32)];
                 let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
                 let tab = &be.tables;
-                for &fid in &order {
-                    if m.native_fns.get(fid as usize).is_some_and(Option::is_some) {
-                        continue;
-                    }
-                    let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, fid as usize) else { continue };
-                    let mut b = fn_word_off[fid as usize];
-                    for idx in s..e {
-                        let op = &ops[idx];
-                        if is_near_call(op) {
-                            let callee = fn_word_off.get(op.a as usize).copied().unwrap_or(u32::MAX);
-                            if callee != u32::MAX && callee.abs_diff(b) >= safe_reach {
-                                stencil_far_bits[idx >> 5] |= 1u32 << (idx & 31);
-                            }
-                        }
-                        b = b.wrapping_add(measure_op_at(ops, tab, &stencil_bh, block_first, idx, s, e, false).1);
-                    }
+                const {
+                    assert!(std::mem::size_of::<AtomicU32>() == std::mem::size_of::<u32>());
+                    assert!(std::mem::align_of::<AtomicU32>() == std::mem::align_of::<u32>());
                 }
+                // SAFETY: `stencil_far_bits` is exclusively owned here and `AtomicU32` has identical layout to `u32`;
+                // only `fetch_or` writes occur during `par_chunks` before borrowing `stencil_far_bits` again below.
+                let bits_atomic: &[AtomicU32] = unsafe {
+                    std::slice::from_raw_parts(stencil_far_bits.as_ptr() as *const AtomicU32, stencil_far_bits.len())
+                };
+                par_chunks(be.pool, order.len(), 64, &|lo, hi| {
+                    for &fid in &order[lo..hi] {
+                        if native_fns.get(fid as usize).is_some_and(Option::is_some) {
+                            continue;
+                        }
+                        let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, fid as usize) else { continue };
+                        let mut b = fn_word_off[fid as usize];
+                        for idx in s..e {
+                            let op = &ops[idx];
+                            if is_near_call(op) {
+                                let callee = fn_word_off.get(op.a as usize).copied().unwrap_or(u32::MAX);
+                                if callee != u32::MAX && callee.abs_diff(b) >= safe_reach {
+                                    bits_atomic[idx >> 5].fetch_or(1u32 << (idx & 31), Ordering::Relaxed);
+                                }
+                            }
+                            b = b.wrapping_add(measure_op_at(ops, tab, &stencil_bh, block_first, idx, s, e, false).1);
+                        }
+                    }
+                });
             }
             if stencil_far_calls || !stencil_far_bits.is_empty() {
                 lens = measure_all(stencil_far_calls, &stencil_far_bits);
@@ -3123,6 +3145,176 @@ pub(crate) fn compile_native_macho(
     tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
     tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     Ok((img_out, tm))
+}
+
+/// Complete Mach-O ARM64 compilation path with a trailing executable code cave and [`crate::patch::PatchMap`] for
+/// modules carrying `NativeFn`s (e.g. `CONCORDE_TPDE=1 --incremental`) and/or custom `func_order`.
+pub(crate) fn compile_native_macho_with_patch_map(
+    m: &ModuleBuf,
+    path: &std::path::Path,
+    cfg: crate::patch::IncrementalConfig,
+) -> Result<(crate::patch::PatchMap, CpuTimes), String> {
+    crate::macho::check_ids(m)?;
+    let t_all = Instant::now();
+    let be = CpuBackend::new().dead_strip(cfg.dead_strip);
+    let pool = be.pool;
+    let mut tm = CpuTimes::default();
+
+    let t = Instant::now();
+    let reuse_plan = cfg.dead_strip
+        && m.n_ops > 0
+        && m.strip_plan.as_deref().is_some_and(|f| !m.has_native_fns() || f.native_live.len() == m.n_funcs);
+    let owned_fs = (cfg.dead_strip && m.n_ops > 0 && !reuse_plan).then(|| Funcs::reachable(m));
+    let fs = owned_fs.as_ref().or_else(|| reuse_plan.then(|| m.strip_plan.as_deref()).flatten());
+    tm.strip_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // Keep all code in one contiguous `__TEXT.__text` section (`allow_cold_split = false`) so the reserved NOP code
+    // cave appends cleanly at `nlayout.total_words` with zero section-split complexity.
+    let t = Instant::now();
+    let nlayout = plan_native_layout_impl(&be, m, cfg.dead_strip, fs, false)?;
+    tm.funcs = m.n_funcs;
+    tm.kept_funcs = nlayout.order.len();
+    tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let cave_words = cfg.code_cave_bytes.next_multiple_of(16) / 4;
+    let ident = path.file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
+    let ident: String = ident.chars().take(40).collect();
+
+    let t = Instant::now();
+    let ubase = (m.rodata.len() as u32 + 15) & !15;
+    #[derive(Clone, Copy)]
+    struct ModRef<'a>(&'a ModuleBuf);
+    // SAFETY: `prepare_native_pre_plan` and `PatchMap` table building only read CPU-side slices of `ModuleBuf`.
+    unsafe impl Send for ModRef<'_> {}
+    unsafe impl Sync for ModRef<'_> {}
+    let mr = ModRef(m);
+    let (uplan_res, pre_plan) = std::thread::scope(|s| {
+        let live_ids = &nlayout.live_ids;
+        let fn_word_off = &nlayout.fn_word_off;
+        let pre_h = s.spawn(move || {
+            let mr = mr;
+            crate::macho::prepare_native_pre_plan(mr.0, fs, live_ids, fn_word_off)
+        });
+        let uplan_res = match m.personality {
+            Some((_, pers_at)) if !can_skip_whole_program_unwind(m, &nlayout) => {
+                build_native_unwind(&be, m, fs, &nlayout, ubase, pers_at).map(Some)
+            }
+            _ => Ok(None),
+        };
+        let pre = pre_h.join().expect("prepare_native_pre_plan panicked");
+        (uplan_res, pre)
+    });
+    let uplan = uplan_res?;
+    let img_plan = crate::macho::plan_image_for_native(m, &ident, pre_plan, uplan, None);
+    tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let t = Instant::now();
+    let code_words = nlayout.total_words as usize;
+    let total_with_cave = nlayout.total_words as u64 + cave_words as u64;
+    let l = img_plan.layout(total_with_cave, nlayout.entry_off);
+    let file_size = l[LF_FILE_SIZE as usize] as usize;
+    let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
+    let mut out = vec![0u32; file_size.div_ceil(4)];
+    let (data_relocs, unwind_recs) = {
+        // SAFETY: `out` is a uniquely owned `Vec<u32>` of length `file_size.div_ceil(4) * 4 >= file_size` bytes.
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, file_size) };
+        img_plan.write_into_out(m, &l, out_bytes)
+    };
+    tm.layout_image_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let t = Instant::now();
+    emit_native_words(&be, m, fs, &nlayout, &l, None, &mut out[text_w0..text_w0 + code_words])?;
+    out[text_w0 + code_words..text_w0 + total_with_cave as usize].fill(ARM64_NOP);
+    let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
+    reloc::apply(&data_relocs, &[], func_first, Some(&nlayout.reloc_func_off), &l, out.as_mut_ptr() as *mut u8);
+    crate::unwind::apply(&unwind_recs, |w| w, &l, out.as_mut_ptr() as *mut u8);
+    tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let t = Instant::now();
+    let nslots = l[LF_NSLOTS as usize] as usize;
+    let sig_off = l[LF_SIG_OFF as usize] as usize;
+    let hash_base = sig_off + 20 + l[LF_HASH_OFF as usize] as usize;
+    let sha_chunk = nslots.div_ceil(pool.threads() * 8).clamp(16, 128);
+    let out_bytes = out.as_mut_ptr() as usize;
+    par_chunks(pool, nslots, sha_chunk, &|lo, hi| {
+        for g in lo..hi {
+            let start = g * 4096;
+            let end = (start + 4096).min(sig_off);
+            // SAFETY: disjoint read `[start..end)` and write `[hash_base + 32*g .. +32)`.
+            unsafe {
+                let bytes = std::slice::from_raw_parts((out_bytes as *const u8).add(start), end - start);
+                let h = sha256(bytes);
+                std::ptr::copy_nonoverlapping(h.as_ptr(), (out_bytes as *mut u8).add(hash_base + 32 * g), 32);
+            }
+        }
+    });
+    tm.sha_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let text_file_off = l[LF_TEXT_OFF as usize];
+    let text_vaddr = l[LF_TEXT_VM as usize];
+    let (fns, func_word_offs) = std::thread::scope(|s2| -> Result<_, String> {
+        let live_ids = &nlayout.live_ids;
+        let fn_word_off = &nlayout.fn_word_off;
+        let fn_word_len = &nlayout.fn_word_len;
+        let pm_handle = s2.spawn(move || {
+            let mr = mr;
+            let mut fwo = vec![u32::MAX; mr.0.n_funcs];
+            let mut entries = Vec::with_capacity(live_ids.len());
+            for fid in 0..mr.0.n_funcs {
+                if !live_ids[fid] || fn_word_off[fid] == u32::MAX {
+                    continue;
+                }
+                let w_off = fn_word_off[fid];
+                fwo[fid] = w_off;
+                let code_len = fn_word_len[fid] * 4;
+                let hash = mr
+                    .0
+                    .names
+                    .get(fid)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| crate::patch::sym_hash(&format!("__fn_{fid}")), |s| crate::patch::sym_hash(s));
+                entries.push(crate::patch::PatchFnEntry {
+                    sym_hash: hash,
+                    func_id: fid as u32,
+                    file_off: text_file_off + 4 * w_off as u64,
+                    vaddr: text_vaddr + 4 * w_off as u64,
+                    code_len,
+                    slot_cap: code_len,
+                    unwind_idx: fid as u32,
+                });
+            }
+            (entries, fwo)
+        });
+        let t = Instant::now();
+        // SAFETY: `out` holds at least `file_size` initialized bytes.
+        let file_slice = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, file_size) };
+        write_file(pool, path, file_slice)?;
+        tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
+        tm.file_bytes = file_size;
+        tm.text_bytes = (total_with_cave * 4) as usize;
+        pm_handle.join().map_err(|_| "native patch map builder panicked".to_string())
+    })?;
+    let cave_off = text_file_off + 4 * nlayout.total_words as u64;
+    let cave_vaddr = text_vaddr + 4 * nlayout.total_words as u64;
+    let pm = crate::patch::PatchMap {
+        text_file_off,
+        text_vaddr,
+        rodata_vaddr: l[LF_RODATA_VM as usize],
+        got_vaddr: l[LF_GOT_VM as usize],
+        data_vaddr: l[LF_DATA_VM as usize],
+        tvars_rel: l[LF_TVARS_REL as usize],
+        code_cave_off: cave_off,
+        code_cave_vaddr: cave_vaddr,
+        code_cave_cap: 4 * cave_words as u64,
+        codesig_off: l[LF_SIG_OFF as usize],
+        cd_hash_off: hash_base as u64,
+        page_size: 4096,
+        nslots: nslots as u32,
+        fns,
+        func_word_offs,
+    };
+    tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+    Ok((pm, tm))
 }
 
 // ============================================================================

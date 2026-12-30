@@ -381,14 +381,75 @@ fn generate_short_fixed(
             None
         };
 
+    let const_val_in_fn = |f: &SsaFn, v: Val| -> Option<u64> {
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if let Inst::Const { dst, ty, val } = *inst
+                    && dst == v
+                {
+                    return Some(val & ty.mask_u64());
+                }
+            }
+        }
+        None
+    };
+    let resolve_pure_ret =
+        |f: &SsaFn, bb: BlockId, phi_vals: &[Val]| -> Option<(AbiReg, Ty, Option<u64>, Option<Val>)> {
+            let blk = &f.blocks[bb.index()];
+            if !blk.insts.iter().all(|i| matches!(i, Inst::Const { .. })) {
+                return None;
+            }
+            let Terminator::Ret(rv) = &blk.term else { return None };
+            if rv.len() != 1 {
+                return None;
+            }
+            let (reg, rty, r) = rv[0];
+            if let Some(&Inst::Const { ty, val, .. }) = blk.insts.iter().find(|i| i.dst() == Some(r)) {
+                return (ty == rty).then_some((reg, rty, Some(val & ty.mask_u64()), None));
+            }
+            if let Some(k) = blk.phis.iter().position(|p| p.dst == r) {
+                let v = *phi_vals.get(k)?;
+                if loop_defs[v.index()] || f.val_ty(v) != rty {
+                    return None;
+                }
+                return Some((reg, rty, const_val_in_fn(f, v), Some(v)));
+            }
+            if loop_defs[r.index()] || f.val_ty(r) != rty {
+                return None;
+            }
+            Some((reg, rty, const_val_in_fn(f, r), Some(r)))
+        };
+    // Branchless direct return for `is_ascii` / `is_basic_latin` / `all` / `any`: when both `hit_exit` and `test.exit`
+    // are pure 1-value `Ret` blocks returning loop-invariant values (typically `0` and `1`), fold `VecAnyTrue` straight
+    // into `ICmpImm(Eq/Ne, any, 0)` (or `Select`) + `Ret` inside `vec_bb` with ZERO branch!
+    let branchless_ret: Option<(AbiReg, Ty, (Option<u64>, Option<Val>), (Option<u64>, Option<Val>))> =
+        if let Some((hit_exit, ref hvals)) = direct_hit {
+            let miss_inv_phis: Vec<Val> = exit_phis
+                .iter()
+                .filter_map(|phi| phi.args.iter().find(|&&(pr, _)| pr == test.block).map(|a| a.1))
+                .collect();
+            if miss_inv_phis.len() == exit_phis.len()
+                && let Some((hreg, hty, hc, hv)) = resolve_pure_ret(f, hit_exit, hvals)
+                && let Some((mreg, mty, mc, mv)) = resolve_pure_ret(f, test.exit, &miss_inv_phis)
+                && hreg == mreg
+                && hty == mty
+            {
+                Some((hreg, hty, (hc, hv), (mc, mv)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     let orig_blocks = f.blocks.len();
     let orig_vals = f.val_ty.len();
     let res = (|| -> Result<(), &'static str> {
         let entry = new_block(f);
         let vec_bb = new_block(f);
         let to_scalar = new_block(f);
-        let miss_bb = new_block(f);
-        let hit_bb = direct_hit.as_ref().map(|_| new_block(f));
+        let miss_bb = branchless_ret.is_none().then(|| new_block(f));
+        let hit_bb = (branchless_ret.is_none() && direct_hit.is_some()).then(|| new_block(f));
         let mut g = Gen::new(f, p, target, vf, entry);
         g.init_entry_vals(&outside);
         let start_ptr = g.lin(&load.start, Ty::I64);
@@ -413,20 +474,42 @@ fn generate_short_fixed(
         let ptr = g.push(Ty::Ptr, |dst| Inst::Bitcast { dst, dst_ty: Ty::Ptr, src: base_i });
         let e = if is_lut { VecElem::I8 } else { p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int() };
         let hits = g.hits(s.stop, e, total_iters as u32, load.group, ptr);
-        g.any(&hits, hit_bb.unwrap_or(to_scalar), miss_bb);
-
-        g.cur = miss_bb;
-        let mut miss_phi_vals: Vec<Val> = Vec::with_capacity(exit_phis.len());
-        let n_val = (!exit_phis.is_empty() && !bottom)
-            .then(|| g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: total_iters }));
-        for phi in &exit_phis {
-            let v = phi.args.iter().find(|&&(pr, _)| pr == test.block).unwrap().1;
-            if loop_defs[v.index()] {
-                let r = rec(v).unwrap();
-                let init = g.entry_value(v);
-                miss_phi_vals.push(g.advance(init, &r, n_val.unwrap()));
+        let mut miss_phi_vals: Vec<Val> = Vec::new();
+        if let Some((rreg, rty, (hc, hv), (mc, mv))) = branchless_ret {
+            let any = g.any_val(&hits);
+            let ret_v = if rty == Ty::I8 && hc == Some(0) && mc == Some(1) {
+                g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::Eq, lhs: any, imm: 0 })
+            } else if rty == Ty::I8 && hc == Some(1) && mc == Some(0) {
+                g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::Ne, lhs: any, imm: 0 })
             } else {
-                miss_phi_vals.push(v);
+                let tval = match hv {
+                    Some(v) => v,
+                    None => g.push(rty, |dst| Inst::Const { dst, ty: rty, val: hc.unwrap() }),
+                };
+                let fval = match mv {
+                    Some(v) => v,
+                    None => g.push(rty, |dst| Inst::Const { dst, ty: rty, val: mc.unwrap() }),
+                };
+                let is_hit = g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::Ne, lhs: any, imm: 0 });
+                g.push(rty, |dst| Inst::Select { dst, ty: rty, cond: is_hit, tval, fval })
+            };
+            g.f.blocks[vec_bb.index()].term = Terminator::Ret(vec![(rreg, rty, ret_v)]);
+        } else {
+            let mbb = miss_bb.unwrap();
+            g.any(&hits, hit_bb.unwrap_or(to_scalar), mbb);
+            g.cur = mbb;
+            miss_phi_vals.reserve(exit_phis.len());
+            let n_val = (!exit_phis.is_empty() && !bottom)
+                .then(|| g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: total_iters }));
+            for phi in &exit_phis {
+                let v = phi.args.iter().find(|&&(pr, _)| pr == test.block).unwrap().1;
+                if loop_defs[v.index()] {
+                    let r = rec(v).unwrap();
+                    let init = g.entry_value(v);
+                    miss_phi_vals.push(g.advance(init, &r, n_val.unwrap()));
+                } else {
+                    miss_phi_vals.push(v);
+                }
             }
         }
         let header_inits: Vec<Val> = g.f.blocks[p.header.index()].phis.iter().map(|h| g.entry_value(h.dst)).collect();
@@ -437,19 +520,21 @@ fn generate_short_fixed(
         // Commit CFG rewiring (infallible from here).
         let f = g.f;
         f.blocks[to_scalar.index()].term = Terminator::Jump(p.header);
-        f.blocks[miss_bb.index()].term = Terminator::Jump(test.exit);
         for (i, init) in header_inits.into_iter().enumerate() {
             let h = &mut f.blocks[p.header.index()].phis[i];
             h.args.retain(|a| !outside.contains(&a.0));
             h.args.push((to_scalar, init));
         }
-        for (i, mv) in miss_phi_vals.into_iter().enumerate() {
-            f.blocks[test.exit.index()].phis[i].args.push((miss_bb, mv));
-        }
-        if let (Some(hbb), Some((hit_exit, hvals))) = (hit_bb, direct_hit) {
-            f.blocks[hbb.index()].term = Terminator::Jump(hit_exit);
-            for (i, hv) in hvals.into_iter().enumerate() {
-                f.blocks[hit_exit.index()].phis[i].args.push((hbb, hv));
+        if let Some(mbb) = miss_bb {
+            f.blocks[mbb.index()].term = Terminator::Jump(test.exit);
+            for (i, mv) in miss_phi_vals.into_iter().enumerate() {
+                f.blocks[test.exit.index()].phis[i].args.push((mbb, mv));
+            }
+            if let (Some(hbb), Some((hit_exit, hvals))) = (hit_bb, direct_hit) {
+                f.blocks[hbb.index()].term = Terminator::Jump(hit_exit);
+                for (i, hv) in hvals.into_iter().enumerate() {
+                    f.blocks[hit_exit.index()].phis[i].args.push((hbb, hv));
+                }
             }
         }
         let phis = f.blocks[p.header.index()].phis.iter().map(|p| p.dst);
@@ -936,8 +1021,8 @@ impl Gen<'_> {
         self.stop_vecs(stop, e)
     }
 
-    /// Goes to `yes` if any lane of `hits` is set, else to `no`.
-    fn any(&mut self, hits: &[Val], yes: BlockId, no: BlockId) {
+    /// Reduces `hits` to a single `I64` (`0` iff all lanes are zero, non-zero otherwise).
+    fn any_val(&mut self, hits: &[Val]) -> Val {
         let mut all = hits.to_vec();
         while all.len() > 1 {
             all = all
@@ -946,7 +1031,12 @@ impl Gen<'_> {
                 .collect();
         }
         self.need(VecOp::AnyTrue, VecElem::I8);
-        let any = self.push(Ty::I64, |dst| Inst::VecAnyTrue { dst, vec: all[0] });
+        self.push(Ty::I64, |dst| Inst::VecAnyTrue { dst, vec: all[0] })
+    }
+
+    /// Goes to `yes` if any lane of `hits` is set, else to `no`.
+    fn any(&mut self, hits: &[Val], yes: BlockId, no: BlockId) {
+        let any = self.any_val(hits);
         self.f.blocks[self.cur.index()].term = br_imm(ICmpOp::Ne, any, 0, yes, no);
     }
 

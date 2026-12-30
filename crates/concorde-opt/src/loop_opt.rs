@@ -190,8 +190,11 @@ fn run_with_attrs_pass(
 
     // Wave 127: `opt_mode` encodes `0=O0, 1=O1, 2=O2, 3=O3, 4=O4, 5=Os, 6=Oz`!
     // Never let `opt_mode >= 2` / `>= 3` trigger code-duplicating / loop-cloning / unrolling passes at `-Os=5`/`-Oz=6`!
-    // Wave 133 (`P2-1`): Skip aggressive `-O3` loop peeling on PGO-cold (`0`-sample) functions to curb cold bloat.
-    let pgo_cold = crate::pgo_profile::active_profile().is_some_and(|p| p.is_cold_func(&f.name));
+    // Wave 133 + 135 (`P2-1`): Skip aggressive `-O3` loop peeling ONLY on instrumented PGO-cold
+    // (`0`-execution) functions; under finite call-stack sampling profiles, an unprofiled function
+    // may still be hot on another phase (e.g. Stage-2 `-O0 -C debuginfo=2`) and must NOT lose `-O3`!
+    let pgo_cold =
+        crate::pgo_profile::active_profile().is_some_and(|p| !p.is_sample_based() && p.is_cold_func(&f.name));
     let speed_o2 = matches!(cfg.opt_mode, 2 | 3 | 4);
     let speed_o3 = matches!(cfg.opt_mode, 3 | 4) && !pgo_cold;
 
@@ -430,7 +433,8 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     //    strictly serial `Mul` + `Xor`/`Ror`/`Shift` recurrence!). On Apple Silicon the 4-5 cycle serial `Mul` chain
     //    already hides the single branch for free, while 4x `group()` unrolling adds +15 setup/remainder insns +
     //    callee-saved register spills on short `len = 1..3` slice hashes!
-    let pgo_cold = crate::pgo_profile::active_profile().is_some_and(|p| p.is_cold_func(&f.name));
+    let pgo_cold =
+        crate::pgo_profile::active_profile().is_some_and(|p| !p.is_sample_based() && p.is_cold_func(&f.name));
     let speed_o2 = matches!(cfg.opt_mode, 2 | 3 | 4) && !pgo_cold;
     let mut cfg_dirty = false;
     if speed_o2 {

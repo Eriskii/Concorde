@@ -224,6 +224,17 @@ __attribute__((noinline)) PathOutF resolve_segs_ool(
     }
     if (res == 0u) { o.res = res_make(RC_ERR, 0u); o.flags |= PF_UNRESOLVED; o.rest = n - i; return pathf(o, ovf); }
     PathOut tl = resolve_tail(t, d0, sw, n, i, res, cur, m, ns_last, o.flags, ovf);
+    // Edition 2015 `::krate::...` fallback to extern prelude when absent from the crate root.
+    if (w == SEG_ROOT && ed_idx == 0u && (tl.flags & PF_UNRESOLVED) != 0u && tl.rest == n - 1u
+        && (n > 2u || ns_last == NS_TYPE))
+    {
+        uint c2 = ext_find(t, cr, sw[1], ovf);
+        if (c2 != NONE) {
+            tl = resolve_tail(
+                t, d0, sw, n, 2u, res_make(RC_DEF, t.croot_def[c2]), t.croot[c2], m, ns_last, o.flags, ovf
+            );
+        }
+    }
     return pathf(tl, ovf);
 }
 

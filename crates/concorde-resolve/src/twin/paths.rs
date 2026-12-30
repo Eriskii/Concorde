@@ -485,7 +485,34 @@ pub fn resolve_segs(
     if r == 0 {
         return err(n - i, flags | pf::UNRESOLVED);
     }
-    resolve_tail(t, d0, sw, n, i, r, cur, mm, ns_last, flags, o, m)
+    let out = resolve_tail(t, d0, sw, n, i, r, cur, mm, ns_last, flags, o, m);
+    // Edition 2015 `::krate::...` (e.g. `::core::option::Option::Some` emitted by an Edition 2018+ proc-macro
+    // like `num-derive` into an Edition 2015 crate): crate root first, then extern prelude fallback.
+    if w == seg::ROOT
+        && ed_idx == 0
+        && out.flags & pf::UNRESOLVED != 0
+        && out.rest == n - 1
+        && (n > 2 || ns_last == NS_TYPE)
+    {
+        let c2 = t.ext_find(cr, sw[1], m);
+        if c2 != NONE {
+            return resolve_tail(
+                t,
+                d0,
+                sw,
+                n,
+                2,
+                res::make(res::DEF, t.croot_def[c2 as usize]),
+                t.croot[c2 as usize],
+                mm,
+                ns_last,
+                flags,
+                o,
+                m,
+            );
+        }
+    }
+    out
 }
 
 /// `resolve_qself`: `<T as Trait>::Name`, the trait path being the first `nt` segments.

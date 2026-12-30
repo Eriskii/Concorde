@@ -4170,10 +4170,12 @@ pub fn emit_ssa_prefetches_for_fn_with_features(
         return SsaPrefetchPassStats::default();
     }
     if let Some(prof) = crate::pgo_profile::active_profile() {
-        if prof.is_cold_func(&f.name) {
+        if !prof.is_sample_based() && prof.is_cold_func(&f.name) {
             return SsaPrefetchPassStats::default();
         }
-        if prof.is_hot_func(&f.name) {
+        let strong_hot = prof.is_hot_func(&f.name)
+            && (!prof.is_sample_based() || prof.self_samples(&f.name) >= 4);
+        if strong_hot {
             let mut hot_cfg = *cfg;
             hot_cfg.max_loop_insts = cfg.max_loop_insts.saturating_mul(3) / 2;
             return emit_ssa_prefetches_for_fn(f, &hot_cfg, attrs, make_prefetch);

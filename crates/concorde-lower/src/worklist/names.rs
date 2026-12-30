@@ -110,7 +110,7 @@ pub(super) fn symbols(
     }
     let use_tpde = cx.target.arch == concorde_load::Arch::Aarch64
         && !policy.mid_opt.any()
-        && !matches!(keep_mode, KeepMode::HostShare | KeepMode::IncPatch)
+        && keep_mode != KeepMode::HostShare
         && cx.prior.is_none()
         && crate::tpde_a64::tpde_enabled();
     if use_tpde {

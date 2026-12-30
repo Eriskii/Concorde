@@ -219,6 +219,7 @@ impl Expander {
     pub fn release_scratch(&mut self) {
         self.madvise_free_spare();
         let lanes = std::mem::take(&mut self.lanes);
+        let body_worker_arenas = std::mem::take(&mut self.body_worker_arenas);
         self.scr = ExpandScratch::default();
         let lexer = self.lexer.take();
         let lexer1 = self.lexer1.take();
@@ -247,14 +248,18 @@ impl Expander {
         if !concorde_cpu::is_beside() && self.pool.threads() > 1 {
             self.pool.run_claimed(&|_| crate::expand::clear_current_worker_scratch());
         }
-        let has_heavy = !lanes.is_empty() || lexer.is_some() || lexer1.is_some() || derive_lexer.is_some();
+        let has_heavy = !lanes.is_empty()
+            || !body_worker_arenas.is_empty()
+            || lexer.is_some()
+            || lexer1.is_some()
+            || derive_lexer.is_some();
         if has_heavy && !concorde_cpu::is_beside() {
             self.push_bg_drop(std::thread::spawn(move || {
                 concorde_cpu::Qos::Utility.set_current();
-                drop((lanes, lexer, lexer1, derive_lexer, resolve_cache));
+                drop((lanes, body_worker_arenas, lexer, lexer1, derive_lexer, resolve_cache));
             }));
         } else {
-            drop((lanes, lexer, lexer1, derive_lexer, resolve_cache));
+            drop((lanes, body_worker_arenas, lexer, lexer1, derive_lexer, resolve_cache));
         }
     }
 

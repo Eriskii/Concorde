@@ -659,6 +659,7 @@ pub fn select_fn_with_context_pin_for_target(
     // Compute SSA use counts and defining instruction locations for single-use intra-block pattern matching.
     let mut use_cnt = vec![0u32; n_vals];
     let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; n_vals];
+    let mut slot_used = vec![false; f.slots.len()];
     for (bi, blk) in f.blocks.iter().enumerate() {
         for phi in &blk.phis {
             for &(_, v) in &phi.args {
@@ -668,6 +669,22 @@ pub fn select_fn_with_context_pin_for_target(
             }
         }
         for (ii, inst) in blk.insts.iter().enumerate() {
+            match *inst {
+                Inst::StackAddr { slot, .. } | Inst::SlotLoad { slot, .. } | Inst::SlotStore { slot, .. } => {
+                    if let Some(u) = slot_used.get_mut(slot.index()) {
+                        *u = true;
+                    }
+                }
+                Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                    if let Some(u) = slot_used.get_mut(dst_slot.index()) {
+                        *u = true;
+                    }
+                    if let Some(u) = slot_used.get_mut(src_slot.index()) {
+                        *u = true;
+                    }
+                }
+                _ => {}
+            }
             inst.for_each_def(|d| {
                 if d.is_valid() && d.index() < n_vals {
                     def_loc[d.index()] = Some((bi, ii));
@@ -691,7 +708,12 @@ pub fn select_fn_with_context_pin_for_target(
         blocks: Vec::with_capacity(n_blocks + 8),
         vreg_class: Vec::with_capacity(n_vals + 16),
         vreg_hint: Vec::with_capacity(n_vals + 16),
-        slots: f.slots.iter().map(|s| (s.size, s.align, s.dead)).collect(),
+        slots: f
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(si, s)| (s.size, s.align, s.dead || !slot_used[si]))
+            .collect(),
         slot_offs: Vec::new(),
         out_args: f.out_args,
         has_calls: false,
@@ -861,6 +883,7 @@ pub fn select_fn_with_context_pin_for_target(
         pin_plan: pin,
         pin_info: &pin_info,
         tls_is_call,
+        blk_imms: Vec::with_capacity(8),
     };
 
     // Wave 124: Fold cross-block & all-mem-use `StackAddr`/`AddImm`/`SubImm` directly into `LdrImm`/`StrImm`/`LdrSlot`/`StrSlot`
@@ -888,9 +911,22 @@ pub(crate) struct SelCx<'a> {
     pin_plan: Option<&'a crate::prefetch::ContextPinPlan>,
     pin_info: &'a crate::prefetch::FnContextPinInfo,
     tls_is_call: bool,
+    blk_imms: Vec<(bool, u64, VReg)>,
 }
 
 impl<'a> SelCx<'a> {
+    #[inline]
+    fn materialize_imm(&mut self, out: &mut Vec<MInst>, is64: bool, val: u64) -> VReg {
+        if let Some(&(_, _, v)) = self.blk_imms.iter().find(|&&(w, x, _)| w == is64 && x == val) {
+            return v;
+        }
+        let tmp = self.mf.new_vreg(RegClass::Gpr);
+        out.push(MInst::MovImm { dst: tmp, is64, val });
+        if self.blk_imms.len() < 8 {
+            self.blk_imms.push((is64, val, tmp));
+        }
+        tmp
+    }
     #[inline]
     pub(crate) fn vreg(&self, v: Val) -> VReg {
         self.val_vreg[v.index()]
@@ -1707,6 +1743,7 @@ impl<'a> SelCx<'a> {
     }
 
     fn select_block(&mut self, bi: usize, preds: &[Vec<BlockId>]) -> Option<()> {
+        self.blk_imms.clear();
         self.premark_fusions(bi);
         let blk = &self.f.blocks[bi];
         let mut out = std::mem::take(&mut self.mf.blocks[bi].insts);
@@ -2134,6 +2171,7 @@ impl<'a> SelCx<'a> {
                 } else if let GlobalKind::Tls(tlv) = kind {
                     if self.tls_is_call {
                         self.mf.has_calls = true;
+                        self.blk_imms.clear();
                     }
                     self.mf.set_hint(d, 0);
                     out.push(MInst::TlsAddr { dst: d, tlv });
@@ -2490,8 +2528,7 @@ impl<'a> SelCx<'a> {
                         if let Some(enc) = encode_logical_imm(v, is64) {
                             out.push(MInst::LogicImm { dst: d, is64, op: aop, lhs: a, enc });
                         } else {
-                            let tmp = self.mf.new_vreg(RegClass::Gpr);
-                            out.push(MInst::MovImm { dst: tmp, is64, val: v });
+                            let tmp = self.materialize_imm(out, is64, v);
                             out.push(MInst::AluShift {
                                 dst: d,
                                 is64,
@@ -3339,6 +3376,7 @@ impl<'a> SelCx<'a> {
                 if !ret_moves.is_empty() {
                     out.push(MInst::ParCopy(ret_moves));
                 }
+                self.blk_imms.clear();
             }
             Inst::AtomicLoad { dst, ty, ord, ptr } => {
                 if !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr) {
@@ -4276,5 +4314,65 @@ mod tests {
             !b0.iter().any(|i| matches!(i, MInst::TailCall { .. })),
             "must NEVER emit raw TailCall out of a GlobalBase BoundaryRoot: {b0:?}"
         );
+    }
+
+    #[test]
+    fn wave135_unreferenced_escaped_slot_marked_dead_in_mfunc() {
+        let mut f = SsaFn::new(0, "dead_slot".into());
+        let b0 = f.new_block();
+        let s_dead = f.new_slot(64, 16, 0);
+        f.slots[s_dead.index()].escaped = true;
+        let c = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts = vec![Inst::Const { dst: c, ty: Ty::I64, val: 7 }];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c)]);
+        f.verify().unwrap();
+
+        let mf = select_fn(&f).expect("select_fn");
+        assert!(mf.slots[s_dead.index()].2, "unreferenced escaped slot must be marked dead: {:?}", mf.slots);
+    }
+
+    #[test]
+    fn wave135_blk_imms_dedup_within_block_and_cleared_across_blocks_and_calls() {
+        let mut f = SsaFn::new(0, "blk_imms_scope".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let p0 = f.new_val(Ty::I32);
+        let p1 = f.new_val(Ty::I32);
+        let x0 = f.new_val(Ty::I32);
+        let x1 = f.new_val(Ty::I32);
+        let r0 = f.new_val(Ty::I32);
+        let x2 = f.new_val(Ty::I32);
+        let x3 = f.new_val(Ty::I32);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p1, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: x0, ty: Ty::I32, op: IntBinOp::Xor, lhs: p0, imm: 45 },
+            Inst::IntBinImm { dst: x1, ty: Ty::I32, op: IntBinOp::Xor, lhs: p1, imm: 45 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I32, x0), (AbiReg::Gpr(1), Ty::I32, x1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I32, r0)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBinImm { dst: x2, ty: Ty::I32, op: IntBinOp::Xor, lhs: r0, imm: 45 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b1);
+        f.blocks[b1.index()].insts =
+            vec![Inst::IntBinImm { dst: x3, ty: Ty::I32, op: IntBinOp::Xor, lhs: x2, imm: 45 }];
+        f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, x3)]);
+        f.verify().unwrap();
+
+        let mf = select_fn(&f).expect("select_fn");
+        let b0_mov45 =
+            mf.blocks[0].insts.iter().filter(|i| matches!(i, MInst::MovImm { val: 45, .. })).count();
+        let b1_mov45 =
+            mf.blocks[1].insts.iter().filter(|i| matches!(i, MInst::MovImm { val: 45, .. })).count();
+        assert_eq!(
+            b0_mov45, 2,
+            "expected 1 shared MovImm(45) before Call + 1 fresh after Call: {:?}",
+            mf.blocks[0].insts
+        );
+        assert_eq!(b1_mov45, 1, "expected fresh MovImm(45) in successor block: {:?}", mf.blocks[1].insts);
     }
 }

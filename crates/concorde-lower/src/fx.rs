@@ -94,7 +94,6 @@ pub struct CoroObj {
 pub struct CoroFx {
     pub flavor: u32,
     pub env: Slot,
-    pub too_aligned: bool,
     pub immovable: bool,
     pub objs: Vec<CoroObj>,
     pub n_up: u32,
@@ -180,6 +179,7 @@ pub struct FxScratch {
     pub panics: Vec<crate::panic::PanicSite>,
     pub far_ops: Vec<usize>,
     pub far_objs: Vec<(u32, u32)>,
+    pub over_align_masks: Vec<(u32, Option<Slot>, Slot)>,
     pub huge_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub temp_moved: FxMap<Slot, Vec<(u32, u32)>>,
@@ -204,7 +204,8 @@ macro_rules! for_scratch_fields {
     ($m:ident) => {
         $m!(
             locals, lflag, temps, or_sel, or_force, guard_ptrs, guard_aliased, guard_refs, cap_ents,
-            loops, flags, panics, far_ops, far_objs, huge_ops, tmemo, temp_moved, box_temps, fields_only,
+            loops, flags, panics, far_ops, far_objs, over_align_masks, huge_ops, tmemo, temp_moved, box_temps,
+            fields_only,
             open_temps, dropping, part_flags, pads, pending_pads, replace_pads, pad_live_buf, pad_key_buf, arg_ents, or_alias, level_stack,
             built_args
         )
@@ -270,6 +271,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub body_blk: Block,
     /// Op index of `begin_body`'s `OP_BR init_blk` (patched to `OP_NOP` in `finish` when `flags` is empty).
     pub init_br_op: usize,
+    /// Op index of `init_blk`'s trailing `OP_BR body_blk` (patched by `coro_patch`
+    /// when unsaved `align > 16` locals exist).
+    pub init_end_br: usize,
     pub panics: Vec<crate::panic::PanicSite>,
     pub caller_loc: Option<Slot>,
     pub site: u32,
@@ -278,6 +282,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub far_align: u32,
     pub far_ops: Vec<usize>,
     pub far_objs: Vec<(u32, u32)>,
+    /// Per-distinct-`align` (`align > 16`) mask constant slots `(align, add_k, mask_k)`
+    /// materialized once in `init_blk`.
+    pub over_align_masks: Vec<(u32, Option<Slot>, Slot)>,
     pub huge_size: u64,
     pub huge_align: u32,
     pub huge_ops: Vec<usize>,
@@ -440,6 +447,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             init_blk,
             body_blk,
             init_br_op: 0,
+            init_end_br: 0,
             panics: sc.panics,
             caller_loc: None,
             site: u32::MAX,
@@ -448,6 +456,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             far_align: 16,
             far_ops: sc.far_ops,
             far_objs: sc.far_objs,
+            over_align_masks: sc.over_align_masks,
             huge_size: 0,
             huge_align: 16,
             huge_ops: sc.huge_ops,
@@ -724,6 +733,66 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.b.place(self.body_blk);
     }
 
+    /// Emits dynamic alignment `ptr = (frameaddr(raw_off) + (align - 1)) & !(align - 1)` inline at allocation for an
+    /// over-aligned (`align > 16`) non-coroutine stack local so dead branches never pin `StackAddr`s in `init_blk`.
+    pub(crate) fn emit_over_aligned_inline(&mut self, ptr_slot: Slot, raw_off: u32, align: u32) {
+        let mask = align - 1;
+        let raw_p = self.tmp(TY_PTR);
+        let op_idx = self.b.m.n_ops;
+        self.b.op(OP_FRAMEADDR, TY_PTR, 0, raw_p, raw_off, 0);
+        self.far_ops.push(op_idx);
+        let (add_k, mask_k) = match self.over_align_masks.iter().find(|&&(a, _, _)| a == align) {
+            Some(&(_, ak, mk)) => (ak, mk),
+            None => {
+                let ak = (mask >= 4096).then(|| self.tmp(TY_I64));
+                let mk = self.tmp(TY_I64);
+                self.over_align_masks.push((align, ak, mk));
+                (ak, mk)
+            }
+        };
+        let sum = self.tmp(TY_I64);
+        if let Some(ak) = add_k {
+            self.b.bin(OP_ADD, TY_I64, sum, raw_p, ak);
+        } else {
+            self.b.imm(OP_ADDI, TY_I64, sum, raw_p, mask);
+        }
+        self.b.bin(OP_AND, TY_I64, ptr_slot, sum, mask_k);
+    }
+
+    /// Emits dynamic alignment `ptr = (frameaddr(off) + (align - 1)) & !(align - 1)` for over-aligned (`align > 16`)
+    /// coroutine frame objects inside `coro_live`'s `align_blk`, reusing mask constants per distinct `align`.
+    pub(crate) fn emit_over_aligned(&mut self, entries: &[(Slot, u32, u32)], record_far_ops: bool) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut consts: Vec<(u32, Option<Slot>, Slot)> = Vec::new();
+        for &(ptr_slot, raw_off, align) in entries {
+            let mask = align - 1;
+            let raw_p = self.tmp(TY_PTR);
+            let op_idx = self.b.m.n_ops;
+            self.b.op(OP_FRAMEADDR, TY_PTR, 0, raw_p, raw_off, 0);
+            if record_far_ops {
+                self.far_ops.push(op_idx);
+            }
+            let (add_k, mask_k) = match consts.iter().find(|&&(a, _, _)| a == align) {
+                Some(&(_, ak, mk)) => (ak, mk),
+                None => {
+                    let ak = (mask >= 4096).then(|| self.b.konst_new(TY_I64, mask as u64));
+                    let mk = self.b.konst_new(TY_I64, !(mask as u64));
+                    consts.push((align, ak, mk));
+                    (ak, mk)
+                }
+            };
+            let sum = self.tmp(TY_I64);
+            if let Some(ak) = add_k {
+                self.b.bin(OP_ADD, TY_I64, sum, raw_p, ak);
+            } else {
+                self.b.imm(OP_ADDI, TY_I64, sum, raw_p, mask);
+            }
+            self.b.bin(OP_AND, TY_I64, ptr_slot, sum, mask_k);
+        }
+    }
+
     /// Ends the function: the panic blocks of checks, the landing pads, then the zeroing of drop flags in the init
     /// block, which jumps back to the body (elided completely when no drop flags exist on non-coro functions).
     pub fn finish(mut self) -> R<()> {
@@ -734,7 +803,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         self.emit_panics()?;
         self.emit_pads()?;
-        if self.flags.is_empty() && self.coro.is_none() && self.init_br_op != 0 {
+        if self.flags.is_empty() && self.over_align_masks.is_empty() && self.coro.is_none() && self.init_br_op != 0 {
             self.b.m.ops.as_mut_slice()[self.init_br_op] =
                 concorde_codegen::ir::Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
             self.b.place(self.init_blk);
@@ -750,6 +819,14 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                     self.b.copy(TY_I8, f, z);
                 }
             }
+            for &(align, add_k, mask_k) in &self.over_align_masks {
+                let mask = (align - 1) as u64;
+                if let Some(ak) = add_k {
+                    self.b.konst(TY_I64, ak, mask);
+                }
+                self.b.konst(TY_I64, mask_k, !mask);
+            }
+            self.init_end_br = self.b.m.n_ops;
             self.b.br(self.body_blk);
             self.b.block();
         }

@@ -496,7 +496,10 @@ impl Expander {
             let mut pending = std::mem::take(&mut self.body_pending);
             let todo: Vec<_> = pending
                 .extract_if(start.., |&mut n| {
-                    matches!(self.arena.kind(n as usize), k::TY_MACRO | k::PAT_MACRO) && !self.under_body_leaf(n)
+                    let kd = self.arena.kind(n as usize);
+                    (matches!(kd, k::TY_MACRO | k::PAT_MACRO) && !self.under_body_leaf(n))
+                        || (matches!(kd, k::E_MACRO | k::STMT_MACRO | k::TY_MACRO | k::PAT_MACRO)
+                            && self.in_header_const(n))
                 })
                 .collect();
             start = pending.len();
@@ -700,6 +703,27 @@ impl Expander {
                 return true;
             }
             if (k::FN_BODY..=94).contains(&pk) || pk == k::E_BLOCK {
+                return false;
+            }
+            p = self.arena.parent[p as usize];
+        }
+        false
+    }
+
+    /// Whether `n` lies inside an already-parsed header anonymous const (`ARRAY_LEN`, `DISCR`, `CONST_ARG`), such as
+    /// `0 + $crate::custom_punctuation_len!(lenient, -)` produced when `syn::custom_punctuation_repr!` expands a
+    /// header `TY_MACRO` with `ENTRY_TYPE`.
+    fn in_header_const(&self, n: u32) -> bool {
+        let mut p = self.arena.parent[n as usize];
+        for _ in 0..self.arena.len() {
+            if p == NONE {
+                break;
+            }
+            let pk = self.arena.kind(p as usize);
+            if matches!(pk, 92..=94) {
+                return !self.under_body_leaf(p);
+            }
+            if matches!(pk, k::FN_BODY | 91) {
                 return false;
             }
             p = self.arena.parent[p as usize];

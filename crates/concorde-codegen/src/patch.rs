@@ -329,6 +329,9 @@ pub fn compile_with_patch_map(
     path: &Path,
     cfg: IncrementalConfig,
 ) -> Result<(PatchMap, CpuTimes), String> {
+    if m.has_native_fns() || !m.func_order.is_empty() {
+        return crate::native::compile_native_macho_with_patch_map(m, path, cfg);
+    }
     check_ids(m)?;
     #[derive(Clone, Copy)]
     struct ModRef<'a>(&'a ModuleBuf);
@@ -1490,5 +1493,54 @@ mod tests {
             encode_arm64_trampoline(0x1_0000_0000, 0x1_0900_0340, 8, 3),
             Err(PatchError::SlotTooSmall { sym_hash: 3, slot_cap: 8 })
         );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn wave135_native_tpde_compile_with_patch_map_and_incremental_patch_executes_natively() {
+        let dir = std::env::temp_dir().join(format!("concorde-patch-native-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin0 = dir.join("app_v0");
+        let bin1 = dir.join("app_v1");
+
+        // 1. Cold build with a pre-compiled ARM64 `NativeFn` for `helper(x) = x + 32` (`add x0, x0, #32; ret`)
+        //    and stencil `main` calling `helper(10)` -> exit code 42.
+        let mut m0 = build_helper_module(32);
+        let helper_native = crate::ir::NativeFn {
+            words: vec![0x9100_8000, 0xD65F_03C0], // add x0, x0, #32; ret
+            ..Default::default()
+        };
+        m0.native_fns.resize(m0.n_funcs, None);
+        m0.native_fns[1] = Some(helper_native);
+
+        let (mut pm, _tm) = compile_with_patch_map(&m0, &bin0, IncrementalConfig::default()).unwrap();
+        let st0 = std::process::Command::new(&bin0).status().unwrap();
+        assert_eq!(st0.code(), Some(42), "native TPDE cold build must exit 10 + 32 = 42");
+
+        // 2. Incrementally patch `helper` from an 8-byte NativeFn to a larger stencil IR function (`x + 55`) so it
+        //    relocates into the reserved code cave with a 4-byte `b <cave>` trampoline at the NativeFn entry.
+        let m1 = build_helper_module(55);
+        let h_start = m1.func_first_op.as_slice()[1] as usize;
+        let h_ops = &m1.ops()[h_start..];
+        let rep = patch_macho_ir_fns(
+            &bin0,
+            &bin1,
+            &mut pm,
+            &[PatchedIrFn {
+                sym_hash: sym_hash("_helper"),
+                ops: h_ops,
+                block_first: &[],
+                raw_a64: &[],
+                extra_rodata: &[],
+                base_rodata_len: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(rep.patched_via_cave, 1);
+        let st1 = std::process::Command::new(&bin1).status().unwrap();
+        assert_eq!(st1.code(), Some(65), "incrementally patched NativeFn must exit 10 + 55 = 65");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

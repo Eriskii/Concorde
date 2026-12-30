@@ -207,6 +207,26 @@ pub fn is_check_only(args: &[String]) -> bool {
     !has_link && has_meta
 }
 
+fn is_non_primary_dep_mixed_lib_inner(types: &[String], test: bool, has_pkg: bool, is_primary: bool) -> bool {
+    !test
+        && has_pkg
+        && !is_primary
+        && types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib"))
+        && types.iter().any(|t| matches!(t.as_str(), "cdylib" | "staticlib"))
+}
+
+/// Whether `types` represents a non-primary Cargo dependency declaring both a Rust library (`lib`/`rlib`) and a
+/// C-ABI library (`cdylib`/`staticlib`, e.g. `iroh`/`iroh-relay` when linked as deps of a binary): downstream Rust
+/// crates only consume its `lib`/`rlib` manifest, so compiling full native `cdylib`/`staticlib` artifacts is skipped.
+fn is_non_primary_dep_mixed_lib(types: &[String], test: bool) -> bool {
+    is_non_primary_dep_mixed_lib_inner(
+        types,
+        test,
+        std::env::var_os("CARGO_PKG_NAME").is_some(),
+        std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
+    )
+}
+
 /// Whether the rustc command line `args` builds a compiled artifact (`bin`, `cdylib`, `staticlib`, `--test`, or a
 /// `cargo check` primary library package): versions, print requests, and dependency library manifests do not (nor use
 /// the GPU).
@@ -219,6 +239,9 @@ pub fn builds_program(args: &[String]) -> bool {
         return true;
     }
     let types = list(args, "--crate-type");
+    if is_non_primary_dep_mixed_lib(&types, false) {
+        return false;
+    }
     if types.is_empty() || types.iter().any(|t| matches!(t.as_str(), "bin" | "cdylib" | "staticlib")) {
         return true;
     }
@@ -663,6 +686,8 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     let check_only = !wants("link") && wants("metadata");
     let compiled_kind = if test || types.iter().any(|t| t == "bin") {
         Some((OutputKind::Bin, "bin"))
+    } else if is_non_primary_dep_mixed_lib(&types, test) {
+        None
     } else if types.iter().any(|t| t == "cdylib") {
         Some((OutputKind::Cdylib, "cdylib"))
     } else if types.iter().any(|t| t == "staticlib") {
@@ -672,13 +697,27 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     };
     let primary_lib_check = compiled_kind.is_none() && check_only && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some();
     if compiled_kind.is_none() && !primary_lib_check {
-        let ty = types.first().cloned().unwrap_or_else(|| "lib".into());
+        let ty = types
+            .iter()
+            .find(|t| matches!(t.as_str(), "lib" | "rlib"))
+            .or_else(|| types.first())
+            .cloned()
+            .unwrap_or_else(|| "lib".into());
         // A library: its manifest under each name asked for, nothing compiled.
         let mut written = vec![];
         if wants("link") {
-            // rustc's file of the type: `.rlib`, or `.dylib`/`.so` for a proc-macro/dylib crate.
-            let p = explicit("link").unwrap_or_else(|| named(file_name(&ty, &name, &extra, cfg.target), ""));
-            written.push((p, "link"));
+            if let Some(p) = explicit("link") {
+                written.push((p, "link"));
+            } else if types.is_empty() {
+                written.push((named(file_name(&ty, &name, &extra, cfg.target), ""), "link"));
+            } else {
+                for t in &types {
+                    let p = named(file_name(t, &name, &extra, cfg.target), "");
+                    if !written.iter().any(|(ep, _)| *ep == p) {
+                        written.push((p, "link"));
+                    }
+                }
+            }
         }
         if wants("metadata") {
             written.push((meta_path(), "metadata"));
@@ -1052,5 +1091,20 @@ mod tests {
             Err((_, e)) => panic!("default bin job failed: {e}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_primary_dep_mixed_lib_cdylib_predicate() {
+        let mixed = v(&["lib", "cdylib"]);
+        let mixed_s = v(&["rlib", "staticlib"]);
+        let cdylib_only = v(&["cdylib"]);
+        let lib_only = v(&["lib"]);
+        assert!(is_non_primary_dep_mixed_lib_inner(&mixed, false, true, false));
+        assert!(is_non_primary_dep_mixed_lib_inner(&mixed_s, false, true, false));
+        assert!(!is_non_primary_dep_mixed_lib_inner(&mixed, false, true, true));
+        assert!(!is_non_primary_dep_mixed_lib_inner(&mixed, false, false, false));
+        assert!(!is_non_primary_dep_mixed_lib_inner(&mixed, true, true, false));
+        assert!(!is_non_primary_dep_mixed_lib_inner(&cdylib_only, false, true, false));
+        assert!(!is_non_primary_dep_mixed_lib_inner(&lib_only, false, true, false));
     }
 }

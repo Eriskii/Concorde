@@ -539,11 +539,7 @@ pub fn compile_incremental_patch_map(
     undo: Option<&mut Undo>,
     use_gpu: bool,
 ) -> Result<(Vec<Rejected>, Option<concorde_codegen::patch::PatchMap>, bool), String> {
-    if !m.has_native_fns()
-        && m.func_order.is_empty()
-        && target.is_host()
-        && output_kind == crate::pipeline::OutputKind::Bin
-    {
+    if target.is_host() && output_kind == crate::pipeline::OutputKind::Bin {
         let old = format!("{out}.old-{}", std::process::id());
         if std::fs::rename(out, &old).is_ok() {
             let h = std::thread::spawn(move || std::fs::remove_file(old));

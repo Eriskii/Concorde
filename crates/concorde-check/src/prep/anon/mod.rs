@@ -631,9 +631,8 @@ impl Rw<'_, '_> {
         {
             return p;
         }
-        if d.kind(n) == k::TY_PATH
-            && let Some(rs) = self.paths.get(n)
-        {
+        let path_res = (d.kind(n) == k::TY_PATH).then(|| self.paths.get(n)).flatten();
+        if let Some(rs) = path_res {
             match res::class(rs) {
                 res::SELF_TY_ALIAS => {
                     if let Some(&(old, new)) = self.impl_self.get(&res::payload(rs))
@@ -753,30 +752,44 @@ impl Rw<'_, '_> {
         };
         let mut kids = vec![];
         tcx.kids(t, &mut kids);
-        let mut new = kids.clone();
+        let mut new: Option<Vec<u32>> = None;
+        let is_adt = tcx.kind(t) == tk::ADT;
         for (i, &c) in kids.iter().enumerate() {
             if let Some(&m) = syn.get(i) {
                 if m != u32::MAX {
-                    new[i] = self.walk_kid(tcx, c, m);
+                    let nc = self.walk_kid(tcx, c, m);
+                    if nc != c {
+                        new.get_or_insert_with(|| kids.clone())[i] = nc;
+                    }
                 }
-            } else if tcx.kind(t) == tk::ADT
-                && self
-                    .paths
-                    .get(n)
-                    .is_none_or(|rs| res::class(rs) == res::DEF && res::payload(rs) == tcx.ent(t)[1])
-                && let Some(dt) = param_default_of(self.facts, tcx.ent(t)[1], i as u32)
-                && if c & CONST_TAG != 0 {
-                    is_expr(tcx, c) && dt & CONST_TAG != 0 && !is_expr(tcx, dt)
+            } else if is_adt {
+                let prefix_changed = new.is_some();
+                let cand = if c & CONST_TAG != 0 {
+                    is_expr(tcx, c)
                 } else {
-                    (new[..i] != kids[..i] || has_candidate_with_memo(tcx, c, self.memo))
-                        && dt & CONST_TAG == 0
-                        && !has_candidate_with_memo(tcx, dt, self.memo)
+                    prefix_changed || has_candidate_with_memo(tcx, c, self.memo)
+                };
+                if cand
+                    && path_res.is_none_or(|rs| res::class(rs) == res::DEF && res::payload(rs) == tcx.ent(t)[1])
+                    && let Some(dt) = param_default_of(self.facts, tcx.ent(t)[1], i as u32)
+                    && if c & CONST_TAG != 0 {
+                        dt & CONST_TAG != 0 && !is_expr(tcx, dt)
+                    } else {
+                        dt & CONST_TAG == 0 && !has_candidate_with_memo(tcx, dt, self.memo)
+                    }
+                {
+                    let args_before = new.as_deref().unwrap_or(&kids);
+                    let nc = tcx.subst(dt, &args_before[..i]);
+                    if nc != c {
+                        new.get_or_insert_with(|| kids.clone())[i] = nc;
+                    }
                 }
-            {
-                new[i] = tcx.subst(dt, &new[..i]);
             }
         }
-        if new == kids { t } else { tcx.rebuild(t, &new) }
+        match new {
+            Some(ref new) => tcx.rebuild(t, new),
+            None => t,
+        }
     }
 
     fn subst_alias_node(&mut self, tcx: &mut Tcx, alias: u32, at: u32, n: u32, ng: usize) -> Option<u32> {

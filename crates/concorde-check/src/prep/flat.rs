@@ -340,7 +340,10 @@ fn take(
     // as workers write and avoiding the 22+ MB `Vec<Vec<Option<Body>>>` staging buffer + second `move_kept` copy).
     let n = picked.len();
     let mut slots = InPlaceBodies::<Body>::new(n);
-    let n_blocks = n.div_ceil(TAKE_BLOCK);
+    // Fine 64-body blocks when flattening ASTs from scratch (`pre.is_none()`, e.g. `rustc-main`'s 76k workspace
+    // bodies) prevent coarse-block tail stragglers; fast `PreFlat` moves keep the larger 512-body `TAKE_BLOCK`.
+    let block = if pre.is_some() { TAKE_BLOCK } else { FLATTEN_BLOCK };
+    let n_blocks = n.div_ceil(block);
     if n_blocks > 0 {
         let base = SendPtr(slots.buf.as_mut_ptr());
         let present = SendPtr(slots.present.as_mut_ptr());
@@ -351,8 +354,8 @@ fn take(
                 if bi >= n_blocks {
                     break;
                 }
-                let lo = bi * TAKE_BLOCK;
-                let hi = (lo + TAKE_BLOCK).min(n);
+                let lo = bi * block;
+                let hi = (lo + block).min(n);
                 let (mut taken_n, mut missed_n) = (0usize, 0usize);
                 for (off, pk) in picked[lo..hi].iter().enumerate() {
                     let &(d, fnode, leaf) = pk;
@@ -441,8 +444,12 @@ fn take(
 }
 
 /// Picks per unit of work of the take (`prepare_flat`): a take is a lookup and a move, so blocks are larger than
-/// `BLOCK`.
+/// `FLATTEN_BLOCK`.
 const TAKE_BLOCK: usize = 512;
+
+/// Picks per unit of work when flattening ASTs from scratch (`pre.is_none()`): fine enough to balance mega-bodies
+/// across all workers without tail straggling.
+const FLATTEN_BLOCK: usize = 64;
 
 /// Defs per block of the pick (`prepare_flat`).
 const PICK_BLOCK: usize = 2048;

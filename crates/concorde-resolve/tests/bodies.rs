@@ -685,3 +685,32 @@ fn edition_2015_block_use_resolves_from_crate_root_like_bincode() {
     assert_eq!(b.get("ErrorKind::InvalidUtf8Encoding", 0), "variant t::error::ErrorKind::InvalidUtf8Encoding");
     bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
 }
+
+#[test]
+fn wave135_edition_2015_root_extern_prelude_fallback_and_crate_root_shadowing() {
+    let dir = tmp_dir("bodies_ed2015_root_extern_fallback");
+    let dep = write_crate(
+        &dir,
+        "dep",
+        &[("lib.rs", "pub mod option { pub enum Opt { Some, None } }")],
+        2021,
+        &[],
+    );
+    let shad = write_crate(&dir, "shad", &[("lib.rs", "pub struct FromExt;")], 2021, &[]);
+    let src = "
+        pub mod shad { pub struct FromRoot; }
+        use ::dep::option::Opt as RootUseOpt;
+        pub fn mk() -> ::dep::option::Opt {
+            let _a: RootUseOpt = ::dep::option::Opt::None;
+            let _b: ::shad::FromRoot = ::shad::FromRoot;
+            ::dep::option::Opt::Some
+        }
+    ";
+    let t = write_crate(&dir, "t", &[("lib.rs", src)], 2015, &[("dep", 0), ("shad", 1)]);
+    let b = bodies_of(vec![dep, shad, t]);
+    assert_eq!(b.get("::dep::option::Opt::Some", 0), "variant dep::option::Opt::Some");
+    assert_eq!(b.get("::dep::option::Opt::None", 0), "variant dep::option::Opt::None");
+    assert_eq!(b.get("RootUseOpt", 0), "enum dep::option::Opt");
+    assert_eq!(b.get("::shad::FromRoot", 0), "struct t::shad::FromRoot");
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+}

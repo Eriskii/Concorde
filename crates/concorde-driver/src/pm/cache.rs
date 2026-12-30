@@ -479,6 +479,8 @@ pub(super) fn lookup(dir: &Path, key: u128) -> Option<CachedHost> {
     if !all_inputs_unchanged(&meta.inputs) {
         return None;
     }
+    crate::store::touch_mtime(&host_path);
+    crate::store::touch_mtime(&meta_path);
     if std::env::var_os("CONCORDE_PM_LOG").is_some() {
         eprintln!(
             "[pm-cache] HIT {key:032x} ({} macros, {} tracked inputs)",
@@ -560,6 +562,10 @@ pub(super) fn store_with_cap(
     input_paths: &[PathBuf],
     max_entries: usize,
 ) -> Result<(), String> {
+    let exe_len = std::fs::metadata(src_exe).map_or(0, |m| m.len());
+    if crate::store::non_world_max_entry_bytes().is_some_and(|cap| exe_len > cap) {
+        return Ok(());
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (host_path, meta_path, _) = entry_paths(dir, key);
     let inputs = inc::stamp_files_parallel(input_paths)?;
@@ -568,6 +574,9 @@ pub(super) fn store_with_cap(
     let meta_bytes = encode_meta(key, inc::compiler_exe_id(), &host_stamp, decls, serial_crates, &inputs);
     atomic_write_bytes(&meta_path, &meta_bytes)?;
     prune_old_entries(dir, key, max_entries);
+    if let Some(store) = crate::store::Store::open_default().filter(|s| s.pm_dir() == dir) {
+        store.enforce_budget(&[&host_path, &meta_path]);
+    }
     if std::env::var_os("CONCORDE_PM_LOG").is_some() {
         eprintln!(
             "[pm-cache] STORE {key:032x} ({} macros, {} tracked inputs, {} bytes)",

@@ -30,7 +30,6 @@ impl CoroFx {
         CoroFx {
             flavor: COLOUR,
             env: 0,
-            too_aligned: false,
             immovable: true,
             objs: vec![],
             n_up: 0,

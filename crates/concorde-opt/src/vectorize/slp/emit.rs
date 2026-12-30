@@ -397,6 +397,38 @@ impl Writer<'_> {
                 v
             }
             Kind::Gather => {
+                // Fast path: 1-lane-off `VecExtract` patch (e.g. `Vec3A` `[v[0], v[1], v[2], v[2]]` -> 1 `VecInsert`)!
+                if node.lanes.len() >= 2 && node.lanes.len() * e.bits() as usize == 128 {
+                    let mut base: Option<Val> = None;
+                    let mut diff: Option<usize> = None;
+                    let mut ok = true;
+                    for (k, &a) in node.lanes.iter().enumerate() {
+                        let is_match = matches!(a, Arg::Val(x) if matches!(
+                            self.defs.inst(self.f, x),
+                            Some(&Inst::VecExtract { elem: e2, vec, lane, .. })
+                                if e2.bits() == e.bits() && lane as usize == k && base.is_none_or(|b| b == vec)
+                        ));
+                        if is_match {
+                            if let Arg::Val(x) = a
+                                && let Some(&Inst::VecExtract { vec, .. }) = self.defs.inst(self.f, x)
+                            {
+                                base = Some(vec);
+                            }
+                        } else if diff.is_none() {
+                            diff = Some(k);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && let (Some(bv), Some(dk)) = (base, diff) {
+                        let bval = self.val(bv);
+                        let dval = self.arg(node.lanes[dk], e);
+                        let v = self.insert(e, bval, dk as u8, dval);
+                        self.vals[n] = Some(v);
+                        return v;
+                    }
+                }
                 let mut v = Val::INVALID;
                 for (k, &a) in node.lanes.iter().enumerate() {
                     let val = self.arg(a, e);
@@ -796,9 +828,17 @@ impl Writer<'_> {
                 }
             }
             Shape::MaskNonZero => {
-                let zero = self.konst(VecElem::I8, 0, 0);
-                let eq = self.bin(VecElem::I8, B::CmEq, a[0], zero);
-                self.un(VecElem::I8, U::Not, eq)
+                if let Kind::Splat(cond) = self.p.nodes[node.args[0]].kind {
+                    let zero = self.push(Ty::I32, |d| Inst::Const { dst: d, ty: Ty::I32, val: 0 });
+                    let all1 = self.push(Ty::I32, |d| Inst::Const { dst: d, ty: Ty::I32, val: u32::MAX as u64 });
+                    let m32 =
+                        self.push(Ty::I32, |d| Inst::Select { dst: d, ty: Ty::I32, cond, tval: all1, fval: zero });
+                    self.vec(|dst| Inst::VecSplat { dst, elem: VecElem::I32, src: m32 })
+                } else {
+                    let zero = self.konst(VecElem::I8, 0, 0);
+                    let eq = self.bin(VecElem::I8, B::CmEq, a[0], zero);
+                    self.un(VecElem::I8, U::Not, eq)
+                }
             }
             Shape::MaskWiden(from) => {
                 if self.p.has_ext_lo_s {
@@ -819,7 +859,12 @@ impl Writer<'_> {
             Shape::Select => {
                 let not = self.is_inverted(node.args[0]);
                 let (t, f) = if not { (a[2], a[1]) } else { (a[1], a[2]) };
-                self.vec(|dst| Inst::VecBsl { dst, mask: a[0], tval: t, fval: f })
+                let f_arg = if not { node.args[1] } else { node.args[2] };
+                if self.p.consts[f_arg] == Some((0, 0)) {
+                    self.bin(VecElem::I8, B::And, t, a[0])
+                } else {
+                    self.vec(|dst| Inst::VecBsl { dst, mask: a[0], tval: t, fval: f })
+                }
             }
             Shape::Widen(from, signed) => self.widen(from, e, signed, a[0]),
             Shape::Narrow(from) => {
@@ -846,8 +891,9 @@ impl Writer<'_> {
     /// A constant with the given lanes, repeated beyond those of `node`.
     fn lanes(&mut self, node: &Node, lane: impl Fn(usize) -> u64) -> Val {
         let (bits, mut all) = (node.elem.bits(), 0u128);
+        let n = if node.lanes.is_empty() { node.members.len() } else { node.lanes.len() };
         for i in 0..128 / bits {
-            all |= (lane(i as usize % node.members.len()) as u128) << (i * bits);
+            all |= (lane(i as usize % n) as u128) << (i * bits);
         }
         self.konst(node.elem, all as u64, (all >> 64) as u64)
     }

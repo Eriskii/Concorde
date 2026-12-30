@@ -1119,10 +1119,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 rec(op.b.checked_add(ts)?, ts, &mut intervals, &mut max_byte)?;
             }
             OP_SIMD64 => {
-                let is_16b = (op.ty == TY_I128 && sub <= 7)
-                    || (op.ty == TY_I8 && sub <= 4)
-                    || (op.ty == TY_I16 && sub <= 2)
-                    || (op.ty == TY_I32 && sub <= 7);
+                let is_16b = matches!(op.ty, TY_I128 | TY_I8 | TY_I16 | TY_I32) && sub <= 7;
                 if is_16b {
                     rec(op.d, 8, &mut intervals, &mut max_byte)?;
                     rec(op.d.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
@@ -2390,77 +2387,134 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     }
                     idx += blen - 1;
                 }
-                OP_SIMD64
-                    if (op.ty == TY_I128 && sub <= 7)
-                        || (op.ty == TY_I8 && sub <= 4)
-                        || (op.ty == TY_I16 && sub <= 2)
-                        || (op.ty == TY_I32 && sub <= 7) =>
-                {
+                OP_SIMD64 if matches!(op.ty, TY_I128 | TY_I8 | TY_I16 | TY_I32) && sub <= 7 => {
                     // 16-byte x86 SSE2/SSSE3/AVX2 lane ops:
                     // - `TY_I128`: `0: pshufb`, `1: psubusb`, `2: pmaddubsw`, `3: pmaddwd`,
                     //              `4: pavgb`, `5: pmulhuw`, `6: paddusb`, `7: psubsb`.
-                    // - `TY_I8`:   `0: paddsb`, `1: paddb`, `2: pcmpgtb`, `3: pcmpeqb`, `4: psubb`.
-                    // - `TY_I16`:  `0: pmullw`, `1: paddw`, `2: psubw`.
+                    // - `TY_I8`:   `0: paddsb`, `1: paddb`, `2: pcmpgtb`, `3: pcmpeqb`, `4: psubb`,
+                    //              `5: psrld`, `6: pslld`, `7: psrad` (const count in `op.b`).
+                    // - `TY_I16`:  `0: pmullw`, `1: paddw`, `2: psubw`, `3: paddd`, `4: psubd`,
+                    //              `5: pcmpeqd`, `6: pcmpgtd`, `7: paddq`.
                     // - `TY_I32`:  `0: punpckldq`, `1: punpckhdq`, `2: punpcklbw`, `3: punpckhbw`,
                     //              `4: punpcklwd`, `5: punpckhwd`, `6: punpcklqdq`, `7: punpckhqdq`.
                     let a_lo = emit_slot_load(&mut f, cur_bb, op.a, Ty::I64)?;
                     let a_hi = emit_slot_load(&mut f, cur_bb, op.a + 8, Ty::I64)?;
-                    let b_lo = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
-                    let b_hi = emit_slot_load(&mut f, cur_bb, op.b + 8, Ty::I64)?;
-                    let (va0, va, vb0, vb, res) = (
-                        f.new_val(Ty::V128),
-                        f.new_val(Ty::V128),
-                        f.new_val(Ty::V128),
-                        f.new_val(Ty::V128),
-                        f.new_val(Ty::V128),
-                    );
+                    let (va0, va, res) = (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
                     let (r_lo, r_hi) = (f.new_val(Ty::I64), f.new_val(Ty::I64));
                     let insts = &mut f.blocks[cur_bb].insts;
                     insts.push(Inst::VecSplat { dst: va0, elem: VecElem::I64, src: a_lo });
                     insts.push(Inst::VecInsert { dst: va, elem: VecElem::I64, vec: va0, lane: 1, val: a_hi });
-                    insts.push(Inst::VecSplat { dst: vb0, elem: VecElem::I64, src: b_lo });
-                    insts.push(Inst::VecInsert { dst: vb, elem: VecElem::I64, vec: vb0, lane: 1, val: b_hi });
-                    if op.ty == TY_I128 && sub == 0 {
-                        // Masking `idx = b & 0x8F` preserves exact `pshufb` semantics under `Inst::VecTbl`
-                        // (`0..=127 -> b & 15`, `128..=255 -> 0x80..=0x8F >= 16 -> 0`) on BOTH ARM64 & x86_64!
-                        let (mask, idx_v) = (f.new_val(Ty::V128), f.new_val(Ty::V128));
+                    if op.ty == TY_I8 && sub >= 5 {
+                        // Immediate 32-bit lane shift (`psrld`/`pslld`/`psrad`): recover const count `k` written to
+                        // `op.b` in this block; if dynamic, bail to the SSE2 `movd` stencil in `x86/table.rs`.
+                        let mut const_k = None;
+                        for prev in ops[b_start..idx - 1].iter().rev() {
+                            if prev.code == OP_CONST && prev.d == op.b && tsz(prev.ty) >= 4 {
+                                const_k = Some(prev.a);
+                                break;
+                            }
+                            if matches!(
+                                prev.code,
+                                OP_CALL | OP_CALLIND | OP_CALLEXT | OP_STORE | OP_STORE_IDX | OP_MEMCPY
+                            ) {
+                                break;
+                            }
+                            let p_sz = if prev.code == OP_COPYN {
+                                prev.b
+                            } else if prev.code == OP_SIMD64 && prev.ty != TY_I64 {
+                                16
+                            } else {
+                                tsz(prev.ty)
+                            };
+                            let writes_d = !matches!(
+                                prev.code,
+                                OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK | OP_VLD | OP_VST | OP_INSN
+                            );
+                            if writes_d && op.b < prev.d.saturating_add(p_sz) && op.b.saturating_add(4) > prev.d {
+                                break;
+                            }
+                        }
+                        let k = const_k?;
                         let insts = &mut f.blocks[cur_bb].insts;
-                        insts.push(Inst::VecConst { dst: mask, lo: 0x8F8F_8F8F_8F8F_8F8F, hi: 0x8F8F_8F8F_8F8F_8F8F });
-                        insts.push(Inst::VecBin {
-                            dst: idx_v,
-                            elem: VecElem::I8,
-                            op: VecBinOp::And,
-                            lhs: vb,
-                            rhs: mask,
-                        });
-                        insts.push(Inst::VecTbl { dst: res, table: va, idx: idx_v });
+                        if k == 0 {
+                            insts.push(Inst::Copy { dst: res, ty: Ty::V128, src: va });
+                        } else if k >= 32 {
+                            if sub == 7 {
+                                insts.push(Inst::VecUn {
+                                    dst: res,
+                                    elem: VecElem::I32,
+                                    op: VecUnOp::SShrImm(31),
+                                    src: va,
+                                });
+                            } else {
+                                insts.push(Inst::VecConst { dst: res, lo: 0, hi: 0 });
+                            }
+                        } else {
+                            let uop = match sub {
+                                5 => VecUnOp::UShrImm(k as u8),
+                                6 => VecUnOp::ShlImm(k as u8),
+                                _ => VecUnOp::SShrImm(k as u8),
+                            };
+                            insts.push(Inst::VecUn { dst: res, elem: VecElem::I32, op: uop, src: va });
+                        }
                     } else {
-                        let (elem, bop) = match (op.ty, sub) {
-                            (TY_I128, 1) => (VecElem::I8, VecBinOp::SubSatU),
-                            (TY_I128, 2) => (VecElem::I8, VecBinOp::MaddUbs),
-                            (TY_I128, 3) => (VecElem::I16, VecBinOp::MaddWd),
-                            (TY_I128, 4) => (VecElem::I8, VecBinOp::AvgU),
-                            (TY_I128, 5) => (VecElem::I16, VecBinOp::MulHiU),
-                            (TY_I128, 6) => (VecElem::I8, VecBinOp::AddSatU),
-                            (TY_I128, _) => (VecElem::I8, VecBinOp::SubSatS),
-                            (TY_I8, 0) => (VecElem::I8, VecBinOp::AddSatS),
-                            (TY_I8, 1) => (VecElem::I8, VecBinOp::Add),
-                            (TY_I8, 2) => (VecElem::I8, VecBinOp::CmGtS),
-                            (TY_I8, 3) => (VecElem::I8, VecBinOp::CmEq),
-                            (TY_I8, _) => (VecElem::I8, VecBinOp::Sub),
-                            (TY_I16, 0) => (VecElem::I16, VecBinOp::Mul),
-                            (TY_I16, 1) => (VecElem::I16, VecBinOp::Add),
-                            (TY_I16, _) => (VecElem::I16, VecBinOp::Sub),
-                            (TY_I32, 0) => (VecElem::I32, VecBinOp::ZipLo),
-                            (TY_I32, 1) => (VecElem::I32, VecBinOp::ZipHi),
-                            (TY_I32, 2) => (VecElem::I8, VecBinOp::ZipLo),
-                            (TY_I32, 3) => (VecElem::I8, VecBinOp::ZipHi),
-                            (TY_I32, 4) => (VecElem::I16, VecBinOp::ZipLo),
-                            (TY_I32, 5) => (VecElem::I16, VecBinOp::ZipHi),
-                            (TY_I32, 6) => (VecElem::I64, VecBinOp::ZipLo),
-                            _ => (VecElem::I64, VecBinOp::ZipHi),
-                        };
-                        f.blocks[cur_bb].insts.push(Inst::VecBin { dst: res, elem, op: bop, lhs: va, rhs: vb });
+                        let b_lo = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
+                        let b_hi = emit_slot_load(&mut f, cur_bb, op.b + 8, Ty::I64)?;
+                        let (vb0, vb) = (f.new_val(Ty::V128), f.new_val(Ty::V128));
+                        let insts = &mut f.blocks[cur_bb].insts;
+                        insts.push(Inst::VecSplat { dst: vb0, elem: VecElem::I64, src: b_lo });
+                        insts.push(Inst::VecInsert { dst: vb, elem: VecElem::I64, vec: vb0, lane: 1, val: b_hi });
+                        if op.ty == TY_I128 && sub == 0 {
+                            // Masking `idx = b & 0x8F` preserves exact `pshufb` semantics under `Inst::VecTbl`
+                            // (`0..=127 -> b & 15`, `128..=255 -> 0x80..=0x8F >= 16 -> 0`) on BOTH ARM64 & x86_64!
+                            let (mask, idx_v) = (f.new_val(Ty::V128), f.new_val(Ty::V128));
+                            let insts = &mut f.blocks[cur_bb].insts;
+                            insts.push(Inst::VecConst {
+                                dst: mask,
+                                lo: 0x8F8F_8F8F_8F8F_8F8F,
+                                hi: 0x8F8F_8F8F_8F8F_8F8F,
+                            });
+                            insts.push(Inst::VecBin {
+                                dst: idx_v,
+                                elem: VecElem::I8,
+                                op: VecBinOp::And,
+                                lhs: vb,
+                                rhs: mask,
+                            });
+                            insts.push(Inst::VecTbl { dst: res, table: va, idx: idx_v });
+                        } else {
+                            let (elem, bop) = match (op.ty, sub) {
+                                (TY_I128, 1) => (VecElem::I8, VecBinOp::SubSatU),
+                                (TY_I128, 2) => (VecElem::I8, VecBinOp::MaddUbs),
+                                (TY_I128, 3) => (VecElem::I16, VecBinOp::MaddWd),
+                                (TY_I128, 4) => (VecElem::I8, VecBinOp::AvgU),
+                                (TY_I128, 5) => (VecElem::I16, VecBinOp::MulHiU),
+                                (TY_I128, 6) => (VecElem::I8, VecBinOp::AddSatU),
+                                (TY_I128, _) => (VecElem::I8, VecBinOp::SubSatS),
+                                (TY_I8, 0) => (VecElem::I8, VecBinOp::AddSatS),
+                                (TY_I8, 1) => (VecElem::I8, VecBinOp::Add),
+                                (TY_I8, 2) => (VecElem::I8, VecBinOp::CmGtS),
+                                (TY_I8, 3) => (VecElem::I8, VecBinOp::CmEq),
+                                (TY_I8, _) => (VecElem::I8, VecBinOp::Sub),
+                                (TY_I16, 0) => (VecElem::I16, VecBinOp::Mul),
+                                (TY_I16, 1) => (VecElem::I16, VecBinOp::Add),
+                                (TY_I16, 2) => (VecElem::I16, VecBinOp::Sub),
+                                (TY_I16, 3) => (VecElem::I32, VecBinOp::Add),
+                                (TY_I16, 4) => (VecElem::I32, VecBinOp::Sub),
+                                (TY_I16, 5) => (VecElem::I32, VecBinOp::CmEq),
+                                (TY_I16, 6) => (VecElem::I32, VecBinOp::CmGtS),
+                                (TY_I16, _) => (VecElem::I64, VecBinOp::Add),
+                                (TY_I32, 0) => (VecElem::I32, VecBinOp::ZipLo),
+                                (TY_I32, 1) => (VecElem::I32, VecBinOp::ZipHi),
+                                (TY_I32, 2) => (VecElem::I8, VecBinOp::ZipLo),
+                                (TY_I32, 3) => (VecElem::I8, VecBinOp::ZipHi),
+                                (TY_I32, 4) => (VecElem::I16, VecBinOp::ZipLo),
+                                (TY_I32, 5) => (VecElem::I16, VecBinOp::ZipHi),
+                                (TY_I32, 6) => (VecElem::I64, VecBinOp::ZipLo),
+                                _ => (VecElem::I64, VecBinOp::ZipHi),
+                            };
+                            f.blocks[cur_bb].insts.push(Inst::VecBin { dst: res, elem, op: bop, lhs: va, rhs: vb });
+                        }
                     }
                     let insts = &mut f.blocks[cur_bb].insts;
                     insts.push(Inst::VecExtract { dst: r_lo, dst_ty: Ty::I64, elem: VecElem::I64, vec: res, lane: 0 });
@@ -5541,6 +5595,87 @@ mod tests {
         b.ret_val(TY_I64, x);
         b.finish();
         assert!(lift_fn(&m, fid.0).is_none(), ">65_536 ops must bail out early to stencil path");
+    }
+
+    /// Wave 135 (`#4114`/`#4116`): All 8 new baseline SSE2 `OP_SIMD64` 32/64-bit ops (`TY_I16 3..=7`:
+    /// `paddd`/`psubd`/`pcmpeqd`/`pcmpgtd`/`paddq`; `TY_I8 5..=7`: `psrld`/`pslld`/`psrad` const count) lift
+    /// directly to `VecBin` / `VecUn(I32, UShrImm|ShlImm|SShrImm)` pre-inline, while dynamic `TY_I8 5..=7` bails out.
+    #[test]
+    fn wave135_op_simd64_i16_32b_alu_and_i8_const_shifts_lift_cleanly() {
+        let bin_cases = [
+            (3u16, VecElem::I32, VecBinOp::Add),
+            (4, VecElem::I32, VecBinOp::Sub),
+            (5, VecElem::I32, VecBinOp::CmEq),
+            (6, VecElem::I32, VecBinOp::CmGtS),
+            (7, VecElem::I64, VecBinOp::Add),
+        ];
+        for (sub, want_elem, want_op) in bin_cases {
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+            let fid = m.declare_func();
+            m.names = vec![format!("_w135_i16_{sub}").into()];
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let (sa, sb, sd) = (b.slot_bytes(16, 16), b.slot_bytes(16, 16), b.slot_bytes(16, 16));
+            let (a0, a1, b0, b1) = (b.param(TY_I64, 0), b.param(TY_I64, 1), b.param(TY_I64, 2), b.param(TY_I64, 3));
+            b.copy(TY_I64, sa, a0);
+            b.copy(TY_I64, sa + 8, a1);
+            b.copy(TY_I64, sb, b0);
+            b.copy(TY_I64, sb + 8, b1);
+            b.op(OP_SIMD64, TY_I16, sub, sd, sa, sb);
+            b.ret_val(TY_I64, sd);
+            b.finish();
+            let ssa = lift_fn(&m, fid.0).expect("lift OP_SIMD64(TY_I16, 3..=7)");
+            ssa.verify().unwrap();
+            assert!(
+                ssa.blocks[0]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, Inst::VecBin { elem, op, .. } if *elem == want_elem && *op == want_op)),
+                "TY_I16 sub={sub} must lift to VecBin({want_elem:?}, {want_op:?})"
+            );
+        }
+        let sh_cases = [(5u16, 12u32, VecUnOp::UShrImm(12)), (6, 20, VecUnOp::ShlImm(20)), (7, 7, VecUnOp::SShrImm(7))];
+        for (sub, k, want_uop) in sh_cases {
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+            let fid = m.declare_func();
+            m.names = vec![format!("_w135_sh_{sub}").into()];
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let (sa, sb, sd) = (b.slot_bytes(16, 16), b.slot_bytes(16, 16), b.slot_bytes(16, 16));
+            let (a0, a1) = (b.param(TY_I64, 0), b.param(TY_I64, 1));
+            b.copy(TY_I64, sa, a0);
+            b.copy(TY_I64, sa + 8, a1);
+            b.op(OP_CONST, TY_I64, 0, sb, k, 0);
+            b.op(OP_CONST, TY_I64, 0, sb + 8, 0, 0);
+            b.op(OP_SIMD64, TY_I8, sub, sd, sa, sb);
+            b.ret_val(TY_I64, sd);
+            b.finish();
+            let ssa = lift_fn(&m, fid.0).expect("lift const OP_SIMD64(TY_I8, 5..=7)");
+            ssa.verify().unwrap();
+            assert!(
+                ssa.blocks[0]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, Inst::VecUn { elem: VecElem::I32, op, .. } if *op == want_uop)),
+                "TY_I8 sub={sub} k={k} must lift to VecUn(I32, {want_uop:?})"
+            );
+        }
+        // Dynamic count in `op.b` must bail out cleanly to `x86/table.rs` stencil.
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+        let fid = m.declare_func();
+        m.names = vec!["_w135_sh_dyn".into()];
+        let mut b = FuncBuilder::new(&mut m, fid, 0);
+        let (sa, sb, sd) = (b.slot_bytes(16, 16), b.slot_bytes(16, 16), b.slot_bytes(16, 16));
+        let (a0, a1, cnt) = (b.param(TY_I64, 0), b.param(TY_I64, 1), b.param(TY_I64, 2));
+        b.copy(TY_I64, sa, a0);
+        b.copy(TY_I64, sa + 8, a1);
+        b.copy(TY_I64, sb, cnt);
+        b.op(OP_CONST, TY_I64, 0, sb + 8, 0, 0);
+        b.op(OP_SIMD64, TY_I8, 5, sd, sa, sb);
+        b.ret_val(TY_I64, sd);
+        b.finish();
+        assert!(lift_fn(&m, fid.0).is_none(), "dynamic OP_SIMD64(TY_I8, 5) must bail out to stencil");
     }
 
     /// Wave 134 (`#4045`/`#4057`): All 8 `OP_SIMD64(TY_I32, 0..=7)` x86_64 SSE2 `punpck{l,h}{dq,bw,wd,qdq}` ops

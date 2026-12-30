@@ -137,6 +137,7 @@ impl OptPolicy {
     }
 
     /// Derives the pass policy for `(mode, is_pm_host)`.
+    #[inline(always)]
     pub const fn for_mode(mode: u8, is_pm_host: bool) -> Self {
         if is_pm_host {
             return Self { peephole_unlimited: true, strip_local_syms: true, ..Self::OPT_BASE };

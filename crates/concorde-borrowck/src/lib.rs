@@ -2007,6 +2007,80 @@ mod m_aligned_vec {
         r.len()
     }
 }
+
+/// Regression for `roxmltree-0.21.3` (`AxisIter::next`): `node.as_ref().and_then(self.next)` where
+/// `self.next: fn(&Node<'a, 'input>) -> Option<Node<'a, 'input>>` has a higher-ranked input lifetime
+/// `for<'r>` not appearing in its return type (drops `&node` immediately while preserving `'a`/`'input`).
+pub mod m_roxmltree {
+    #[derive(Clone, Copy)]
+    pub struct Node<'a, 'input: 'a> {
+        pub doc: &'a &'input str,
+    }
+    pub struct AxisIter<'a, 'input: 'a> {
+        pub node: Option<Node<'a, 'input>>,
+        pub next: fn(&Node<'a, 'input>) -> Option<Node<'a, 'input>>,
+    }
+    impl<'a, 'input: 'a> Iterator for AxisIter<'a, 'input> {
+        type Item = Node<'a, 'input>;
+        fn next(&mut self) -> Option<Self::Item> {
+            let node = self.node.take();
+            self.node = node.as_ref().and_then(self.next);
+            node
+        }
+    }
+    pub fn step_with_fn_ptr<'a, 'input: 'a>(
+        slot: &mut Option<Node<'a, 'input>>,
+        next: for<'r> fn(&'r Node<'a, 'input>) -> Option<Node<'a, 'input>>,
+    ) -> Option<Node<'a, 'input>> {
+        let node = slot.take();
+        *slot = node.as_ref().and_then(next);
+        node
+    }
+    pub struct FreeLtIter<'a, 'input: 'a> {
+        pub node: Option<Node<'a, 'input>>,
+        pub next: fn(&'a Node<'a, 'input>) -> Option<Node<'a, 'input>>,
+    }
+    impl<'a, 'input: 'a> FreeLtIter<'a, 'input> {
+        pub fn next_free_lt_must_reject(&mut self) -> Option<Node<'a, 'input>> {
+            let node = self.node.take();
+            self.node = node.as_ref().and_then(self.next);
+            node
+        }
+    }
+    pub fn leak_bound_ret_ref_must_reject<'a, 'input: 'a>(
+        slot: &mut Option<Node<'a, 'input>>,
+        f: for<'r> fn(&'r Node<'a, 'input>) -> Option<&'r Node<'a, 'input>>,
+    ) -> Option<&'a Node<'a, 'input>> {
+        let node = slot.take();
+        let out = node.as_ref().and_then(f);
+        out
+    }
+    type AliasRef<'r> = &'r u8;
+    pub fn leak_alias_ref_must_reject<'a>(
+        f: for<'r> fn(&'r u8) -> Option<AliasRef<'r>>,
+    ) -> Option<&'a u8> {
+        let local = Some(1u8);
+        local.as_ref().and_then(f)
+    }
+    type AliasNode<'r, 'input> = Node<'r, 'input>;
+    pub fn leak_alias_node_must_reject<'a, 'input: 'a>(
+        slot: &mut Option<Node<'a, 'input>>,
+        f: for<'r> fn(&'r Node<'a, 'input>) -> Option<AliasNode<'r, 'input>>,
+    ) -> Option<Node<'a, 'input>> {
+        let node = slot.take();
+        let out = node.as_ref().and_then(f);
+        drop(node);
+        out
+    }
+    pub fn leak_inner_local_must_reject<'a>(
+        slot: &mut Option<Node<'a, 'a>>,
+        next: fn(&Node<'a, 'a>) -> Option<Node<'a, 'a>>,
+    ) {
+        let local = "hi";
+        let node = Some(Node { doc: &local });
+        *slot = node.as_ref().and_then(next);
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2114,6 +2188,13 @@ mod m_aligned_vec {
             "w122_bck::m_aligned_vec::equator_static_vtable_ok",
             "w122_bck::m_aligned_vec::non_static_assoc_leak_must_reject",
             "w122_bck::m_aligned_vec::bare_static_ref_leak_must_reject",
+            "w122_bck::m_roxmltree::{impl#0}::next",
+            "w122_bck::m_roxmltree::step_with_fn_ptr",
+            "w122_bck::m_roxmltree::{impl#1}::next_free_lt_must_reject",
+            "w122_bck::m_roxmltree::leak_bound_ret_ref_must_reject",
+            "w122_bck::m_roxmltree::leak_alias_ref_must_reject",
+            "w122_bck::m_roxmltree::leak_alias_node_must_reject",
+            "w122_bck::m_roxmltree::leak_inner_local_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -2203,6 +2284,11 @@ mod m_aligned_vec {
             "w122_bck::m_libloading::write_through_deref_value_must_reject",
             "w122_bck::m_aligned_vec::non_static_assoc_leak_must_reject",
             "w122_bck::m_aligned_vec::bare_static_ref_leak_must_reject",
+            "w122_bck::m_roxmltree::{impl#1}::next_free_lt_must_reject",
+            "w122_bck::m_roxmltree::leak_bound_ret_ref_must_reject",
+            "w122_bck::m_roxmltree::leak_alias_ref_must_reject",
+            "w122_bck::m_roxmltree::leak_alias_node_must_reject",
+            "w122_bck::m_roxmltree::leak_inner_local_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

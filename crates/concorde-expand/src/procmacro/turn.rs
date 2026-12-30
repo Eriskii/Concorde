@@ -227,9 +227,9 @@ impl Expander {
         let n_jobs = jobs.len();
         let jobs_toks: usize = jobs.iter().map(|j| j.input.len() + j.attr.as_ref().map_or(0, Vec::len)).sum();
         let job_nodes: Vec<u32> = jobs.iter().map(|j| j.node).collect();
-        // Release all proc-macro input `Vec<PmTok>` streams immediately after `pm_expand_many` returns, reclaiming
-        // hundreds of MB on giant workspaces before `pm_stage_outputs` and `toks`/`src.ext` reserve memory.
-        Expander::drop_pm_jobs_par(self.pool, jobs, jobs_toks);
+        // Release proc-macro input `Vec<PmTok>` streams off-thread once `pm_expand_many` returns, overlapping
+        // deallocation with `pm_stage_outputs` instead of blocking all worker cores on the critical path.
+        self.drop_pm_jobs_bg(jobs, jobs_toks);
         let mut results: Vec<Option<Result<PmOut, String>>> = raw_results.into_iter().map(Some).collect();
         if results.len() != n_jobs {
             results = (0..n_jobs).map(|_| Some(Err("proc-macro host: outputs missing".into()))).collect();

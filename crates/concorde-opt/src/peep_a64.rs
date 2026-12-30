@@ -7275,6 +7275,14 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     if has_vec_splat_f64 {
         elim_dead_hi64_splat_a64(mf);
     }
+    // Wave 135: Deduplicate same-block identical `VecMovi` (unlocking `stp q30, q30, [sp, #off]` in
+    // `ObligationForest::process_obligations`!) + delete provably-dead `VecMovi`/`VecConst`/`VecSplat`
+    // (killing dead `movi.16b v16, #0` in `TyCtxt::mk_args`!) right before `ldp`/`stp` pairing!
+    if mf.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| matches!(*i, MInst::VecMovi { .. } | MInst::VecSplat { .. }))
+    }) {
+        elim_redundant_and_dead_vec_imms_a64(mf);
+    }
     let (slot_addr_taken, slot_only_block) = compute_slot_addr_info(mf);
     let (entry_param_regs, bb0_no_preds) = compute_entry_param_regs(mf);
     for bi in 0..n_blocks {
@@ -7881,6 +7889,34 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
                 && (t as usize) != bi
                 && let Some(ref ret_seq) = tiny_ret[t as usize]
             {
+                // Wave 135: If `bi` ends with `[..., BCond/Cbz/Tbz(fall_t), Jump(t)]` where `fall_t` is the
+                // immediate next non-empty block in layout order (`TyKind::eq` multi-field arms!), invert the
+                // conditional branch to jump straight to shared `t` (`b.ne .Lret0`) and fall through to `fall_t`!
+                let len = mf.blocks[bi].insts.len();
+                let next_ne = ((bi + 1)..n_blocks).find(|&k| !mf.blocks[k].insts.is_empty());
+                if len >= 2
+                    && let Some(nn) = next_ne
+                    && !mf.blocks[nn].is_cold
+                    && !mf.blocks[t as usize].is_cold
+                {
+                    let inverted = match mf.blocks[bi].insts[len - 2] {
+                        MInst::BCond { cond, target } if target as usize == nn => {
+                            Some(MInst::BCond { cond: cond.invert(), target: t })
+                        }
+                        MInst::Cbz { reg, is64, nonzero, target } if target as usize == nn => {
+                            Some(MInst::Cbz { reg, is64, nonzero: !nonzero, target: t })
+                        }
+                        MInst::Tbz { reg, bit, nonzero, target } if target as usize == nn => {
+                            Some(MInst::Tbz { reg, bit, nonzero: !nonzero, target: t })
+                        }
+                        _ => None,
+                    };
+                    if let Some(inv_br) = inverted {
+                        mf.blocks[bi].insts.pop();
+                        mf.blocks[bi].insts[len - 2] = inv_br;
+                        continue;
+                    }
+                }
                 any_ret_taildup = true;
                 mf.blocks[bi].insts.pop();
                 // Wave 124 + Wave 134: If `ret_seq` is `[Mov { dst: ret_r, src: r, Gpr }, Ret]` (standard `x0` OR
@@ -8057,6 +8093,332 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     if n_blocks >= 2 {
         eliminate_cross_block_redundant_cmp_a64(mf, &slot_offs);
     }
+
+    // Pass 6d (Wave 135): Sink entry-block `StrSpill` past a bare early-return guard (`TyCtxt::mk_args(&[])`!)
+    // so `emit_a64::detect_entry_shrink_wrap_a64` moves the prologue after the guard (22 insns -> 4 insns!).
+    if !mf.frameless && n_blocks >= 3 {
+        sink_entry_strspill_past_early_exit_a64(mf);
+    }
+}
+
+/// Wave 135: Deduplicates same-block identical `VecMovi { dst, word }` (unlocking `stp q, q` on consecutive
+/// 16B zero-init stores!) and deletes provably-dead `VecMovi`/`VecConst`/`VecSplat` defs using CFG FPR liveness.
+fn elim_redundant_and_dead_vec_imms_a64(mf: &mut MFunc) {
+    let nb = mf.blocks.len();
+    for blk in &mut mf.blocks {
+        if blk.insts.len() < 2 {
+            continue;
+        }
+        let mut last_movi: [Option<u32>; 32] = [None; 32];
+        let mut any_nop = false;
+        for inst in &mut blk.insts {
+            if let MInst::VecMovi { dst, word } = *inst
+                && dst.is_phys()
+                && (dst.phys_num() as usize) < 32
+            {
+                let d = dst.phys_num() as usize;
+                if last_movi[d] == Some(word) {
+                    *inst = MInst::Nop;
+                    any_nop = true;
+                } else {
+                    last_movi[d] = Some(word);
+                }
+                continue;
+            }
+            match *inst {
+                MInst::Nop => continue,
+                MInst::Call { clobber_fpr, .. } => {
+                    let mut m = clobber_fpr;
+                    while m != 0 {
+                        let r = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        last_movi[r] = None;
+                    }
+                }
+                MInst::TlsAddr { .. } | MInst::ParCopy(_) => last_movi = [None; 32],
+                _ => {
+                    for_each_phys_def(inst, |r, is_gpr| {
+                        if !is_gpr && (r as usize) < 32 {
+                            last_movi[r as usize] = None;
+                        }
+                    });
+                    if inst_clobbers_scratch_fpr(inst) {
+                        last_movi[29] = None;
+                        last_movi[30] = None;
+                        last_movi[31] = None;
+                    }
+                }
+            }
+        }
+        if any_nop {
+            blk.insts.retain(|i| !matches!(i, MInst::Nop));
+        }
+    }
+
+    let live_in_fpr = compute_live_in_fpr_a64(mf);
+    for bi in 0..nb {
+        if mf.blocks[bi].insts.is_empty() {
+            continue;
+        }
+        let mut live_fpr: u32 = match mf.blocks[bi].insts.last() {
+            Some(MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump(_) | MInst::Trap) => 0,
+            _ => live_in_fpr.get(bi + 1).copied().unwrap_or(0xFFFF_FFFF),
+        };
+        let mut any_nop = false;
+        let insts = &mut mf.blocks[bi].insts;
+        for i in (0..insts.len()).rev() {
+            match insts[i] {
+                MInst::Nop => continue,
+                MInst::ParCopy(_) => {
+                    live_fpr = 0xFFFF_FFFF;
+                    continue;
+                }
+                MInst::Ret { ret_fpr_mask, .. } => {
+                    live_fpr = ret_fpr_mask as u32;
+                    continue;
+                }
+                MInst::TailCall { arg_fpr_mask, .. } => {
+                    live_fpr = arg_fpr_mask as u32;
+                    continue;
+                }
+                MInst::Trap => {
+                    live_fpr = 0;
+                    continue;
+                }
+                MInst::Jump(t) => {
+                    let tl = live_in_fpr.get(t as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    if i + 1 == insts.len() {
+                        live_fpr = tl;
+                    } else {
+                        live_fpr |= tl;
+                    }
+                    continue;
+                }
+                MInst::BCond { target: t, .. } | MInst::Cbz { target: t, .. } | MInst::Tbz { target: t, .. } => {
+                    live_fpr |= live_in_fpr.get(t as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    continue;
+                }
+                MInst::VecMovi { dst, .. } | MInst::VecSplat { dst, .. }
+                    if dst.is_phys() && dst.phys_num() < 32 && (live_fpr & (1u32 << dst.phys_num())) == 0 =>
+                {
+                    insts[i] = MInst::Nop;
+                    any_nop = true;
+                    continue;
+                }
+                _ => {}
+            }
+            if let MInst::Call { arg_fpr_mask, ret_fpr_mask, clobber_fpr, lpad, .. } = insts[i] {
+                live_fpr &= !(clobber_fpr | (ret_fpr_mask as u32));
+                if let Some(lp) = lpad {
+                    live_fpr |= live_in_fpr.get(lp as usize).copied().unwrap_or(0xFFFF_FFFF);
+                }
+                live_fpr |= arg_fpr_mask as u32;
+                continue;
+            }
+            for_each_phys_def(&insts[i], |r, is_gpr| {
+                if !is_gpr && r < 32 {
+                    live_fpr &= !(1u32 << r);
+                }
+            });
+            for_each_fpr_use_a64(&insts[i], |r, _| {
+                if r < 32 {
+                    live_fpr |= 1u32 << r;
+                }
+            });
+        }
+        if any_nop {
+            insts.retain(|i| !matches!(i, MInst::Nop));
+        }
+    }
+}
+
+/// Wave 135: Sinks entry-block `StrSpill` instructions past a bare early-return guard (`cbz`/`tbz`/`b.cc` ->
+/// frameless `Ret` block with zero stack/callee-saved touches) into sole-pred `main_bb` so `emit_a64`'s
+/// shrink-wrapping moves the prologue after the guard (`TyCtxt::mk_args(&[])`: 22 insns -> 4 insns!).
+fn sink_entry_strspill_past_early_exit_a64(mf: &mut MFunc) {
+    let nb = mf.blocks.len();
+    let b0 = &mf.blocks[0].insts;
+    if b0.len() < 2 || !b0.iter().any(|i| matches!(*i, MInst::StrSpill { .. })) {
+        return;
+    }
+    let next_ne = (1..nb).find(|&k| !mf.blocks[k].insts.is_empty());
+    let (br_idx, exit_bb, main_bb) = match b0.as_slice() {
+        [.., MInst::Cbz { target, .. } | MInst::Tbz { target, .. } | MInst::BCond { target, .. }, MInst::Jump(m)] => {
+            (b0.len() - 2, *target as usize, *m as usize)
+        }
+        [.., MInst::Cbz { target, .. } | MInst::Tbz { target, .. } | MInst::BCond { target, .. }] => {
+            let Some(m) = next_ne else { return };
+            (b0.len() - 1, *target as usize, m)
+        }
+        _ => return,
+    };
+    if exit_bb == 0 || main_bb == 0 || exit_bb == main_bb || exit_bb >= nb || main_bb >= nb {
+        return;
+    }
+    // Check `exit_bb` is a bare early return touching no stack, calls, or callee-saved regs (`x19..=x28`, `v8..=v15`).
+    let eb = &mf.blocks[exit_bb];
+    if eb.is_cold || eb.insts.is_empty() || !matches!(eb.insts.last(), Some(MInst::Ret { .. })) {
+        return;
+    }
+    for inst in &eb.insts {
+        match *inst {
+            MInst::Call { .. }
+            | MInst::TailCall { .. }
+            | MInst::TlsAddr { .. }
+            | MInst::ParCopy(_)
+            | MInst::LdrSpill { .. }
+            | MInst::StrSpill { .. }
+            | MInst::LdrSlot { .. }
+            | MInst::StrSlot { .. }
+            | MInst::SlotAddr { .. }
+            | MInst::SlotCopy { .. }
+            | MInst::MemCpy { .. }
+            | MInst::ParamAddr { .. }
+            | MInst::Jump(_)
+            | MInst::BCond { .. }
+            | MInst::Cbz { .. }
+            | MInst::Tbz { .. }
+            | MInst::Trap => return,
+            MInst::LdrImm { base, .. }
+            | MInst::StrImm { base, .. }
+            | MInst::LdpImm { base, .. }
+            | MInst::StpImm { base, .. }
+            | MInst::LdrReg { base, .. }
+            | MInst::StrReg { base, .. }
+                if base == PHYS_SP =>
+            {
+                return;
+            }
+            MInst::AddSubImm { dst, lhs, .. } if dst == PHYS_SP || lhs == PHYS_SP => {
+                return;
+            }
+            MInst::Mov { dst, src, .. } if dst == PHYS_SP || src == PHYS_SP => {
+                return;
+            }
+            _ => {}
+        }
+        let mut bad = false;
+        for_each_phys_def(inst, |r, is_gpr| {
+            if (is_gpr && (19..=28).contains(&r)) || (!is_gpr && (8..=15).contains(&r)) {
+                bad = true;
+            }
+        });
+        for_each_gpr_use(inst, |r| {
+            if (19..=28).contains(&r) {
+                bad = true;
+            }
+        });
+        for_each_fpr_use_a64(inst, |r, _| {
+            if (8..=15).contains(&r) {
+                bad = true;
+            }
+        });
+        if bad {
+            return;
+        }
+    }
+    // Verify `bb0` has 0 predecessors and `main_bb` has sole predecessor `bb0` (no other jump/branch/fallthrough/lpad).
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        if bi == 0 || blk.insts.is_empty() {
+            continue;
+        }
+        let mut falls = true;
+        for inst in &blk.insts {
+            match *inst {
+                MInst::Jump(t) => {
+                    if t as usize == 0 || t as usize == main_bb {
+                        return;
+                    }
+                    falls = false;
+                }
+                MInst::BCond { target: t, .. } | MInst::Cbz { target: t, .. } | MInst::Tbz { target: t, .. } => {
+                    if t as usize == 0 || t as usize == main_bb {
+                        return;
+                    }
+                }
+                MInst::Call { lpad: Some(lp), .. } => {
+                    if lp as usize == 0 || lp as usize == main_bb {
+                        return;
+                    }
+                }
+                MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap => falls = false,
+                _ => {}
+            }
+        }
+        if falls && ((bi + 1)..nb).find(|&k| !mf.blocks[k].insts.is_empty()) == Some(main_bb) {
+            return;
+        }
+    }
+    // Collect sinkable `StrSpill` indices from `bb0[..br_idx]` (whose `src` is untouched and no SP-mem follows).
+    let mut to_sink: Vec<usize> = Vec::new();
+    let mut clob_gpr = 0u32;
+    let mut clob_fpr = 0u32;
+    let mut saw_sp_mem = false;
+    for i in (0..=br_idx).rev() {
+        let inst = &mf.blocks[0].insts[i];
+        if i < br_idx
+            && let MInst::StrSpill { src, size, .. } = *inst
+            && !saw_sp_mem
+            && src.is_phys()
+        {
+            let is_gpr = size.class() == RegClass::Gpr;
+            let r = src.phys_num();
+            let safe = if is_gpr {
+                r < 31 && (clob_gpr & (1u32 << r)) == 0
+            } else {
+                r < 32 && (clob_fpr & (1u32 << r)) == 0
+            };
+            if safe {
+                to_sink.push(i);
+                continue;
+            }
+        }
+        match *inst {
+            MInst::Call { .. }
+            | MInst::TlsAddr { .. }
+            | MInst::ParCopy(_)
+            | MInst::LdrSpill { .. }
+            | MInst::StrSpill { .. }
+            | MInst::LdrSlot { .. }
+            | MInst::StrSlot { .. }
+            | MInst::SlotAddr { .. }
+            | MInst::SlotCopy { .. }
+            | MInst::MemCpy { .. }
+            | MInst::ParamAddr { .. } => {
+                saw_sp_mem = true;
+            }
+            MInst::LdrImm { base, .. }
+            | MInst::StrImm { base, .. }
+            | MInst::LdpImm { base, .. }
+            | MInst::StpImm { base, .. }
+                if base == PHYS_SP =>
+            {
+                saw_sp_mem = true;
+            }
+            _ => {}
+        }
+        for_each_phys_def(inst, |r, is_gpr| {
+            if is_gpr && r < 31 {
+                clob_gpr |= 1u32 << r;
+            } else if !is_gpr && r < 32 {
+                clob_fpr |= 1u32 << r;
+            }
+        });
+        if inst_clobbers_scratch_fpr(inst) {
+            clob_fpr |= (1u32 << 29) | (1u32 << 30) | (1u32 << 31);
+        }
+    }
+    if to_sink.is_empty() {
+        return;
+    }
+    to_sink.reverse();
+    let mut sunk: Vec<MInst> = Vec::with_capacity(to_sink.len());
+    for &idx in &to_sink {
+        sunk.push(std::mem::replace(&mut mf.blocks[0].insts[idx], MInst::Nop));
+    }
+    mf.blocks[0].insts.retain(|i| !matches!(i, MInst::Nop));
+    sunk.append(&mut mf.blocks[main_bb].insts);
+    mf.blocks[main_bb].insts = sunk;
 }
 
 #[inline]
@@ -21973,6 +22335,122 @@ mod tests {
             !mf5.blocks[1].insts.iter().any(|i| matches!(i, MInst::CmpImm { .. })),
             "cross-block redundant cmp w10, #0xe in bb1 must be eliminated: {:?}",
             mf5.blocks
+        );
+    }
+
+    #[test]
+    fn wave135_peep_a64_vec_movi_dedup_fallthrough_ret_inv_and_entry_strspill_sink() {
+        let x0 = VReg::phys(0);
+        let x1 = VReg::phys(1);
+        let x2 = VReg::phys(2);
+        let x9 = VReg::phys(9);
+        let x10 = VReg::phys(10);
+        let v16 = VReg::phys(16);
+        let v30 = VReg::phys(30);
+
+        // 1. Redundant `VecMovi(v30, 0)` dedup unlocks `stp q30, q30`, and dead `VecMovi(v16, 0)` is deleted!
+        let mut mf1 = MFunc::test_new(vec![MBlock::test_new(
+            vec![
+                MInst::VecMovi { dst: v16, word: 0x4F00_E400 },
+                MInst::VecMovi { dst: v30, word: 0x4F00_E400 },
+                MInst::StrImm { src: v30, size: MemSize::V128, base: x0, off: 0 },
+                MInst::VecMovi { dst: v30, word: 0x4F00_E400 },
+                MInst::StrImm { src: v30, size: MemSize::V128, base: x0, off: 16 },
+                MInst::Ret { ret_gpr_mask: 0, ret_fpr_mask: 0 },
+            ],
+            vec![],
+        )]);
+        run(&mut mf1);
+        let b0 = &mf1.blocks[0].insts;
+        assert_eq!(
+            b0.iter().filter(|i| matches!(i, MInst::VecMovi { .. })).count(),
+            1,
+            "duplicate & dead VecMovi must reduce to 1: {b0:?}"
+        );
+        assert!(
+            b0.iter().any(|i| matches!(i, MInst::StpImm { size: MemSize::V128, off: 0, .. })),
+            "deduped VecMovi must unlock stp q30, q30, [x0]: {b0:?}"
+        );
+
+        // 2. Fallthrough branch inversion before Pass 4.3 `tiny_ret`: `b.eq bb1; b bb2(ret0)` -> `b.ne bb2`!
+        let mut mf2 = MFunc::test_new(vec![
+            MBlock::test_new(
+                vec![
+                    MInst::LdrImm { dst: x9, size: MemSize::U64, base: x0, off: 0 },
+                    MInst::LdrImm { dst: x10, size: MemSize::U64, base: x1, off: 0 },
+                    MInst::CmpReg { is64: true, lhs: x9, rhs: x10, shift: ShiftKind::Lsl, amt: 0 },
+                    MInst::BCond { cond: Cond::Eq, target: 1 },
+                    MInst::Jump(2),
+                ],
+                vec![1, 2],
+            ),
+            MBlock::test_new(
+                vec![
+                    MInst::LdrImm { dst: x9, size: MemSize::U64, base: x0, off: 8 },
+                    MInst::LdrImm { dst: x10, size: MemSize::U64, base: x1, off: 8 },
+                    MInst::CmpReg { is64: true, lhs: x9, rhs: x10, shift: ShiftKind::Lsl, amt: 0 },
+                    MInst::Cset { dst: x0, cond: Cond::Eq },
+                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                ],
+                vec![],
+            ),
+            MBlock::test_new(
+                vec![MInst::MovImm { dst: x0, is64: false, val: 0 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
+                vec![],
+            ),
+        ]);
+        run(&mut mf2);
+        assert!(
+            matches!(mf2.blocks[0].insts.last(), Some(MInst::BCond { cond: Cond::Ne, target: 2 })),
+            "bb0 must invert b.eq bb1; b bb2 -> b.ne bb2 (fallthrough to bb1): {:?}",
+            mf2.blocks[0].insts
+        );
+
+        // 3. Entry-block `StrSpill` sinks past bare early-return guard (`cbz x2, exit`) into sole-pred `main_bb`!
+        let mut mf3 = MFunc::test_new(vec![
+            MBlock::test_new(
+                vec![
+                    MInst::StrSpill { src: x0, size: MemSize::U64, off: 8 },
+                    MInst::Cbz { reg: x2, is64: true, nonzero: false, target: 2 },
+                ],
+                vec![1, 2],
+            ),
+            MBlock::test_new(
+                vec![
+                    MInst::Call {
+                        target: MCallTarget::Direct(1),
+                        arg_gpr_mask: 1,
+                        arg_fpr_mask: 0,
+                        ret_gpr_mask: 0,
+                        ret_fpr_mask: 0,
+                        clobber_gpr: 0x0007_FFFF,
+                        clobber_fpr: 0xFFFF_00FF,
+                        lpad: None,
+                        lpad_catch: false,
+                    },
+                    MInst::LdrSpill { dst: x0, size: MemSize::U64, off: 8 },
+                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                ],
+                vec![],
+            ),
+            MBlock::test_new(
+                vec![MInst::MovImm { dst: x0, is64: true, val: 42 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
+                vec![],
+            ),
+        ]);
+        mf3.frameless = false;
+        mf3.has_calls = true;
+        mf3.frame_bytes = 32;
+        run(&mut mf3);
+        assert!(
+            !mf3.blocks[0].insts.iter().any(|i| matches!(i, MInst::StrSpill { .. })),
+            "entry StrSpill must sink out of bb0 past bare cbz early return: {:?}",
+            mf3.blocks[0].insts
+        );
+        assert!(
+            mf3.blocks[1].insts.iter().any(|i| matches!(i, MInst::StrSpill { off: 8, .. })),
+            "sunk StrSpill must land in sole-pred main_bb (or fold with LdrSpill): {:?}",
+            mf3.blocks[1].insts
         );
     }
 }

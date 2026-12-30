@@ -355,6 +355,11 @@ fn is_closure_callee_name(name: &str) -> bool {
         || name.contains("NCNt")
         || name.contains("NCIN")
         || name.contains("NCNs")
+        || name.contains("NCM")
+        || name.contains("NCX")
+        || name.contains("NCB")
+        || name.contains("NCY")
+        || name.contains("equivalent_key")
         || name.contains("TypeVisitor")
         || name.contains("TypeFolder")
 }
@@ -1734,7 +1739,8 @@ fn run_with_budget(
                 !cf.is_cold
                     && (!caller_alloc_grow_only
                         || rust_alloc_wrapper_kind(&cf.name) != 0
-                        || is_closure_callee_name(&cf.name))
+                        || is_closure_callee_name(&cf.name)
+                        || (cf.blocks.len() <= 2 && cf.inst_count() <= 12))
             };
             let mut has_indirect_call = false;
             for b in &f.blocks {
@@ -2185,7 +2191,10 @@ fn run_with_budget(
                     caller_insts < always_cap && normal_inlines < budget.max_inlines_per_caller.max(64);
                 let tiny_budget_ok =
                     caller_insts < TINY_LEAF_MAX_CALLER_INSTS && tiny_inlines < TINY_LEAF_MAX_INLINES_PER_CALLER;
-                if !normal_budget_ok && !always_budget_ok && !tiny_budget_ok {
+                let sole_leaf_cap_ok = caller_insts < 14_000
+                    && normal_inlines < 72
+                    && (budget.hot_small_helper_max >= 80 || budget.is_round2);
+                if !normal_budget_ok && !always_budget_ok && !tiny_budget_ok && !sole_leaf_cap_ok {
                     break;
                 }
                 let cur_in_depth = blk_inline_depth[bi];
@@ -2198,7 +2207,7 @@ fn run_with_budget(
                 let allow_always = (normal_budget_ok || (always_budget_ok && (!budget.is_round2 || loop_d > 0)))
                     && cur_in_depth <= 4
                     && (!bi_is_cold || caller_alloc_grow_only);
-                let allow_tiny = tiny_budget_ok && cur_in_depth < TINY_LEAF_MAX_DEPTH && !caller_alloc_grow_only;
+                let allow_tiny = tiny_budget_ok && cur_in_depth < TINY_LEAF_MAX_DEPTH;
                 // Wave 122 / Wave 126 / Wave 134: Pure-leaf sole-caller-fn kernel budget (e.g. `sha256_digest_round_x2`
                 // 32× inside `sha256_digest_block_u32`, `blake3::{portable,rust_sse41,rust_avx2}::round` 7×
                 // `#[inline(always)]` inside `compress_pre`/`hash4` so `[u32/__m128i; 16]` state promotes to registers
@@ -2206,9 +2215,7 @@ fn run_with_budget(
                 let sole_leaf_budget_ok = !bi_is_cold
                     && !caller_alloc_grow_only
                     && cur_in_depth <= 2
-                    && caller_insts < 10_000
-                    && normal_inlines < 72
-                    && (budget.hot_small_helper_max >= 80 || budget.is_round2);
+                    && sole_leaf_cap_ok;
                 if !allow_normal && !allow_always && !allow_tiny && !sole_leaf_budget_ok {
                     bi += 1;
                     continue;
@@ -2252,7 +2259,12 @@ fn run_with_budget(
                         (s, unsafe { fns_ptr.get_mut(cid) }.as_ref()?, false)
                     };
                     let grow_tiny_clos = sum.is_tiny_closure && caller_insts < 1000;
-                    if caller_alloc_grow_only && sum.alloc_wrapper_kind == 0 && !grow_tiny_clos {
+                    let grow_tiny_leaf = sum.is_leaf
+                        && !sum.has_loop
+                        && !sum.has_lpad
+                        && sum.eff_cost <= 8
+                        && sum.total_insts <= 12;
+                    if caller_alloc_grow_only && sum.alloc_wrapper_kind == 0 && !grow_tiny_clos && !grow_tiny_leaf {
                         return None;
                     }
                     let is_chained_lpad = ci_opt.is_some_and(|ci| ci.lpad.is_some()) && sum.has_lpad;
@@ -2301,9 +2313,14 @@ fn run_with_budget(
                         }
                         None => (false, false, false),
                     };
+                    let r2_tiny_cap = if loop_d > 0 && (sum.eff_cost <= TINY_LEAF_MAX_COST || sum.is_tiny_closure) {
+                        always_cap.max(3200)
+                    } else {
+                        budget.max_caller_insts
+                    };
                     let r2_tiny_ok = !budget.is_round2
                         || (!bi_is_cold
-                            && caller_insts < budget.max_caller_insts
+                            && caller_insts < r2_tiny_cap
                             && (loop_d > 0
                                 || is_single_caller
                                 || is_always_hint
@@ -2317,13 +2334,16 @@ fn run_with_budget(
                     // insns in `.text.cold`), plus small drop/alloc helpers.
                     let cold_tiny_ok = !bi_is_cold
                         || (sum.eff_cost <= 5 && sum.total_insts <= 8)
+                        || (caller_alloc_grow_only && grow_tiny_leaf)
                         || (sum.is_small_drop_helper && caller_insts < 1200)
                         || (sum.alloc_wrapper_kind == 1 && sum.total_insts <= 6);
                     let use_tiny_bypass = sum.is_tiny_leaf()
                         && allow_tiny
                         && r2_tiny_ok
                         && cold_tiny_ok
-                        && (sum.eff_cost <= TINY_LEAF_MAX_COST || caller_insts < 2400);
+                        && (sum.eff_cost <= TINY_LEAF_MAX_COST
+                            || caller_insts < 2400
+                            || (loop_d > 0 && sum.is_tiny_closure && caller_insts < 3200));
                     let (n_const_args, has_int_const_arg, has_spec_arg, has_stack_arg) =
                         classify_call_args(args, &val_flags);
                     let is_sole_caller_fn_leaf = ci_opt.is_some()
@@ -2340,8 +2360,8 @@ fn run_with_budget(
                             || (is_always_hint
                                 && (has_stack_arg || has_int_const_arg)
                                 && call_cnt_ref[cid] <= 12
-                                && sum.eff_cost <= 1400
-                                && sum.total_insts <= 2000));
+                                && sum.eff_cost <= 1800
+                                && sum.total_insts <= 2400));
                     let sole_loop_closure_r2 = ci_opt.is_some()
                         && budget.is_round2
                         && call_cnt_ref[cid] == 1
@@ -2350,6 +2370,12 @@ fn run_with_budget(
                         && sum.total_insts <= 450;
                     let allow_here = allow_normal
                         || is_sole_caller_fn_leaf
+                        || (sum.is_tiny_closure
+                            && loop_d > 0
+                            && !bi_is_cold
+                            && cur_in_depth <= 4
+                            && sum.eff_cost <= 24
+                            && caller_insts < 3200)
                         || ((is_always_hint
                             || pgo_edge_hot
                             || has_spec_arg
@@ -2388,7 +2414,7 @@ fn run_with_budget(
                         caller_is_alloc_grow,
                         &budget,
                     );
-                    if caller_alloc_grow_only && !alloc_wrapper_ok && !grow_tiny_clos {
+                    if caller_alloc_grow_only && !alloc_wrapper_ok && !grow_tiny_clos && !grow_tiny_leaf {
                         return None;
                     }
                     if pgo_callee_cold && !pgo_edge_hot && !is_always_hint && !use_tiny_bypass && !alloc_wrapper_ok {
@@ -2410,15 +2436,9 @@ fn run_with_budget(
                         && !is_always_hint
                         && !use_tiny_bypass
                         && !alloc_wrapper_ok
-                        && sum.total_insts >= 80
-                        && let Some((plan, _)) = find_pgo_partial_inline_plan(
-                            cal,
-                            prof,
-                            fn_names_ref,
-                            cold_fns_ref,
-                            imports_ref,
-                            true,
-                        )
+                        && sum.total_insts >= 100
+                        && let Some((plan, _)) =
+                            find_pgo_partial_inline_plan(cal, prof, fn_names_ref, imports_ref, true)
                         && plan.fast_insts.saturating_mul(3) <= sum.total_insts
                         && caller_insts + plan.fast_insts <= partial_cap
                     {
@@ -2789,14 +2809,9 @@ fn run_with_budget(
                         if !is_hot_site {
                             continue;
                         }
-                        let Some((plan, from_prof)) = find_pgo_partial_inline_plan(
-                            cal,
-                            prof,
-                            fn_names_ref,
-                            cold_fns_ref,
-                            imports_ref,
-                            true,
-                        ) else {
+                        let Some((plan, from_prof)) =
+                            find_pgo_partial_inline_plan(cal, prof, fn_names_ref, imports_ref, true)
+                        else {
                             continue;
                         };
                         if caller_insts + plan.fast_insts > partial_cap
@@ -3260,7 +3275,7 @@ fn fold_callee_with_args(
         && has_int_const_arg
         && cal.blocks.len() > 1
         && cal.blocks.len() <= 200
-        && sum.total_insts <= if is_always_hint { 2000 } else { 800 }
+        && sum.total_insts <= if is_always_hint { 2400 } else { 800 }
         && (sum.eff_cost > 12 || is_always_hint || sum.alloc_wrapper_kind != 0)
     {
         let rpo = cal.rpo();
@@ -3302,11 +3317,16 @@ fn callee_fits_budget(
     caller_slot_bytes: u32,
     budget: &InlineBudget,
 ) -> bool {
+    let tiny_loop_clos_cap = if sum.is_tiny_closure && loop_d > 0 && eff_sum.eff_cost <= 24 {
+        always_cap.max(3200)
+    } else {
+        always_cap
+    };
     let max_cap = if use_tiny_bypass {
         TINY_LEAF_MAX_CALLER_INSTS
     } else if is_sole_caller_fn_leaf {
         if is_always_hint {
-            budget.max_caller_insts.max(10_000)
+            budget.max_caller_insts.max(14_000)
         } else {
             budget.max_caller_insts.max(4096)
         }
@@ -3315,8 +3335,9 @@ fn callee_fits_budget(
         || folded
         || sole_loop_closure_r2
         || (is_inline_small && loop_d > 0)
+        || (sum.is_tiny_closure && loop_d > 0 && eff_sum.eff_cost <= 24)
     {
-        always_cap
+        tiny_loop_clos_cap
     } else if is_single_caller || (call_cnt <= 3 && loop_d >= 1 && !sum.has_lpad) {
         budget.max_caller_insts + 256
     } else {
@@ -3326,6 +3347,8 @@ fn callee_fits_budget(
     let eff_weighted = eff_hot + (eff_sum.total_insts.saturating_sub(eff_hot) + 3) / 4;
     let slot_cap = if is_always_hint && sum.is_leaf && eff_sum.eff_cost <= 48 {
         budget.max_caller_slot_bytes.max(131_072)
+    } else if is_sole_caller_fn_leaf && is_always_hint {
+        budget.max_caller_slot_bytes.max(65_536)
     } else {
         budget.max_caller_slot_bytes
     };
@@ -3646,10 +3669,11 @@ fn should_inline_with_raw(
     if is_fast_bypass_decoder || compact_leaf_probe_helper {
         return true;
     }
-    // Wave 119 (#A): Tiny `<= 40`-insn Rust closures (`FnOnce`/`FnMut`/`RawTable::find` predicates,
-    // `TypeVisitor` callbacks) inline aggressively at `-O3`/`-O4` (both Round 1 and Round 2!) even when
-    // `addr_ref[cid]` is true or `loop_depth == 0`, eliminating residual devirtualized callback overhead.
-    if sum.is_tiny_closure && (b.is_round2 || b.hot_small_helper_max >= 80) && caller_insts < 1600 {
+    // Wave 119 (#A) / Wave 135 (`#4127`): Tiny `<= 40`-insn Rust closures (`FnOnce`/`FnMut`/`RawTable::find`
+    // `equivalent_key` predicates, `TypeVisitor` callbacks) inline aggressively at `-O3`/`-O4` (R1 & R2),
+    // extending up to `3200`-inst callers inside hot probe loops (`LocalizedConstraintGraph::traverse`)!
+    let tiny_clos_caller_cap = if loop_depth >= 1 && sum.eff_cost <= 24 { 3200 } else { 1600 };
+    if sum.is_tiny_closure && (b.is_round2 || b.hot_small_helper_max >= 80) && caller_insts < tiny_clos_caller_cap {
         return true;
     }
     if b.is_round2 {
@@ -4099,7 +4123,12 @@ fn propagate_slot_spec_in_range(
                 }
                 Inst::Copy { dst, src, .. }
                 | Inst::Bitcast { dst, src, .. }
-                | Inst::IntBinImm { dst, op: crate::ir::IntBinOp::Add | crate::ir::IntBinOp::Sub, lhs: src, .. } => {
+                | Inst::IntBinImm {
+                    dst,
+                    op: crate::ir::IntBinOp::Add | crate::ir::IntBinOp::Sub | crate::ir::IntBinOp::And,
+                    lhs: src,
+                    ..
+                } => {
                     let (di, si) = (dst.index(), src.index());
                     if di < vlen && si < vlen {
                         if val_slot[si] != u32::MAX {
@@ -4231,6 +4260,51 @@ fn record_const_and_stack_in_block(
                 }
             }
             Inst::StackAddr { dst, .. } => if let Some(di) = in_range(dst) { flags[di] |= VAL_FLAG_STACK; },
+            Inst::PtrIdx { dst, base, .. }
+            | Inst::MAdd { dst, ty: Ty::Ptr, acc: base, is_sub: false, .. } => {
+                if let Some(di) = in_range(dst)
+                    && base.index() < len
+                    && (flags[base.index()] & VAL_FLAG_STACK) != 0
+                {
+                    flags[di] |= VAL_FLAG_STACK;
+                }
+            }
+            // Wave 135 (`#4215`): Preserve `VAL_FLAG_STACK` across `#4182` dynamic stack realignment
+            // `(StackAddr + (align - 1)) & !(align - 1)` and pointer-offset arithmetic so `align > 16`
+            // stack args (`V256`, `#[repr(align(32|64))]`) still trigger `has_stack_arg` SROA/inlining.
+            Inst::IntBinImm {
+                dst,
+                ty,
+                op: crate::ir::IntBinOp::Add | crate::ir::IntBinOp::Sub | crate::ir::IntBinOp::And,
+                lhs,
+                ..
+            } if ty.is_scalar_gpr() => {
+                if let Some(di) = in_range(dst)
+                    && lhs.index() < len
+                    && (flags[lhs.index()] & VAL_FLAG_STACK) != 0
+                {
+                    flags[di] |= VAL_FLAG_STACK;
+                }
+            }
+            Inst::IntBin {
+                dst,
+                ty,
+                op: op @ (crate::ir::IntBinOp::Add | crate::ir::IntBinOp::Sub | crate::ir::IntBinOp::And),
+                lhs,
+                rhs,
+            } if ty.is_scalar_gpr() => {
+                if let Some(di) = in_range(dst) && lhs.index() < len && rhs.index() < len {
+                    let lf = flags[lhs.index()];
+                    let rf = flags[rhs.index()];
+                    let lhs_stack = (lf & VAL_FLAG_STACK) != 0 && (rf & VAL_FLAG_INT_CONST) != 0;
+                    let rhs_stack = op != crate::ir::IntBinOp::Sub
+                        && (rf & VAL_FLAG_STACK) != 0
+                        && (lf & VAL_FLAG_INT_CONST) != 0;
+                    if lhs_stack || rhs_stack {
+                        flags[di] |= VAL_FLAG_STACK;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -5055,8 +5129,8 @@ fn pgo_inline_stats_enabled() -> bool {
 const PARTIAL_INLINE_MAX_FAST_BLKS: usize = 8;
 /// Maximum total weighted instructions + phis across `ENTRY` + fast-path blocks for P2-1 Partial Inlining.
 const PARTIAL_INLINE_MAX_FAST_INSTS: usize = 48;
-/// Minimum dynamic branch probability (`880` permille = `88%`) on the fast edge for P2-1 Partial Inlining.
-const PGO_PARTIAL_INLINE_MIN_PERMILLE: u16 = 880;
+/// Minimum dynamic branch probability (`920` permille = `92%`) on the fast edge for P2-1 Partial Inlining.
+const PGO_PARTIAL_INLINE_MIN_PERMILLE: u16 = 920;
 /// Minimum dominant target share (`700` permille = `70%`) for P2-1 `dyn Trait` / indirect-call peeling.
 const PGO_INDIRECT_PEEL_MIN_PERMILLE: u16 = 700;
 /// Minimum sample count required for call-stack-inferred indirect peeling (avoids 1-3 tick noise).
@@ -5099,85 +5173,15 @@ fn count_matching_indirect_sites(
     (tot, in_loop)
 }
 
-/// Returns true if the subgraph reachable from `arm_bb` (without returning to `ENTRY`) is a statically cold
-/// or heavy slow path (cold block, cold/grow/panic call, unwinding call, or internal loop).
-fn is_cold_or_loop_slow_arm(
-    cal: &SsaFn,
-    arm_bb: BlockId,
-    cal_cold: &[bool],
-    cold_fns: &[bool],
-    imports: &[String],
-) -> bool {
-    let nb = cal.blocks.len();
-    let ai = arm_bb.index();
-    if ai >= nb {
-        return false;
-    }
-    if cal.blocks[ai].is_cold || cal_cold[ai] {
-        return true;
-    }
-    let n_cold = cold_fns.len();
-    let mut state = vec![0u8; nb];
-    let mut stack: Vec<(usize, bool)> = vec![(ai, false)];
-    while let Some((bi, expanded)) = stack.pop() {
-        if expanded {
-            state[bi] = 2;
-            continue;
-        }
-        if state[bi] == 2 {
-            continue;
-        }
-        if state[bi] == 1 {
-            return true;
-        }
-        if bi == 0 {
-            continue;
-        }
-        let b = &cal.blocks[bi];
-        if b.is_cold || cal_cold[bi] {
-            return true;
-        }
-        for inst in &b.insts {
-            if let Inst::Call(ci) = inst
-                && (ci.lpad.is_some() || is_cold_call_target(ci.target, n_cold, cold_fns, imports))
-            {
-                return true;
-            }
-        }
-        if let Terminator::TailCall { target, .. } = b.term
-            && is_cold_call_target(target, n_cold, cold_fns, imports)
-        {
-            return true;
-        }
-        state[bi] = 1;
-        stack.push((bi, true));
-        let mut found_cycle = false;
-        b.term.for_each_succ(|s| {
-            let si = s.index();
-            if si < nb && si != 0 {
-                if state[si] == 1 {
-                    found_cycle = true;
-                } else if state[si] == 0 {
-                    stack.push((si, false));
-                }
-            }
-        });
-        if found_cycle {
-            return true;
-        }
-    }
-    false
-}
-
-/// Queries `prof` for a dominant (`>= 88%`) entry branch split on `cal` (supporting explicit LBR/`block_counts`,
+/// Queries `prof` for a dominant (`>= 92%`) entry branch split on `cal` (supporting explicit LBR/`block_counts`,
 /// call-stack-inferred CFG profiles, and — when `allow_cold_slow_fallback` is set on a PGO-hot site whose callee
-/// lacks internal branch samples — unmistakable tiny-fast vs cold/heavy-slow splits like `Vec::push`/`Arena::alloc`)
-/// and validates its [`PartialInlinePlan`]. Returns `(plan, from_profile_branch)`.
+/// lacks internal branch samples — strictly explicit `is_cold` slow targets like `#[cold]` grow/panic arms,
+/// NEVER guessing that normal loops or unwinding calls are cold!) and validates its [`PartialInlinePlan`].
+/// Returns `(plan, from_profile_branch)`.
 fn find_pgo_partial_inline_plan(
     cal: &SsaFn,
     prof: &crate::pgo_profile::ProfileData,
     fn_names: &[Box<str>],
-    cold_fns: &[bool],
     imports: &[String],
     allow_cold_slow_fallback: bool,
 ) -> Option<(PartialInlinePlan, bool)> {
@@ -5201,21 +5205,25 @@ fn find_pgo_partial_inline_plan(
     if !allow_cold_slow_fallback {
         return None;
     }
-    let cal_total = cal.inst_count();
-    if cal_total < 48 {
+    let ti = t_bb.index();
+    let ei = e_bb.index();
+    if ti >= cal.blocks.len() || ei >= cal.blocks.len() {
         return None;
     }
-    let cal_cold = compute_cold_blocks(cal, cold_fns, imports);
-    let t_slow = is_cold_or_loop_slow_arm(cal, t_bb, &cal_cold, cold_fns, imports);
-    let e_slow = is_cold_or_loop_slow_arm(cal, e_bb, &cal_cold, cold_fns, imports);
-    let (fast_bb, slow_bb) = match (t_slow, e_slow) {
+    // O(1) strictly explicit `is_cold` slow-arm check only: never invert normal loop/lpad main bodies
+    // (e.g. `if slice.is_empty() { return 0 } else { for ... }`) into `__text_cold`!
+    let (fast_bb, slow_bb) = match (cal.blocks[ti].is_cold, cal.blocks[ei].is_cold) {
         (false, true) => (t_bb, e_bb),
         (true, false) => (e_bb, t_bb),
         _ => return None,
     };
+    let cal_total = cal.inst_count();
+    if cal_total < 48 {
+        return None;
+    }
     let plan = find_partial_inline_plan(cal, fast_bb, slow_bb, imports)?;
-    if plan.fast_insts > 32
-        || plan.cloned_blks.len() > 6
+    if plan.fast_insts > 24
+        || plan.cloned_blks.len() > 4
         || plan.fast_insts.saturating_mul(3) > cal_total
     {
         return None;
@@ -9155,5 +9163,229 @@ mod tests {
             );
             fns[0].as_ref().unwrap().verify().unwrap();
         }
+    }
+
+    #[test]
+    fn wave135_pgo_never_inverts_unprofiled_loop_arm_into_cold_fallback() {
+        use crate::pgo_profile::{FLAG_SAMPLE_BASED, ProfileData};
+
+        // `if x == 0 { return 0 } else { for .. (150-inst loop body, NOT is_cold) }`:
+        // Without profile branch probabilities (`inferred_branch_prob_permille == None`), partial inlining
+        // MUST NOT assume the loop arm is cold and exile the main body into `__text_cold`!
+        let (mut f_cal, b0) = FnB::new(1, "_w135_early_exit_then_loop");
+        let b_empty = f_cal.blk();
+        let b_loop = f_cal.blk();
+        let b_exit = f_cal.blk();
+        let x = f_cal.param(b0, AbiReg::Gpr(0), Ty::I64);
+        f_cal.br_imm(b0, ICmpOp::Eq, Ty::I64, x, 0, b_empty, b_loop);
+        let z = f_cal.konst(b_empty, Ty::I64, 0);
+        f_cal.ret_i64(b_empty, z);
+
+        let iv = f_cal.0.new_val(Ty::I64);
+        let next_iv = f_cal.bin_imm(b_loop, Ty::I64, IntBinOp::Sub, iv, 1);
+        let work = f_cal.chain(b_loop, Ty::I64, IntBinOp::Add, next_iv, 150, |i| (i as u64) + 1);
+        f_cal.0.blocks[b_loop.index()].phis.push(Phi {
+            dst: iv,
+            ty: Ty::I64,
+            args: vec![(b0, x), (b_loop, next_iv)],
+        });
+        f_cal.br_imm(b_loop, ICmpOp::SGt, Ty::I64, next_iv, 0, b_loop, b_exit);
+        f_cal.ret_i64(b_exit, work);
+
+        let mut fns: Vec<Option<SsaFn>> = vec![
+            Some(make_i64_caller(0, "_w135_hot_caller", 1)),
+            Some(f_cal.finish()),
+            Some(make_i64_caller(2, "_w135_peer_a", 1)),
+            Some(make_i64_caller(3, "_w135_peer_b", 1)),
+            Some(make_i64_caller(4, "_w135_peer_c", 1)),
+        ];
+        let mut m = empty_mod(fns.len(), 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.exports = vec![("_w135_hot_caller".into(), 0)];
+
+        let mut prof = ProfileData::new();
+        prof.flags |= FLAG_SAMPLE_BASED;
+        prof.record_sample("_w135_hot_caller", 20);
+        prof.record_sample("_w135_early_exit_then_loop", 10);
+        prof.record_call_edge("_w135_hot_caller", "_w135_early_exit_then_loop", 10, false);
+        prof.finalize();
+
+        let cfg = OptConfig::for_mode(3);
+        let inl = run_with_profile(&mut fns, &m, &cfg, Some(&prof));
+        let caller = fns[0].as_ref().unwrap();
+        caller.verify().unwrap();
+        let exiled_loop_to_cold = caller.blocks.iter().any(|b| {
+            b.is_cold && b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(1)))
+        });
+        assert!(
+            !exiled_loop_to_cold,
+            "unprofiled loop arm must NEVER be inverted into a cold fallback call (inl={inl})!"
+        );
+    }
+
+    #[test]
+    fn wave135_alloc_grow_cold_caller_inlines_tiny_leaf_to_bits_and_ub_checks() {
+        // `#4121`: Cold `RawVecInner::finish_grow` must inline tiny leaves (`to_bits` identity `ret`,
+        // `check_language_ub` -> `check_language_ub::runtime` returning `0`) while still keeping
+        // non-tiny normal callees (30 insts) outlined!
+        let (mut f_grow, bg) = FnB::new(0, "__RNvMNtC5alloc7raw_vecNtB2_11RawVecInner11finish_grow");
+        f_grow.0.is_cold = true;
+        let x = f_grow.param(bg, AbiReg::Gpr(0), Ty::I64);
+        let ub = f_grow.call(bg, 1, &[], Some(Ty::I8)).unwrap();
+        let a = f_grow.call1(bg, 3, x);
+        let b = f_grow.call1(bg, 4, a);
+        let ub64 = f_grow.0.new_val(Ty::I64);
+        f_grow.push(bg, Inst::ZExt { dst: ub64, dst_ty: Ty::I64, src_ty: Ty::I8, src: ub });
+        let out = f_grow.bin(bg, Ty::I64, IntBinOp::Add, b, ub64);
+        f_grow.ret_i64(bg, out);
+
+        // fid 1: check_language_ub() -> calls check_language_ub::runtime() (fid 2)
+        let (mut f_ub, bu) = FnB::new(1, "core::ub_checks::check_language_ub");
+        let ur = f_ub.call(bu, 2, &[], Some(Ty::I8)).unwrap();
+        f_ub.ret(bu, Some((Ty::I8, ur)));
+
+        // fid 2: check_language_ub::runtime() -> returns 0
+        let (mut f_ub_rt, br) = FnB::new(2, "core::ub_checks::check_language_ub::runtime");
+        let z = f_ub_rt.konst(br, Ty::I8, 0);
+        f_ub_rt.ret(br, Some((Ty::I8, z)));
+
+        // fid 3: trivial 0-inst identity leaf (`core::f64::to_bits`)
+        let (mut f_id, bi) = FnB::new(3, "core::f64::to_bits");
+        let ix = f_id.param(bi, AbiReg::Gpr(0), Ty::I64);
+        f_id.ret_i64(bi, ix);
+
+        // fid 4: non-tiny 30-inst non-alloc helper (must stay outlined in cold finish_grow!)
+        let f_big = make_chain_leaf_named(4, "w135_big_helper", 30, IntBinOp::Add);
+
+        let mut fns = vec![
+            Some(f_grow.finish()),
+            Some(f_ub.finish()),
+            Some(f_ub_rt.finish()),
+            Some(f_id.finish()),
+            Some(f_big),
+        ];
+        let mut m = empty_mod(fns.len(), 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        let cfg = OptConfig::for_mode(3);
+        let inl = run(&mut fns, &m, &cfg);
+        assert!(inl >= 3, "finish_grow must inline check_language_ub (after runtime) + to_bits (got {inl})");
+        let g = fns[0].as_ref().unwrap();
+        g.verify().unwrap();
+        assert!(!has_direct_call(g, 1), "check_language_ub must inline into RawVecInner::finish_grow!");
+        assert!(!has_direct_call(g, 2), "check_language_ub::runtime must inline into RawVecInner::finish_grow!");
+        assert!(!has_direct_call(g, 3), "trivial identity to_bits must inline into RawVecInner::finish_grow!");
+        assert!(has_direct_call(g, 4), "non-tiny 30-inst helper must stay outlined in cold finish_grow!");
+    }
+
+    #[test]
+    fn wave135_round2_large_loop_caller_inlines_equivalent_key_closure() {
+        // `#4127`: Large (~2,300-inst) Round-2 caller (`LocalizedConstraintGraph::traverse` shape)
+        // calling a tiny 10-inst `hashbrown::RawTable::equivalent_key` closure inside its hot probe loop
+        // MUST inline it in Round 2 (even when addr_taken == true and caller_insts > 1,150 / 2,200)!
+        let (mut f_trav, b0) = FnB::new(0, "LocalizedConstraintGraph::traverse");
+        let b_loop = f_trav.blk();
+        let b_exit = f_trav.blk();
+        let p = f_trav.param(b0, AbiReg::Gpr(0), Ty::I64);
+        let pad = f_trav.chain(b0, Ty::I64, IntBinOp::Add, p, 2300, |i| (i as u64) + 1);
+        f_trav.jump(b0, b_loop);
+
+        let iv = f_trav.0.new_val(Ty::I64);
+        let eq = f_trav.call1(b_loop, 1, iv);
+        let next = f_trav.bin_imm(b_loop, Ty::I64, IntBinOp::Sub, iv, 1);
+        f_trav.0.blocks[b_loop.index()].phis.push(Phi {
+            dst: iv,
+            ty: Ty::I64,
+            args: vec![(b0, pad), (b_loop, next)],
+        });
+        f_trav.br_imm(b_loop, ICmpOp::Eq, Ty::I64, eq, 0, b_loop, b_exit);
+        f_trav.ret_i64(b_exit, next);
+
+        let f_eq = make_chain_leaf_named(
+            1,
+            "__RINvNtC9hashbrown3map14equivalent_key_NCX_0",
+            10,
+            IntBinOp::Xor,
+        );
+
+        let mut fns = vec![Some(f_trav.finish()), Some(f_eq)];
+        let mut m = empty_mod(2, 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.exports = vec![
+            ("LocalizedConstraintGraph::traverse".into(), 0),
+            ("__RINvNtC9hashbrown3map14equivalent_key_NCX_0".into(), 1),
+        ];
+
+        let cfg = OptConfig::for_mode(3);
+        let (inl2, _) = run_round2_with_cgscc(&mut fns, &m, &cfg, None, None);
+        assert_eq!(inl2, 1, "Round-2 2,300-inst probe loop must inline 10-inst equivalent_key closure!");
+        let trav = fns[0].as_ref().unwrap();
+        trav.verify().unwrap();
+        assert!(!has_direct_call(trav, 1), "equivalent_key closure must no longer be an out-of-line call!");
+    }
+
+    #[test]
+    fn wave135_over_aligned_stack_realign_preserves_stack_arg_and_inlines_v256_leaf() {
+        // `#4215`: `#4182` dynamic stack realignment `(StackAddr + 31) & !31` for `align > 16` locals (`V256`)
+        // must preserve `VAL_FLAG_STACK` so `has_stack_arg` stays true for sole-caller `#[inline(always)]`
+        // SIMD leaves (e.g. `vsimd::SSSE3::V256::u8xn_avgr`), and `slot_cap` must allow zero-fanout sole-caller
+        // `#[inline(always)]` leaves whose combined over-aligned stack slots exceed 32 KiB (`<= 64 KiB`).
+        let (mut f_leaf, bl) = FnB::new(1, "vsimd::SSSE3::V256::u8xn_avgr");
+        let _cal_slot = f_leaf.0.new_slot(29_600, 16, u32::MAX);
+        let lps = f_leaf.gpr(bl, &[Ty::Ptr, Ty::Ptr]);
+        let v = f_leaf.0.new_val(Ty::I64);
+        f_leaf.push(bl, Inst::Load { dst: v, ty: Ty::I64, ptr: lps[1], off: 0 });
+        let acc = f_leaf.chain(bl, Ty::I64, IntBinOp::Add, v, 540, |_| 1);
+        f_leaf.push(bl, Inst::Store { ty: Ty::I64, ptr: lps[0], off: 0, val: acc });
+        f_leaf.ret(bl, None);
+
+        let (mut f_dec, bd) = FnB::new(0, "base64_simd::decode::decode_ascii32");
+        let _big_slot = f_dec.0.new_slot(5_000, 16, u32::MAX);
+        let s_out = f_dec.0.new_slot(63, 16, u32::MAX);
+        let s_in = f_dec.0.new_slot(63, 16, u32::MAX);
+        let p0 = f_dec.param(bd, AbiReg::Gpr(0), Ty::I64);
+        let raw_out = f_dec.0.new_val(Ty::Ptr);
+        f_dec.push(bd, Inst::StackAddr { dst: raw_out, slot: s_out, off: 0 });
+        let out_i = f_dec.0.new_val(Ty::I64);
+        f_dec.push(bd, Inst::Bitcast { dst: out_i, dst_ty: Ty::I64, src: raw_out });
+        let out_p31 = f_dec.bin_imm(bd, Ty::I64, IntBinOp::Add, out_i, 31);
+        let out_al = f_dec.bin_imm(bd, Ty::I64, IntBinOp::And, out_p31, !31u64);
+        let out_ptr = f_dec.0.new_val(Ty::Ptr);
+        f_dec.push(bd, Inst::Bitcast { dst: out_ptr, dst_ty: Ty::Ptr, src: out_al });
+
+        let raw_in = f_dec.0.new_val(Ty::Ptr);
+        f_dec.push(bd, Inst::StackAddr { dst: raw_in, slot: s_in, off: 0 });
+        let in_i = f_dec.0.new_val(Ty::I64);
+        f_dec.push(bd, Inst::Bitcast { dst: in_i, dst_ty: Ty::I64, src: raw_in });
+        let in_p31 = f_dec.bin_imm(bd, Ty::I64, IntBinOp::Add, in_i, 31);
+        let mask_v = f_dec.konst(bd, Ty::I64, !31u64);
+        let in_al = f_dec.bin(bd, Ty::I64, IntBinOp::And, in_p31, mask_v);
+        let in_ptr = f_dec.0.new_val(Ty::Ptr);
+        f_dec.push(bd, Inst::Bitcast { dst: in_ptr, dst_ty: Ty::Ptr, src: in_al });
+
+        f_dec.push(bd, Inst::Store { ty: Ty::I64, ptr: in_ptr, off: 0, val: p0 });
+        f_dec.push(
+            bd,
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, out_ptr), (AbiReg::Gpr(1), Ty::Ptr, in_ptr)],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+        );
+        let res = f_dec.0.new_val(Ty::I64);
+        f_dec.push(bd, Inst::Load { dst: res, ty: Ty::I64, ptr: out_ptr, off: 0 });
+        f_dec.ret_i64(bd, res);
+
+        let mut fns = vec![Some(f_dec.finish()), Some(f_leaf.finish())];
+        let mut m = empty_mod(2, 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.set_fn_hint(1, FN_HINT_INLINE_ALWAYS);
+        let cfg = OptConfig::for_mode(3);
+        let inl = run(&mut fns, &m, &cfg);
+        assert_eq!(inl, 1, "sole-caller #[inline(always)] V256 leaf with realigned stack args must inline!");
+        let dec = fns[0].as_ref().unwrap();
+        dec.verify().unwrap();
+        assert!(!has_direct_call(dec, 1), "u8xn_avgr leaf must no longer be an out-of-line call!");
     }
 }

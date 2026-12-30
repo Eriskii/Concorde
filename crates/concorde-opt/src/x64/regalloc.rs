@@ -4673,13 +4673,78 @@ fn promote_hot_loop_spills(mf: &mut X64Func, borrowable_gpr: u16) {
                     }
                 }
             }
-            let Some(mut cur) = latch else { continue };
-            let mut cycle = vec![cur];
-            while cur != h {
-                cur = parent[cur];
-                cycle.push(cur);
-            }
-            cycle.reverse();
+            let cycle: Vec<usize> = if let Some(mut cur) = latch {
+                let mut c = vec![cur];
+                while cur != h {
+                    cur = parent[cur];
+                    c.push(cur);
+                }
+                c.reverse();
+                c
+            } else {
+                // Phase B: compact call-free multi-depth natural loop body rooted at `h` (`<= 16` blocks,
+                // e.g. `hashbrown` lookup loop containing inner probe + bitmask loops!).
+                let mut in_fwd = vec![false; nb];
+                let mut fwd = vec![h];
+                in_fwd[h] = true;
+                let mut fi = 0usize;
+                let mut overflow = false;
+                while fi < fwd.len() {
+                    let u = fwd[fi];
+                    fi += 1;
+                    for &s in &mf.blocks[u].succs {
+                        let v = s as usize;
+                        if v < nb
+                            && v != 0
+                            && !claimed[v]
+                            && !bad_blk[v]
+                            && mf.blocks[v].loop_depth >= depth
+                            && !in_fwd[v]
+                        {
+                            in_fwd[v] = true;
+                            fwd.push(v);
+                            if fwd.len() > 20 {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if overflow {
+                        break;
+                    }
+                }
+                if overflow {
+                    continue;
+                }
+                // Keep only blocks in `fwd` that can reach `h` back (actual loop body).
+                let mut in_rev = vec![false; nb];
+                let mut rev: Vec<usize> = Vec::with_capacity(fwd.len());
+                for &p in &preds[h] {
+                    if in_fwd[p] && !in_rev[p] {
+                        in_rev[p] = true;
+                        rev.push(p);
+                    }
+                }
+                let mut ri = 0usize;
+                while ri < rev.len() {
+                    let u = rev[ri];
+                    ri += 1;
+                    if u == h {
+                        continue;
+                    }
+                    for &p in &preds[u] {
+                        if in_fwd[p] && !in_rev[p] {
+                            in_rev[p] = true;
+                            rev.push(p);
+                        }
+                    }
+                }
+                if !in_rev[h] || rev.len() > 16 {
+                    continue;
+                }
+                rev.sort_unstable();
+                rev
+            };
             let mut in_cycle = vec![false; nb];
             for &b in &cycle {
                 in_cycle[b] = true;

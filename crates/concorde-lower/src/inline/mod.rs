@@ -533,6 +533,7 @@ pub(super) struct InlineSnap {
     panics: usize,
     pending_pads: usize,
     far: (usize, usize, u32, u32),
+    over_align_masks: usize,
     huge: (usize, u64, u32),
     terminate: [Option<Block>; 2],
     sret_dst: Option<(u32, Pl)>,
@@ -550,6 +551,7 @@ impl Fx<'_, '_, '_> {
             panics: self.panics.len(),
             pending_pads: self.pending_pads.len(),
             far: (self.far_ops.len(), self.far_objs.len(), self.far_size, self.far_align),
+            over_align_masks: self.over_align_masks.len(),
             huge: (self.huge_ops.len(), self.huge_size, self.huge_align),
             terminate: self.terminate,
             sret_dst: self.sret_dst,
@@ -572,6 +574,7 @@ impl Fx<'_, '_, '_> {
         self.far_ops.truncate(snap.far.0);
         self.far_objs.truncate(snap.far.1);
         (self.far_size, self.far_align) = (snap.far.2, snap.far.3);
+        self.over_align_masks.truncate(snap.over_align_masks);
         self.huge_ops.truncate(snap.huge.0);
         (self.huge_size, self.huge_align) = (snap.huge.1, snap.huge.2);
         self.terminate = snap.terminate;

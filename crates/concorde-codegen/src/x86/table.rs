@@ -1916,8 +1916,8 @@ fn build_tables() -> X86Tables {
 
         // 128-bit SSE2/SSSE3 binary ops (`OP_SIMD64`, `ty != TY_I64`, all 16-byte operands):
         // - `TY_I128`: 0=pshufb, 1=psubusb, 2=pmaddubsw, 3=pmaddwd, 4=pavgb, 5=pmulhuw, 6=paddusb, 7=psubsb
-        // - `TY_I8`:   0=paddsb, 1=paddb, 2=pcmpgtb, 3=pcmpeqb, 4=psubb
-        // - `TY_I16`:  0=pmullw, 1=paddw, 2=psubw
+        // - `TY_I8`:   0=paddsb, 1=paddb, 2=pcmpgtb, 3=pcmpeqb, 4=psubb, 5=psrld(u32), 6=pslld(u32), 7=psrad(u32)
+        // - `TY_I16`:  0=pmullw, 1=paddw, 2=psubw, 3=paddd, 4=psubd, 5=pcmpeqd, 6=pcmpgtd, 7=paddq
         // - `TY_I32`:  0=punpckldq, 1=punpckhdq, 2=punpcklbw, 3=punpckhbw, 4=punpcklwd, 5=punpckhwd,
         //              6=punpcklqdq, 7=punpckhqdq
         for &(ty, sub, op_bytes) in &[
@@ -1937,6 +1937,11 @@ fn build_tables() -> X86Tables {
             (TY_I16, 0, &[0x66, 0x0F, 0xD5, 0xC1][..]),            // pmullw xmm0, xmm1
             (TY_I16, 1, &[0x66, 0x0F, 0xFD, 0xC1][..]),            // paddw xmm0, xmm1
             (TY_I16, 2, &[0x66, 0x0F, 0xF9, 0xC1][..]),            // psubw xmm0, xmm1
+            (TY_I16, 3, &[0x66, 0x0F, 0xFE, 0xC1][..]),            // paddd xmm0, xmm1
+            (TY_I16, 4, &[0x66, 0x0F, 0xFA, 0xC1][..]),            // psubd xmm0, xmm1
+            (TY_I16, 5, &[0x66, 0x0F, 0x76, 0xC1][..]),            // pcmpeqd xmm0, xmm1
+            (TY_I16, 6, &[0x66, 0x0F, 0x66, 0xC1][..]),            // pcmpgtd xmm0, xmm1
+            (TY_I16, 7, &[0x66, 0x0F, 0xD4, 0xC1][..]),            // paddq xmm0, xmm1
             (TY_I32, 0, &[0x66, 0x0F, 0x62, 0xC1][..]),            // punpckldq xmm0, xmm1
             (TY_I32, 1, &[0x66, 0x0F, 0x6A, 0xC1][..]),            // punpckhdq xmm0, xmm1
             (TY_I32, 2, &[0x66, 0x0F, 0x60, 0xC1][..]),            // punpcklbw xmm0, xmm1
@@ -1952,6 +1957,20 @@ fn build_tables() -> X86Tables {
             v.slice(op_bytes);
             v.b(0xF3).slice(&[0x0F, 0x7F]).mem_rsp_hole(0, S_D); // movdqu [rsp + S_D], xmm0
             b.def(OP_SIMD64, ty, sub, v);
+        }
+        // 128-bit SSE2 32-bit lane shifts by uniform `u32` count (low 32 bits of `[rsp + S_B]`, zero-extended via
+        // `movd xmm1, [rsp + S_B]` so BOTH 4-byte scalar counts and 16-byte splatted `i32x4` counts work cleanly!).
+        for &(sub, op_bytes) in &[
+            (5u8, &[0x66u8, 0x0F, 0xD2, 0xC1][..]), // psrld xmm0, xmm1
+            (6, &[0x66, 0x0F, 0xF2, 0xC1][..]),     // pslld xmm0, xmm1
+            (7, &[0x66, 0x0F, 0xE2, 0xC1][..]),     // psrad xmm0, xmm1
+        ] {
+            let mut v = XAsm::new();
+            v.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(0, S_A); // movdqu xmm0, [rsp + S_A]
+            v.b(0x66).slice(&[0x0F, 0x6E]).mem_rsp_hole(1, S_B); // movd xmm1, [rsp + S_B]
+            v.slice(op_bytes);
+            v.b(0xF3).slice(&[0x0F, 0x7F]).mem_rsp_hole(0, S_D); // movdqu [rsp + S_D], xmm0
+            b.def(OP_SIMD64, TY_I8, sub, v);
         }
     }
 

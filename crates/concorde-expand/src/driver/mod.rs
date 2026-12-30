@@ -267,6 +267,9 @@ pub struct Expander {
     pub(crate) generic_assert: std::sync::OnceLock<Vec<bool>>,
     /// The workers' scratch of the depth-first rounds (`dfs.rs`), kept from round to round.
     pub(crate) lanes: Vec<dfs::Lane>,
+    /// Per-worker reusable arenas for body macro planning (`calls.rs`), kept across body rounds and freed in
+    /// [`release_scratch`](Self::release_scratch).
+    pub(crate) body_worker_arenas: Vec<calls::WorkerArena>,
     /// Tracked background drop / prefault threads (joined explicitly before returning from `front` and on drop).
     bg_drops: BgDrops,
     /// Monotonic counter incremented whenever item-level expansion inputs change (new calls, derives, attrs, macros,
@@ -409,6 +412,7 @@ impl Expander {
             attr_value_pending: vec![],
             generic_assert: Default::default(),
             lanes: vec![],
+            body_worker_arenas: vec![],
             bg_drops: BgDrops::default(),
             item_epoch: 1,
             quiescent_epoch: 0,
@@ -540,6 +544,7 @@ impl Expander {
             attr_value_pending: vec![],
             generic_assert: self.generic_assert.clone(),
             lanes: vec![],
+            body_worker_arenas: vec![],
             bg_drops: BgDrops::default(),
             item_epoch: 1,
             quiescent_epoch: 0,

@@ -2498,21 +2498,30 @@ fn is_vec_lit_barrier(inst: &MInst) -> bool {
 }
 
 #[inline]
-fn inst_touches_gpr(inst: &MInst, reg: u8) -> bool {
+fn inst_defines_gpr(inst: &MInst, reg: u8) -> bool {
     let mut hit = false;
     crate::peep_a64::for_each_phys_def(inst, |r, is_gpr| {
         if is_gpr && r == reg {
             hit = true;
         }
     });
-    if !hit {
-        crate::peep_a64::for_each_phys_gpr_use(inst, |r| {
-            if r == reg {
-                hit = true;
-            }
-        });
-    }
     hit
+}
+
+#[inline]
+fn inst_uses_gpr(inst: &MInst, reg: u8) -> bool {
+    let mut hit = false;
+    crate::peep_a64::for_each_phys_gpr_use(inst, |r| {
+        if r == reg {
+            hit = true;
+        }
+    });
+    hit
+}
+
+#[inline]
+fn inst_touches_gpr(inst: &MInst, reg: u8) -> bool {
+    inst_defines_gpr(inst, reg) || inst_uses_gpr(inst, reg)
 }
 
 #[inline]
@@ -2682,7 +2691,13 @@ fn plan_vec_lit_fusions_a64(mf: &MFunc) -> Vec<Vec<VecLitAction>> {
 
         // Pass A: Fuse non-uniform 16-byte `VecConst(lo, hi)`:
         //   MovImm(r_a, lo) ... VecSplat(v_mid, I64, r_a) ... MovImm(r_b, hi) ... VecInsert(v_dst, I64, v_mid, 1, r_b)
+        // Wave 135: Skip over already-fused unrelated `Skip`/`EmitLit` entries, accept 32-bit `MovImm` (ARM64 zero-
+        // extends `wN` into `xN`), and allow shared constant GPRs (`mov w16, #0` reused across 2 `VecConst`s in
+        // `uuid-simd`!) by only skipping `i1`/`i3` when dead after `i2`/`i4` with zero intervening `Keep` readers!
         for i4 in 0..n {
+            if !matches!(acts[i4], VecLitAction::Keep) {
+                continue;
+            }
             let MInst::VecInsert { dst: v_dst, elem: VecElem::I64, vec: v_mid, lane: 1, val: r_b } = insts[i4] else {
                 continue;
             };
@@ -2690,34 +2705,23 @@ fn plan_vec_lit_fusions_a64(mf: &MFunc) -> Vec<Vec<VecLitAction>> {
                 continue;
             }
             let (vd, vm, rb) = (v_dst.phys_num(), v_mid.phys_num(), r_b.phys_num());
-            if (live_after[i4].0 & (1u32 << rb)) != 0 {
-                continue;
-            }
             if vm != vd && (live_after[i4].1 & (1u32 << vm)) != 0 {
                 continue;
             }
-            // Find `i3 = MovImm { dst: r_b, is64: true, val: hi }` with no touch to `r_b` in `(i3..i4)`.
-            let mut found_i3 = None;
-            for j in (0..i4).rev() {
-                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
-                    break;
-                }
-                if let MInst::MovImm { dst, is64: true, val } = insts[j]
-                    && dst == r_b
-                {
-                    found_i3 = Some((j, val));
-                    break;
-                }
-                if inst_touches_gpr(&insts[j], rb) {
-                    break;
-                }
-            }
-            let Some((i3, hi)) = found_i3 else { continue };
-
             // Find `i2 = VecSplat { dst: v_mid, elem: I64, src: r_a }` with no touch to `v_mid` in `(i2..i4)`.
             let mut found_i2 = None;
             for j in (0..i4).rev() {
-                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
+                match acts[j] {
+                    VecLitAction::Skip => continue,
+                    VecLitAction::EmitLit { dst, .. } => {
+                        if dst.phys_num() == vm {
+                            break;
+                        }
+                        continue;
+                    }
+                    VecLitAction::Keep => {}
+                }
+                if is_vec_lit_barrier(&insts[j]) {
                     break;
                 }
                 if let MInst::VecSplat { dst, elem: VecElem::I64, src } = insts[j]
@@ -2735,33 +2739,76 @@ fn plan_vec_lit_fusions_a64(mf: &MFunc) -> Vec<Vec<VecLitAction>> {
                 continue;
             }
             let ra = r_a.phys_num();
-            if (live_after[i2].0 & (1u32 << ra)) != 0 {
-                continue;
-            }
 
-            // Find `i1 = MovImm { dst: r_a, is64: true, val: lo }` with no touch to `r_a` in `(i1..i2)`.
-            let mut found_i1 = None;
-            for j in (0..i2).rev() {
-                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
+            // Find `i3 = MovImm { dst: r_b, is64, val: hi }` with no def of `r_b` in `(i3..i4)`.
+            let mut found_i3 = None;
+            let mut rb_used_between = false;
+            for j in (0..i4).rev() {
+                match acts[j] {
+                    VecLitAction::Skip | VecLitAction::EmitLit { .. } => continue,
+                    VecLitAction::Keep => {}
+                }
+                if is_vec_lit_barrier(&insts[j]) {
                     break;
                 }
-                if let MInst::MovImm { dst, is64: true, val } = insts[j]
+                if let MInst::MovImm { dst, is64, val } = insts[j]
+                    && dst == r_b
+                {
+                    let hi = if is64 { val } else { val & 0xFFFF_FFFF };
+                    found_i3 = Some((j, hi));
+                    break;
+                }
+                if inst_defines_gpr(&insts[j], rb) {
+                    break;
+                }
+                if j != i2 && inst_uses_gpr(&insts[j], rb) {
+                    rb_used_between = true;
+                }
+            }
+            let Some((i3, hi)) = found_i3 else { continue };
+
+            // Find `i1 = MovImm { dst: r_a, is64, val: lo }` with no def of `r_a` in `(i1..i2)`.
+            let mut found_i1 = None;
+            let mut ra_used_between = false;
+            for j in (0..i2).rev() {
+                match acts[j] {
+                    VecLitAction::Skip | VecLitAction::EmitLit { .. } => continue,
+                    VecLitAction::Keep => {}
+                }
+                if is_vec_lit_barrier(&insts[j]) {
+                    break;
+                }
+                if let MInst::MovImm { dst, is64, val } = insts[j]
                     && dst == r_a
                 {
-                    found_i1 = Some((j, val));
+                    let lo = if is64 { val } else { val & 0xFFFF_FFFF };
+                    found_i1 = Some((j, lo));
                     break;
                 }
-                if inst_touches_gpr(&insts[j], ra) {
+                if inst_defines_gpr(&insts[j], ra) {
                     break;
+                }
+                if inst_uses_gpr(&insts[j], ra) {
+                    ra_used_between = true;
                 }
             }
             let Some((i1, lo)) = found_i1 else { continue };
+
+            let can_skip_i3 = (live_after[i4].0 & (1u32 << rb)) == 0 && !rb_used_between;
+            let can_skip_i1 = (live_after[i2].0 & (1u32 << ra)) == 0 && !ra_used_between;
             if i1 == i3 {
-                continue;
+                if can_skip_i3 {
+                    acts[i1] = VecLitAction::Skip;
+                }
+            } else {
+                if can_skip_i1 {
+                    acts[i1] = VecLitAction::Skip;
+                }
+                if can_skip_i3 {
+                    acts[i3] = VecLitAction::Skip;
+                }
             }
-            acts[i1] = VecLitAction::Skip;
             acts[i2] = VecLitAction::Skip;
-            acts[i3] = VecLitAction::Skip;
             acts[i4] = VecLitAction::EmitLit { dst: v_dst, lo, hi };
             any = true;
         }
@@ -2784,7 +2831,11 @@ fn plan_vec_lit_fusions_a64(mf: &MFunc) -> Vec<Vec<VecLitAction>> {
             }
             let mut found_i1 = None;
             for j in (0..i2).rev() {
-                if !matches!(acts[j], VecLitAction::Keep) || is_vec_lit_barrier(&insts[j]) {
+                match acts[j] {
+                    VecLitAction::Skip | VecLitAction::EmitLit { .. } => continue,
+                    VecLitAction::Keep => {}
+                }
+                if is_vec_lit_barrier(&insts[j]) {
                     break;
                 }
                 if let MInst::MovImm { dst, is64: true, val } = insts[j]
@@ -10803,6 +10854,75 @@ pub(crate) mod tests {
                 unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w131_pf_t0")).unwrap() as usize) };
             let sentinel = 0xDEAD_BEEF_CAFE_BABEu64;
             assert_eq!(func(0, sentinel), sentinel, "live x16 must survive unaligned prefetch");
+        }
+    }
+
+    #[test]
+    fn wave135_vec_lit_interleaved_and_shared_movimm32_live_jit() {
+        use crate::ir::VecBinOp;
+        use crate::isel::{MBlock, MemSize};
+        let (x0, x11, x16) = (VReg::phys(0), VReg::phys(11), VReg::phys(16));
+        let (v16, v17, v18) = (VReg::phys(16), VReg::phys(17), VReg::phys(18));
+        let lo_a = 0x0706_0504_0302_0100u64;
+        let hi_a = 0x0d0c_800b_0a09_0880u64;
+        let lo_b = 0x3736_3534_3332_3130u64;
+        let hi_b = 0x6665_6463_6261_3938u64;
+        let hi_c = 0x0000_2d00_0000_002du64;
+        let lo_d = 0x2d00_0000_002d_0000u64;
+
+        // Mirrors `uuid-simd::format_hyphenated_simd`:
+        // - `MovImm(x11, lo_a)` BEFORE an unrelated `VecConst(lo_b, hi_b)` that fuses first (`acts[j] = EmitLit`),
+        // - Shared 32-bit `MovImm(w16, 0)` reused across TWO `VecConst`s (`[0, hi_c]` and `[lo_d, 0]`).
+        let mf = MFunc::test_new(vec![MBlock::test_new(
+            vec![
+                MInst::MovImm { dst: x11, is64: true, val: lo_a },
+                MInst::MovImm { dst: x16, is64: false, val: 0 },
+                // Unrelated VecConst B (fuses first, sitting between x11=lo_a and dup.2d v18, x11!)
+                MInst::MovImm { dst: VReg::phys(9), is64: true, val: lo_b },
+                MInst::VecSplat { dst: v16, elem: VecElem::I64, src: VReg::phys(9) },
+                MInst::MovImm { dst: VReg::phys(10), is64: true, val: hi_b },
+                MInst::VecInsert { dst: v16, elem: VecElem::I64, vec: v16, lane: 1, val: VReg::phys(10) },
+                // VecConst A (whose MovImm(x11, lo_a) preceded VecConst B!)
+                MInst::VecSplat { dst: v18, elem: VecElem::I64, src: x11 },
+                MInst::MovImm { dst: x11, is64: true, val: hi_a },
+                MInst::VecInsert { dst: v18, elem: VecElem::I64, vec: v18, lane: 1, val: x11 },
+                MInst::VecBin { dst: v18, elem: VecElem::I8, op: VecBinOp::Xor, lhs: v18, rhs: v16 },
+                // VecConst C = [0, hi_c] using shared w16 = 0
+                MInst::MovImm { dst: x11, is64: true, val: hi_c },
+                MInst::VecSplat { dst: v16, elem: VecElem::I64, src: x16 },
+                MInst::VecInsert { dst: v16, elem: VecElem::I64, vec: v16, lane: 1, val: x11 },
+                MInst::VecBin { dst: v18, elem: VecElem::I8, op: VecBinOp::Xor, lhs: v18, rhs: v16 },
+                // VecConst D = [lo_d, 0] using shared w16 = 0 (last use -> skips mov w16, #0 too!)
+                MInst::MovImm { dst: x11, is64: true, val: lo_d },
+                MInst::VecSplat { dst: v17, elem: VecElem::I64, src: x11 },
+                MInst::VecInsert { dst: v17, elem: VecElem::I64, vec: v17, lane: 1, val: x16 },
+                MInst::VecBin { dst: v18, elem: VecElem::I8, op: VecBinOp::Xor, lhs: v18, rhs: v17 },
+                MInst::StrImm { src: v18, size: MemSize::V128, base: x0, off: 0 },
+                MInst::Ret { ret_gpr_mask: 0, ret_fpr_mask: 0 },
+            ],
+            vec![],
+        )]);
+        let nf = emit_mfunc_for_target(&mf, A64Target::Macos).expect("emit interleaved veclit");
+        let ldr_q_cnt = nf.words.iter().filter(|&&w| (w & 0xFF00_0000) == 0x9C00_0000).count();
+        let dup_ins_cnt = nf
+            .words
+            .iter()
+            .filter(|&&w| (w & 0xFFE0_FC00) == 0x4E08_0C00 || (w & 0xFFE0_FC00) == 0x4E18_1C00)
+            .count();
+        assert_eq!(ldr_q_cnt, 4, "all 4 VecConsts must fuse to ldr q: {:#x?}", nf.words);
+        assert_eq!(dup_ins_cnt, 0, "zero dup.2d/mov.d may remain: {:#x?}", nf.words);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let jit = load_native_jit(vec![("_w135_veclit", nf)]);
+            let func: extern "C" fn(*mut u8) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w135_veclit")).unwrap() as usize) };
+            let mut got = [0u8; 16];
+            func(got.as_mut_ptr());
+            let mut want = [0u8; 16];
+            want[..8].copy_from_slice(&(lo_a ^ lo_b ^ 0 ^ lo_d).to_le_bytes());
+            want[8..].copy_from_slice(&(hi_a ^ hi_b ^ hi_c ^ 0).to_le_bytes());
+            assert_eq!(got, want, "interleaved + shared-movimm32 ldr q must execute bit-exact!");
         }
     }
 }

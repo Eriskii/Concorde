@@ -3784,3 +3784,73 @@ impl_t1!(Foo, 42);
         "attribute proc macro must receive materialized deferred macro_rules fn body literal `42`, not empty `{{}}`"
     );
 }
+
+#[test]
+fn wave135_syn_custom_punctuation_ty_macro_array_len_expands_nested_dollar_crate_macro() {
+    let syn_src = r#"
+pub mod __private {
+    pub struct Span;
+    pub trait IntoSpans<T> { fn into_spans(self) -> T; }
+}
+#[macro_export]
+macro_rules! custom_punctuation {
+    ($ident:ident, $($tt:tt)+) => {
+        pub struct $ident {
+            pub spans: $crate::custom_punctuation_repr!($($tt)+),
+        }
+        pub fn $ident<__S: $crate::__private::IntoSpans<$crate::custom_punctuation_repr!($($tt)+)>>(
+            spans: __S,
+        ) -> $ident {
+            let _validate_len = 0 $(+ $crate::custom_punctuation_len!(strict, $tt))*;
+            $ident { spans: $crate::__private::IntoSpans::into_spans(spans) }
+        }
+    };
+}
+#[macro_export]
+macro_rules! custom_punctuation_repr {
+    ($($tt:tt)+) => {
+        [$crate::__private::Span; 0 $(+ $crate::custom_punctuation_len!(lenient, $tt))+]
+    };
+}
+#[macro_export]
+macro_rules! custom_punctuation_len {
+    ($mode:ident, -) => { 1 };
+    ($mode:ident, --) => { 2 };
+}
+"#;
+    let user_src = r#"
+use syn_like::custom_punctuation;
+custom_punctuation!(TwoMinus, --);
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[syn_src, user_src],
+        &[("syn_like", 2021, 0, &[]), ("bevy_like", 2024, 1, &[("syn_like", 0)])],
+    );
+    ex.start();
+    ex.run(&mut syn, 64).unwrap();
+    ex.expand_header_types(&mut syn, 64).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let unknown = ex.unknown_names(true, None);
+    assert!(unknown.is_empty(), "unexpected unknown macro names: {unknown:?}");
+    let array_lens: Vec<String> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == 92 && !ex.is_dead(i))
+        .map(|i| {
+            let (lo, hi) = (ex.arena.tok_lo[i] as usize, ex.arena.tok_hi[i] as usize);
+            (lo..hi)
+                .map(|j| String::from_utf8_lossy(ex.src.text(ex.toks.lo[j], ex.toks.hi[j])).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(array_lens.len(), 2, "expected 2 header ARRAY_LEN nodes (struct field + fn bound): {array_lens:?}");
+    for text in &array_lens {
+        assert!(!text.contains("custom_punctuation_len"), "unexpanded macro in ARRAY_LEN: {text}");
+        assert!(text.contains("0 + 1 + 1") || text.contains("0 + 2"), "unexpected ARRAY_LEN tokens: {text}");
+    }
+}

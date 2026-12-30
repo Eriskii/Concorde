@@ -308,9 +308,6 @@ impl Fx<'_, '_, '_> {
     /// every object's address at its place and emits the blocks that save and restore the live slots.
     pub fn coro_finish(&mut self) -> R<()> {
         let c = self.coro.as_ref().unwrap();
-        if c.too_aligned {
-            return Err("a coroutine local aligned to more than 16 bytes".into());
-        }
         let (flow, entry) = self.body_flow();
         let an = Analysis::run(self.coro.as_ref().unwrap(), &flow, entry)?;
         let shape = Rc::new(an.shape.clone());
@@ -388,17 +385,33 @@ impl Fx<'_, '_, '_> {
             concorde_layout::data::FieldsShape::Arbitrary { offsets, .. } => offsets.as_slice(),
             _ => &[],
         };
-        // Frame room for the objects nothing saves, one area.
+        // Frame room for the objects nothing saves, one area (over-aligned `align > 16` locals over-allocate
+        // `size + (align - 1)` and receive a dynamically aligned `TY_PTR` initialized before `body_blk`).
         let mut fr = vec![u32::MAX; c.objs.len()];
+        let mut over_spec: Vec<(usize, u32, u32)> = Vec::new();
         let mut area = 0u32;
         for (o, ob) in c.objs.iter().enumerate().skip(n_up + 1) {
             if an.obj_local[o] == u32::MAX {
-                area = area.next_multiple_of(ob.align.max(1));
-                fr[o] = area;
-                area += ob.size;
+                if ob.align > 16 {
+                    area = area.next_multiple_of(16);
+                    fr[o] = area;
+                    over_spec.push((o, area, ob.align));
+                    area += ob.size.saturating_add(ob.align - 1);
+                } else {
+                    area = area.next_multiple_of(ob.align.max(1));
+                    fr[o] = area;
+                    area += ob.size;
+                }
             }
         }
+        let mut over_ptr: Vec<Option<Slot>> = vec![None; c.objs.len()];
+        let mut over_init: Vec<(Slot, u32, u32)> = Vec::with_capacity(over_spec.len());
         let base = if area > 0 { self.b.slot_bytes(area.max(32), 16) } else { 0 };
+        for (o, raw_off, align) in over_spec {
+            let ptr = self.tmp(TY_PTR);
+            over_ptr[o] = Some(ptr);
+            over_init.push((ptr, base + raw_off, align));
+        }
         let c = self.coro.as_ref().unwrap();
         let (addr_ops, tag_ops, zero) = (c.addr_ops.clone(), c.tag_ops.clone(), c.zero);
         let tag_ty = int_ir(lay.tag);
@@ -417,6 +430,8 @@ impl Fx<'_, '_, '_> {
                 Op { code: OP_ADDI, ty, flags: 0, d, a: env, b: lay.tag_offset as u32 + off }
             } else if an.obj_local[o] != u32::MAX {
                 Op { code: OP_ADDI, ty, flags: 0, d, a: env, b: lay.local_offsets[an.obj_local[o] as usize] as u32 + off }
+            } else if let Some(ptr) = over_ptr[o] {
+                Op { code: OP_ADDI, ty, flags: 0, d, a: ptr, b: off }
             } else {
                 Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d, a: base + fr[o] + off, b: 0 }
             };
@@ -434,6 +449,14 @@ impl Fx<'_, '_, '_> {
             put(ops, i, new);
         }
         self.b.m.bound_words = bound as u64;
+        if !over_init.is_empty() {
+            let align_blk = self.b.new_block();
+            self.b.place(align_blk);
+            self.emit_over_aligned(&over_init, false);
+            self.b.br(self.body_blk);
+            self.b.block();
+            self.b.m.ops.as_mut_slice()[self.init_end_br].a = align_blk.0;
+        }
         // Save what is live at each suspension point; restore it where it resumes and before its drop path.
         let c = self.coro.as_ref().unwrap();
         let (saves, restores, resumes, drops, tmp, fr_tmp) =
@@ -1639,7 +1662,6 @@ mod tests {
             let coro = CoroFx {
                 flavor: 0,
                 env: 0,
-                too_aligned: false,
                 immovable: false,
                 // obj 0 = tag (`n_up = 0`), obj 1 = iterator state (16 B, align 8)
                 objs: vec![

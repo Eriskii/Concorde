@@ -163,7 +163,7 @@ impl Tables {
             if roots {
                 match (i, w) {
                     (0, seg::ROOT) => {
-                        if is2015 { cur = self.croot[cr as usize]; } else { ext_only = true; }
+                        if !is2015 { ext_only = true; }
                         roots = false;
                         continue;
                     }

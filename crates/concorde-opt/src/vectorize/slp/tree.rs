@@ -1105,22 +1105,35 @@ impl<'a> Tree<'a> {
 
     /// One vector operation for all lanes.
     fn operation(&mut self, lanes: Vec<Arg>, depth: u32) -> Option<usize> {
+        let mut lane_insts = Vec::with_capacity(lanes.len());
         let mut members = Vec::with_capacity(lanes.len());
+        let mut has_dup = false;
         for a in &lanes {
             let Arg::Val(v) = *a else { return None };
             let m = self.seg.find(self.w.defs, v)?;
-            if members.contains(&m) || self.owner[m as usize] != NONE {
+            if self.owner[m as usize] != NONE {
                 return None;
             }
-            members.push(m);
+            lane_insts.push(m);
+            if members.contains(&m) {
+                has_dup = true;
+            } else {
+                members.push(m);
+            }
         }
-        let parts: Option<Vec<_>> = members.iter().map(|&m| self.split(m)).collect();
+        let parts: Option<Vec<_>> = lane_insts.iter().map(|&m| self.split(m)).collect();
         let parts = parts?;
         let (mut shape, elem) = (parts[0].0, parts[0].1);
         if shape == Shape::Load {
+            if has_dup {
+                return None;
+            }
             return self.load(lanes, elem, members, &parts);
         }
         if let Shape::Simd64Bin(sub_elem, sub_op, inv) = shape {
+            if has_dup {
+                return None;
+            }
             return self.simd64_bin(lanes, sub_elem, sub_op, inv, members, &parts, depth);
         }
         if parts.iter().any(|p| p.0 != shape || p.1 != elem) {
@@ -1141,6 +1154,9 @@ impl<'a> Tree<'a> {
                 | Shape::MaskWiden(_)
                 | Shape::MaskNonZero
         ) {
+            return None;
+        }
+        if has_dup && matches!(shape, Shape::LoadStride(..)) {
             return None;
         }
         let start = self.nodes.len();
@@ -1323,8 +1339,32 @@ impl<'a> Tree<'a> {
                 }
             }
         }
-        // Bare `I8` boolean vector (e.g. `flags: &[bool]` contiguous load) converted via `MaskNonZero` (+ `MaskWiden`).
+        // Bare `I8` boolean vector (e.g. `flags: &[bool]` contiguous load OR uniform scalar `cond: I8` selecting
+        // across all lanes, e.g. `glam` `Vec3A::normalize_or_zero`!) converted via `MaskNonZero` (+ `MaskWiden`).
         let all_i8 = lanes.iter().all(|a| matches!(*a, Arg::Val(v) if self.w.f.val_ty(v) == crate::ir::Ty::I8));
+        if all_i8
+            && lanes.len() >= 2
+            && lanes.iter().all(|a| *a == lanes[0])
+            && let Arg::Val(cond) = lanes[0]
+            && self.nodes.len() + 2 <= MAX_NODES
+        {
+            let v = self.nodes.len();
+            self.nodes.push(Node {
+                kind: Kind::Splat(cond),
+                elem: VecElem::I8,
+                lanes,
+                members: Vec::new(),
+                args: Vec::new(),
+            });
+            self.nodes.push(Node {
+                kind: Kind::Bundle(Shape::MaskNonZero),
+                elem: VecElem::I8,
+                lanes: Vec::new(),
+                members: Vec::new(),
+                args: vec![v],
+            });
+            return Some(self.nodes.len() - 1);
+        }
         if all_i8
             && self.can(Shape::MaskNonZero, VecElem::I8, lanes.len())
             && (elem.bits() == 8 || self.can(Shape::MaskWiden(VecElem::I8), elem, lanes.len()))
@@ -1810,6 +1850,10 @@ impl<'a> Tree<'a> {
             }
             for (k, l) in n.lanes.iter().enumerate() {
                 let Arg::Val(v) = *l else { continue };
+                // When a pure op is duplicated across lanes (e.g. `Vec3A` `[x, y, z, z]`), extract at most once.
+                if n.lanes[..k].contains(l) {
+                    continue;
+                }
                 let from = inside.partition_point(|x| x.0 < v);
                 let used = inside[from..].iter().take_while(|x| x.0 == v).count();
                 if self.uses[v.index()] as usize > used {
@@ -1824,7 +1868,13 @@ impl<'a> Tree<'a> {
     pub fn gain(&self) -> i32 {
         let mut gain = 0;
         for (i, n) in self.nodes.iter().enumerate() {
-            let count = if !n.lanes.is_empty() { n.lanes.len() as i32 } else { n.members.len() as i32 };
+            let count = if !n.lanes.is_empty() && !n.members.is_empty() {
+                n.lanes.len().min(n.members.len()) as i32
+            } else if !n.lanes.is_empty() {
+                n.lanes.len() as i32
+            } else {
+                n.members.len() as i32
+            };
             // ARM64 pairs 32/64-bit scalar loads/stores into `ldp`/`stp`; x86_64 has no load/store pair.
             let memory = if n.elem.bits() < 32 || self.target.is_x86_64() { 2 * count } else { count };
             gain += match n.kind {
@@ -2013,15 +2063,58 @@ impl<'a> Tree<'a> {
                     }
                 }
                 Kind::Splat(v) => {
-                    if self.before_loop(v) || self.only_factor(i) {
-                        0
-                    } else {
-                        -2
-                    }
+                    let used_by_mask_nz = self
+                        .nodes
+                        .iter()
+                        .all(|p| !p.args.contains(&i) || matches!(p.kind, Kind::Bundle(Shape::MaskNonZero)));
+                    if used_by_mask_nz || self.before_loop(v) || self.only_factor(i) { 0 } else { -2 }
                 }
                 Kind::Gather => {
                     if self.gather_before_loop(&n.lanes) {
                         0
+                    } else if let Some((base_vec, diff_k)) = (n.lanes.len() >= 2
+                        && n.lanes.len() * n.elem.bits() as usize == 128)
+                        .then(|| {
+                            // 1-lane-off `VecExtract` patch (`Vec3A` `[v[0], v[1], v[2], v[2]]` -> 1 `VecInsert`)!
+                            let mut base: Option<Val> = None;
+                            let mut diff: Option<usize> = None;
+                            for (k, a) in n.lanes.iter().enumerate() {
+                                if let Arg::Val(v) = *a
+                                    && let Some(&Inst::VecExtract { elem: e2, vec, lane, .. }) =
+                                        self.w.defs.inst(self.w.f, v)
+                                    && e2.bits() == n.elem.bits()
+                                    && lane as usize == k
+                                    && base.is_none_or(|b| b == vec)
+                                {
+                                    base = Some(vec);
+                                } else if diff.is_none() {
+                                    diff = Some(k);
+                                } else {
+                                    return None;
+                                }
+                            }
+                            Some((base?, diff?))
+                        })
+                        .flatten()
+                    {
+                        let each = if n.elem.is_float() { 2 } else { 4 };
+                        let dead = n
+                            .lanes
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, a)| {
+                                if k == diff_k || (n.elem.is_float() && k == 0) {
+                                    return false;
+                                }
+                                let Arg::Val(v) = *a else { return false };
+                                self.uses[v.index()] == 1
+                                    && matches!(
+                                        self.w.defs.inst(self.w.f, v),
+                                        Some(&Inst::VecExtract { vec, .. }) if vec == base_vec
+                                    )
+                            })
+                            .count() as i32;
+                        each * dead - 2
                     } else {
                         let each = if n.elem.is_float() { 2 } else { 4 };
                         let free = if n.elem.is_float() { 1 } else { 0 };
@@ -2057,7 +2150,7 @@ impl<'a> Tree<'a> {
         gain += 4 * self.dead_simd64_splats().len() as i32;
         for (n, k) in self.wanted() {
             if let Arg::Val(v) = self.nodes[n].lanes[k]
-                && self.sink_extract_target(v).is_some()
+                && (self.sink_extract_target(v).is_some() || self.feeds_promotable_phi(n))
             {
                 continue;
             }
@@ -2068,6 +2161,74 @@ impl<'a> Tree<'a> {
             };
         }
         gain
+    }
+
+    /// True when `node_idx` is a 4-lane 32-bit `TupleOut` child whose outputs only feed promotable successor `Phi`s
+    /// (every other edge of those `Phi`s is a `Const` or `VecExtract`), so `promote_vec_phis` eliminates the extracts.
+    fn feeds_promotable_phi(&self, node_idx: usize) -> bool {
+        let n = &self.nodes[node_idx];
+        if self.nodes.first().is_none_or(|r| !matches!(r.kind, Kind::Bundle(Shape::TupleOut)))
+            || !self.nodes[0].args.contains(&node_idx)
+            || n.elem.bits() != 32
+            || n.lanes.len() != 4
+        {
+            return false;
+        }
+        let from = BlockId(self.seg.block as u32);
+        let mut succs = Vec::new();
+        self.w.f.blocks[self.seg.block].term.for_each_succ(|s| {
+            if !succs.contains(&s) {
+                succs.push(s);
+            }
+        });
+        for &s in &succs {
+            let phis = &self.w.f.blocks[s.index()].phis;
+            if phis.len() < 4 {
+                continue;
+            }
+            let mut matched_phis: Vec<&crate::ir::Phi> = Vec::with_capacity(4);
+            let mut ok = true;
+            for (k, &lane) in n.lanes.iter().enumerate() {
+                let Arg::Val(v) = lane else {
+                    ok = false;
+                    break;
+                };
+                if let Some(p) = phis.iter().find(|p| {
+                    p.args.iter().any(|&(bb, a)| bb == from && a == v) && !matched_phis.iter().any(|mp| mp.dst == p.dst)
+                }) {
+                    matched_phis.push(p);
+                } else if n.lanes[..k].contains(&lane) {
+                    continue;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || matched_phis.len() < 4 {
+                continue;
+            }
+            // Verify every distinct lane `v` has ALL its uses solely inside `matched_phis` on edge `from`, and every
+            // other edge of `matched_phis` supplies a `Const` or `VecExtract`.
+            let all_phi_only = n.lanes.iter().enumerate().all(|(k, &lane)| {
+                if n.lanes[..k].contains(&lane) {
+                    return true;
+                }
+                let Arg::Val(v) = lane else { return false };
+                let phi_uses =
+                    matched_phis.iter().flat_map(|p| p.args.iter()).filter(|&&(bb, a)| bb == from && a == v).count();
+                phi_uses > 0 && phi_uses == self.uses[v.index()] as usize
+            });
+            let other_edges_ok = matched_phis.iter().all(|p| {
+                p.args.iter().all(|&(bb, a)| {
+                    bb == from
+                        || matches!(self.w.defs.inst(self.w.f, a), Some(Inst::Const { .. } | Inst::VecExtract { .. }))
+                })
+            });
+            if all_phi_only && other_edges_ok {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether mask node `idx` produces an inverted mask (`Cmp(_, true)`, possibly wrapped in `MaskWiden`).

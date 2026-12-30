@@ -74,6 +74,7 @@ pub(crate) fn plan_chunks(
     const MAX_NODES: usize = 3584;
     const MAX_BODIES: usize = 96;
     const GIANT_BODY_NODES: usize = 2048;
+    const HEAVY_BODY_NODES: usize = 512;
     const GPU_MAX_BODY: usize = 256;
     let node_cap = max_nodes.clamp(1, MAX_NODES);
     let body_cap = if max_bodies >= 64 { MAX_BODIES } else { max_bodies.max(1) };
@@ -81,13 +82,15 @@ pub(crate) fn plan_chunks(
     struct Acc {
         collect_gpu: bool,
         ranges: Vec<std::ops::Range<usize>>,
-        heavy_scored: Vec<(u8, usize, usize)>,
+        /// `(tier, max_body_nodes, total_nodes, chunk_idx)` for LPT heavy scheduling.
+        heavy_scored: Vec<(u8, usize, usize, usize)>,
         gpu_meta: Vec<(u32, u32)>,
         gpu_meta_ranges: Vec<std::ops::Range<usize>>,
         any_gpu_cand: bool,
         start: usize,
         count: usize,
         nodes: usize,
+        max_body: usize,
         all_small: bool,
         meta_lo: usize,
     }
@@ -98,8 +101,8 @@ pub(crate) fn plan_chunks(
             }
             let c = self.ranges.len();
             self.ranges.push(self.start..self.start + self.count);
-            if !self.all_small && self.nodes >= GIANT_BODY_NODES {
-                self.heavy_scored.push((1, self.nodes, c));
+            if self.max_body >= HEAVY_BODY_NODES {
+                self.heavy_scored.push((1, self.max_body, self.nodes, c));
             }
             if self.collect_gpu {
                 let need = (self.count / 2).max(1);
@@ -111,7 +114,8 @@ pub(crate) fn plan_chunks(
                     self.gpu_meta_ranges.push(0..0);
                 }
             }
-            (self.count, self.nodes, self.all_small, self.meta_lo) = (0, 0, true, self.gpu_meta.len());
+            (self.count, self.nodes, self.max_body, self.all_small, self.meta_lo) =
+                (0, 0, 0, true, self.gpu_meta.len());
         }
     }
     let mut acc = Acc {
@@ -124,6 +128,7 @@ pub(crate) fn plan_chunks(
         start: 0,
         count: 0,
         nodes: 0,
+        max_body: 0,
         all_small: true,
         meta_lo: 0,
     };
@@ -137,7 +142,7 @@ pub(crate) fn plan_chunks(
             let c = acc.ranges.len();
             acc.ranges.push(i..i + 1);
             if bl >= GIANT_BODY_NODES {
-                acc.heavy_scored.push((2, bl, c));
+                acc.heavy_scored.push((2, bl, bl, c));
             }
             if collect_gpu {
                 acc.gpu_meta_ranges.push(0..0);
@@ -158,6 +163,7 @@ pub(crate) fn plan_chunks(
         ck = bk;
         acc.count += 1;
         acc.nodes += bl;
+        acc.max_body = acc.max_body.max(bl);
         if bl > GPU_MAX_BODY {
             acc.all_small = false;
             if collect_gpu {
@@ -174,15 +180,17 @@ pub(crate) fn plan_chunks(
         }
     }
     acc.flush();
-    // Schedule solo mega-bodies (`tier 2`) strictly largest-first from `t = 0`, followed by complex multi-body
-    // chunks (`tier 1`, `>= 2048` nodes, non-small) largest-first and top-of-DAG (late crate) first so heavy
-    // workspace/rustc chunks never cluster at the tail of `type check (T4)`.
+    // Schedule solo mega-bodies (`tier 2`, `>= 2048` nodes) strictly largest-first from `t = 0`, followed by
+    // complex multi-body chunks (`tier 1`, `max_body >= 512`) ordered by largest single body first, then total
+    // chunk nodes, then late crate (`c DESC`) so hard workspace/`rustc_*` bodies never tail-straggle behind
+    // easy chunks of many small bodies.
     acc.heavy_scored.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| if a.0 == 2 { a.2.cmp(&b.2) } else { b.2.cmp(&a.2) })
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| if a.0 == 2 { a.3.cmp(&b.3) } else { b.3.cmp(&a.3) })
     });
-    let heavy = acc.heavy_scored.into_iter().map(|x| x.2).collect();
+    let heavy = acc.heavy_scored.into_iter().map(|x| x.3).collect();
     ChunkPlan {
         ranges: acc.ranges,
         heavy,
@@ -558,12 +566,15 @@ mod tests {
     #[test]
     fn plan_chunks_lpt_prioritizes_giants_then_heavy_late_chunks() {
         use super::plan_chunks;
-        // Chunk 0 (crate 0): heavy multi-body (3 * 900 = 2700 nodes, non-small)
+        // Chunk 0 (crate 0): heavy multi-body (3 * 900 = 2700 nodes, max_body = 900)
         // Chunk 1 (crate 1): solo giant (2600 nodes)
-        // Chunk 2 (crate 2): heavy multi-body (3 * 900 = 2700 nodes, non-small, later crate)
-        // Chunk 3 (crate 3): larger solo giant (3900 nodes, later crate)
-        let krate = vec![0, 0, 0, 1, 2, 2, 2, 3];
-        let bodies = vec![
+        // Chunk 2 (crate 2): heavy multi-body (3 * 900 = 2700 nodes, max_body = 900, later crate)
+        // Chunk 3 (crate 3): larger solo giant (3900 nodes)
+        // Chunk 4 (crate 4): single complex body (1500 nodes < 2048 total, max_body = 1500 -> beats max_body=900!)
+        // Chunk 5 (crate 5): many medium-small bodies (8 * 300 = 2400 nodes, max_body = 300 < 512 -> NOT heavy!)
+        let mut krate = vec![0, 0, 0, 1, 2, 2, 2, 3, 4];
+        krate.extend(std::iter::repeat_n(5, 8));
+        let mut bodies = vec![
             sized_body(0, 900),
             sized_body(1, 900),
             sized_body(2, 900),
@@ -572,12 +583,16 @@ mod tests {
             sized_body(5, 900),
             sized_body(6, 900),
             sized_body(7, 3900),
+            sized_body(8, 1500),
         ];
+        for i in 0..8 {
+            bodies.push(sized_body(9 + i, 300));
+        }
         let plan = plan_chunks(&bodies, &krate, 4000, 64, false);
-        assert_eq!(plan.ranges, vec![0..3, 3..4, 4..7, 7..8]);
-        // Solo giants first (3900 before 2600 regardless of crate), then heavy multi-body chunks
-        // (late crate 2 before 0).
-        assert_eq!(plan.heavy, vec![3, 1, 2, 0]);
+        assert_eq!(plan.ranges, vec![0..3, 3..4, 4..7, 7..8, 8..9, 9..17]);
+        // Solo giants first (3900 before 2600), then Tier 1 by max_body DESC (1500 before 900),
+        // then late crate 2 before 0; chunk 5 (max_body=300) is excluded from heavy.
+        assert_eq!(plan.heavy, vec![3, 1, 4, 2, 0]);
     }
 
     #[test]

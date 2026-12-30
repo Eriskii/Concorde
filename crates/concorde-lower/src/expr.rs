@@ -47,12 +47,13 @@ impl Fx<'_, '_, '_> {
     pub fn kids(&self, n: u32) -> concorde_check::ast::Kids {
         self.tb.body.kid_list(n)
     }
+    #[inline]
     pub fn mono(&mut self, t: u32) -> R<u32> {
         if t <= ty::UNIT {
             return Ok(t);
         }
-        // O(1) lock-free fast-exit for concrete types with zero params/projections/opaques and known `!has_uneval`:
-        // avoids `self.tmemo` hash lookup & insertion on ~85% of AST node types across all 14–16 lowering shards.
+        // O(1) lock-free fast-exit for concrete types with zero params/projections/opaques and `!has_uneval`:
+        // avoids `self.tmemo` hash lookup/insertion and `cx.mono` -> `eval_consts` across all lowering shards.
         if t & concorde_ty::consts::CONST_TAG == 0 {
             let need_mask = if self.args.is_empty() {
                 concorde_ty::consts::tf::HAS_PROJ | concorde_ty::consts::tf::HAS_OPAQUE
@@ -61,7 +62,7 @@ impl Fx<'_, '_, '_> {
                     | concorde_ty::consts::tf::HAS_PROJ
                     | concorde_ty::consts::tf::HAS_OPAQUE
             };
-            if self.cx.tcx().arg_flags(t) & need_mask == 0 && self.cx.is_known_no_uneval(t) {
+            if self.cx.tcx().arg_flags(t) & need_mask == 0 && !self.cx.has_uneval(t) {
                 return Ok(t);
             }
         }

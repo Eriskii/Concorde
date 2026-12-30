@@ -8818,19 +8818,66 @@ fn build_mt_tls_rdl_alloc_fn(
     };
 
     let raw_m1 = f.new_val(Ty::I64);
-    f.blocks[bb_chk_sz.index()]
-        .insts
-        .push(Inst::IntBinImm { dst: raw_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: size, imm: 1 });
+    let al_m1 = f.new_val(Ty::I64);
+    let sz_m1 = f.new_val(Ty::I64);
+    let bb_lut_lo = f.new_block();
+    let bb_hi_or_fb = f.new_block();
+    let bb_hi_cls = f.new_block();
+    f.blocks[bb_hi_or_fb.index()].is_cold = true;
+    f.blocks[bb_hi_cls.index()].is_cold = true;
+    f.blocks[bb_chk_sz.index()].insts.extend([
+        Inst::IntBinImm { dst: raw_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: size, imm: 1 },
+        Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
+        Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: raw_m1, rhs: al_m1 },
+    ]);
+    // Wave 135: Single branch for 99.5% `<= 4096 B` fast path + pre-TLV L1-LUT class lookup!
+    // Eliminates the redundant `raw_m1 >= 16384` check on every hot alloc and hides LUT latency
+    // ahead of `_tlv_get_addr`.
     f.blocks[bb_chk_sz.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::UGe,
+        lhs: sz_m1,
+        imm: MT_SLAB_LUT_MAX_BYTES as u64,
+        then_bb: bb_hi_or_fb,
+        else_bb: bb_lut_lo,
+    };
+
+    let gs2 = f.new_val(Ty::Ptr);
+    f.blocks[bb_lut_lo.index()]
+        .insts
+        .push(Inst::GlobalAddr { dst: gs2, kind: GlobalKind::Data(layout.state_off) });
+    let c_lo = emit_mt_lut_slab_idx(&mut f, bb_lut_lo, gs2, sz_m1);
+    f.blocks[bb_lut_lo.index()].term = Terminator::Jump(bb_get_bank);
+
+    f.blocks[bb_hi_or_fb.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::UGe,
         lhs: raw_m1,
         imm: MT_SLAB_MAX_BYTES as u64,
         then_bb: bb_fallback,
-        else_bb: bb_get_bank,
+        else_bb: bb_hi_cls,
     };
+    let gs_hi = f.new_val(Ty::Ptr);
+    let is_16k = f.new_val(Ty::I8);
+    let c13 = f.new_val(Ty::I64);
+    let c14 = f.new_val(Ty::I64);
+    let c_hi = f.new_val(Ty::I64);
+    f.blocks[bb_hi_cls.index()].insts.extend([
+        Inst::GlobalAddr { dst: gs_hi, kind: GlobalKind::Data(layout.state_off) },
+        Inst::ICmpImm { dst: is_16k, ty: Ty::I64, op: ICmpOp::UGe, lhs: sz_m1, imm: 8192 },
+        Inst::Const { dst: c13, ty: Ty::I64, val: 13 },
+        Inst::Const { dst: c14, ty: Ty::I64, val: 14 },
+        Inst::Select { dst: c_hi, ty: Ty::I64, cond: is_16k, tval: c14, fval: c13 },
+    ]);
+    f.blocks[bb_hi_cls.index()].term = Terminator::Jump(bb_get_bank);
 
     // Load thread-local `*mut ThreadBank` pointer (`0` only on first-ever allocation in this OS thread!).
+    let c_idx = f.new_val(Ty::I64);
+    let gstate_hot = f.new_val(Ty::Ptr);
+    f.blocks[bb_get_bank.index()].phis.extend([
+        Phi { dst: c_idx, ty: Ty::I64, args: vec![(bb_lut_lo, c_lo), (bb_hi_cls, c_hi)] },
+        Phi { dst: gstate_hot, ty: Ty::Ptr, args: vec![(bb_lut_lo, gs2), (bb_hi_cls, gs_hi)] },
+    ]);
     let tls_slot = f.new_val(Ty::Ptr);
     let bank0 = f.new_val(Ty::Ptr);
     f.blocks[bb_get_bank.index()].insts.extend([
@@ -9162,30 +9209,20 @@ fn build_mt_tls_rdl_alloc_fn(
         bb_store_bank
     };
 
-    // Hot path: 2-op align rounding `raw_m1 | (align - 1)` + O(1) L1-resident LUT `c_idx` (`lsr #3; ldrb`,
-    // saving 12 insns vs `clz` chain!) + 0-lock 0-atomic local freelist pop!
+    // Hot path: `c_idx` and `gstate_hot` are ALREADY computed ahead of `_tlv_get_addr` — 0-lock 0-atomic LIFO pop!
     let my_bank = f.new_val(Ty::Ptr);
     f.blocks[bb_try_class.index()].phis.push(Phi {
         dst: my_bank,
         ty: Ty::Ptr,
         args: vec![(bb_get_bank, bank0), (bb_bank_done, new_bank)],
     });
-    let al_m1 = f.new_val(Ty::I64);
-    let sz_m1 = f.new_val(Ty::I64);
-    let gs2 = f.new_val(Ty::Ptr);
-    f.blocks[bb_try_class.index()].insts.extend([
-        Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
-        Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: raw_m1, rhs: al_m1 },
-        Inst::GlobalAddr { dst: gs2, kind: GlobalKind::Data(layout.state_off) },
-    ]);
-    let (bb_dispatch, c_idx) = emit_mt_class_lookup(&mut f, bb_try_class, gs2, sz_m1);
     let slot = f.new_val(Ty::Ptr);
     let head = f.new_val(Ty::Ptr);
-    f.blocks[bb_dispatch.index()].insts.extend([
+    f.blocks[bb_try_class.index()].insts.extend([
         Inst::PtrIdx { dst: slot, base: my_bank, idx: c_idx, scale: 3 },
         Inst::Load { dst: head, ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF },
     ]);
-    f.blocks[bb_dispatch.index()].term = Terminator::BrICmpImm {
+    f.blocks[bb_try_class.index()].term = Terminator::BrICmpImm {
         ty: Ty::Ptr,
         op: ICmpOp::Ne,
         lhs: head,
@@ -9209,7 +9246,7 @@ fn build_mt_tls_rdl_alloc_fn(
         bb_drain,
         bb_drain_hit,
         bb_refill,
-        gs2,
+        gstate_hot,
         my_bank,
         c_idx,
         slot,
@@ -9217,13 +9254,14 @@ fn build_mt_tls_rdl_alloc_fn(
     f.blocks[bb_drain_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, bp)]);
 
     // Cold path: steal pre-faulted `central_heads[c]`, else claim a 64 KiB chunk from our 2 MiB-aligned VA arena.
-    let (bb_central_hit, cbp, bb_refill_arena) = emit_mt_central_steal(&mut f, bb_refill, gs2, c_idx, slot);
+    let (bb_central_hit, cbp, bb_refill_arena) =
+        emit_mt_central_steal(&mut f, bb_refill, gstate_hot, c_idx, slot);
     f.blocks[bb_central_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cbp)]);
 
     let arena0 = f.new_val(Ty::I64);
     let uninit_a = f.new_val(Ty::I64);
     f.blocks[bb_refill_arena.index()].insts.extend([
-        Inst::AtomicLoad { dst: arena0, ty: Ty::I64, ord: AtomicOrd::Acquire, ptr: gs2 },
+        Inst::AtomicLoad { dst: arena0, ty: Ty::I64, ord: AtomicOrd::Acquire, ptr: gstate_hot },
         Inst::Const { dst: uninit_a, ty: Ty::I64, val: MT_UNINIT_ARENA },
     ]);
     f.blocks[bb_refill_arena.index()].term = Terminator::BrICmp {
@@ -9271,7 +9309,7 @@ fn build_mt_tls_rdl_alloc_fn(
             dst_ok: ok_a,
             ty: Ty::I64,
             ord: AtomicOrd::AcqRel,
-            ptr: gs2,
+            ptr: gstate_hot,
             expected: z_a,
             desired: ma_aligned,
         },
@@ -9317,7 +9355,7 @@ fn build_mt_tls_rdl_alloc_fn(
         bb_claim_chunk,
         bb_commit_ok,
         bb_fallback,
-        gs2,
+        gstate_hot,
         arena,
         c_idx,
         my_bank,
@@ -9477,6 +9515,7 @@ fn build_mt_tls_rdl_dealloc_fn(
     ]);
     f.blocks[bb_remote_loop.index()].term =
         Terminator::BrIf { cond: cas_ok, then_bb: bb_done, else_bb: bb_remote_loop };
+    f.blocks[bb_done.index()].is_cold = true;
     f.blocks[bb_done.index()].term = Terminator::Ret(Vec::new());
 
     // Cold path: non-slab pointers (`> 16 KiB` libc allocations OR `pthread_key_create` thread-exit `bank_ptr`!).
@@ -9728,18 +9767,63 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
     };
 
     let raw_m1 = f.new_val(Ty::I64);
-    f.blocks[bb_chk_sz.index()]
-        .insts
-        .push(Inst::IntBinImm { dst: raw_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: size, imm: 1 });
+    let al_m1 = f.new_val(Ty::I64);
+    let sz_m1 = f.new_val(Ty::I64);
+    let bb_zlut_lo = f.new_block();
+    let bb_zhi_or_slow = f.new_block();
+    let bb_zhi_cls = f.new_block();
+    f.blocks[bb_zhi_or_slow.index()].is_cold = true;
+    f.blocks[bb_zhi_cls.index()].is_cold = true;
+    f.blocks[bb_chk_sz.index()].insts.extend([
+        Inst::IntBinImm { dst: raw_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: size, imm: 1 },
+        Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
+        Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: raw_m1, rhs: al_m1 },
+    ]);
+    // Wave 135: Single branch for 99.5% `<= 4096 B` fast path + pre-TLV L1-LUT class lookup!
     f.blocks[bb_chk_sz.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::UGe,
+        lhs: sz_m1,
+        imm: MT_SLAB_LUT_MAX_BYTES as u64,
+        then_bb: bb_zhi_or_slow,
+        else_bb: bb_zlut_lo,
+    };
+
+    let z_gs_lo = f.new_val(Ty::Ptr);
+    f.blocks[bb_zlut_lo.index()]
+        .insts
+        .push(Inst::GlobalAddr { dst: z_gs_lo, kind: GlobalKind::Data(layout.state_off) });
+    let z_c_lo = emit_mt_lut_slab_idx(&mut f, bb_zlut_lo, z_gs_lo, sz_m1);
+    f.blocks[bb_zlut_lo.index()].term = Terminator::Jump(bb_chk_bank);
+
+    f.blocks[bb_zhi_or_slow.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::UGe,
         lhs: raw_m1,
         imm: MT_SLAB_MAX_BYTES as u64,
         then_bb: bb_slow_chk,
-        else_bb: bb_chk_bank,
+        else_bb: bb_zhi_cls,
     };
+    let z_gs_hi = f.new_val(Ty::Ptr);
+    let z_is_16k = f.new_val(Ty::I8);
+    let z_c13 = f.new_val(Ty::I64);
+    let z_c14 = f.new_val(Ty::I64);
+    let z_c_hi = f.new_val(Ty::I64);
+    f.blocks[bb_zhi_cls.index()].insts.extend([
+        Inst::GlobalAddr { dst: z_gs_hi, kind: GlobalKind::Data(layout.state_off) },
+        Inst::ICmpImm { dst: z_is_16k, ty: Ty::I64, op: ICmpOp::UGe, lhs: sz_m1, imm: 8192 },
+        Inst::Const { dst: z_c13, ty: Ty::I64, val: 13 },
+        Inst::Const { dst: z_c14, ty: Ty::I64, val: 14 },
+        Inst::Select { dst: z_c_hi, ty: Ty::I64, cond: z_is_16k, tval: z_c14, fval: z_c13 },
+    ]);
+    f.blocks[bb_zhi_cls.index()].term = Terminator::Jump(bb_chk_bank);
 
+    let c_idx = f.new_val(Ty::I64);
+    let z_gs = f.new_val(Ty::Ptr);
+    f.blocks[bb_chk_bank.index()].phis.extend([
+        Phi { dst: c_idx, ty: Ty::I64, args: vec![(bb_zlut_lo, z_c_lo), (bb_zhi_cls, z_c_hi)] },
+        Phi { dst: z_gs, ty: Ty::Ptr, args: vec![(bb_zlut_lo, z_gs_lo), (bb_zhi_cls, z_gs_hi)] },
+    ]);
     let tls_slot = f.new_val(Ty::Ptr);
     let my_bank = f.new_val(Ty::Ptr);
     f.blocks[bb_chk_bank.index()].insts.extend([
@@ -9755,23 +9839,14 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
         else_bb: bb_try_class,
     };
 
-    // Hot path 1 (Wave 126+130+134): Full 15-class (`<= 16 KiB`) L1-LUT + branchless 8K/16K lookup + pop L1/L2-warm `my_bank.heads[c]` FIRST!
-    let al_m1 = f.new_val(Ty::I64);
-    let sz_m1 = f.new_val(Ty::I64);
-    let z_gs = f.new_val(Ty::Ptr);
-    f.blocks[bb_try_class.index()].insts.extend([
-        Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
-        Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: raw_m1, rhs: al_m1 },
-        Inst::GlobalAddr { dst: z_gs, kind: GlobalKind::Data(layout.state_off) },
-    ]);
-    let (bb_zdispatch, c_idx) = emit_mt_class_lookup(&mut f, bb_try_class, z_gs, sz_m1);
+    // Hot path 1: `c_idx` and `z_gs` precomputed ahead of `_tlv_get_addr` -> pop L1/L2-warm `my_bank.heads[c]`!
     let slot = f.new_val(Ty::Ptr);
     let head = f.new_val(Ty::Ptr);
-    f.blocks[bb_zdispatch.index()].insts.extend([
+    f.blocks[bb_try_class.index()].insts.extend([
         Inst::PtrIdx { dst: slot, base: my_bank, idx: c_idx, scale: 3 },
         Inst::Load { dst: head, ty: Ty::Ptr, ptr: slot, off: MT_BANK_HEADS_OFF },
     ]);
-    f.blocks[bb_zdispatch.index()].term = Terminator::BrICmpImm {
+    f.blocks[bb_try_class.index()].term = Terminator::BrICmpImm {
         ty: Ty::Ptr,
         op: ICmpOp::Ne,
         lhs: head,
@@ -9894,6 +9969,10 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
         f.blocks[bb_slow_chk.index()].term = Terminator::Jump(bb_slab);
     }
 
+    // Wave 135: Mark cold fallback blocks `is_cold` so `regalloc` cold-splits callee-saved `x19/x20` off the hot path!
+    for bb in [bb_slab, bb_zero, bb_ret] {
+        f.blocks[bb.index()].is_cold = true;
+    }
     let p = f.new_val(Ty::Ptr);
     f.blocks[bb_slab.index()].insts.push(Inst::Call(Box::new(CallInfo {
         target: CallTarget::Direct(fn_rdl_alloc),
@@ -10262,6 +10341,11 @@ fn build_mt_tls_rdl_realloc_fn(
     ]);
     f.blocks[bb_cross_free.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, fast_new_p)]);
 
+    // Wave 135: Mark all 5 non-slab / cross-thread fallback blocks `is_cold` so `regalloc` cold-splits `x19..x24`
+    // off the hot path (saving 14 insns/call & making same-class `new_size <= cap` a 100% frameless leaf!).
+    for bb in [bb_copy_move, bb_ret_null, bb_copy_ok, bb_libc_realloc, bb_do_realloc] {
+        f.blocks[bb.index()].is_cold = true;
+    }
     let new_p = f.new_val(Ty::Ptr);
     f.blocks[bb_copy_move.index()].insts.push(Inst::Call(Box::new(CallInfo {
         target: CallTarget::Direct(fn_rdl_alloc),
@@ -18562,5 +18646,126 @@ mod tests {
         let st_hot = inline_slab_fast_paths_with_enabled_and_pgo(&mut f_hot, &syms, layout, true, true);
         assert_eq!(st_hot.dealloc_fast_paths, 2, "PGO-hot 180-block fn unlocks both dealloc fast paths");
         verify_all(&f_hot);
+    }
+
+    /// Wave 135: verifies MT-TLS `___rdl_alloc`, `___rdl_alloc_zeroed`, `___rdl_dealloc`, and
+    /// `___rdl_realloc` after pre-TLV single-check LUT hoisting + cold-path marking, including
+    /// live Apple Silicon M5 `MAP_JIT` execution across every size/alignment/realloc boundary!
+    #[test]
+    fn wave135_mt_tls_pre_tlv_lut_and_cold_realloc_zeroed_live_m5_jit() {
+        let (mut m, mut fns) = mk_mt_module();
+        let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false)
+            .expect("MT-TLS slab layout");
+        assert!(layout.tls_bank_tlv.is_some(), "MT-TLS mode must allocate a TLV bank");
+
+        for fid in 0..4 {
+            verify_all(fns[fid].as_ref().unwrap());
+        }
+        let f_alloc = fns[0].as_ref().unwrap();
+        let f_zeroed = fns[1].as_ref().unwrap();
+        let f_dealloc = fns[2].as_ref().unwrap();
+        let f_realloc = fns[3].as_ref().unwrap();
+        assert!(
+            f_alloc.blocks.iter().filter(|b| b.is_cold).count() >= 5,
+            "___rdl_alloc must mark hi_cls + cold fallback blocks cold"
+        );
+        assert!(
+            f_zeroed.blocks.iter().filter(|b| b.is_cold).count() >= 6,
+            "___rdl_alloc_zeroed must mark hi_cls + bb_slab/bb_zero/bb_ret cold"
+        );
+        assert!(
+            f_dealloc.blocks.iter().filter(|b| b.is_cold).count() >= 7,
+            "___rdl_dealloc must mark remote push + bb_done cold"
+        );
+        assert!(
+            f_realloc.blocks.iter().filter(|b| b.is_cold).count() >= 5,
+            "___rdl_realloc must mark bb_copy_move/bb_do_realloc/fallbacks cold"
+        );
+
+        let compiled: Vec<SsaFn> = fns.into_iter().map(Option::unwrap).collect();
+        let jit = jit_compile_module(&mut m, &compiled);
+        let rdl_alloc: extern "C" fn(usize, usize) -> *mut u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("___rdl_alloc")).unwrap() as usize) };
+        let rdl_alloc_zeroed: extern "C" fn(usize, usize) -> *mut u8 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("___rdl_alloc_zeroed")).unwrap() as usize)
+        };
+        let rdl_dealloc: extern "C" fn(*mut u8, usize, usize) = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("___rdl_dealloc")).unwrap() as usize)
+        };
+        let rdl_realloc: extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("___rdl_realloc")).unwrap() as usize)
+        };
+
+        // 1. Exhaustive size boundary test (`<= 4096` LUT lo, `4097..=16384` hi_cls, `> 16384` libc).
+        let sizes = [
+            1usize, 8, 16, 24, 32, 48, 64, 128, 256, 512, 1024, 2048, 4095, 4096, 4097, 8192,
+            8193, 16384, 16385,
+        ];
+        for (idx, &sz) in sizes.iter().enumerate() {
+            let tag = ((idx * 29 + 7) & 0xFF) as u8;
+            let p = rdl_alloc(sz, 8);
+            assert!(!p.is_null(), "rdl_alloc({sz}, 8) returned null");
+            assert_eq!(p as usize % 8, 0);
+            unsafe { std::ptr::write_bytes(p, tag, sz) };
+            rdl_dealloc(p, sz, 8);
+
+            let z = rdl_alloc_zeroed(sz, 8);
+            assert!(!z.is_null(), "rdl_alloc_zeroed({sz}, 8) returned null");
+            assert_eq!(z as usize % 8, 0);
+            assert!(
+                unsafe { std::slice::from_raw_parts(z, sz) }.iter().all(|&b| b == 0),
+                "rdl_alloc_zeroed({sz}, 8) returned dirty bytes!"
+            );
+            rdl_dealloc(z, sz, 8);
+        }
+
+        // 2. Over-aligned allocations (`align = 16, 32, 64, 128`).
+        for &align in &[16usize, 32, 64, 128] {
+            for &sz in &[64usize, 512, 4096, 8192] {
+                let p = rdl_alloc(sz, align);
+                assert!(!p.is_null());
+                assert_eq!(p as usize % align, 0, "rdl_alloc({sz}, {align}) misaligned");
+                unsafe { std::ptr::write_bytes(p, 0xA5, sz) };
+                rdl_dealloc(p, sz, align);
+
+                let z = rdl_alloc_zeroed(sz, align);
+                assert!(!z.is_null());
+                assert_eq!(z as usize % align, 0, "rdl_alloc_zeroed({sz}, {align}) misaligned");
+                assert!(unsafe { std::slice::from_raw_parts(z, sz) }.iter().all(|&b| b == 0));
+                rdl_dealloc(z, sz, align);
+            }
+        }
+
+        // 3. Realloc same-class in-place (`25 -> 32` in 32B class, `4097 -> 8192` in 8192B hi class)
+        //    + cross-class grow & shrink across `4096`/`16384` edges!
+        let p_hi = rdl_alloc(4097, 8);
+        assert!(!p_hi.is_null());
+        unsafe { std::ptr::write_bytes(p_hi, 0x3D, 4097) };
+        let p_hi_same = rdl_realloc(p_hi, 4097, 8, 8192);
+        assert_eq!(p_hi_same, p_hi, "4097 -> 8192 must stay in-place in 8192B class");
+        assert!(unsafe { std::slice::from_raw_parts(p_hi_same, 4097) }.iter().all(|&b| b == 0x3D));
+        rdl_dealloc(p_hi_same, 8192, 8);
+
+        let p0 = rdl_alloc(25, 8);
+        assert!(!p0.is_null());
+        unsafe { std::ptr::write_bytes(p0, 0x5C, 25) };
+        let p_same = rdl_realloc(p0, 25, 8, 32);
+        assert_eq!(p_same, p0, "25 -> 32 must stay in-place in 32B class");
+        assert!(unsafe { std::slice::from_raw_parts(p_same, 25) }.iter().all(|&b| b == 0x5C));
+
+        let mut cur = p_same;
+        let mut cur_sz = 32usize;
+        for &next_sz in &[64usize, 512, 4096, 8192, 24576, 4096, 64, 16] {
+            let next = rdl_realloc(cur, cur_sz, 8, next_sz);
+            assert!(!next.is_null(), "rdl_realloc({cur_sz} -> {next_sz}) failed");
+            let keep = cur_sz.min(next_sz).min(24);
+            assert!(
+                unsafe { std::slice::from_raw_parts(next, keep) }.iter().all(|&b| b == 0x5C),
+                "rdl_realloc({cur_sz} -> {next_sz}) corrupted prefix!"
+            );
+            cur = next;
+            cur_sz = next_sz;
+        }
+        rdl_dealloc(cur, cur_sz, 8);
     }
 }

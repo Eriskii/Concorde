@@ -544,6 +544,18 @@ fn alloc_zeroed_atomic_u8_box(n: usize) -> Box<[std::sync::atomic::AtomicU8]> {
     unsafe { Box::from_raw(raw) }
 }
 
+/// Allocates a zeroed `Box<[AtomicU16]>` via OS demand-paged `calloc` (`vec![0u16; n]`) for `Shared::needs_drop`.
+#[inline]
+fn alloc_zeroed_atomic_u16_box(n: usize) -> Box<[std::sync::atomic::AtomicU16]> {
+    const {
+        assert!(std::mem::size_of::<std::sync::atomic::AtomicU16>() == std::mem::size_of::<u16>());
+        assert!(std::mem::align_of::<std::sync::atomic::AtomicU16>() == std::mem::align_of::<u16>());
+    }
+    let raw = Box::into_raw(vec![0u16; n].into_boxed_slice()) as *mut [std::sync::atomic::AtomicU16];
+    // SAFETY: `AtomicU16` matches `u16` size/alignment, all-zero bytes are valid, and `raw` came from `Box`.
+    unsafe { Box::from_raw(raw) }
+}
+
 /// Lowers `opts.roots` and everything they need over `opts.shards` shards started from the state in `cx` and `m`
 /// (`main` and the `#[panic_handler]` declared, nothing lowered), then merges the shards' modules after `m`. Adds the
 /// shards' counts, stubs (reached from `main` or not) and roots to `st`.
@@ -632,7 +644,7 @@ pub(crate) fn run<'a>(
     let n_base_ents = cx.lc.tcx.solver.tcx.n_ents();
     let _ = cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(n_base_ents)));
     let _ = cx.sh.clean_shapes.set(alloc_zeroed_atomic_u8_box(n_base_ents));
-    let _ = cx.sh.needs_drop.set(alloc_zeroed_atomic_u8_box(n_base_ents));
+    let _ = cx.sh.needs_drop.set(alloc_zeroed_atomic_u16_box(n_base_ents));
     let phase = Phase {
         tcx: &cx.lc.tcx.solver.tcx,
         table: cx.lc.tcx.table(),

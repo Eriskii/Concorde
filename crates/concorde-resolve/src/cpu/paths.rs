@@ -150,6 +150,17 @@ fn resolve_segs(a: &Arena, t: &Tables, d: u32, m: u32, cr: u32, sw: &[u32], ns_l
         let ns_i = if i == n - 1 { ns_last } else { NS_TYPE };
         let l = t.look_in(cur, ns_i, wi, NONE, [NONE; 3], m);
         if l.st != St::Found {
+            // Edition 2015 `::krate::...` (e.g. `::core::option::Option` emitted by an Edition 2018+ macro into
+            // an Edition 2015 crate): crate root first, then extern prelude fallback.
+            if i == 1 && w == seg::ROOT && ed_idx == 0 && (n > 2 || ns_last == NS_TYPE) {
+                let c2 = t.ext_find(cr, wi);
+                if c2 != NONE {
+                    r = res::def(t.croot_def[c2 as usize]);
+                    cur = t.croot[c2 as usize];
+                    i += 1;
+                    continue;
+                }
+            }
             if t.cont_kind[cur as usize] == dk::ENUM {
                 rest = n - i;
                 break;

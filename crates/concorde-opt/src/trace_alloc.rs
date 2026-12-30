@@ -191,7 +191,6 @@ struct CallEdgeInfo {
 struct ModuleCallGraph {
     outgoing: Vec<Vec<CallEdgeInfo>>,
     incoming: Vec<Vec<CallEdgeInfo>>,
-    has_outgoing_lpad: Vec<bool>,
     has_incoming_lpad: Vec<bool>,
     has_any_tail_call: Vec<bool>,
     /// True iff `fid` is IPRA-clear on all returning paths (exact mirror of `ipra::Order`):
@@ -539,7 +538,6 @@ fn build_call_graph(
     let mut outgoing = vec![Vec::new(); n];
     let mut incoming = vec![Vec::new(); n];
     let mut returning_callers: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut has_outgoing_lpad = vec![false; n];
     let mut has_incoming_lpad = vec![false; n];
     let mut has_any_tail_call = vec![false; n];
     let mut has_returning_unknown = vec![false; n];
@@ -548,7 +546,6 @@ fn build_call_graph(
     let mut has_inconsistent_ret = vec![false; n];
 
     for (fid, row) in rows.into_iter().enumerate() {
-        has_outgoing_lpad[fid] = row.has_outgoing_lpad;
         has_any_tail_call[fid] = row.has_any_tail_call;
         has_returning_unknown[fid] = row.has_returning_unknown;
         ret_shapes[fid] = row.ret_shape;
@@ -609,7 +606,6 @@ fn build_call_graph(
     ModuleCallGraph {
         outgoing,
         incoming,
-        has_outgoing_lpad,
         has_incoming_lpad,
         has_any_tail_call,
         is_ipra_clear,
@@ -622,14 +618,14 @@ fn build_call_graph(
     }
 }
 
-/// Returns `true` iff `fid` touches NO unwind landing-pad boundary (neither incoming `lpad` from
-/// any caller nor outgoing `lpad` inside `fid`).
+/// Returns `true` iff any caller invokes `fid` with an unwind landing pad (`ci.lpad.is_some()`).
 ///
-/// Custom caller-saved `x0..=x8` / `v0..=v7` ABIs are 100% sound on panic-guarded Rust functions
-/// without landing pads because ARM64 unwinding restores ONLY callee-saved registers (`x19..x28`,
-/// `d8..d15`, `fp`, `lr`, `sp`) and never reads/writes caller-saved argument or return registers.
+/// Functions with ONLY internal outgoing cleanup `lpad`s (e.g. local `Vec`/`String`/`Box` drops)
+/// are 100% sound to customize: entry `param_regs` are bound in `bb0` before any call, normal
+/// `Terminator::Ret` uses `ret_regs` (never reached on unwind), and any catching `lpad` with
+/// `can_ret[lp]` already forces `is_ipra_clear = false` -> standard `ret_regs` + no disjoint bank!
 fn has_lpad_boundary(fid: usize, cg: &ModuleCallGraph) -> bool {
-    cg.has_outgoing_lpad[fid] || cg.has_incoming_lpad[fid]
+    cg.has_incoming_lpad[fid]
 }
 
 fn supports_trace_abi_types(
@@ -1072,14 +1068,26 @@ fn analyze_caller_register_affinity(
         let mut ret_val_to_slot: FxMap<Val, usize> = FxMap::default();
 
         for (bi, b) in caller.blocks.iter().enumerate() {
+            // Track the most recent prior call's return GPRs within block `b` (cleared on any
+            // subsequent call so clobbered return regs never generate false votes).
+            let mut fresh_call_ret: FxMap<Val, u8> = FxMap::default();
             for (ii, inst) in b.insts.iter().enumerate() {
-                if let Inst::Call(ci) = inst
-                    && let CallTarget::Direct(raw) = ci.target
-                    && resolve_canon(canon, raw) == Some(callee_fid)
-                {
+                if let Inst::Copy { dst, src, .. } = *inst {
+                    if let Some(&r) = fresh_call_ret.get(&src) {
+                        fresh_call_ret.insert(dst, r);
+                    }
+                    continue;
+                }
+                let Inst::Call(ci) = inst else { continue };
+                let is_target = matches!(
+                    ci.target,
+                    CallTarget::Direct(raw) if resolve_canon(canon, raw) == Some(callee_fid)
+                );
+                if is_target {
                     for (ai, &(_, _, aval)) in ci.args.iter().enumerate() {
                         if ai < callee_param_count
-                            && let Some(&src_r) = val_to_gpr.get(&aval)
+                            && let Some(&src_r) =
+                                val_to_gpr.get(&aval).or_else(|| fresh_call_ret.get(&aval))
                         {
                             param_votes[ai][src_r as usize] =
                                 param_votes[ai][src_r as usize].saturating_add(weight);
@@ -1148,6 +1156,25 @@ fn analyze_caller_register_affinity(
                             }
                         }
                     }
+                    fresh_call_ret.clear();
+                } else {
+                    fresh_call_ret.clear();
+                    let prior_custom = match ci.target {
+                        CallTarget::Direct(raw) => {
+                            resolve_canon(canon, raw).and_then(|cf| planned.get(&cf))
+                        }
+                        _ => None,
+                    };
+                    for (ri, &(orig_reg, _, rval)) in ci.rets.iter().enumerate() {
+                        let eff_reg = prior_custom
+                            .and_then(|ca| ca.ret_regs.get(ri).copied())
+                            .unwrap_or(orig_reg);
+                        if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = eff_reg
+                            && r <= MAX_TRACE_GPR
+                        {
+                            fresh_call_ret.insert(rval, r);
+                        }
+                    }
                 }
             }
             if let Terminator::TailCall { target: CallTarget::Direct(raw), args } = &b.term
@@ -1156,7 +1183,8 @@ fn analyze_caller_register_affinity(
                 // Tail call: zero caller params live across the call, only record arg votes!
                 for (ai, &(_, _, aval)) in args.iter().enumerate() {
                     if ai < callee_param_count
-                        && let Some(&src_r) = val_to_gpr.get(&aval)
+                        && let Some(&src_r) =
+                            val_to_gpr.get(&aval).or_else(|| fresh_call_ret.get(&aval))
                     {
                         param_votes[ai][src_r as usize] =
                             param_votes[ai][src_r as usize].saturating_add(weight);
@@ -1233,22 +1261,34 @@ fn analyze_caller_register_affinity(
     CallerAffinity { param_votes, ret_votes, live_conflict_weight }
 }
 
-/// Computes downstream standard-ABI forwarding affinity for `callee` (`f`) on returning paths only
-/// (cold `!can_return` panic/trap blocks never hijack hot-path register affinity!):
-/// - `param_fwd[pi]`: if parameter `p_i` (directly or through `Copy`) is forwarded to an outgoing
-///   non-cluster call/tail-call (`Ext`, `Indirect`, or non-eligible `Direct`) in `Gpr(r)` /
-///   `GprSext(r)`, records `Some(r)` so we avoid inserting a redundant `mov x{r}, x{custom}` inside
-///   `f` (and preserve 1-instruction `b <outline>` tail calls!).
-/// - `ret_pin[ri]`: `true` if return slot `ri` directly returns a value produced by a non-cluster
-///   call in its original register (preserving `peep_a64` `bl foo; ret -> b foo` shrink-wrapping!).
+/// Downstream standard-ABI forwarding and self-return affinity for a candidate callee.
+struct DownstreamAffinity {
+    param_fwd: Vec<Option<u8>>,
+    param_votes: Vec<[u64; 9]>,
+    ret_pin: Vec<bool>,
+    ret_from_param: Vec<Option<usize>>,
+}
+
+/// Computes downstream standard-ABI forwarding affinity and direct param-to-return passthroughs
+/// for `callee` (`f`) on returning paths only (cold `!can_return` blocks never hijack hot-path
+/// register affinity!):
+/// - `param_votes[pi][r]`: loop-weighted outgoing standard-ABI forwarding cost for `param[pi]`
+///   into `Gpr(r)` (so multi-site or in-loop downstream forwarding outweighs 1 caller move!).
+/// - `param_fwd[pi]`: peak-voted outgoing standard-ABI GPR for `param[pi]`.
+/// - `ret_pin[ri]`: `true` if return slot `ri` directly returns a non-cluster call's result.
+/// - `ret_from_param[ri]`: `Some(pi)` if EVERY returning `Terminator::Ret` returns `param[pi]`
+///   at slot `ri` (eliminating `mov x1, x2` in passthroughs like `raw_vec::layout_array`!).
 fn analyze_downstream_abi_affinity(
     f: &SsaFn,
     ret_count: usize,
     canon: &[u32],
     eligible: &[bool],
-) -> (Vec<Option<u8>>, Vec<bool>) {
-    let mut param_fwd: Vec<Option<u8>> = vec![None; f.params.len()];
+    callee_incoming_weight: u64,
+) -> DownstreamAffinity {
+    let mut param_votes: Vec<[u64; 9]> = vec![[0u64; 9]; f.params.len()];
     let mut ret_pin: Vec<bool> = vec![false; ret_count];
+    let mut ret_from_param: Vec<Option<usize>> = vec![None; ret_count];
+    let mut ret_from_param_seen: Vec<bool> = vec![false; ret_count];
     let mut val_to_param: FxMap<Val, usize> = FxMap::default();
     for (pi, &(_, _, pv)) in f.params.iter().enumerate() {
         val_to_param.insert(pv, pi);
@@ -1262,10 +1302,12 @@ fn analyze_downstream_abi_affinity(
                 .is_none_or(|c| !eligible.get(c as usize).copied().unwrap_or(false)),
         }
     };
+    let base_w = callee_incoming_weight.max(1);
     for (bi, b) in f.blocks.iter().enumerate() {
         if !can_ret.get(bi).copied().unwrap_or(false) {
             continue;
         }
+        let site_w = base_w.saturating_mul(10u64.saturating_pow(u32::from(b.loop_depth.min(3))));
         for inst in &b.insts {
             match inst {
                 Inst::Copy { dst, src, .. } => {
@@ -1281,9 +1323,9 @@ fn analyze_downstream_abi_affinity(
                         if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = reg
                             && r <= MAX_TRACE_GPR
                             && let Some(&pi) = val_to_param.get(&aval)
-                            && param_fwd[pi].is_none()
                         {
-                            param_fwd[pi] = Some(r);
+                            param_votes[pi][r as usize] =
+                                param_votes[pi][r as usize].saturating_add(site_w);
                         }
                     }
                     for &(reg, _, rval) in &ci.rets {
@@ -1299,23 +1341,40 @@ fn analyze_downstream_abi_affinity(
                     if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = reg
                         && r <= MAX_TRACE_GPR
                         && let Some(&pi) = val_to_param.get(&aval)
-                        && param_fwd[pi].is_none()
                     {
-                        param_fwd[pi] = Some(r);
+                        param_votes[pi][r as usize] =
+                            param_votes[pi][r as usize].saturating_add(site_w);
                     }
                 }
             }
             Terminator::Ret(vals) => {
                 for (ri, &(orig_reg, _, rv)) in vals.iter().enumerate() {
-                    if ri < ret_count && ext_ret_vals.get(&rv) == Some(&orig_reg) {
-                        ret_pin[ri] = true;
+                    if ri < ret_count {
+                        if ext_ret_vals.get(&rv) == Some(&orig_reg) {
+                            ret_pin[ri] = true;
+                        }
+                        let p_src = val_to_param.get(&rv).copied();
+                        if !ret_from_param_seen[ri] {
+                            ret_from_param[ri] = p_src;
+                            ret_from_param_seen[ri] = true;
+                        } else if ret_from_param[ri] != p_src {
+                            ret_from_param[ri] = None;
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    (param_fwd, ret_pin)
+    let param_fwd = param_votes
+        .iter()
+        .map(|votes| {
+            (0..=MAX_TRACE_GPR)
+                .filter(|&r| votes[r as usize] > 0)
+                .max_by_key(|&r| (votes[r as usize], std::cmp::Reverse(r)))
+        })
+        .collect();
+    DownstreamAffinity { param_fwd, param_votes, ret_pin, ret_from_param }
 }
 
 /// Computes a complete **P2-3 Interprocedural Trace Allocation** plan across `fns`.
@@ -1537,8 +1596,18 @@ pub fn plan_trace_allocation_with_pool(
                 &cg,
                 &plan.custom_abis,
             );
-            let (downstream_param_gprs, downstream_ret_pins) =
-                analyze_downstream_abi_affinity(f, ret_shape.len(), canon, &eligible);
+            let callee_in_w = cg.incoming[fid as usize]
+                .iter()
+                .map(|e| e.weight)
+                .fold(0u64, u64::saturating_add)
+                .max(1);
+            let mut downstream = analyze_downstream_abi_affinity(
+                f,
+                ret_shape.len(),
+                canon,
+                &eligible,
+                callee_in_w,
+            );
             // Exact IPRA-aligned bank gating: only true transitively IPRA-clear callees (including
             // panic-guarded leaves whose only `Ext` call sits in a `!can_return` cold trap block!)
             // benefit from depth-disjoint `x4..x8` banks; IPRA-opaque callees keep standard regs
@@ -1552,6 +1621,20 @@ pub fn plan_trace_allocation_with_pool(
             let pin_standard_rets = cg.has_any_tail_call[fid as usize]
                 || cg.incoming[fid as usize].iter().any(|e| e.is_tail)
                 || !use_disjoint_bank;
+            if pin_standard_rets {
+                for (ri, &(orig_reg, _)) in ret_shape.iter().enumerate() {
+                    if let Some(pi) = downstream.ret_from_param.get(ri).copied().flatten()
+                        && let AbiReg::Gpr(r) | AbiReg::GprSext(r) = orig_reg
+                        && r <= MAX_TRACE_GPR
+                    {
+                        downstream.param_votes[pi][r as usize] =
+                            downstream.param_votes[pi][r as usize].saturating_add(callee_in_w);
+                        if downstream.param_fwd[pi].is_none() {
+                            downstream.param_fwd[pi] = Some(r);
+                        }
+                    }
+                }
+            }
 
             let pref_gprs = if use_disjoint_bank {
                 depth_preferred_gprs(d)
@@ -1568,7 +1651,8 @@ pub fn plan_trace_allocation_with_pool(
             let mut used_param_fpr = 0u8;
             let mut param_regs = vec![AbiReg::Gpr(0); f.params.len()];
 
-            // First pass: claim highest-voted caller-matched pass-through GPRs (zero arg shuffling!).
+            // First pass: claim highest-voted caller-matched pass-through GPRs (zero arg shuffling!),
+            // unless multi-site or in-loop downstream standard-ABI forwarding outweighs it!
             let mut assigned = vec![false; f.params.len()];
             if cfg.prefer_caller_passthrough {
                 // Sort parameters by peak pass-through vote descending so PGO-hot pass-throughs
@@ -1588,7 +1672,7 @@ pub fn plan_trace_allocation_with_pool(
                         MAX_TRACE_GPR
                     };
                     if let AbiReg::Gpr(orig_r) | AbiReg::GprSext(orig_r) = orig_reg
-                        && let Some((src_r, _)) = (0..=max_r)
+                        && let Some((src_r, src_w)) = (0..=max_r)
                             .filter(|&r| {
                                 aff.param_votes[pi][r as usize] > 0
                                     && (used_param_gpr & (1u32 << r)) == 0
@@ -1603,6 +1687,19 @@ pub fn plan_trace_allocation_with_pool(
                                     .then_with(|| rb.cmp(&ra))
                             })
                     {
+                        let down_best = (0..=max_r)
+                            .filter(|&r| {
+                                downstream.param_votes[pi][r as usize] > 0
+                                    && (used_param_gpr & (1u32 << r)) == 0
+                            })
+                            .map(|r| (r, downstream.param_votes[pi][r as usize]))
+                            .max_by_key(|&(r, w)| (w, std::cmp::Reverse(r)));
+                        if let Some((down_r, down_w)) = down_best
+                            && down_r != src_r
+                            && down_w > src_w
+                        {
+                            continue;
+                        }
                         param_regs[pi] = match orig_reg {
                             AbiReg::GprSext(_) => AbiReg::GprSext(src_r),
                             _ => AbiReg::Gpr(src_r),
@@ -1628,7 +1725,7 @@ pub fn plan_trace_allocation_with_pool(
                     MAX_TRACE_GPR
                 };
                 if let AbiReg::Gpr(_) | AbiReg::GprSext(_) = orig_reg
-                    && let Some(dst_r) = downstream_param_gprs[pi]
+                    && let Some(dst_r) = downstream.param_fwd[pi]
                     && dst_r <= max_r
                     && (used_param_gpr & (1u32 << dst_r)) == 0
                 {
@@ -1643,7 +1740,7 @@ pub fn plan_trace_allocation_with_pool(
 
             // Second pass: assign remaining non-passthrough params to depth-disjoint bank regs
             // minimizing PGO-weighted `live_conflict_weight[r]` so IPRA keeps hot caller values
-            // live without spills! Preserve `Gpr(0)` for `Ty::Ptr` param 0 (`I-02` context pinning).
+            // live without spills! Preserve `Gpr(0..=5)` `Ty::Ptr` slots (`I-02` context pinning).
             for (pi, &(orig_reg, pty, _)) in f.params.iter().enumerate() {
                 if assigned[pi] {
                     continue;
@@ -1663,13 +1760,15 @@ pub fn plan_trace_allocation_with_pool(
                             used_param_gpr |= 1u32 << orig_r;
                             continue;
                         }
-                        if pi == 0
-                            && orig_reg == AbiReg::Gpr(0)
+                        if matches!(orig_reg, AbiReg::Gpr(_))
                             && pty == Ty::Ptr
-                            && (used_param_gpr & 1u32) == 0
+                            && orig_r <= 5
+                            && (used_param_gpr & (1u32 << orig_r)) == 0
+                            && (pi == 0 && orig_r == 0
+                                || aff.live_conflict_weight[orig_r as usize] == 0)
                         {
-                            param_regs[pi] = AbiReg::Gpr(0);
-                            used_param_gpr |= 1u32;
+                            param_regs[pi] = orig_reg;
+                            used_param_gpr |= 1u32 << orig_r;
                             continue;
                         }
                         let pick = pref_gprs
@@ -1712,7 +1811,9 @@ pub fn plan_trace_allocation_with_pool(
             // 2. If callers directly return/forward the return value in `r` AND `r` has ZERO
             //    live-across-call conflict (`live_conflict_weight[r] == 0`), return directly in `r`
             //    (eliminating caller `mov x0, x4` and enabling `bl leaf; ret -> b leaf`!).
-            // 3. Otherwise choose the depth-disjoint bank reg minimizing `live_conflict_weight[r]`.
+            // 3. If every `Ret` passes `param[pi]` straight through (`ret_from_param[ri]`), return
+            //    in `param_regs[pi]` (eliminating `mov x1, x2` inside `raw_vec::layout_array`!).
+            // 4. Otherwise choose the depth-disjoint bank reg minimizing `live_conflict_weight[r]`.
             let mut ret_regs = Vec::with_capacity(ret_shape.len());
             if pin_standard_rets {
                 for &(orig_reg, _) in ret_shape {
@@ -1722,7 +1823,7 @@ pub fn plan_trace_allocation_with_pool(
                 let mut used_ret_gpr = 0u32;
                 let mut used_ret_fpr = 0u8;
                 for (ri, &(orig_reg, _)) in ret_shape.iter().enumerate() {
-                    if downstream_ret_pins.get(ri).copied().unwrap_or(false) {
+                    if downstream.ret_pin.get(ri).copied().unwrap_or(false) {
                         match orig_reg {
                             AbiReg::Gpr(g) | AbiReg::GprSext(g) if g <= MAX_TRACE_GPR => {
                                 used_ret_gpr |= 1u32 << g;
@@ -1735,7 +1836,7 @@ pub fn plan_trace_allocation_with_pool(
                     }
                 }
                 for (ri, &(orig_reg, _)) in ret_shape.iter().enumerate() {
-                    if downstream_ret_pins.get(ri).copied().unwrap_or(false) {
+                    if downstream.ret_pin.get(ri).copied().unwrap_or(false) {
                         ret_regs.push(orig_reg);
                         continue;
                     }
@@ -1753,7 +1854,22 @@ pub fn plan_trace_allocation_with_pool(
                                         && (used_ret_gpr & (1u32 << r)) == 0
                                 })
                                 .max_by_key(|&r| (aff.ret_votes[ri][r as usize], std::cmp::Reverse(r)));
-                            let pick = fwd_pick.unwrap_or_else(|| {
+                            let self_ret_pick = downstream
+                                .ret_from_param
+                                .get(ri)
+                                .copied()
+                                .flatten()
+                                .and_then(|pi| match param_regs.get(pi).copied() {
+                                    Some(AbiReg::Gpr(pr) | AbiReg::GprSext(pr))
+                                        if pr <= max_r
+                                            && aff.live_conflict_weight[pr as usize] == 0
+                                            && (used_ret_gpr & (1u32 << pr)) == 0 =>
+                                    {
+                                        Some(pr)
+                                    }
+                                    _ => None,
+                                });
+                            let pick = fwd_pick.or(self_ret_pick).unwrap_or_else(|| {
                                 pref_gprs
                                     .iter()
                                     .enumerate()
@@ -3111,6 +3227,7 @@ mod tests {
         let r1 = f0.new_val(Ty::I64);
         let r2 = f0.new_val(Ty::I64);
         let r3 = f0.new_val(Ty::I64);
+        let out = f0.new_val(Ty::I64);
         let exc = f0.new_val(Ty::Ptr);
         f0.params.push((AbiReg::Gpr(0), Ty::I64, x));
         f0.blocks[b0.index()].insts.extend([
@@ -3139,8 +3256,9 @@ mod tests {
                 lpad: None,
                 lpad_catch: false,
             })),
+            Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: r3, rhs: x },
         ]);
-        f0.blocks[b_cont.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r3)]);
+        f0.blocks[b_cont.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
         f0.blocks[b_lp.index()]
             .insts
             .push(Inst::Param { dst: exc, reg: AbiReg::Gpr(0), ty: Ty::Ptr });
@@ -4622,5 +4740,326 @@ mod tests {
         };
         assert_eq!(run(10, 4), (10 + 3) + (4 * 5) + 10);
         assert_eq!(run(100, 9), (100 + 3) + (9 * 5) + 100);
+    }
+
+    /// Wave 135: verifies BOTH:
+    /// 1. Self-return passthrough (`ret_from_param`): `f_layout(elem, align, len) -> (size, align)`
+    ///    receives `align` in caller's `x2` AND returns `ret[1]` in `x2` (zero internal `mov`!).
+    /// 2. Downstream standard-ABI fanout: multi-site outgoing standard-ABI calls forwarding `p0`
+    ///    into `x0` outweigh a single caller passthrough from `x2`!
+    #[test]
+    fn wave135_self_return_passthrough_and_downstream_fanout_live_m5_jit() {
+        let mut f_root = SsaFn::new(0, "_w135_layout_root".into());
+        f_root.is_exported = true;
+        {
+            let b0 = f_root.new_block();
+            let a = f_root.new_val(Ty::I64);
+            let b = f_root.new_val(Ty::I64);
+            let align = f_root.new_val(Ty::I64);
+            let sz = f_root.new_val(Ty::I64);
+            let al_out = f_root.new_val(Ty::I64);
+            let sum = f_root.new_val(Ty::I64);
+            f_root.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, a),
+                (AbiReg::Gpr(1), Ty::I64, b),
+                (AbiReg::Gpr(2), Ty::I64, align),
+            ]);
+            f_root.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: align, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::I64, a),
+                        (AbiReg::Gpr(1), Ty::I64, align),
+                        (AbiReg::Gpr(2), Ty::I64, b),
+                    ],
+                    rets: vec![
+                        (AbiReg::Gpr(0), Ty::I64, sz),
+                        (AbiReg::Gpr(1), Ty::I64, al_out),
+                    ],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: sz, rhs: al_out },
+            ]);
+            f_root.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        }
+
+        // fid 1: `layout_array(elem, align, len) -> (elem * len, align)` — `ret[1]` == `param[1]`.
+        let mut f_layout = SsaFn::new(1, "_w135_layout_array".into());
+        {
+            let b0 = f_layout.new_block();
+            let elem = f_layout.new_val(Ty::I64);
+            let align = f_layout.new_val(Ty::I64);
+            let len = f_layout.new_val(Ty::I64);
+            let prod = f_layout.new_val(Ty::I64);
+            f_layout.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, elem),
+                (AbiReg::Gpr(1), Ty::I64, align),
+                (AbiReg::Gpr(2), Ty::I64, len),
+            ]);
+            f_layout.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: elem, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: align, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::IntBin { dst: prod, ty: Ty::I64, op: IntBinOp::Mul, lhs: elem, rhs: len },
+            ]);
+            f_layout.blocks[b0.index()].term = Terminator::Ret(vec![
+                (AbiReg::Gpr(0), Ty::I64, prod),
+                (AbiReg::Gpr(1), Ty::I64, align),
+            ]);
+        }
+
+        // fid 2: exported caller passing `x2` into `fid 3` (`_w135_fanout`).
+        let mut f_fan_root = SsaFn::new(2, "_w135_fan_root".into());
+        f_fan_root.is_exported = true;
+        {
+            let b0 = f_fan_root.new_block();
+            let x0 = f_fan_root.new_val(Ty::I64);
+            let x1 = f_fan_root.new_val(Ty::I64);
+            let x2 = f_fan_root.new_val(Ty::I64);
+            let res = f_fan_root.new_val(Ty::I64);
+            f_fan_root.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, x0),
+                (AbiReg::Gpr(1), Ty::I64, x1),
+                (AbiReg::Gpr(2), Ty::I64, x2),
+            ]);
+            f_fan_root.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: x1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: x2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(3),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, x2)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, res)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ]);
+            f_fan_root.blocks[b0.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+        }
+
+        // fid 3: forwards `p0` into `x0` at TWO outgoing standard-ABI calls (`Ext(0)`), plus a
+        // dummy `p1` unused -> downstream 2× cost in `x0` must beat 1× caller passthrough in `x2`!
+        let mut f_fanout = SsaFn::new(3, "_w135_fanout".into());
+        {
+            let b0 = f_fanout.new_block();
+            let p0 = f_fanout.new_val(Ty::I64);
+            let r1 = f_fanout.new_val(Ty::I64);
+            let r2 = f_fanout.new_val(Ty::I64);
+            let sum = f_fanout.new_val(Ty::I64);
+            f_fanout.params.push((AbiReg::Gpr(0), Ty::I64, p0));
+            f_fanout.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, p0)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, p0)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: r2 },
+            ]);
+            f_fanout.blocks[b0.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        }
+
+        let fns_all = vec![Some(f_root), Some(f_layout), Some(f_fan_root), Some(f_fanout)];
+        let canon = [0u32, 1, 2, 3];
+        let exports = [0u32, 2];
+        let plan = plan_trace_allocation(
+            &fns_all,
+            &canon,
+            &exports,
+            &[],
+            None,
+            None,
+            &TraceAllocConfig::default(),
+        );
+        let c1 = plan.custom_abis.get(&1).expect("f_layout must be customized");
+        assert_eq!(c1.param_regs[1], AbiReg::Gpr(2), "align must arrive directly in x2");
+        assert_eq!(
+            c1.ret_regs[1],
+            AbiReg::Gpr(2),
+            "ret_from_param must return align directly in x2 (zero internal mov!)"
+        );
+        assert!(
+            !plan.custom_abis.contains_key(&3),
+            "2x downstream Ext(x0) fanout must beat 1x caller passthrough from x2"
+        );
+
+        // Live Apple M5 MAP_JIT execution on the layout cluster (fids 0 & 1).
+        let mut fns_jit = vec![fns_all[0].clone(), fns_all[1].clone()];
+        let plan_jit = plan_trace_allocation(
+            &fns_jit,
+            &[0, 1],
+            &[0],
+            &[],
+            None,
+            None,
+            &TraceAllocConfig::default(),
+        );
+        apply_trace_allocation(&mut fns_jit, &[0, 1], &plan_jit);
+        verify_trace_rewritten_module(&fns_jit, &[0, 1], &[0], &[], &plan_jit).expect("SSA valid");
+        let (_natives, jit) = compile_and_jit_with_ipra(&fns_jit, &[0, 1]);
+        let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_w135_layout_root")).unwrap() as usize)
+        };
+        assert_eq!(run(8, 12, 16), 8 * 12 + 16);
+        assert_eq!(run(24, 5, 64), 24 * 5 + 64);
+    }
+
+    /// Wave 135: verifies BOTH:
+    /// 1. Unlocking internal outgoing `lpad` while keeping incoming `lpad` strictly quarantined.
+    /// 2. Chained call return tracking (`g(f(x))`): `consumer` adopts `producer`'s custom return
+    ///    GPR directly as its parameter GPR (zero `mov` between calls), live on M5 `MAP_JIT`!
+    #[test]
+    fn wave135_outgoing_lpad_unlocked_and_chained_call_ret_live_m5_jit() {
+        // fid 0: exported root calling `f_mid` (no lpad!) -> `f_consumer` (chained!).
+        let mut f_root = SsaFn::new(0, "_w135_chain_root".into());
+        f_root.is_exported = true;
+        {
+            let b0 = f_root.new_block();
+            let a = f_root.new_val(Ty::I64);
+            let b = f_root.new_val(Ty::I64);
+            let mid_r = f_root.new_val(Ty::I64);
+            let cons_r = f_root.new_val(Ty::I64);
+            let out = f_root.new_val(Ty::I64);
+            f_root.params.extend([(AbiReg::Gpr(0), Ty::I64, a), (AbiReg::Gpr(1), Ty::I64, b)]);
+            f_root.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, b)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, mid_r)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(3),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, mid_r)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, cons_r)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: a, rhs: cons_r },
+            ]);
+            f_root.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        }
+
+        // fid 1 (`f_mid`): has an internal outgoing `lpad` calling fid 2 (`f_may_unwind`), NO
+        // incoming `lpad` -> MUST be unlocked while fid 2 MUST stay quarantined!
+        let mut f_mid = SsaFn::new(1, "_w135_mid_with_out_lpad".into());
+        {
+            let b0 = f_mid.new_block();
+            let b_cont = f_mid.new_block();
+            let b_lp = f_mid.new_block();
+            let y = f_mid.new_val(Ty::I64);
+            let h_r = f_mid.new_val(Ty::I64);
+            let res = f_mid.new_val(Ty::I64);
+            let exc = f_mid.new_val(Ty::Ptr);
+            f_mid.params.push((AbiReg::Gpr(0), Ty::I64, y));
+            f_mid.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, y)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, h_r)],
+                    lpad: Some(b_lp),
+                    lpad_catch: false,
+                })),
+            ]);
+            f_mid.blocks[b0.index()].term = Terminator::Jump(b_cont);
+            f_mid.blocks[b_cont.index()].insts.push(Inst::IntBinImm {
+                dst: res,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: h_r,
+                imm: 3,
+            });
+            f_mid.blocks[b_cont.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+            f_mid.blocks[b_lp.index()]
+                .insts
+                .push(Inst::Param { dst: exc, ty: Ty::Ptr, reg: AbiReg::Gpr(0) });
+            f_mid.blocks[b_lp.index()].term = Terminator::Trap;
+        }
+
+        // fid 2 (`f_may_unwind`): called with `lpad: Some(b_lp)` -> MUST stay quarantined!
+        let mut f_unwind = SsaFn::new(2, "_w135_incoming_lpad_callee".into());
+        {
+            let b0 = f_unwind.new_block();
+            let v = f_unwind.new_val(Ty::I64);
+            let r = f_unwind.new_val(Ty::I64);
+            f_unwind.params.push((AbiReg::Gpr(0), Ty::I64, v));
+            f_unwind.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: v, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Mul, lhs: v, imm: 2 },
+            ]);
+            f_unwind.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        }
+
+        // fid 3 (`f_consumer`): immediately consumes `mid_r` from `f_mid`'s custom return reg!
+        let mut f_consumer = SsaFn::new(3, "_w135_chained_consumer".into());
+        {
+            let b0 = f_consumer.new_block();
+            let v = f_consumer.new_val(Ty::I64);
+            let r = f_consumer.new_val(Ty::I64);
+            f_consumer.params.push((AbiReg::Gpr(0), Ty::I64, v));
+            f_consumer.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: v, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Add, lhs: v, imm: 10 },
+            ]);
+            f_consumer.blocks[b0.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        }
+
+        let mut fns = vec![Some(f_root), Some(f_mid), Some(f_unwind), Some(f_consumer)];
+        let canon = [0u32, 1, 2, 3];
+        let exports = [0u32];
+        let plan = plan_trace_allocation(
+            &fns,
+            &canon,
+            &exports,
+            &[],
+            None,
+            None,
+            &TraceAllocConfig::default(),
+        );
+        assert_eq!(
+            plan.excluded.get(&2),
+            Some(&TraceBoundaryExclusion::MayUnwindOrLandingPad),
+            "incoming lpad callee fid 2 MUST stay quarantined!"
+        );
+        let c1 = plan
+            .custom_abis
+            .get(&1)
+            .expect("outgoing-only lpad callee fid 1 MUST be unlocked!");
+        assert_eq!(c1.param_regs, vec![AbiReg::Gpr(1)]);
+        let c3 = plan.custom_abis.get(&3).expect("chained consumer fid 3 must be customized");
+        assert_eq!(
+            c3.param_regs[0], c1.ret_regs[0],
+            "chained consumer must adopt producer's exact custom return GPR (zero mov!)"
+        );
+
+        apply_trace_allocation(&mut fns, &canon, &plan);
+        verify_trace_rewritten_module(&fns, &canon, &exports, &[], &plan).expect("SSA valid");
+        let (_natives, jit) = compile_and_jit_with_ipra(&fns, &canon);
+        let run: extern "C" fn(u64, u64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_w135_chain_root")).unwrap() as usize)
+        };
+        assert_eq!(run(100, 7), 100 + ((7 * 2) + 3 + 10));
+        assert_eq!(run(5, 20), 5 + ((20 * 2) + 3 + 10));
     }
 }

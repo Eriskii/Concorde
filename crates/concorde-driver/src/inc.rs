@@ -1510,7 +1510,80 @@ pub fn record_success_with_capture(
     };
     let sp = session_path(&inc_dir, key);
     sess.save_atomic(&sp)?;
+    prune_stale_inc_sessions(&inc_dir, key, 2);
     Ok(sp)
+}
+
+/// Extracts the 32-hex build key from a Concorde incremental artifact filename in `<inc_dir>`
+/// (`session-*.cinc`, `prior-*.ccpr`, `checked-*.cckp`, `patch-*.cmap`, `ast-*.ccast`, `fp-*.ccfp`).
+fn inc_artifact_key_hex(name: &str) -> Option<&str> {
+    let rest = name
+        .strip_prefix("session-")
+        .and_then(|s| s.strip_suffix(".cinc"))
+        .or_else(|| name.strip_prefix("prior-").and_then(|s| s.strip_suffix(".ccpr")))
+        .or_else(|| name.strip_prefix("checked-").and_then(|s| s.strip_suffix(".cckp")))
+        .or_else(|| name.strip_prefix("patch-").and_then(|s| s.strip_suffix(".cmap")))
+        .or_else(|| name.strip_prefix("ast-").and_then(|s| s.strip_suffix(".ccast")))
+        .or_else(|| name.strip_prefix("fp-").and_then(|s| s.strip_suffix(".ccfp")))?;
+    (rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(rest)
+}
+
+/// Keeps `keep_key` plus at most `max_sessions - 1` most-recently-modified sibling session keys in `inc_dir`
+/// (e.g. letting `cargo build` and `cargo check` coexist), deleting all older orphaned sidecars and stale `.tmp.`
+/// files so `target/` incremental directories never accumulate multi-GB stale packs across rebuilds.
+pub(crate) fn prune_stale_inc_sessions(inc_dir: &Path, keep_key: u128, max_sessions: usize) {
+    let Ok(rd) = std::fs::read_dir(inc_dir) else {
+        return;
+    };
+    let keep_hex = format!("{keep_key:032x}");
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    const STALE_TMP_NS: u128 = 600 * 1_000_000_000;
+    let mut by_key: concorde_cpu::FxMap<String, (u128, Vec<PathBuf>)> = concorde_cpu::FxMap::default();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if name.contains(".tmp.") {
+            if now_ns.saturating_sub(mtime_ns) >= STALE_TMP_NS {
+                let _ = std::fs::remove_file(&p);
+            }
+            continue;
+        }
+        if let Some(hex) = inc_artifact_key_hex(&name) {
+            let slot = by_key.entry(hex.to_owned()).or_insert_with(|| (0, Vec::new()));
+            slot.0 = slot.0.max(mtime_ns);
+            slot.1.push(p);
+        }
+    }
+    let keep_others = max_sessions.saturating_sub(1);
+    let mut others: Vec<(u128, String, Vec<PathBuf>)> = by_key
+        .into_iter()
+        .filter(|(hex, _)| hex != &keep_hex)
+        .map(|(hex, (mt, files))| (mt, hex, files))
+        .collect();
+    if others.len() <= keep_others {
+        return;
+    }
+    others.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let drop_n = others.len() - keep_others;
+    for (_, _, files) in others.into_iter().take(drop_n) {
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 /// Records an atomic incremental session snapshot after a successful compiled build.
@@ -1590,6 +1663,7 @@ pub fn record_check_success(
     };
     let sp = session_path(&inc_dir, key);
     sess.save_atomic(&sp)?;
+    prune_stale_inc_sessions(&inc_dir, key, 2);
     Ok(sp)
 }
 
@@ -2076,6 +2150,8 @@ pub fn load_or_build_cargo_std_pack_in(
     let pack_path = cargo_std_pack_path(dir, fp);
     // 1. Lock-free warm fast path (`< 0.5 ms` stat + `0.11 ms` zero-copy mmap).
     if let Some(snap) = try_load_verified_std_pack(&pack_path, cfg.target, opts, true) {
+        crate::store::touch_mtime(&pack_path);
+        crate::store::touch_mtime(&front_sidecar_path(&pack_path));
         if debug {
             eprintln!("[std-pack] hit (lock-free) {}", pack_path.display());
         }
@@ -2165,6 +2241,17 @@ pub fn load_or_build_cargo_std_pack_in(
                     std_opts.threads,
                     pack_path.display()
                 );
+            }
+            if let Some(store) = crate::store::Store::open_default().filter(|s| s.std_dir() == dir) {
+                let front_path = front_sidecar_path(&pack_path);
+                let sz = std::fs::metadata(&pack_path).map_or(0, |m| m.len())
+                    + std::fs::metadata(&front_path).map_or(0, |m| m.len());
+                if crate::store::non_world_max_entry_bytes().is_some_and(|cap| sz > cap) {
+                    let _ = std::fs::remove_file(&pack_path);
+                    let _ = std::fs::remove_file(&front_path);
+                } else {
+                    store.enforce_budget(&[&pack_path, &front_path]);
+                }
             }
             Some((snap, pack_path))
         }
@@ -2343,6 +2430,7 @@ fn load_or_capture_registry_prefix(
 
     // 1. Lock-free zero-copy mmap warm hit (`< 0.15 ms`).
     if let Ok(Some((snap, _mapped))) = ws.try_mount_prefix(&key, opts, pref.len) {
+        crate::store::touch_mtime(&ccw_path);
         if debug {
             eprintln!("[world-store] HIT {} ({} registry crates)", ccw_path.display(), pref.len);
         }
@@ -2396,6 +2484,7 @@ fn load_or_capture_registry_prefix(
                     t_cap.elapsed().as_secs_f64() * 1e3
                 );
             }
+            store.enforce_budget(&[&ccw_path]);
             Some((snap, ccw_path, Some(make_tw_ctx())))
         }
         Err(e) => {
@@ -3180,6 +3269,43 @@ mod tests {
         assert_eq!(from_mem, from_disk);
         assert_eq!(from_stale, from_disk, "mismatched length must fall back to hashing disk contents");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_stale_inc_sessions_keeps_active_and_newest_peer_and_removes_older_packs() {
+        let dir = std::env::temp_dir().join(format!("concorde-inc-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let keys: [u128; 4] = [0x11, 0x22, 0x33, 0x44];
+        for (idx, &k) in keys.iter().enumerate() {
+            if idx > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            for (pfx, ext) in [
+                ("session", "cinc"),
+                ("prior", "ccpr"),
+                ("checked", "cckp"),
+                ("patch", "cmap"),
+                ("ast", "ccast"),
+                ("fp", "ccfp"),
+            ] {
+                std::fs::write(dir.join(format!("{pfx}-{k:032x}.{ext}")), b"data").unwrap();
+            }
+        }
+        // Keep active key `0x11` plus 1 newest sibling (`0x44`), pruning older `0x22` and `0x33`.
+        prune_stale_inc_sessions(&dir, 0x11, 2);
+        for k in [0x11u128, 0x44u128] {
+            assert!(dir.join(format!("session-{k:032x}.cinc")).is_file());
+            assert!(dir.join(format!("prior-{k:032x}.ccpr")).is_file());
+        }
+        for k in [0x22u128, 0x33u128] {
+            assert!(!dir.join(format!("session-{k:032x}.cinc")).exists());
+            assert!(!dir.join(format!("prior-{k:032x}.ccpr")).exists());
+            assert!(!dir.join(format!("checked-{k:032x}.cckp")).exists());
+            assert!(!dir.join(format!("ast-{k:032x}.ccast")).exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

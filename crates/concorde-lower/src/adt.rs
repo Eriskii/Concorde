@@ -32,14 +32,30 @@ impl Fx<'_, '_, '_> {
 
     /// Types of the fields of variant `vi` of the ADT / tuple / closure type `t`.
     pub fn field_tys(&mut self, t: u32, vi: usize) -> R<Vec<u32>> {
-        match self.cx.kind_of(t) {
+        let mut kind = self.cx.kind_of(t);
+        if let Kind::Adt(ref a) = kind
+            && a.variants.get(vi).is_some_and(|v| v.iter().any(|&f| self.cx.field_has_uneval(f)))
+        {
+            self.cx.shapes_seen.remove(&t);
+            self.cx.prepare_compound_layout(t)?;
+            kind = self.cx.kind_of(t);
+        }
+        match kind {
             // A pattern-typed field (`NonZeroU8Inner(u8 is 1..)`, `Duration`'s nanoseconds) holds a value of its base
             // type: bindings, borrows and copies of it are of the base type (the layout keeps the niche).
             Kind::Adt(a) => match a.variants.get(vi) {
                 Some(v) => Ok(v.iter().map(|&f| self.cx.lc.tcx.unpat(f)).collect()),
                 None => Err("variant out of range".into()),
             },
-            Kind::Tuple(v) | Kind::Closure(v) => Ok(v),
+            Kind::Tuple(v) | Kind::Closure(v) => {
+                if v.iter().any(|&f| self.cx.field_has_uneval(f)) {
+                    v.into_iter()
+                        .map(|f| if self.cx.field_has_uneval(f) { self.cx.eval_consts(f, &[]) } else { Ok(f) })
+                        .collect()
+                } else {
+                    Ok(v)
+                }
+            }
             // A coroutine's captures (its state and body area are fields after them).
             Kind::Coroutine(v, _) => Ok(v),
             _ => Err(format!("fields of {}", self.cx.show(t))),

@@ -371,15 +371,12 @@ fn compute_vec_lo64_only(f: &SsaFn) -> Vec<bool> {
             *changed = true;
         }
     }
-    for _ in 0..8 {
+    // Monotone backward fixpoint (`true -> false` only; reverse block+inst order converges in 1 pass on DAGs!).
+    loop {
         let mut changed = false;
-        for b in &f.blocks {
-            for phi in &b.phis {
-                for &(_, v) in &phi.args {
-                    clear(&mut lo64, &mut changed, v);
-                }
-            }
-            for inst in &b.insts {
+        for b in f.blocks.iter().rev() {
+            b.term.for_each_use(|v| clear(&mut lo64, &mut changed, v));
+            for inst in b.insts.iter().rev() {
                 match *inst {
                     Inst::VecExtract { elem: crate::ir::VecElem::I64, lane: 0, .. } => {}
                     Inst::VecBin { dst, op, lhs, rhs, .. } if vec_bin_is_lanewise(op) => {
@@ -401,7 +398,11 @@ fn compute_vec_lo64_only(f: &SsaFn) -> Vec<bool> {
                     _ => inst.for_each_use(|v| clear(&mut lo64, &mut changed, v)),
                 }
             }
-            b.term.for_each_use(|v| clear(&mut lo64, &mut changed, v));
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    clear(&mut lo64, &mut changed, v);
+                }
+            }
         }
         if !changed {
             break;
@@ -1725,26 +1726,126 @@ impl<'a> SelCx<'a> {
         None
     }
 
-    /// Resolves an `F32` scalar through `Copy` and `Bitcast(F32, Bitcast(I32, f))` chains.
+    /// Resolves an `F32`/`I32` scalar through `Copy`, `Bitcast(F32, packed_i32)`, and `Trunc(I64->I32)` chains.
+    /// Purely structural (never inspects `self.fused`), so `vec_lane_already_holds` is identical in premark & select!
     fn canonical_f32_val(&self, v: Val) -> Val {
         let v = self.strip_copies(v);
         if let Some((db, di)) = self.def_loc.get(v.index()).copied().flatten()
             && let Inst::Bitcast { dst_ty: Ty::F32, src, .. } = self.f.blocks[db].insts[di]
-            && let Some(Ok(fsrc)) = self.match_bitcast_f32_bypass(src)
         {
-            return self.strip_copies(fsrc);
+            let u = self.resolve_low32_val(src, 0);
+            if let Some((ub, ui)) = self.def_loc.get(u.index()).copied().flatten()
+                && let Inst::Bitcast { dst_ty: Ty::I32, src: fsrc, .. } = self.f.blocks[ub].insts[ui]
+                && self.f.val_ty.get(fsrc.index()).copied() == Some(Ty::F32)
+            {
+                return self.strip_copies(fsrc);
+            }
+            return self.strip_copies(u);
+        }
+        if self.f.val_ty.get(v.index()).copied() == Some(Ty::I32) {
+            return self.resolve_low32_val(v, 0);
         }
         v
+    }
+
+    /// Matches `Bitcast(F32|F64, IntBinImm(And, Bitcast(I32|I64, f), sign_clear_mask))` -> pure XMM `VecUn(Abs)`.
+    fn match_bitcast_flt_abs(&self, dst_ty: Ty, src: Val) -> Option<(crate::ir::VecElem, Val)> {
+        let (int_ty, mask, elem) = match dst_ty {
+            Ty::F32 => (Ty::I32, 0x7FFF_FFFFu64, crate::ir::VecElem::F32),
+            Ty::F64 => (Ty::I64, 0x7FFF_FFFF_FFFF_FFFFu64, crate::ir::VecElem::F64),
+            _ => return None,
+        };
+        let s = self.strip_copies(src);
+        let (ab, ai) = self.def_loc.get(s.index()).copied().flatten()?;
+        let Inst::IntBinImm { ty, op: IntBinOp::And, lhs, imm, .. } = self.f.blocks[ab].insts[ai] else {
+            return None;
+        };
+        if ty != int_ty || (imm & int_ty.mask_u64()) != mask {
+            return None;
+        }
+        let lc = self.strip_copies(lhs);
+        let (bb, bi) = self.def_loc.get(lc.index()).copied().flatten()?;
+        let Inst::Bitcast { dst_ty: bt, src: fsrc, .. } = self.f.blocks[bb].insts[bi] else {
+            return None;
+        };
+        if bt == int_ty && self.f.val_ty.get(fsrc.index()).copied() == Some(dst_ty) {
+            Some((elem, self.strip_copies(fsrc)))
+        } else {
+            None
+        }
+    }
+
+    /// Matches `VecSplat(I32|F32, [Bitcast(F32),] Trunc(I64->I32, Load(I64, p, off) | LShr(Load(I64, p, off), 32)))`
+    /// in the same block with no intervening stores/calls -> `(load_idx, load_dst, ptr, byte_off)`.
+    fn match_splat32_from_load64(&self, bi: usize, ii: usize, src: Val) -> Option<(usize, Val, Val, i32)> {
+        let mut cur = self.strip_copies(src);
+        if let Some((db, di)) = self.def_loc.get(cur.index()).copied().flatten()
+            && let Inst::Bitcast { dst_ty: Ty::F32, src: inner, .. } = self.f.blocks[db].insts[di]
+        {
+            cur = self.strip_copies(inner);
+        }
+        let (tb, ti) = self.def_loc.get(cur.index()).copied().flatten()?;
+        let Inst::Trunc { dst_ty: Ty::I32, src_ty: Ty::I64, src: wide, .. } = self.f.blocks[tb].insts[ti] else {
+            return None;
+        };
+        let wide = self.strip_copies(wide);
+        let (wb, wi) = self.def_loc.get(wide.index()).copied().flatten()?;
+        let (ld_val, delta) = match self.f.blocks[wb].insts[wi] {
+            Inst::Load { dst, ty: Ty::I64, .. } if wb == bi => (dst, 0i32),
+            Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm, .. } if (imm & 63) == 32 => {
+                (self.strip_copies(lhs), 4i32)
+            }
+            _ => return None,
+        };
+        let (lb, li) = self.def_loc.get(ld_val.index()).copied().flatten()?;
+        if lb != bi || !self.can_fold_load_at(bi, li, ii) {
+            return None;
+        }
+        let Inst::Load { dst: ldst, ty: Ty::I64, ptr, off } = self.f.blocks[bi].insts[li] else {
+            return None;
+        };
+        let eff_off = off.checked_add(delta)?;
+        Some((li, ldst, ptr, eff_off))
+    }
+
+    /// Matches `VecSplat(I32|F32|I64|F64, [Bitcast,] VecExtract(same_width, vec, lane))` -> `(vec, lane)` so
+    /// x64 emits 1 single XMM-domain `pshufd`/`movddup` instead of `pextrd/pextrq + movd/movq + pshufd`!
+    fn match_splat_from_vec_extract(&self, elem: crate::ir::VecElem, src: Val) -> Option<(Val, u8)> {
+        let is32 = matches!(elem, crate::ir::VecElem::I32 | crate::ir::VecElem::F32);
+        let is64 = matches!(elem, crate::ir::VecElem::I64 | crate::ir::VecElem::F64);
+        if !is32 && !is64 {
+            return None;
+        }
+        let mut cur = self.strip_copies(src);
+        if let Some((db, di)) = self.def_loc.get(cur.index()).copied().flatten()
+            && let Inst::Bitcast { dst_ty, src: inner, .. } = self.f.blocks[db].insts[di]
+            && ((is32 && matches!(dst_ty, Ty::F32 | Ty::I32)) || (is64 && matches!(dst_ty, Ty::F64 | Ty::I64)))
+        {
+            let ity = self.f.val_ty.get(inner.index()).copied();
+            if (is32 && matches!(ity, Some(Ty::F32 | Ty::I32))) || (is64 && matches!(ity, Some(Ty::F64 | Ty::I64))) {
+                cur = self.strip_copies(inner);
+            }
+        }
+        let (eb, ei) = self.def_loc.get(cur.index()).copied().flatten()?;
+        let Inst::VecExtract { elem: e2, vec, lane, .. } = self.f.blocks[eb].insts[ei] else {
+            return None;
+        };
+        // For `VecExtract(F32, lane != 0)` / `VecExtract(F64, lane == 1)`, the extract ALREADY emits a splatted
+        // `pshufd` in XMM, so leave those for the 0-cost `Mov` reuse path below (avoids a duplicate `pshufd`!).
+        let ok_w = (is32
+            && (e2 == crate::ir::VecElem::I32 || (e2 == crate::ir::VecElem::F32 && lane == 0))
+            && lane < 4)
+            || (is64
+                && (e2 == crate::ir::VecElem::I64 || (e2 == crate::ir::VecElem::F64 && lane == 0))
+                && lane < 2);
+        ok_w.then_some((self.strip_copies(vec), lane))
     }
 
     /// True if `vec`'s `lane` (of `elem`) is already provably equal to `val` (e.g. `VecInsert(2, a)` on
     /// `VecInsert(1, b, VecSplat(a))`), so the `VecInsert` is a complete no-op!
     fn vec_lane_already_holds(&self, mut vec: Val, elem: crate::ir::VecElem, lane: u8, val: Val) -> bool {
-        let want = if elem == crate::ir::VecElem::F32 {
-            self.canonical_f32_val(val)
-        } else {
-            self.strip_copies(val)
-        };
+        let is32 = matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::I32);
+        let want = if is32 { self.canonical_f32_val(val) } else { self.strip_copies(val) };
         for _ in 0..4 {
             vec = self.strip_copies(vec);
             let Some((db, di)) = self.def_loc.get(vec.index()).copied().flatten() else {
@@ -1752,20 +1853,12 @@ impl<'a> SelCx<'a> {
             };
             match self.f.blocks[db].insts[di] {
                 Inst::VecSplat { elem: e0, src, .. } if e0 == elem => {
-                    let s0 = if elem == crate::ir::VecElem::F32 {
-                        self.canonical_f32_val(src)
-                    } else {
-                        self.strip_copies(src)
-                    };
+                    let s0 = if is32 { self.canonical_f32_val(src) } else { self.strip_copies(src) };
                     return s0 == want;
                 }
                 Inst::VecInsert { elem: e0, vec: prev, lane: l0, val: v0, .. } if e0 == elem => {
                     if l0 == lane {
-                        let s0 = if elem == crate::ir::VecElem::F32 {
-                            self.canonical_f32_val(v0)
-                        } else {
-                            self.strip_copies(v0)
-                        };
+                        let s0 = if is32 { self.canonical_f32_val(v0) } else { self.strip_copies(v0) };
                         return s0 == want;
                     }
                     vec = prev;
@@ -3255,8 +3348,12 @@ impl<'a> SelCx<'a> {
                         self.replace_pure_operands(bi, &[keep], &[lhs]);
                     }
                 }
-                Inst::Bitcast { dst_ty: Ty::F32, src, .. } => {
-                    if let Some(res) = self.match_bitcast_f32_bypass(src) {
+                Inst::Bitcast { dst_ty, src, .. } if matches!(dst_ty, Ty::F32 | Ty::F64) => {
+                    if let Some((_, fsrc)) = self.match_bitcast_flt_abs(dst_ty, src) {
+                        self.replace_pure_operands(bi, &[fsrc], &[src]);
+                    } else if dst_ty == Ty::F32
+                        && let Some(res) = self.match_bitcast_f32_bypass(src)
+                    {
                         let rep = match res {
                             Ok(fsrc) => fsrc,
                             Err(gsrc) => gsrc,
@@ -3299,16 +3396,32 @@ impl<'a> SelCx<'a> {
                         self.vec_lo64_only[vec.index()] = true;
                     }
                 }
-                Inst::VecSplat { dst, elem: crate::ir::VecElem::I64, src } => {
-                    if let Some(PairedVec::Load16 { ptr, off, .. }) = self.paired_vec[dst.index()] {
+                Inst::VecSplat { dst, elem, src } => {
+                    if elem == crate::ir::VecElem::I64
+                        && let Some(PairedVec::Load16 { ptr, off, .. }) = self.paired_vec[dst.index()]
+                    {
                         self.premark_mem_addr(bi, ptr, off);
-                    } else if self.vec_lo64_only[dst.index()]
+                    } else if let Some((vec, lane)) = self.match_splat_from_vec_extract(elem, src) {
+                        self.replace_pure_operands(bi, &[vec], &[src]);
+                        if matches!(elem, crate::ir::VecElem::I32 | crate::ir::VecElem::F32) || lane == 1 {
+                            self.vec_lo64_only[vec.index()] = false;
+                        }
+                    } else if elem == crate::ir::VecElem::I64
+                        && self.vec_lo64_only[dst.index()]
                         && self.rem_uses[src.index()] == 1
                         && let Some(li) = self.fusible_any_mem_load(bi, src, Ty::I64, ii)
                     {
                         self.mark_fused(bi, li);
                         if let Inst::Load { ptr, off, .. } = self.f.blocks[bi].insts[li] {
                             self.premark_mem_addr(bi, ptr, off);
+                        }
+                    } else if matches!(elem, crate::ir::VecElem::I32 | crate::ir::VecElem::F32)
+                        && let Some((li, ldst, ptr, eff_off)) = self.match_splat32_from_load64(bi, ii, src)
+                    {
+                        self.replace_pure_operands(bi, &[ptr], &[src]);
+                        self.premark_mem_addr(bi, ptr, eff_off);
+                        if !self.fused[bi][li] && self.rem_uses[ldst.index()] == 0 {
+                            self.mark_fused(bi, li);
                         }
                     }
                 }
@@ -4646,14 +4759,24 @@ impl<'a> SelCx<'a> {
                                 out.push(X64Inst::Unary {
                                     dst: d,
                                     is64: false,
-                                    op: X64UnaryOp::Tzcnt,
+                                    op: X64UnaryOp::TzcntNz,
                                     src: tagged,
                                 });
                             } else {
+                                let inner_clean = self.strip_copies(inner);
+                                let nz = self.def_loc.get(inner_clean.index()).copied().flatten().is_some_and(
+                                    |(db, di)| {
+                                        matches!(
+                                            self.f.blocks[db].insts[di],
+                                            Inst::IntBinImm { op: IntBinOp::Or, imm, .. }
+                                                if (imm & ty.mask_u64()) != 0
+                                        )
+                                    },
+                                );
                                 out.push(X64Inst::Unary {
                                     dst: d,
                                     is64,
-                                    op: X64UnaryOp::Tzcnt,
+                                    op: if nz { X64UnaryOp::TzcntNz } else { X64UnaryOp::Tzcnt },
                                     src: self.vreg(inner),
                                 });
                             }
@@ -5302,6 +5425,15 @@ impl<'a> SelCx<'a> {
                         if dst_ty == Ty::V128 {
                             return None;
                         }
+                        if let Some((elem, fsrc)) = self.match_bitcast_flt_abs(dst_ty, src) {
+                            out.push(X64Inst::VecUn {
+                                dst: self.vreg(dst),
+                                elem,
+                                op: crate::ir::VecUnOp::Abs,
+                                src: self.vreg(fsrc),
+                            });
+                            return Some(());
+                        }
                         if dst_ty == Ty::F32
                             && let Some(res) = self.match_bitcast_f32_bypass(src)
                         {
@@ -5604,25 +5736,61 @@ impl<'a> SelCx<'a> {
                     out.push(X64Inst::VecConst128 { dst: self.vreg(dst), lo: w64, hi: w64 });
                     return Some(());
                 }
-                if elem == crate::ir::VecElem::I64 {
-                    if let Some(PairedVec::Load16 { ptr, off, .. }) = self.paired_vec[dst.index()] {
-                        let mem = self.resolve_mem_addr(bi, ptr, off);
-                        out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::V128, mem });
-                        return Some(());
+                if elem == crate::ir::VecElem::I64
+                    && let Some(PairedVec::Load16 { ptr, off, .. }) = self.paired_vec[dst.index()]
+                {
+                    let mem = self.resolve_mem_addr(bi, ptr, off);
+                    out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::V128, mem });
+                    return Some(());
+                }
+                // `VecSplat(32|64b, VecExtract(vec, lane))` -> 1 XMM-domain `pshufd`/`movddup` (0 `pextrd+movd`)!
+                if let Some((vec, lane)) = self.match_splat_from_vec_extract(elem, src) {
+                    let is32 = matches!(elem, crate::ir::VecElem::I32 | crate::ir::VecElem::F32);
+                    let fe = if is32 { crate::ir::VecElem::F32 } else { crate::ir::VecElem::F64 };
+                    if !is32 && lane == 0 && self.vec_lo64_only[dst.index()] {
+                        out.push(X64Inst::Mov { dst: self.vreg(dst), src: self.vreg(vec), class: X64RegClass::Xmm });
+                    } else if lane == 0 {
+                        out.push(X64Inst::VecSplat { dst: self.vreg(dst), elem: fe, src: self.vreg(vec) });
+                    } else {
+                        out.push(X64Inst::VecExtract { dst: self.vreg(dst), elem: fe, vec: self.vreg(vec), lane });
                     }
-                    if self.vec_lo64_only[dst.index()] {
-                        if let Some(mem) = self.resolve_fused_load_mem(bi, src) {
-                            out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::F64, mem });
-                        } else {
-                            out.push(X64Inst::MovGprXmm {
-                                dst: self.vreg(dst),
-                                src: self.vreg(src),
-                                is64: true,
-                                to_xmm: true,
-                            });
-                        }
-                        return Some(());
+                    return Some(());
+                }
+                if elem == crate::ir::VecElem::I64 && self.vec_lo64_only[dst.index()] {
+                    if let Some(mem) = self.resolve_fused_load_mem(bi, src) {
+                        out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::F64, mem });
+                    } else {
+                        out.push(X64Inst::MovGprXmm {
+                            dst: self.vreg(dst),
+                            src: self.vreg(src),
+                            is64: true,
+                            to_xmm: true,
+                        });
                     }
+                    return Some(());
+                }
+                // `VecSplat(I32|F32, lo32/hi32(Load(I64, ptr, off)))` -> direct `movss + pshufd $0` (0 GPR->XMM)!
+                if matches!(elem, crate::ir::VecElem::I32 | crate::ir::VecElem::F32)
+                    && let Some((_, _, ptr, eff_off)) = self.match_splat32_from_load64(bi, ii, src)
+                {
+                    let mem = self.resolve_mem_addr(bi, ptr, eff_off);
+                    let tmp = self.mf.new_vreg(X64RegClass::Xmm);
+                    out.push(X64Inst::Load { dst: tmp, size: X64MemSize::F32, mem });
+                    out.push(X64Inst::VecSplat { dst: self.vreg(dst), elem: crate::ir::VecElem::F32, src: tmp });
+                    return Some(());
+                }
+                // `VecExtract(F32, lane != 0)` emits `pshufd $(l * 0x55)` and `VecExtract(F64, lane == 1)` emits
+                // `pshufd $0xEE`, so both are ALREADY splatted across all lanes -> 0-cost `Mov`!
+                let src_clean = self.strip_copies(src);
+                if matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64)
+                    && let Some((db, di)) = self.def_loc.get(src_clean.index()).copied().flatten()
+                    && let Inst::VecExtract { elem: e2, lane, .. } = self.f.blocks[db].insts[di]
+                    && e2 == elem
+                    && ((elem == crate::ir::VecElem::F32 && (lane & 3) != 0)
+                        || (elem == crate::ir::VecElem::F64 && (lane & 1) == 1))
+                {
+                    out.push(X64Inst::Mov { dst: self.vreg(dst), src: self.vreg(src), class: X64RegClass::Xmm });
+                    return Some(());
                 }
                 out.push(X64Inst::VecSplat { dst: self.vreg(dst), elem, src: self.vreg(src) });
             }
@@ -5639,7 +5807,7 @@ impl<'a> SelCx<'a> {
                 if op == VecBinOp::Or
                     && let Some((src, ror_amt)) = self.match_swar_vec_rot_i32(lhs, rhs)
                 {
-                    let pshufb = self.target.has(super::X64Features::SSSE3) && matches!(ror_amt & 31, 8 | 24);
+                    let pshufb = self.target.has(super::X64Features::SSSE3) && matches!(ror_amt & 31, 8 | 16 | 24);
                     out.push(X64Inst::VecRot32Imm { dst: d, src: self.vreg(src), ror_amt, pshufb });
                     return Some(());
                 }

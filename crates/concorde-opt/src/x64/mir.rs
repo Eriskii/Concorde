@@ -320,6 +320,8 @@ pub enum X64UnaryOp {
     Bswap16,
     Lzcnt,
     Tzcnt,
+    /// Trailing zero count with provably non-zero input (`bsf` on baseline x86_64: 1 insn, 0 `SCRATCH_GPR`!).
+    TzcntNz,
     Popcnt,
     BitRev,
     /// BMI1 `blsr dst, src` (`src & (src - 1)`, untied 3-op VEX, strictly `+bmi1` gated!).
@@ -812,6 +814,7 @@ impl X64Inst {
             | X64Inst::SetFcc { op: FCmpOp::Eq | FCmpOp::Ne | FCmpOp::Lt | FCmpOp::Le, .. }
             | X64Inst::IntToFlt { signed: false, .. } => (true, false),
             X64Inst::DivMod { rhs, .. } => (rhs == X64Reg::phys(RDX), false),
+            X64Inst::VecSplat { elem: VecElem::I8, .. } => (false, true),
             X64Inst::VecBin { dst, elem, op, lhs, rhs } => {
                 let needs_sx = if Self::vec_bin_always_uses_scratch_xmm(elem, op) {
                     true

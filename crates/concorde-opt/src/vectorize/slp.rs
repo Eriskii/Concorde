@@ -165,11 +165,8 @@ fn promote_vec_phis(f: &mut SsaFn) -> usize {
             }
         }
     }
-    if candidates.is_empty() {
-        return 0;
-    }
     let mut promoted = 0usize;
-    let mut used_phi: Vec<bool> = vec![false; f.val_ty.len()];
+    let mut used_phi: Vec<bool> = if candidates.is_empty() { Vec::new() } else { vec![false; f.val_ty.len()] };
     for (pb, lo_val, hi_val) in candidates {
         if used_phi[lo_val.index()] || used_phi[hi_val.index()] {
             continue;
@@ -250,6 +247,172 @@ fn promote_vec_phis(f: &mut SsaFn) -> usize {
         );
         used_phi[lo_val.index()] = true;
         used_phi[hi_val.index()] = true;
+        promoted += 1;
+    }
+    // Also promote 4-way `(Phi<I32|F32>, ...)` tuples in the same block whose incoming edges extract lanes
+    // `0..=3` of a single `V128`, or supply 4 constants / self-loop (`glam` `bb5` `delta` Phis!).
+    let defs = if promoted > 0 { Defs::new(f) } else { defs };
+    let extract_q32 = |f: &SsaFn, defs: &Defs, mut v: Val| -> Option<(Val, u8)> {
+        v = strip_copy_val(f, defs, v);
+        if let Some(&Inst::Bitcast { src, .. }) = defs.inst(f, v)
+            && f.val_ty(src).bytes() == 4
+        {
+            v = strip_copy_val(f, defs, src);
+        }
+        match defs.inst(f, v) {
+            Some(&Inst::VecExtract { elem, vec, lane, .. }) if elem.bits() == 32 && lane < 4 => {
+                Some((strip_copy_val(f, defs, vec), lane))
+            }
+            _ => None,
+        }
+    };
+    let mut quad_cands: Vec<(usize, [Val; 4], [u8; 4], Ty)> = Vec::new();
+    for (pb, b) in f.blocks.iter().enumerate() {
+        if b.phis.len() < 4 {
+            continue;
+        }
+        let mut by_edge_vec: std::collections::HashMap<(BlockId, Val), [Option<Val>; 4]> =
+            std::collections::HashMap::new();
+        for p in &b.phis {
+            if !matches!(p.ty, Ty::I32 | Ty::F32) {
+                continue;
+            }
+            for &(pred, arg) in &p.args {
+                if let Some((rv, lane)) = extract_q32(f, &defs, arg) {
+                    let slot = &mut by_edge_vec.entry((pred, rv)).or_default()[lane as usize];
+                    if slot.is_none() {
+                        *slot = Some(p.dst);
+                    }
+                }
+            }
+        }
+        let mut seen_q: std::collections::HashSet<[Val; 4]> = std::collections::HashSet::new();
+        for slots in by_edge_vec.into_values() {
+            let (q, lmap) =
+                match slots {
+                    [Some(p0), Some(p1), Some(p2), Some(p3)] => ([p0, p1, p2, p3], [0u8, 1, 2, 3]),
+                    [Some(p0), Some(p1), Some(p2), None] => {
+                        // `Vec3A` `[x, y, z, z]`: 4th Phi duplicates `p2`'s incoming args -> extract lane 2 for both!
+                        let Some(phi2) = b.phis.iter().find(|p| p.dst == p2) else { continue };
+                        let Some(phi3) = b.phis.iter().find(|p| {
+                            p.dst != p0 && p.dst != p1 && p.dst != p2 && p.ty == phi2.ty && p.args == phi2.args
+                        }) else {
+                            continue;
+                        };
+                        ([p0, p1, p2, phi3.dst], [0u8, 1, 2, 2])
+                    }
+                    _ => continue,
+                };
+            if q[0] != q[1]
+                && q[0] != q[2]
+                && q[0] != q[3]
+                && q[1] != q[2]
+                && q[1] != q[3]
+                && q[2] != q[3]
+                && f.val_ty(q[0]) == f.val_ty(q[1])
+                && f.val_ty(q[0]) == f.val_ty(q[2])
+                && f.val_ty(q[0]) == f.val_ty(q[3])
+                && seen_q.insert(q)
+            {
+                quad_cands.push((pb, q, lmap, f.val_ty(q[0])));
+            }
+        }
+    }
+    let mut used_q = vec![false; f.val_ty.len()];
+    for (pb, q, lmap, lane_ty) in quad_cands {
+        if q.iter().any(|v| used_q[v.index()]) {
+            continue;
+        }
+        let ps: Option<Vec<crate::ir::Phi>> =
+            q.iter().map(|&qv| f.blocks[pb].phis.iter().find(|p| p.dst == qv).cloned()).collect();
+        let Some(ps) = ps else { continue };
+        let n_args = ps[0].args.len();
+        if n_args == 0 || ps.iter().any(|p| p.args.len() != n_args) {
+            continue;
+        }
+        enum QSrc {
+            VecVal(Val),
+            SelfLoop,
+            Consts([u32; 4]),
+        }
+        let mut edge_srcs = Vec::with_capacity(n_args);
+        let mut ok = true;
+        for &(pred, a0) in &ps[0].args {
+            let Some(&(_, a1)) = ps[1].args.iter().find(|&&(pr, _)| pr == pred) else {
+                ok = false;
+                break;
+            };
+            let Some(&(_, a2)) = ps[2].args.iter().find(|&&(pr, _)| pr == pred) else {
+                ok = false;
+                break;
+            };
+            let Some(&(_, a3)) = ps[3].args.iter().find(|&&(pr, _)| pr == pred) else {
+                ok = false;
+                break;
+            };
+            let ra = [a0, a1, a2, a3].map(|a| strip_copy_val(f, &defs, a));
+            if ra == q {
+                edge_srcs.push((pred, QSrc::SelfLoop));
+                continue;
+            }
+            if let [Some((v0, l0)), Some((v1, l1)), Some((v2, l2)), Some((v3, l3))] =
+                ra.map(|a| extract_q32(f, &defs, a))
+                && v0 == v1
+                && v0 == v2
+                && v0 == v3
+                && [l0, l1, l2, l3] == lmap
+            {
+                edge_srcs.push((pred, QSrc::VecVal(v0)));
+                continue;
+            }
+            if let [
+                Some(&Inst::Const { val: c0, .. }),
+                Some(&Inst::Const { val: c1, .. }),
+                Some(&Inst::Const { val: c2, .. }),
+                Some(&Inst::Const { val: c3, .. }),
+            ] = ra.map(|a| defs.inst(f, a))
+            {
+                edge_srcs.push((pred, QSrc::Consts([c0 as u32, c1 as u32, c2 as u32, c3 as u32])));
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if !ok || !edge_srcs.iter().any(|(_, s)| matches!(s, QSrc::VecVal(_))) {
+            continue;
+        }
+        let phi_vec = f.new_val(Ty::V128);
+        let mut v_args = Vec::with_capacity(edge_srcs.len());
+        for (pred, src) in edge_srcs {
+            let v = match src {
+                QSrc::VecVal(v) => v,
+                QSrc::SelfLoop => phi_vec,
+                QSrc::Consts(cs) => {
+                    let lo = (cs[0] as u64) | ((cs[1] as u64) << 32);
+                    let hi = (cs[2] as u64) | ((cs[3] as u64) << 32);
+                    let cv = f.new_val(Ty::V128);
+                    let p_insts = &mut f.blocks[pred.index()].insts;
+                    let ins = if matches!(p_insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()) {
+                        p_insts.len() - 1
+                    } else {
+                        p_insts.len()
+                    };
+                    p_insts.insert(ins, Inst::VecConst { dst: cv, lo, hi });
+                    cv
+                }
+            };
+            v_args.push((pred, v));
+        }
+        let elem = if lane_ty == Ty::F32 { VecElem::F32 } else { VecElem::I32 };
+        f.blocks[pb].phis.retain(|p| !q.contains(&p.dst));
+        f.blocks[pb].phis.push(crate::ir::Phi { dst: phi_vec, ty: Ty::V128, args: v_args });
+        f.blocks[pb].insts.splice(
+            0..0,
+            (0..4usize).map(|k| Inst::VecExtract { dst: q[k], dst_ty: lane_ty, elem, vec: phi_vec, lane: lmap[k] }),
+        );
+        for v in q {
+            used_q[v.index()] = true;
+        }
         promoted += 1;
     }
     promoted
@@ -892,6 +1055,7 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
     let fn_has_call = block_calls.iter().any(|&c| c > 0);
     let loop_has_call: Vec<bool> =
         forest.loops.iter().map(|lp| lp.blocks.iter().any(|&b| block_calls[b.index()] > 0)).collect();
+    let mut ran_quads = false;
     for round in 0..6 {
         let allow_dup32 = round >= 1;
         let mut round_done = promote_vec_phis(f);
@@ -1069,6 +1233,297 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 rewrote = true;
                             }
                             _ => {}
+                        }
+                    }
+                    Inst::Trunc { dst, dst_ty: Ty::I32, src_ty: Ty::I64, src: src_raw } => {
+                        // Simplify `glam` scalar-repacked `dup32` extracts:
+                        // - `Trunc(I32, LShr(Or(ZExt(a), Shl(b, 32)), 32))` -> `a` or `Trunc(b)`
+                        // - `Trunc(I32, Or(LShr(x, 32), And(_, 0xFFFF_FFFF_0000_0000)))` -> `Trunc(I32, LShr(x, 32))`
+                        let s = strip_copy_val(f, &defs, src_raw);
+                        if let Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs: or_raw, imm: 32, .. }) =
+                            defs.inst(f, s)
+                            && let Some(&Inst::IntBin { ty: Ty::I64, op: IntBinOp::Or, lhs: ol, rhs: or_, .. }) =
+                                defs.inst(f, strip_copy_val(f, &defs, or_raw))
+                        {
+                            let (a, b) = (strip_copy_val(f, &defs, ol), strip_copy_val(f, &defs, or_));
+                            let mut repl_inst = None;
+                            for (p, q) in [(a, b), (b, a)] {
+                                if let Some(&Inst::IntBinImm {
+                                    ty: Ty::I64,
+                                    op: IntBinOp::Shl,
+                                    lhs: y_raw,
+                                    imm: 32,
+                                    ..
+                                }) = defs.inst(f, p)
+                                    && let Some(&Inst::ZExt { src_ty: Ty::I32, dst_ty: Ty::I64, src: lo32_raw, .. }) =
+                                        defs.inst(f, q)
+                                {
+                                    let y = strip_copy_val(f, &defs, y_raw);
+                                    let lo32 = strip_copy_val(f, &defs, lo32_raw);
+                                    let same_low = match defs.inst(f, lo32) {
+                                        Some(&Inst::Trunc { dst_ty: Ty::I32, src: ts, .. })
+                                            if strip_copy_val(f, &defs, ts) == y =>
+                                        {
+                                            true
+                                        }
+                                        _ => match defs.inst(f, y) {
+                                            Some(&Inst::IntBin {
+                                                ty: Ty::I64,
+                                                op: IntBinOp::Or,
+                                                lhs: yl,
+                                                rhs: yr,
+                                                ..
+                                            }) => {
+                                                let (yl, yr) =
+                                                    (strip_copy_val(f, &defs, yl), strip_copy_val(f, &defs, yr));
+                                                (yl == q
+                                                    && matches!(
+                                                        defs.inst(f, yr),
+                                                        Some(&Inst::IntBinImm { op: IntBinOp::Shl, imm: 32, .. })
+                                                    ))
+                                                    || (yr == q
+                                                        && matches!(
+                                                            defs.inst(f, yl),
+                                                            Some(&Inst::IntBinImm { op: IntBinOp::Shl, imm: 32, .. })
+                                                        ))
+                                            }
+                                            _ => false,
+                                        },
+                                    };
+                                    repl_inst = Some(if same_low {
+                                        Inst::Copy { dst, ty: Ty::I32, src: lo32 }
+                                    } else {
+                                        Inst::Trunc { dst, dst_ty: Ty::I32, src_ty: Ty::I64, src: y }
+                                    });
+                                    break;
+                                }
+                            }
+                            if let Some(ri) = repl_inst {
+                                f.blocks[bi].insts[ii] = ri;
+                                round_done += 1;
+                                rewrote = true;
+                            }
+                        } else if let Some(&Inst::IntBin { ty: Ty::I64, op: IntBinOp::Or, lhs: ol, rhs: or_, .. }) =
+                            defs.inst(f, s)
+                        {
+                            let (a, b) = (strip_copy_val(f, &defs, ol), strip_copy_val(f, &defs, or_));
+                            for (p, q) in [(a, b), (b, a)] {
+                                if matches!(
+                                    defs.inst(f, p),
+                                    Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, imm: 32, .. })
+                                ) && matches!(
+                                    defs.inst(f, q),
+                                    Some(&Inst::IntBinImm {
+                                        ty: Ty::I64,
+                                        op: IntBinOp::And,
+                                        imm: 0xFFFF_FFFF_0000_0000,
+                                        ..
+                                    })
+                                ) {
+                                    f.blocks[bi].insts[ii] =
+                                        Inst::Trunc { dst, dst_ty: Ty::I32, src_ty: Ty::I64, src: p };
+                                    round_done += 1;
+                                    rewrote = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Or, lhs: ol, rhs: or_ } => {
+                        // Fold `sroa`-repacked 2x32-bit `VecExtract` into direct `VecExtract(I64, v, 0|1)`:
+                        // `Or(ZExt(Extract(v, 2*h)), Shl(ZExt(Extract(v, 2*h+1)), 32))` -> `VecExtract(I64, v, h)`
+                        let ext32_of = |x: Val| -> Option<(Val, u8)> {
+                            let z = strip_copy_val(f, &defs, x);
+                            let &Inst::ZExt { src_ty: Ty::I32, dst_ty: Ty::I64, src: s0, .. } = defs.inst(f, z)? else {
+                                return None;
+                            };
+                            let mut s = strip_copy_val(f, &defs, s0);
+                            if let Some(&Inst::Bitcast { src: bs, .. }) = defs.inst(f, s)
+                                && f.val_ty(bs).bytes() == 4
+                            {
+                                s = strip_copy_val(f, &defs, bs);
+                            }
+                            match defs.inst(f, s) {
+                                Some(&Inst::VecExtract { elem, vec, lane, .. }) if elem.bits() == 32 && lane < 4 => {
+                                    Some((strip_copy_val(f, &defs, vec), lane))
+                                }
+                                _ => None,
+                            }
+                        };
+                        let (a, b) = (strip_copy_val(f, &defs, ol), strip_copy_val(f, &defs, or_));
+                        for (lo_p, hi_p) in [(a, b), (b, a)] {
+                            if let Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Shl, lhs: hi_z, imm: 32, .. }) =
+                                defs.inst(f, hi_p)
+                                && let (Some((v0, l0)), Some((v1, l1))) = (ext32_of(lo_p), ext32_of(hi_z))
+                                && v0 == v1
+                                && (l0 == 0 || l0 == 2)
+                                && l1 == l0 + 1
+                            {
+                                f.blocks[bi].insts[ii] = Inst::VecExtract {
+                                    dst,
+                                    dst_ty: Ty::I64,
+                                    elem: VecElem::I64,
+                                    vec: v0,
+                                    lane: l0 / 2,
+                                };
+                                round_done += 1;
+                                rewrote = true;
+                                break;
+                            }
+                        }
+                    }
+                    Inst::VecInsert { dst, elem: elem @ (VecElem::I32 | VecElem::F32), vec, lane, val: val_raw } => {
+                        let v_prev = strip_copy_val(f, &defs, vec);
+                        let val = strip_copy_val(f, &defs, val_raw);
+                        // Unwrap identical `Bitcast(F32, x)` / `Bitcast(I32, x)` to compare underlying scalar identity.
+                        let same_val32 = |x: Val, y: Val| -> bool {
+                            if x == y {
+                                return true;
+                            }
+                            let key = |u: Val| -> Val {
+                                match defs.inst(f, u) {
+                                    Some(&Inst::Bitcast { src, .. }) if f.val_ty(src).bytes() == 4 => {
+                                        strip_copy_val(f, &defs, src)
+                                    }
+                                    _ => u,
+                                }
+                            };
+                            key(x) == key(y)
+                        };
+                        // 1. Elide redundant `VecInsert(elem, VecSplat(elem, s), _, s)` (`glam` `insertps` cleanup!).
+                        let splat_base = {
+                            let mut cur = v_prev;
+                            let mut base = None;
+                            for _ in 0..4 {
+                                match defs.inst(f, cur) {
+                                    Some(&Inst::VecSplat { elem: se, src, .. }) if se == elem => {
+                                        let s = strip_copy_val(f, &defs, src);
+                                        if base.is_none_or(|b| same_val32(b, s)) {
+                                            base = Some(s);
+                                        } else {
+                                            base = None;
+                                        }
+                                        break;
+                                    }
+                                    Some(&Inst::VecInsert { elem: ie, vec: iv, val: ival, .. }) if ie == elem => {
+                                        let ivv = strip_copy_val(f, &defs, ival);
+                                        if base.is_none_or(|b| same_val32(b, ivv)) {
+                                            base = Some(ivv);
+                                            cur = strip_copy_val(f, &defs, iv);
+                                        } else {
+                                            base = None;
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        base = None;
+                                        break;
+                                    }
+                                }
+                            }
+                            base
+                        };
+                        if splat_base.is_some_and(|sb| same_val32(sb, val)) {
+                            f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: v_prev };
+                            round_done += 1;
+                            rewrote = true;
+                        } else if lane == 3
+                            && let Some(&Inst::VecInsert { elem: e2, vec: v2, lane: 2, val: l2_raw, .. }) =
+                                defs.inst(f, v_prev)
+                            && e2 == elem
+                            && let Some(&Inst::VecInsert { elem: e1, vec: v1, lane: 1, val: l1_raw, .. }) =
+                                defs.inst(f, strip_copy_val(f, &defs, v2))
+                            && e1 == elem
+                            && let Some(&Inst::VecSplat { elem: e0, src: l0_raw, .. }) =
+                                defs.inst(f, strip_copy_val(f, &defs, v1))
+                            && e0 == elem
+                        {
+                            let ls = [l0_raw, l1_raw, l2_raw, val_raw].map(|x| strip_copy_val(f, &defs, x));
+                            // 2a. 4 contiguous `Load(F32|I32, ptr, off + 0/4/8/12)` -> `1x VecLoad(ptr, off)`!
+                            let load4 = (|| -> Option<(Val, i32)> {
+                                let mut min_i = ii;
+                                let mut ptr0 = Val::INVALID;
+                                let mut off0 = 0i32;
+                                for (k, &lv) in ls.iter().enumerate() {
+                                    let (lb, li) = defs.pos(lv)?;
+                                    if lb != bi || li >= ii {
+                                        return None;
+                                    }
+                                    let Inst::Load { ty, ptr, off, .. } = f.blocks[bi].insts[li] else {
+                                        return None;
+                                    };
+                                    if ty.bytes() != 4 {
+                                        return None;
+                                    }
+                                    let pc = strip_copy_val(f, &defs, ptr);
+                                    if k == 0 {
+                                        ptr0 = pc;
+                                        off0 = off;
+                                    } else if pc != ptr0 || off0.checked_add((k * 4) as i32) != Some(off) {
+                                        return None;
+                                    }
+                                    min_i = min_i.min(li);
+                                }
+                                no_mem_write(&f.blocks[bi].insts[min_i + 1..ii]).then_some((ptr0, off0))
+                            })();
+                            if let Some((ptr0, off0)) = load4 {
+                                f.blocks[bi].insts[ii] = Inst::VecLoad { dst, ptr: ptr0, off: off0 };
+                                for lv in ls {
+                                    replaced_loads.insert(lv);
+                                }
+                                round_done += 1;
+                                rewrote = true;
+                            } else {
+                                // 2b. 4 32-bit halves of `(lo: I64, hi: I64)` -> `Copy(v)` if `extract_half(v, 0/1)`,
+                                // else `VecSplat(I64, lo) + VecInsert(I64, 1, hi)`!
+                                let half32_of = |mut x: Val| -> Option<(Val, bool)> {
+                                    if let Some(&Inst::Bitcast { src, .. }) = defs.inst(f, x)
+                                        && f.val_ty(src).bytes() == 4
+                                    {
+                                        x = strip_copy_val(f, &defs, src);
+                                    }
+                                    let &Inst::Trunc { dst_ty: Ty::I32, src_ty: Ty::I64, src, .. } = defs.inst(f, x)?
+                                    else {
+                                        return None;
+                                    };
+                                    let s = strip_copy_val(f, &defs, src);
+                                    if let Some(&Inst::IntBinImm {
+                                        ty: Ty::I64,
+                                        op: IntBinOp::LShr,
+                                        lhs,
+                                        imm: 32,
+                                        ..
+                                    }) = defs.inst(f, s)
+                                    {
+                                        Some((strip_copy_val(f, &defs, lhs), true))
+                                    } else {
+                                        Some((s, false))
+                                    }
+                                };
+                                if let [Some((lo0, false)), Some((lo1, true)), Some((hi0, false)), Some((hi1, true))] =
+                                    ls.map(half32_of)
+                                    && lo0 == lo1
+                                    && hi0 == hi1
+                                {
+                                    if let (Some((rv0, 0)), Some((rv1, 1))) =
+                                        (extract_half(f, &defs, lo0), extract_half(f, &defs, hi0))
+                                        && rv0 == rv1
+                                    {
+                                        f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: rv0 };
+                                    } else {
+                                        let sp64 = f.new_val(Ty::V128);
+                                        insert_before.push((
+                                            bi,
+                                            ii,
+                                            Inst::VecSplat { dst: sp64, elem: VecElem::I64, src: lo0 },
+                                        ));
+                                        f.blocks[bi].insts[ii] =
+                                            Inst::VecInsert { dst, elem: VecElem::I64, vec: sp64, lane: 1, val: hi0 };
+                                    }
+                                    round_done += 1;
+                                    rewrote = true;
+                                }
+                            }
                         }
                     }
                     Inst::VecInsert { dst, elem: VecElem::I64, vec, lane: 1, val: hi_raw } => {
@@ -1409,11 +1864,22 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
             }
         }
         total += round_done;
+        if round_done == 0 && !ran_quads {
+            ran_quads = true;
+            let q = fold_splat_load_quads_and_vec3_sq(f);
+            if q > 0 {
+                total += q;
+                continue;
+            }
+        }
         if round_done == 0 && round >= 1 {
             break;
         }
     }
     total += fold_pairwise_maxu_any_true(f, &dom);
+    if !ran_quads {
+        total += fold_splat_load_quads_and_vec3_sq(f);
+    }
     total += hoist_loop_vconsts(f, &dom, &forest, &preds, &loop_has_call, fn_has_call);
     if total > 0 {
         // Propagate every `Copy` created by `fold_vec_packs` so `isel_vec` sees direct `VecSplat(F32) -> FMul`
@@ -1434,6 +1900,213 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
     total
 }
 
+/// Folds two `glam`-style hot-loop scalar patterns into `V128` without changing semantics:
+/// 1. 4 contiguous `Load(F32, p, off + 0/4/8/12)` in a block (0 intervening writes) whose uses are `VecSplat(F32)` ->
+///    1 `VecLoad(p, off)` + 4 `VecExtract(F32, v, 0..3)` (eliminates `ldp s + fmov + ldp s + fmov` on ARM64!).
+/// 2. 2 contiguous `Load(I64, p, off + 0/8)` in a block whose uses are 32-bit half extracts feeding `Bitcast(F32)` ->
+///    1 `VecLoad(p, off)` + 4 `VecExtract(F32, v, 0..3)` (eliminates `movq+shrq+movd` on x86_64!).
+/// 3. 3 same-block `FltBin(F32, FMul, x_k, x_k)` where `x_0..x_2` are `VecExtract(F32, v, 0..2)` from the same `v` ->
+///    1 `sq = VecBin(F32, FMul, v, v)` + 3 `VecExtract(F32, sq, 0..2)` (saves 2 `fmul`s AND drops `x_0..x_1` to
+///    single-use `VecSplat`, unlocking ARM64 by-element `fmul.4s v, v_col, v[k]`!).
+fn fold_splat_load_quads_and_vec3_sq(f: &mut SsaFn) -> usize {
+    let mut done = 0usize;
+    let mut uses = Vec::new();
+    fill_uses(f, &mut uses);
+    let defs = Defs::new(f);
+    let mut splat_fed = vec![false; f.val_ty.len()];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::VecSplat { elem: VecElem::F32 | VecElem::I32, src, .. } = *inst {
+                splat_fed[strip_copy_val(f, &defs, src).index()] = true;
+            }
+        }
+    }
+    let mut f32_quads: Vec<(usize, [usize; 4], Val, i32)> = Vec::new();
+    let mut i64_pairs: Vec<(usize, usize, usize, Val, i32, Vec<(usize, u8, Val, Ty)>)> = Vec::new();
+    let mut vec3_sqs: Vec<(usize, Val, [usize; 3])> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let insts = &b.insts;
+        let mut used_idx = vec![false; insts.len()];
+        // 1. 4 contiguous `Load(F32)` feeding `VecSplat(F32)`.
+        for i0 in 0..insts.len() {
+            if used_idx[i0] {
+                continue;
+            }
+            let Inst::Load { dst: d0, ty: Ty::F32, ptr: p0_raw, off: off0 } = insts[i0] else {
+                continue;
+            };
+            if uses[d0.index()] != 1 || !splat_fed[d0.index()] {
+                continue;
+            }
+            let p0 = strip_copy_val(f, &defs, p0_raw);
+            let mut lanes = [None; 4];
+            lanes[0] = Some(i0);
+            for (j, inst) in insts.iter().enumerate().skip(i0 + 1) {
+                if !no_mem_write(std::slice::from_ref(inst)) {
+                    break;
+                }
+                if let Inst::Load { dst: dj, ty: Ty::F32, ptr: pj_raw, off } = *inst
+                    && !used_idx[j]
+                    && uses[dj.index()] == 1
+                    && splat_fed[dj.index()]
+                    && strip_copy_val(f, &defs, pj_raw) == p0
+                    && let Some(delta) = off.checked_sub(off0)
+                    && matches!(delta, 4 | 8 | 12)
+                {
+                    let slot = (delta / 4) as usize;
+                    if lanes[slot].is_none() {
+                        lanes[slot] = Some(j);
+                    }
+                }
+            }
+            if let [Some(a), Some(b_), Some(c), Some(d)] = lanes {
+                for x in [a, b_, c, d] {
+                    used_idx[x] = true;
+                }
+                f32_quads.push((bi, [a, b_, c, d], p0, off0));
+            }
+        }
+        // 2. 2 contiguous `Load(I64)` whose uses are all 32-bit half extracts -> `Bitcast(F32)` -> `VecSplat(F32)`.
+        for i0 in 0..insts.len() {
+            if used_idx[i0] {
+                continue;
+            }
+            let Inst::Load { dst: d0, ty: Ty::I64, ptr: p0_raw, off: off0 } = insts[i0] else {
+                continue;
+            };
+            let p0 = strip_copy_val(f, &defs, p0_raw);
+            let mut found_i1 = None;
+            for (j, inst) in insts.iter().enumerate().skip(i0 + 1) {
+                if !no_mem_write(std::slice::from_ref(inst)) {
+                    break;
+                }
+                if let Inst::Load { ty: Ty::I64, ptr: pj_raw, off, .. } = *inst
+                    && !used_idx[j]
+                    && strip_copy_val(f, &defs, pj_raw) == p0
+                    && off0.checked_add(8) == Some(off)
+                {
+                    found_i1 = Some(j);
+                    break;
+                }
+            }
+            let Some(i1) = found_i1 else { continue };
+            let Inst::Load { dst: d1, .. } = insts[i1] else { continue };
+            let mut bcasts: Vec<(usize, u8, Val, Ty)> = Vec::new();
+            let mut has_splat = false;
+            let mut seen_lanes = 0u8;
+            for (k, inst) in insts.iter().enumerate().skip(i0 + 1) {
+                let (dst_v, dst_ty, ts_raw) = match *inst {
+                    Inst::Bitcast { dst: bd, dst_ty: Ty::F32, src: bs } => {
+                        let s = strip_copy_val(f, &defs, bs);
+                        let Some(&Inst::Trunc { dst_ty: Ty::I32, src_ty: Ty::I64, src: ts, .. }) = defs.inst(f, s)
+                        else {
+                            continue;
+                        };
+                        (bd, Ty::F32, ts)
+                    }
+                    Inst::Trunc { dst: td, dst_ty: Ty::I32, src_ty: Ty::I64, src: ts } => (td, Ty::I32, ts),
+                    _ => continue,
+                };
+                let ts = strip_copy_val(f, &defs, ts_raw);
+                let lane = if ts == d0 {
+                    Some(0u8)
+                } else if ts == d1 {
+                    Some(2u8)
+                } else if let Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm: 32, .. }) =
+                    defs.inst(f, ts)
+                {
+                    let l = strip_copy_val(f, &defs, lhs);
+                    if l == d0 {
+                        Some(1u8)
+                    } else if l == d1 {
+                        Some(3u8)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(ln) = lane {
+                    if splat_fed[dst_v.index()] {
+                        has_splat = true;
+                    }
+                    seen_lanes |= 1u8 << ln;
+                    bcasts.push((k, ln, dst_v, dst_ty));
+                }
+            }
+            if has_splat && seen_lanes == 0b1111 {
+                used_idx[i0] = true;
+                used_idx[i1] = true;
+                i64_pairs.push((bi, i0, i1, p0, off0, bcasts));
+            }
+        }
+        // 3. 3 same-block `FltBin(F32, FMul, x, x)` where `x` are `VecExtract(F32, v, 0/1/2)` of the same `v`.
+        let mut by_vec: std::collections::HashMap<Val, [Option<usize>; 3]> = std::collections::HashMap::new();
+        for (k, inst) in insts.iter().enumerate() {
+            if let Inst::FltBin { ty: Ty::F32, op: FltBinOp::FMul, lhs, rhs, .. } = *inst
+                && strip_copy_val(f, &defs, lhs) == strip_copy_val(f, &defs, rhs)
+                && let Some(&Inst::VecExtract { elem: VecElem::F32, vec, lane, .. }) =
+                    defs.inst(f, strip_copy_val(f, &defs, lhs))
+                && lane < 3
+            {
+                let v = strip_copy_val(f, &defs, vec);
+                let e = by_vec.entry(v).or_default();
+                if e[lane as usize].is_none() {
+                    e[lane as usize] = Some(k);
+                }
+            }
+        }
+        for (v, slots) in by_vec {
+            if let [Some(a), Some(b_), Some(c)] = slots {
+                vec3_sqs.push((bi, v, [a, b_, c]));
+            }
+        }
+    }
+    // Apply edits (insertions sorted descending per block).
+    let mut ins_by_blk: std::collections::BTreeMap<usize, Vec<(usize, Inst)>> = std::collections::BTreeMap::new();
+    for (bi, idxs, ptr, off) in f32_quads {
+        let vl = f.new_val(Ty::V128);
+        let first_i = idxs[0];
+        ins_by_blk.entry(bi).or_default().push((first_i, Inst::VecLoad { dst: vl, ptr, off }));
+        for (lane, &idx) in idxs.iter().enumerate() {
+            let Some(dst) = f.blocks[bi].insts[idx].dst() else { continue };
+            f.blocks[bi].insts[idx] =
+                Inst::VecExtract { dst, dst_ty: Ty::F32, elem: VecElem::F32, vec: vl, lane: lane as u8 };
+        }
+        done += 1;
+    }
+    for (bi, i0, _i1, ptr, off, bcasts) in i64_pairs {
+        let vl = f.new_val(Ty::V128);
+        ins_by_blk.entry(bi).or_default().push((i0, Inst::VecLoad { dst: vl, ptr, off }));
+        for (k, lane, dst, dst_ty) in bcasts {
+            let elem = if dst_ty == Ty::F32 { VecElem::F32 } else { VecElem::I32 };
+            f.blocks[bi].insts[k] = Inst::VecExtract { dst, dst_ty, elem, vec: vl, lane };
+        }
+        done += 1;
+    }
+    for (bi, v, idxs) in vec3_sqs {
+        let sq = f.new_val(Ty::V128);
+        let first_i = *idxs.iter().min().unwrap();
+        ins_by_blk
+            .entry(bi)
+            .or_default()
+            .push((first_i, Inst::VecBin { dst: sq, elem: VecElem::F32, op: VecBinOp::FMul, lhs: v, rhs: v }));
+        for (lane, &idx) in idxs.iter().enumerate() {
+            let Some(dst) = f.blocks[bi].insts[idx].dst() else { continue };
+            f.blocks[bi].insts[idx] =
+                Inst::VecExtract { dst, dst_ty: Ty::F32, elem: VecElem::F32, vec: sq, lane: lane as u8 };
+        }
+        done += 1;
+    }
+    for (bi, mut edits) in ins_by_blk {
+        edits.sort_by_key(|(idx, _)| *idx);
+        for (idx, inst) in edits.into_iter().rev() {
+            f.blocks[bi].insts.insert(idx, inst);
+        }
+    }
+    done
+}
+
 fn runs_of_stores(f: &mut SsaFn, target: OptTarget) -> usize {
     let has_v128 = f.val_ty.contains(&Ty::V128);
     if !has_v128 && !f.blocks.iter().any(|b| !b.is_cold && has_block_seed(f, b)) {
@@ -1448,7 +2121,20 @@ fn runs_of_stores(f: &mut SsaFn, target: OptTarget) -> usize {
             }
         });
         let post = if main > 0 && f.val_ty.contains(&Ty::V128) { fold_vec_packs(f) } else { 0 };
-        let done = pre + main + post;
+        // If `post` promoted new `V128` Phis (e.g. `glam` `bb4 -> bb5` `Vec3A` delta), run one follow-up pass so
+        // downstream blocks immediately pack their consumers into `V128` as well!
+        let (main2, post2) = if post > 0 {
+            let m2 = straight(f, target, 1, &mut |f, b, lanes, gain| {
+                if said {
+                    eprintln!("straight2 {} bb{b}: {lanes} lanes, {gain:?}", f.name);
+                }
+            });
+            let p2 = if m2 > 0 { fold_vec_packs(f) } else { 0 };
+            (m2, p2)
+        } else {
+            (0, 0)
+        };
+        let done = pre + main + post + main2 + post2;
         if done > 0 {
             crate::gvn::dce(f);
         }
@@ -2218,9 +2904,7 @@ fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<Tu
             }
             let Some(elem) = VecElem::of(w.f.val_ty(v)) else { return };
             if let Some((_, list)) = by_elem.iter_mut().find(|(e, _)| *e == elem) {
-                if !list.contains(&v) {
-                    list.push(v);
-                }
+                list.push(v);
             } else {
                 by_elem.push((elem, vec![v]));
             }
@@ -2244,14 +2928,15 @@ fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<Tu
                 matches!(w.defs.inst(w.f, slice[0]), Some(Inst::VecExtract { vec: v0, .. })
                     if slice.iter().all(|&v| matches!(w.defs.inst(w.f, v), Some(Inst::VecExtract { vec, .. }) if vec == v0)))
             };
+            let has_distinct = |slice: &[Val]| -> bool { slice.iter().any(|&v| v != slice[0]) };
             if allow_wide2 && list.len() >= 2 * one {
                 let slice = &list[..2 * one];
-                if !same_extract(slice) {
+                if has_distinct(slice) && !same_extract(slice) {
                     out.push(TupleOutSeed { elem, lanes: slice.iter().copied().map(Arg::Val).collect() });
                 }
             }
             for chunk in list.chunks_exact(one) {
-                if !same_extract(chunk) {
+                if has_distinct(chunk) && !same_extract(chunk) {
                     out.push(TupleOutSeed { elem, lanes: chunk.iter().copied().map(Arg::Val).collect() });
                 }
             }

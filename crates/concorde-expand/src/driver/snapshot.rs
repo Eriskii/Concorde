@@ -184,6 +184,7 @@ impl Expander {
             attr_value_pending: vec![],
             generic_assert: Default::default(),
             lanes: vec![],
+            body_worker_arenas: vec![],
             bg_drops: BgDrops::default(),
             item_epoch: p.item_epoch,
             quiescent_epoch: p.quiescent_epoch,

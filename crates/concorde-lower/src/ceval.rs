@@ -359,7 +359,10 @@ impl Cx<'_> {
     fn with_scratch_mod<T>(&mut self, f: impl FnOnce(&mut Self, &mut ModuleBuf) -> R<T>) -> R<T> {
         let mut m = match self.ceval.modules.pop() {
             Some(m) => m,
-            None => ModuleBuf::new(self.need_prov("ceval")?.refs.ctx, SCRATCH_CAPS)?,
+            None => match self.prov.as_ref() {
+                Some(p) => ModuleBuf::new(p.refs.ctx, SCRATCH_CAPS)?,
+                None => ModuleBuf::new(&concorde_gpu::MetalContext::host_only(), SCRATCH_CAPS)?,
+            },
         };
         let mut st = ModState::default();
         self.swap_state(&mut st);
@@ -1024,27 +1027,13 @@ impl Cx<'_> {
         false
     }
 
-    /// Lock-free O(1) check whether `t` (non-const) is already cached as `!has_uneval(t)` (zero hash/recursion).
+    /// Lock-free cached check whether `t` contains any `ck::UNEVAL` const argument (`shared::tf_bit::UNEVAL_*`).
     #[inline]
-    pub(crate) fn is_known_no_uneval(&self, t: u32) -> bool {
-        if t < ty::N_PRESEEDED {
-            return true;
-        }
-        const KNOWN: u8 = 1 << 6;
-        const VAL: u8 = 1 << 7;
-        let sh_idx = self.lc.tcx.shared_index(t);
-        if let Some(b) = self.shared_flag(sh_idx, KNOWN, VAL) {
-            return !b;
-        }
-        sh_idx.is_none() && self.local_flag(t, KNOWN, VAL) == Some(false)
-    }
-
-    fn has_uneval(&mut self, t: u32) -> bool {
+    pub(crate) fn has_uneval(&mut self, t: u32) -> bool {
         if t < ty::N_PRESEEDED || t == u32::MAX {
             return false;
         }
-        const KNOWN: u8 = 1 << 6;
-        const VAL: u8 = 1 << 7;
+        use crate::shared::tf_bit::{UNEVAL_KNOWN as KNOWN, UNEVAL_VAL as VAL};
         let is_const = t & CONST_TAG != 0;
         let sh_idx = if is_const { None } else { self.lc.tcx.shared_index(t) };
         if let Some(b) = self.shared_flag(sh_idx, KNOWN, VAL) {
@@ -1061,7 +1050,22 @@ impl Cx<'_> {
         } else {
             let e = self.tcx().ent(t);
             match e[0] {
-                tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => self.has_uneval(e[1]),
+                tk::BOOL
+                | tk::CHAR
+                | tk::INT
+                | tk::UINT
+                | tk::FLOAT
+                | tk::STR
+                | tk::NEVER
+                | tk::FOREIGN
+                | tk::INFER
+                | tk::PARAM => return false,
+                tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+                    if e[1] < ty::N_PRESEEDED {
+                        return false;
+                    }
+                    self.has_uneval(e[1])
+                }
                 tk::ARRAY => self.has_uneval(e[1]) || self.has_uneval(CONST_TAG | e[2]),
                 tk::TUPLE => self.list_has_uneval(e[1], 0),
                 tk::FN_PTR => self.list_has_uneval(e[1], 1),

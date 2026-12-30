@@ -1327,6 +1327,31 @@ fn proc_macro_companion_base(name: &str) -> Option<&str> {
     None
 }
 
+/// Whether a proc-macro's source `src` appears to emit code referencing runtime crate `name`
+/// (via `extern crate <name>`, `::<name>::`, or `"<name>"` on a non-comment line), ignoring doc comments.
+fn pm_source_references_crate(src: &str, name: &str) -> bool {
+    let ext_pat = format!("extern crate {name}");
+    let path_pat = format!("::{name}::");
+    let str_pat = format!("\"{name}\"");
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or(trimmed);
+        if code.contains(&path_pat)
+            || code.contains(&str_pat)
+            || code.match_indices(&ext_pat).any(|(pos, _)| {
+                let end = pos + ext_pat.len();
+                code.as_bytes().get(end).is_none_or(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Edition 2018+ Cargo lazy `--extern` pruning: Cargo passes every `[dev-dependencies]` / `[dependencies]` crate to
 /// every target (`tests/*.rs`, `bin`, etc.), even when unreferenced. `rustc` only loads an `--extern` crate (and its
 /// trait impls!) when referenced or passed with `force:`; eagerly loading unreferenced crates (like `criterion` /
@@ -1336,7 +1361,9 @@ fn proc_macro_companion_base(name: &str) -> Option<&str> {
 /// Conservative: only runs for Edition >= 2018 Cargo invocations when NO `include!` macro appears in the user crate's
 /// files. Always keeps:
 /// - every proc-macro `.dylib`/`.so`/`.dll` extern itself (never pruned),
-/// - every companion runtime crate of a direct proc-macro extern (e.g. `serde` for `serde_derive`),
+/// - every exact companion runtime crate of a direct proc-macro extern (e.g. `serde` for `serde_derive`),
+/// - any runtime crate referenced in a direct proc-macro's own non-comment source (`extern crate <x>`, `::<x>::`,
+///   `"<x>"`, e.g. `num_traits` emitted by `num_derive` while still pruning `serde_json`/`serde_value`!),
 /// - every `--extern force:` crate, and
 /// - every crate whose identifier appears anywhere in any source file of the user crate.
 fn prune_unreferenced_cargo_externs(
@@ -1368,11 +1395,37 @@ fn prune_unreferenced_cargo_externs(
         .filter(|(_, p)| is_proc_macro_artifact(p))
         .filter_map(|(n, _)| proc_macro_companion_base(n).map(str::to_string))
         .collect();
+    let mut pm_sources: Option<Vec<String>> = None;
+    let pm_paths: Vec<PathBuf> = wanted
+        .iter()
+        .filter(|(_, p)| is_proc_macro_artifact(p))
+        .map(|(_, p)| p.clone())
+        .collect();
     wanted.retain(|(name, path)| {
-        is_proc_macro_artifact(path)
+        if is_proc_macro_artifact(path)
             || forced.iter().any(|f| f == name)
             || pm_companions.iter().any(|c| c == name)
             || texts.iter().any(|s| source_mentions_ident(s, name))
+        {
+            return true;
+        }
+        if pm_paths.is_empty() {
+            return false;
+        }
+        let srcs = pm_sources.get_or_insert_with(|| {
+            let mut out = Vec::new();
+            for p in &pm_paths {
+                if let Ok(raw) = std::fs::read_to_string(p)
+                    && let Ok(m) = Manifest::parse(&raw)
+                {
+                    for (_, s) in crate::modwalk::crate_files(&m.root) {
+                        out.push(s);
+                    }
+                }
+            }
+            out
+        });
+        srcs.iter().any(|s| pm_source_references_crate(s, name))
     });
 }
 
@@ -1747,6 +1800,34 @@ mod tests {
         ];
         prune_unreferenced_cargo_externs(&root_rs, Some(src_ext), 2021, &mut wext);
         assert_eq!(wext.len(), 2);
+
+        // 6. Direct proc-macro whose source emits `extern crate num_traits` keeps `num_traits` while still pruning
+        // unrelated dev-deps (even if mentioned in a doc comment inside the proc-macro!).
+        let pm_root = dir.join("num_derive/src/lib.rs");
+        std::fs::create_dir_all(pm_root.parent().unwrap()).unwrap();
+        std::fs::write(
+            &pm_root,
+            "// Unlike serde_json, we emit:\nfn emit() { let _ = \"extern crate num_traits as _num_traits;\"; }\n",
+        )
+        .unwrap();
+        let pm_art = dir.join("libnum_derive-1.dylib");
+        let pm_man = Manifest {
+            name: "num_derive".into(),
+            crate_type: "proc-macro".into(),
+            edition: 2021,
+            root: pm_root,
+            ..Default::default()
+        };
+        std::fs::write(&pm_art, pm_man.to_text()).unwrap();
+        let mut wnd = vec![
+            ("num_derive".into(), pm_art),
+            ("num_traits".into(), dir.join("libnum_traits-1.rlib")),
+            ("serde_json".into(), dir.join("libserde_json-1.rlib")),
+        ];
+        let src_nd = "#[derive(num_derive::FromPrimitive)] enum E { A }";
+        prune_unreferenced_cargo_externs(&root_rs, Some(src_nd), 2021, &mut wnd);
+        let nd_names: Vec<&str> = wnd.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(nd_names, vec!["num_derive", "num_traits"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

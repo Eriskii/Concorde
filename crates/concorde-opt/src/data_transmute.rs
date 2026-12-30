@@ -2032,7 +2032,7 @@ fn is_provably_dead_grow_block(
     grow_bb: BlockId,
     consts: &[Option<u64>],
 ) -> Option<(BlockId, Option<Val>)> {
-    if preds[grow_bb.index()].len() != 1 {
+    if grow_bb.index() == 0 || preds[grow_bb.index()].len() != 1 {
         return None;
     }
     let guard_bb = preds[grow_bb.index()][0];
@@ -2098,6 +2098,7 @@ fn is_provably_dead_grow_block(
         if saw_init_zero
             && saw_ok_inc
             && !bad_store
+            && guard_bb.index() != 0
             && preds[guard_bb.index()].len() == 1
         {
             let hdr = preds[guard_bb.index()][0];

@@ -244,7 +244,9 @@ fn inst_defines_zext_bits(inst: &X64Inst, prev_bits: &[u8; 16]) -> Option<(u8, u
         X64Inst::Load { dst, size: X64MemSize::U32, .. } if dst.is_phys() => Some((dst.phys_num(), 32)),
         X64Inst::Extend { dst, signed: false, src_bits, .. } if dst.is_phys() => Some((dst.phys_num(), src_bits)),
         X64Inst::Unary { dst, op: X64UnaryOp::Bswap16, .. } if dst.is_phys() => Some((dst.phys_num(), 16)),
-        X64Inst::Unary { dst, op: X64UnaryOp::Lzcnt | X64UnaryOp::Tzcnt | X64UnaryOp::Popcnt, .. } if dst.is_phys() => {
+        X64Inst::Unary { dst, op: X64UnaryOp::Lzcnt | X64UnaryOp::Tzcnt | X64UnaryOp::TzcntNz | X64UnaryOp::Popcnt, .. }
+            if dst.is_phys() =>
+        {
             Some((dst.phys_num(), 7))
         }
         X64Inst::VecAnyTrue { dst, .. } if dst.is_phys() => Some((dst.phys_num(), 16)),
@@ -379,24 +381,9 @@ fn preserves_flags(inst: &X64Inst) -> bool {
     ) || matches!(inst, X64Inst::MovImm { is64, val, .. } if *val != 0 && (*is64 || (*val as u32) != 0))
 }
 
-/// True if `inst` reads or writes physical GPR `r` (either explicitly or via implicit clobbers).
+/// True if `inst` reads or writes physical GPR `r` (class-aware via `phys_rw_masks`, never confusing XMM0 with RAX!).
 fn inst_touches_gpr(inst: &X64Inst, r: u8) -> bool {
-    if (inst.clobber_gpr_mask() & (1u16 << r)) != 0 || (r == SCRATCH_GPR && inst.scratch_use().0) {
-        return true;
-    }
-    let mut hit = false;
-    let target = X64Reg::phys(r);
-    inst.for_each_use(|u| {
-        if u == target {
-            hit = true;
-        }
-    });
-    inst.for_each_def(|d| {
-        if d == target {
-            hit = true;
-        }
-    });
-    hit
+    ((x64_gpr_use_mask(inst) | x64_gpr_def_mask(inst)) & (1u16 << r)) != 0
 }
 
 /// Sinks a matching `AluImm(Sub|Add|And|Or|Xor, r, imm)` past flag-preserving independent instructions immediately
@@ -830,6 +817,7 @@ fn rewrite_safe_gpr_uses_x64(inst: &mut X64Inst, copy_src: &[u8; 16]) {
                 op,
                 X64UnaryOp::Lzcnt
                     | X64UnaryOp::Tzcnt
+                    | X64UnaryOp::TzcntNz
                     | X64UnaryOp::Popcnt
                     | X64UnaryOp::BitRev
                     | X64UnaryOp::Blsr
@@ -898,6 +886,7 @@ fn untied_gpr_dst_mut_x64(inst: &mut X64Inst) -> Option<&mut X64Reg> {
                 op,
                 X64UnaryOp::Lzcnt
                     | X64UnaryOp::Tzcnt
+                    | X64UnaryOp::TzcntNz
                     | X64UnaryOp::Popcnt
                     | X64UnaryOp::BitRev
                     | X64UnaryOp::Blsr
@@ -2060,7 +2049,7 @@ fn run_backward_mov_pass_x64(
                                 // Post-RA 2-instruction mini-chain `Mov` coalescing:
                                 // `untied_op s, ...; tied_2addr_op s, ...; mov d, s` (with `s` dead & `d` untouched
                                 // in `(k..i)`) -> rename `s -> d` across `[k, j]` and delete `mov d, s`!
-                                if !fused && s != SCRATCH_GPR && j > 0 {
+                                if !fused && (s != SCRATCH_GPR || !insts[j].scratch_use().0) && j > 0 {
                                     let s_reg = X64Reg::phys(s);
                                     let d_reg = X64Reg::phys(d);
                                     let j_is_tied_s = match insts[j] {
@@ -2116,6 +2105,7 @@ fn run_backward_mov_pass_x64(
                                             let kum = x64_gpr_use_mask(&insts[k]);
                                             if (kdm & s_bit) != 0 {
                                                 if (kdm & d_bit) == 0
+                                                    && (s != SCRATCH_GPR || !insts[k].scratch_use().0)
                                                     && untied_gpr_dst_mut_x64(&mut insts[k])
                                                         .is_some_and(|r| *r == s_reg)
                                                 {
@@ -2716,6 +2706,7 @@ pub fn run(mf: &mut X64Func) {
                 };
                 if let Some(new_inst) = folded_mem_op {
                     out.pop();
+                    spill_cache.retain(|_, &mut (r, sz)| !(sz.class() == X64RegClass::Gpr && r == ld));
                     inst = new_inst;
                 }
             }
@@ -3076,17 +3067,58 @@ pub fn run(mf: &mut X64Func) {
                 break;
             }
 
-            // 6. Private `[rsp]` spill slot store-to-load forwarding & redundant reload elimination.
-            if let X64Inst::Load { dst, size, mem: X64Mem::Spill { off } } = inst
-                && dst.is_phys()
-                && matches!(size, X64MemSize::U64 | X64MemSize::F32 | X64MemSize::F64 | X64MemSize::V128)
-                && let Some(&(cached, csz)) = spill_cache.get(&off)
-                && csz == size
-            {
-                if cached == dst {
-                    continue;
+            // 6. Private `[rsp]` spill slot store-to-load & memory-ALU forwarding (eliminates store-to-load stalls!).
+            match inst {
+                X64Inst::Load { dst, size, mem: X64Mem::Spill { off } }
+                    if dst.is_phys()
+                        && matches!(size, X64MemSize::U64 | X64MemSize::F32 | X64MemSize::F64 | X64MemSize::V128) =>
+                {
+                    if let Some(&(cached, csz)) = spill_cache.get(&off)
+                        && csz == size
+                    {
+                        if cached == dst {
+                            continue;
+                        }
+                        inst = X64Inst::Mov { dst, src: cached, class: size.class() };
+                    }
                 }
-                inst = X64Inst::Mov { dst, src: cached, class: size.class() };
+                X64Inst::VecBinMem { dst, elem, op, lhs, mem: X64Mem::Spill { off } } => {
+                    if let Some(&(cached, X64MemSize::V128)) = spill_cache.get(&off) {
+                        let cand = X64Inst::VecBin { dst, elem, op, lhs, rhs: cached };
+                        if cand.tied_operand() == Some((dst, lhs))
+                            && (!cached.is_phys() || cached.phys_num() != SCRATCH_XMM || !cand.scratch_use().1)
+                        {
+                            inst = cand;
+                        }
+                    }
+                }
+                X64Inst::AluMem { dst, is64, op, lhs, mem: X64Mem::Spill { off } } => {
+                    if let Some(&(cached, X64MemSize::U64)) = spill_cache.get(&off) {
+                        inst = X64Inst::Alu { dst, is64, op, lhs, rhs: cached };
+                    }
+                }
+                X64Inst::CmpMem { is64, lhs, mem: X64Mem::Spill { off } } => {
+                    if let Some(&(cached, X64MemSize::U64)) = spill_cache.get(&off) {
+                        inst = X64Inst::Cmp { is64, lhs, rhs: cached };
+                    }
+                }
+                X64Inst::FltBinMem { dst, is64, op, lhs, mem: X64Mem::Spill { off } } => {
+                    let want = if is64 { X64MemSize::F64 } else { X64MemSize::F32 };
+                    if let Some(&(cached, csz)) = spill_cache.get(&off)
+                        && csz == want
+                    {
+                        inst = X64Inst::FltBin { dst, is64, op, lhs, rhs: cached };
+                    }
+                }
+                X64Inst::UComiMem { is64, lhs, mem: X64Mem::Spill { off } } => {
+                    let want = if is64 { X64MemSize::F64 } else { X64MemSize::F32 };
+                    if let Some(&(cached, csz)) = spill_cache.get(&off)
+                        && csz == want
+                    {
+                        inst = X64Inst::UComi { is64, lhs, rhs: cached };
+                    }
+                }
+                _ => {}
             }
 
             // Capture `zext_bits` source state before invalidating `dst`.

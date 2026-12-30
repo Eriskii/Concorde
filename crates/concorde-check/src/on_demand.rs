@@ -795,14 +795,19 @@ impl OnDemand {
                 return (Err(used), s, sc);
             }
             let mut tb = chk.typed_for_on_demand();
-            strip_inert_infer(&chk.s.tcx, body, &mut tb);
-            let mut ex = Export::new(&chk.s.tcx, base);
-            // Keep `ex.closure_min = u32::MAX` and clear `delta.closures` so deterministic on-demand closure DefIds
-            // are preserved verbatim on import into every shard's `Tcx`.
-            ex.body(&mut tb);
-            let mut delta = ex.finish();
-            delta.closures.clear();
-            delta.body_needs_fix.clear();
+            let delta = if chk.s.tcx.n_ents() as u32 == base.n_types && chk.s.tcx.pool_len() as u32 == base.pool {
+                Delta::default()
+            } else {
+                strip_inert_infer(&chk.s.tcx, base.n_types, body, &mut tb);
+                let mut ex = Export::new(&chk.s.tcx, base);
+                // Keep `ex.closure_min = u32::MAX` and clear `delta.closures` so deterministic on-demand closure
+                // DefIds are preserved verbatim on import into every shard's `Tcx`.
+                ex.body(&mut tb);
+                let mut delta = ex.finish();
+                delta.closures.clear();
+                delta.body_needs_fix.clear();
+                delta
+            };
             let (s, sc) = chk.into_parts();
             (Ok((tb, delta, end_clo)), s, sc)
         }));
@@ -823,10 +828,10 @@ impl OnDemand {
 /// Zeros unbound `tk::INFER` variables left on inert non-typed nodes (statements, non-shorthand pattern fields,
 /// ctor path headers) that lowering never reads, preventing spurious `Delta` entries and promoting closed bodies
 /// to zero-clone `CheckedDef::Closed`.
-fn strip_inert_infer(tcx: &Tcx, body: &Body, tb: &mut TypedBody) {
+fn strip_inert_infer(tcx: &Tcx, base_n_types: u32, body: &Body, tb: &mut TypedBody) {
     for (l, t) in tb.ty.iter_mut().enumerate() {
         let v = *t;
-        if v != 0
+        if v >= base_n_types
             && v != UNSET
             && v & CONST_TAG == 0
             && tcx.kind(v) == tk::INFER
@@ -838,7 +843,7 @@ fn strip_inert_infer(tcx: &Tcx, body: &Body, tb: &mut TypedBody) {
     }
     for (l, p) in tb.pexp.iter_mut().enumerate() {
         let v = *p;
-        if v != 0 && v != UNSET && v & CONST_TAG == 0 && tcx.kind(v) == tk::INFER {
+        if v >= base_n_types && v != UNSET && v & CONST_TAG == 0 && tcx.kind(v) == tk::INFER {
             let kd = body.kind[l];
             let inert_pexp = matches!(kd, k::PAT_FIELD | k::PAT_REST)
                 || (kd == k::PAT_PATH && {

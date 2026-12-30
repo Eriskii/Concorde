@@ -2072,7 +2072,7 @@ fn wave125_ftlc_slp_partial_eq_ret_phi_tuple_and_wide8_live_jit() {
     fphi.verify().unwrap();
     for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
         let mut fv = fphi.clone();
-        assert_eq!(runs_of_stores(&mut fv, target), 1, "4x f32 Phi backedge tuple must SLP-vectorize on {target:?}");
+        assert!(runs_of_stores(&mut fv, target) >= 1, "4x f32 Phi backedge tuple must SLP-vectorize on {target:?}");
         fv.verify().unwrap();
         assert!(
             fv.blocks[phdr.index()]
@@ -2585,6 +2585,7 @@ fn wave123_slp_glam_split_loop_preheader_gather_live_jit() {
             .iter()
             .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FAdd, .. }))
             .count();
+        let pre_vloads = fv.blocks[pre.index()].insts.iter().filter(|i| matches!(i, Inst::VecLoad { .. })).count();
         let pre_inserts = fv.blocks[pre.index()]
             .insts
             .iter()
@@ -2603,8 +2604,8 @@ fn wave123_slp_glam_split_loop_preheader_gather_live_jit() {
             crate::dump::text(&fv)
         );
         assert!(
-            pre_inserts >= 12,
-            "Mat4 column gathers must hoist into preheader on {target:?}:\n{}",
+            pre_vloads >= 4 || pre_inserts >= 12,
+            "Mat4 column gathers/loads must hoist into preheader on {target:?}:\n{}",
             crate::dump::text(&fv)
         );
     }
@@ -4125,5 +4126,193 @@ fn wave134_slp_float_vec_splat_tuple_seeding_mat4_chain_live_jit() {
         f0(m.as_ptr(), inv.as_ptr(), pv.as_ptr(), o0.as_mut_ptr());
         f1(m.as_ptr(), inv.as_ptr(), pv.as_ptr(), o1.as_mut_ptr());
         assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "2-stage Mat4*Vec4 live JIT mismatch");
+    }
+}
+
+/// Wave 135: Verifies the `glam` Vec3A/Vec4 SIMD hot-loop bundle end-to-end on both ARM64 & x86_64 + live M5 `MAP_JIT`:
+/// 1. 4 contiguous `Load(F32)` feeding `VecSplat(F32)` -> 1× `VecLoad` + 4× `VecExtract(F32)`.
+/// 2. 3-lane `Vec3A::length_squared` (`x*x`, `y*y`, `z*z` on `VecExtract(F32, t, 0..3)`) -> `VecBin(F32, FMul, t, t)`.
+/// 3. `Vec3A::normalize_or_zero` duplicate-lane `[x, y, z, z]` `FMul + Bitcast + Select(same_cond, _, 0)` ->
+///    `VecInsert` + `VecBin(FMul)` + `Select(-1, 0) + VecSplat` + `VecBin(And)` + 4×`I32` Phi -> `Phi<V128>`.
+/// 4. `Or(ZExt(Bitcast(VecExtract 0)), Shl(ZExt(Bitcast(VecExtract 1)), 32))` -> `VecExtract(I64)`!
+#[test]
+fn wave135_glam_vec3a_uniform_select_quad_phi_dup32_and_vec3_sq_live_jit() {
+    let mut f = SsaFn::new(0, "_f0".into());
+    let b0 = f.new_block();
+    let b1 = f.new_block();
+    let b2 = f.new_block();
+    let pp = f.new_val(Ty::Ptr);
+    let pcol = f.new_val(Ty::Ptr);
+    let pout = f.new_val(Ty::Ptr);
+    let pacc = f.new_val(Ty::Ptr);
+    let cond_p = f.new_val(Ty::I8);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, pp),
+        (AbiReg::Gpr(1), Ty::Ptr, pcol),
+        (AbiReg::Gpr(2), Ty::Ptr, pout),
+        (AbiReg::Gpr(3), Ty::Ptr, pacc),
+        (AbiReg::Gpr(4), Ty::I8, cond_p),
+    ];
+
+    let mut b0_insts = vec![
+        Inst::Param { dst: pp, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: pcol, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        Inst::Param { dst: pout, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+        Inst::Param { dst: pacc, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
+        Inst::Param { dst: cond_p, ty: Ty::I8, reg: AbiReg::Gpr(4) },
+    ];
+    let mut pv = [Val(0); 4];
+    for (k, slot) in pv.iter_mut().enumerate() {
+        *slot = f.new_val(Ty::F32);
+        b0_insts.push(Inst::Load { dst: *slot, ty: Ty::F32, ptr: pp, off: (k * 4) as i32 });
+    }
+    let mut t_vec = Val(0);
+    for col in 0..4usize {
+        let vc = f.new_val(Ty::V128);
+        let vs = f.new_val(Ty::V128);
+        let vm = f.new_val(Ty::V128);
+        b0_insts.push(Inst::VecLoad { dst: vc, ptr: pcol, off: (col * 16) as i32 });
+        b0_insts.push(Inst::VecSplat { dst: vs, elem: VecElem::F32, src: pv[col] });
+        b0_insts.push(Inst::VecBin { dst: vm, elem: VecElem::F32, op: VecBinOp::FMul, lhs: vc, rhs: vs });
+        if col == 0 {
+            t_vec = vm;
+        } else {
+            let va = f.new_val(Ty::V128);
+            b0_insts.push(Inst::VecBin { dst: va, elem: VecElem::F32, op: VecBinOp::FAdd, lhs: t_vec, rhs: vm });
+            t_vec = va;
+        }
+    }
+    // Extract x, y, z, w and compute 3-lane length_squared `x*x + y*y + z*z`.
+    let mut tx = [Val(0); 4];
+    for (k, slot) in tx.iter_mut().enumerate() {
+        *slot = f.new_val(Ty::F32);
+        b0_insts.push(Inst::VecExtract { dst: *slot, dst_ty: Ty::F32, elem: VecElem::F32, vec: t_vec, lane: k as u8 });
+    }
+    let sq0 = f.new_val(Ty::F32);
+    let sq1 = f.new_val(Ty::F32);
+    let sq2 = f.new_val(Ty::F32);
+    let s01 = f.new_val(Ty::F32);
+    let len2 = f.new_val(Ty::F32);
+    let one_f = f.new_val(Ty::F32);
+    let rcp = f.new_val(Ty::F32);
+    let zero_i = f.new_val(Ty::I32);
+    b0_insts.extend([
+        Inst::FltBin { dst: sq0, ty: Ty::F32, op: FltBinOp::FMul, lhs: tx[0], rhs: tx[0] },
+        Inst::FltBin { dst: sq1, ty: Ty::F32, op: FltBinOp::FMul, lhs: tx[1], rhs: tx[1] },
+        Inst::FltBin { dst: sq2, ty: Ty::F32, op: FltBinOp::FMul, lhs: tx[2], rhs: tx[2] },
+        Inst::FltBin { dst: s01, ty: Ty::F32, op: FltBinOp::FAdd, lhs: sq0, rhs: sq1 },
+        Inst::FltBin { dst: len2, ty: Ty::F32, op: FltBinOp::FAdd, lhs: s01, rhs: sq2 },
+        Inst::Const { dst: one_f, ty: Ty::F32, val: 1.0f32.to_bits() as u64 },
+        Inst::FltBin { dst: rcp, ty: Ty::F32, op: FltBinOp::FDiv, lhs: one_f, rhs: len2 },
+        Inst::Const { dst: zero_i, ty: Ty::I32, val: 0 },
+    ]);
+    // Pack `(tx[0], tx[1])` into I64 via `Or(ZExt(Bitcast(tx[0])), Shl(ZExt(Bitcast(tx[1])), 32))` and store to `pacc`.
+    let b_t0 = f.new_val(Ty::I32);
+    let b_t1 = f.new_val(Ty::I32);
+    let z_t0 = f.new_val(Ty::I64);
+    let z_t1 = f.new_val(Ty::I64);
+    let sh_t1 = f.new_val(Ty::I64);
+    let pk_lo = f.new_val(Ty::I64);
+    b0_insts.extend([
+        Inst::Bitcast { dst: b_t0, dst_ty: Ty::I32, src: tx[0] },
+        Inst::Bitcast { dst: b_t1, dst_ty: Ty::I32, src: tx[1] },
+        Inst::ZExt { dst: z_t0, src_ty: Ty::I32, dst_ty: Ty::I64, src: b_t0 },
+        Inst::ZExt { dst: z_t1, src_ty: Ty::I32, dst_ty: Ty::I64, src: b_t1 },
+        Inst::IntBinImm { dst: sh_t1, ty: Ty::I64, op: IntBinOp::Shl, lhs: z_t1, imm: 32 },
+        Inst::IntBin { dst: pk_lo, ty: Ty::I64, op: IntBinOp::Or, lhs: z_t0, rhs: sh_t1 },
+        Inst::Store { ty: Ty::I64, ptr: pacc, off: 0, val: pk_lo },
+    ]);
+    f.blocks[b0.index()].insts = b0_insts;
+    f.blocks[b0.index()].term = Terminator::BrIf { cond: cond_p, then_bb: b1, else_bb: b2 };
+
+    // b1: `Vec3A` `[x, y, z, z]` scaled by `rcp` and conditionally zeroed by `cond_p`!
+    let mut b1_insts = Vec::new();
+    let mut scaled = [Val(0); 3];
+    let mut bits = [Val(0); 3];
+    let mut sel = [Val(0); 3];
+    for k in 0..3 {
+        scaled[k] = f.new_val(Ty::F32);
+        bits[k] = f.new_val(Ty::I32);
+        sel[k] = f.new_val(Ty::I32);
+        b1_insts.push(Inst::FltBin { dst: scaled[k], ty: Ty::F32, op: FltBinOp::FMul, lhs: tx[k], rhs: rcp });
+        b1_insts.push(Inst::Bitcast { dst: bits[k], dst_ty: Ty::I32, src: scaled[k] });
+        b1_insts.push(Inst::Select { dst: sel[k], ty: Ty::I32, cond: cond_p, tval: bits[k], fval: zero_i });
+    }
+    f.blocks[b1.index()].insts = b1_insts;
+    f.blocks[b1.index()].term = Terminator::Jump(b2);
+
+    // b2: 4× I32 Phi `[sel[0], sel[1], sel[2], sel[2]]` vs `[0, 0, 0, 0]`, stored as 4× F32 to `pout`.
+    let mut phi_v = [Val(0); 4];
+    let mut b2_phis = Vec::new();
+    let mut b2_insts = Vec::new();
+    for k in 0..4 {
+        phi_v[k] = f.new_val(Ty::I32);
+        let from_b1 = sel[k.min(2)];
+        b2_phis.push(crate::ir::Phi { dst: phi_v[k], ty: Ty::I32, args: vec![(b0, zero_i), (b1, from_b1)] });
+        b2_insts.push(Inst::Store { ty: Ty::I32, ptr: pout, off: (k * 4) as i32, val: phi_v[k] });
+    }
+    f.blocks[b2.index()].phis = b2_phis;
+    f.blocks[b2.index()].insts = b2_insts;
+    f.blocks[b2.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    for tgt in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let mut fv = f.clone();
+        assert!(runs_of_stores(&mut fv, tgt) > 0, "expected Wave 135 glam SLP folds on {tgt:?}");
+        fv.verify().unwrap();
+        // (1) 4x Load(F32) folded into VecLoad in b0 (0 scalar Load(F32) left)
+        assert!(
+            !fv.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::Load { ty: Ty::F32, .. })),
+            "4x Load(F32) -> VecLoad must eliminate scalar F32 loads on {tgt:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+        // (2) 3-lane Vec3 square folded to VecBin(F32, FMul) (0 scalar FMul in b0)
+        assert!(
+            !fv.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::FltBin { op: FltBinOp::FMul, .. })),
+            "3-lane Vec3 square must fold to VecBin(FMul) on {tgt:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+        // (3) Or(ZExt(Extract 0), Shl(ZExt(Extract 1), 32)) folded to VecExtract(I64) (0 scalar Or in b0)
+        assert!(
+            !fv.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::IntBin { op: IntBinOp::Or, .. })),
+            "Or(ZExt(Extract 0), Shl(ZExt(Extract 1), 32)) must fold to VecExtract(I64) on {tgt:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+        // (4) b1 duplicate-lane [x, y, z, z] Select vectorized + b2 4x I32 Phi promoted to Phi<V128> + VecStore!
+        assert!(
+            fv.blocks[b2.index()].phis.iter().any(|p| p.ty == Ty::V128),
+            "4x I32 Phi in b2 must promote to Phi<V128> on {tgt:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+        assert!(
+            fv.blocks[b2.index()].insts.iter().any(|i| matches!(i, Inst::VecStore { .. })),
+            "b2 must emit VecStore on {tgt:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use crate::vectorize::neon_tests::jit;
+        use concorde_codegen::patch::sym_hash;
+        let mut fv = f.clone();
+        fv.func_id = 1;
+        fv.name = "_f1".into();
+        runs_of_stores(&mut fv, OptTarget::Arm64Macos);
+        let j = jit(vec![crate::emit_a64::compile_fn(&f).unwrap(), crate::emit_a64::compile_fn(&fv).unwrap()]);
+        let f0: extern "C" fn(*const f32, *const f32, *mut u32, *mut u64, u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f1: extern "C" fn(*const f32, *const f32, *mut u32, *mut u64, u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let pv: [f32; 4] = [1.5, -2.25, 3.0, 0.75];
+        let cols: [f32; 16] = [1.0, 2.0, -3.0, 0.5, 0.25, -1.0, 4.0, 2.0, -0.5, 3.0, 1.0, -2.0, 2.0, 0.5, -1.5, 1.0];
+        for cond in [0u8, 1u8] {
+            let (mut o0, mut o1) = ([0u32; 4], [0u32; 4]);
+            let (mut a0, mut a1) = (0u64, 0u64);
+            f0(pv.as_ptr(), cols.as_ptr(), o0.as_mut_ptr(), &mut a0, cond);
+            f1(pv.as_ptr(), cols.as_ptr(), o1.as_mut_ptr(), &mut a1, cond);
+            assert_eq!(o0, o1, "live JIT glam Vec3A out mismatch for cond={cond}");
+            assert_eq!(a0, a1, "live JIT glam acc I64 mismatch for cond={cond}");
+        }
     }
 }

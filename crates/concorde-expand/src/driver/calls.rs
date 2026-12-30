@@ -119,14 +119,16 @@ struct ChainSlice {
     arm: u32,
 }
 
-/// Per-worker reusable arenas for `plan_body_calls` (zero per-call heap allocations across the whole round).
+/// Per-worker reusable arenas for `plan_body_calls` (zero per-call heap allocations across body rounds).
 #[derive(Default)]
-struct WorkerArena {
+pub(crate) struct WorkerArena {
     ops: Vec<PlanOp>,
     toks: Toks,
     steps: Vec<ChainStep>,
     /// Flat quoted-literal bytes for zero-alloc `SinglePlan::ExtLit` (`stringify!`, `concat!`, `env!`).
     lit_bytes: Vec<u8>,
+    /// Reusable token-space chaining scratch kept warm across rounds.
+    chain: ChainScratch,
 }
 
 impl WorkerArena {
@@ -164,12 +166,13 @@ enum BodyPlan {
 
 /// An output placed at the end of the token buffer, to be written by `flush_with`: its first token and what it is (a
 /// slice into `worker_arenas`, a chained token slice with provisional contexts remapped via `real_ctxs`, a single
-/// synthesized token, or a boxed builtin plan referencing `builtin_res[rlo..rhi]`).
+/// synthesized token, a boxed builtin plan referencing `builtin_res[rlo..rhi]`, or a pre-staged proc-macro output).
 pub(super) enum Placed {
     RulesSlice(u16, u32, u32, u32, u32),
     Chained(u16, u32, u32, u32),
     Single(u8, u32, u32, u32, u32),
     Builtin(Box<BuiltinPlan>, u32, u32, u32, u32),
+    StagedPm(Box<Toks>, u32, u32, bool),
 }
 
 /// What a macro node of a round is: dead or expanded already, a call whose macro is not defined yet, or a call.
@@ -403,7 +406,10 @@ impl Expander {
             let total_arg_toks: usize = calls.iter().map(|c| c.call.args.1.saturating_sub(c.call.args.0)).sum();
             let n_workers =
                 if calls.len() >= 16 || total_arg_toks >= 256 { self.pool.threads().max(1) } else { 1 };
-            let mut worker_arenas: Vec<WorkerArena> = (0..n_workers).map(|_| WorkerArena::default()).collect();
+            let mut worker_arenas = std::mem::take(&mut self.body_worker_arenas);
+            if worker_arenas.len() < n_workers {
+                worker_arenas.resize_with(n_workers, WorkerArena::default);
+            }
             let mut real_ctxs: Vec<u32> = Vec::new();
             let mut builtin_res: Vec<(u32, u32)> = Vec::new();
             let mut k = 0;
@@ -411,15 +417,19 @@ impl Expander {
             // shifts `hyg.ctx.len()` (e.g. an eager `concat!(m!(), ..)` or proc macro), subsequent pre-planned calls
             // rebase their synthesized context base in parallel during `flush_with` instead of mutating plans serially.
             while k < calls.len() {
-                for a in &mut worker_arenas {
+                for a in &mut worker_arenas[..n_workers] {
                     a.clear();
                 }
                 real_ctxs.clear();
                 builtin_res.clear();
                 let t = std::time::Instant::now();
                 let span = concorde_cpu::trace::span_with(|| format!("bodies: plan macro calls ({})", calls.len() - k));
-                let (mut plans, bases) =
-                    self.plan_body_calls(&calls[k..calls.len().min(k + PLAN_CHUNK)], k, &pm_pre, &mut worker_arenas);
+                let (mut plans, bases) = self.plan_body_calls(
+                    &calls[k..calls.len().min(k + PLAN_CHUNK)],
+                    k,
+                    &pm_pre,
+                    &mut worker_arenas[..n_workers],
+                );
                 drop(span);
                 st.rules_ms += t.elapsed().as_secs_f64() * 1e3;
                 st.planned_passes += 1;
@@ -434,18 +444,47 @@ impl Expander {
                     let start = end;
                     self.last_format = None;
                     let r = if self.pm_is(c.m) {
-                        // A proc macro: flush prior outputs, then commit the pre-batched result (or run in place).
-                        self.flush_with(&mut placed, end, &worker_arenas, &real_ctxs, &mut builtin_res);
-                        let r = if let Some((decl, out, staged)) = pm_pre.remove(&global_i) {
-                            self.pm_commit_body_batched(c.node, c.attr, decl, out, staged).map(|_| 0)
+                        // A pre-staged body proc macro queues into `Placed::StagedPm` without mid-loop flushes.
+                        if let Some((decl, out, staged)) = pm_pre.remove(&global_i) {
+                            match self.pm_prepare_body_batched(c.node, c.attr, &decl, out, staged) {
+                                Ok(crate::procmacro::PreparedBodyPm::Staged(toks, local_base, shift, has_local)) => {
+                                    let n = toks.len();
+                                    if n > 0 {
+                                        end += n;
+                                        placed.push((
+                                            start,
+                                            Placed::StagedPm(Box::new(toks), local_base, shift, has_local),
+                                        ));
+                                    }
+                                    Ok(0)
+                                }
+                                Ok(crate::procmacro::PreparedBodyPm::Raw(toks)) => {
+                                    if toks.is_empty() {
+                                        Ok(0)
+                                    } else {
+                                        self.flush_with(
+                                            &mut placed,
+                                            end,
+                                            &worker_arenas,
+                                            &real_ctxs,
+                                            &mut builtin_res,
+                                        );
+                                        let r = self.pm_append(&toks, self.crate_of(c.node)).map(|_| 0);
+                                        end = self.toks.len();
+                                        r
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
                         } else {
-                            match c.attr {
+                            self.flush_with(&mut placed, end, &worker_arenas, &real_ctxs, &mut builtin_res);
+                            let r = match c.attr {
                                 NONE => self.pm_bang(c.node, c.m, &c.call).map(|_| 0),
                                 attr => self.pm_body_attr_run(c.node, c.m, attr, c.call.args).map(|_| 0),
-                            }
-                        };
-                        end = self.toks.len();
-                        r
+                            };
+                            end = self.toks.len();
+                            r
+                        }
                     } else if self.macros[c.m as usize].builtin != 0 {
                         match std::mem::take(&mut plans[i]) {
                             BodyPlan::SingleTok(sp) => {
@@ -587,6 +626,7 @@ impl Expander {
                 drop(span);
                 st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
             }
+            self.body_worker_arenas = worker_arenas;
         }
         if jobs.is_empty() && direct_lits.is_empty() && direct_fmts.is_empty() {
             return Ok(());
@@ -882,7 +922,6 @@ impl Expander {
             let work = |wid: usize| {
                 // SAFETY: `Pool::run_claimed` gives each active worker a unique `wid` in `0..worker_arenas.len()`.
                 let arena = unsafe { arena_ptr.get_mut(wid) };
-                let mut chain_scr = ChainScratch::default();
                 let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
                 with_worker_scratch(|scr| {
                     loop {
@@ -933,7 +972,6 @@ impl Expander {
                                         bases_ref[i],
                                         wid as u16,
                                         scr,
-                                        &mut chain_scr,
                                         arena,
                                         &mut memo,
                                     )
@@ -1096,10 +1134,10 @@ impl Expander {
         old_base: u32,
         wid: u16,
         scr: &mut ExpandScratch,
-        cs: &mut ChainScratch,
         arena: &mut WorkerArena,
         memo: &mut super::scope::ResolveCtxMemo<'_>,
     ) -> Option<ChainSlice> {
+        let WorkerArena { toks: arena_toks, steps: arena_steps, chain: cs, .. } = arena;
         let allow_multi = c.entry == crate::parse::ENTRY_STMTS;
         let allow_outer_brace = matches!(c.entry, crate::parse::ENTRY_STMTS | crate::parse::ENTRY_EXPR);
         let n0 = scr.plan.n_tok as usize;
@@ -1180,8 +1218,8 @@ impl Expander {
             return None;
         }
 
-        let tok_lo = arena.toks.len() as u32;
-        let step_lo = arena.steps.len() as u32;
+        let tok_lo = arena_toks.len() as u32;
+        let step_lo = arena_steps.len() as u32;
         cs.stack.clear();
         for (piece, rm) in cs.first_pieces.drain(..).zip(cs.first_resolved.drain(..)).rev() {
             cs.stack.push((piece, rm, 1, first_multi));
@@ -1194,14 +1232,14 @@ impl Expander {
         while let Some((piece, pre_m, depth, cur_multi)) = cs.stack.pop() {
             let pc = match piece {
                 StmtPiece::Raw(rlo, rhi, semi_tok) => {
-                    append_toks_range(&mut arena.toks, &cs.toks, rlo, rhi);
+                    append_toks_range(arena_toks, &cs.toks, rlo, rhi);
                     out_toks += rhi - rlo;
                     if let Some(st) = semi_tok
                         && rlo < rhi
                         && !ends_with_semi(&cs.toks, rlo, rhi)
                         && !starts_with_item_or_let(&cs.toks, rlo)
                     {
-                        append_toks_range(&mut arena.toks, &cs.toks, st as usize, st as usize + 1);
+                        append_toks_range(arena_toks, &cs.toks, st as usize, st as usize + 1);
                         out_toks += 1;
                     }
                     continue;
@@ -1307,13 +1345,13 @@ impl Expander {
                             cs.prov_step.truncate(prev_prov);
                         } else {
                             steps_done += 1;
-                            append_toks_range(&mut arena.toks, &cs.toks, nlo, nhi);
+                            append_toks_range(arena_toks, &cs.toks, nlo, nhi);
                             out_toks += n;
                             if let Some(st) = pc.semi_tok
                                 && !ends_with_semi(&cs.toks, nlo, nhi)
                                 && !starts_with_item_or_let(&cs.toks, nlo)
                             {
-                                append_toks_range(&mut arena.toks, &cs.toks, st as usize, st as usize + 1);
+                                append_toks_range(arena_toks, &cs.toks, st as usize, st as usize + 1);
                                 out_toks += 1;
                             }
                             continue;
@@ -1322,16 +1360,16 @@ impl Expander {
                 }
             }
             // Fallback: emit this unexpanded call (including any trailing `;`) verbatim for the next round.
-            append_toks_range(&mut arena.toks, &cs.toks, pc.call_lo, pc.call_end);
+            append_toks_range(arena_toks, &cs.toks, pc.call_lo, pc.call_end);
             out_toks += pc.call_end - pc.call_lo;
         }
-        arena.steps.extend_from_slice(&cs.local_steps);
+        arena_steps.extend_from_slice(&cs.local_steps);
         Some(ChainSlice {
             wid,
             tok_lo,
-            tok_hi: arena.toks.len() as u32,
+            tok_hi: arena_toks.len() as u32,
             step_lo,
-            step_hi: arena.steps.len() as u32,
+            step_hi: arena_steps.len() as u32,
             arm: arm0,
         })
     }
@@ -1662,6 +1700,34 @@ impl Expander {
                                 *new_base,
                             );
                         }
+                        Placed::StagedPm(st, local_base, shift, has_local) => {
+                            let c = st.len();
+                            if c > 0 {
+                                let d = at - base;
+                                std::ptr::copy_nonoverlapping(st.kind.as_ptr(), cols.kind.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.flags.as_ptr(), cols.flags.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.aux.as_ptr(), cols.aux.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.ctx.as_ptr(), cols.ctx.as_ptr().add(d), c);
+                                debug_assert_eq!(st.lo.prefix_len(), 0);
+                                debug_assert_eq!(st.hi.prefix_len(), 0);
+                                if *shift == 0 || !*has_local {
+                                    std::ptr::copy_nonoverlapping(st.lo.tail().as_ptr(), cols.lo.as_ptr().add(d), c);
+                                    std::ptr::copy_nonoverlapping(st.hi.tail().as_ptr(), cols.hi.as_ptr().add(d), c);
+                                } else {
+                                    let slo = st.lo.tail();
+                                    let shi = st.hi.tail();
+                                    let dlo = cols.lo.as_ptr().add(d);
+                                    let dhi = cols.hi.as_ptr().add(d);
+                                    let (lb, sh) = (*local_base, *shift);
+                                    for j in 0..c {
+                                        let lo = slo[j];
+                                        let adj = if lo >= lb { sh } else { 0 };
+                                        *dlo.add(j) = lo.wrapping_add(adj);
+                                        *dhi.add(j) = shi[j].wrapping_add(adj);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1669,9 +1735,13 @@ impl Expander {
         // SAFETY: every token of `base..end` was written by exactly one output.
         unsafe { self.toks.set_len(end) };
         builtin_res.clear();
-        if placed.len() >= 2048 && placed.iter().any(|(_, w)| matches!(w, Placed::Builtin(..))) {
+        let has_boxed = placed.iter().any(|(_, w)| matches!(w, Placed::Builtin(..) | Placed::StagedPm(..)));
+        if (placed.len() >= 2048 || total_toks >= 16_384) && has_boxed && !concorde_cpu::is_beside() {
             let old = std::mem::take(placed);
-            self.push_bg_drop(std::thread::spawn(move || drop(old)));
+            self.push_bg_drop(std::thread::spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                drop(old);
+            }));
         } else {
             placed.clear();
         }
@@ -2090,4 +2160,120 @@ fn scan_stmt_pieces_into(
         i = p;
     }
     any_call
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procmacro::{NO_FILE, PmOut, PmSpan, PmTok, spacing, tag};
+
+    #[test]
+    fn wave135_staged_pm_flush_matches_pm_commit_staged() {
+        let make_ex = || {
+            let mut arena = crate::arena::Arena::default();
+            arena.head.push(k::FILE as u32);
+            arena.parent.push(NONE);
+            arena.size.push(1);
+            arena.tok_lo.push(0);
+            arena.tok_hi.push(0);
+            arena.payload.push(0);
+            Expander::new(ExpandInput {
+                toks: Toks::default(),
+                src: Source::new(b"fn seed() { let alpha = 1; }".to_vec()),
+                syms: Symbols::default(),
+                arena,
+                crates: vec![],
+            })
+        };
+        let sp = PmSpan { lo: 0, hi: 0, ctx: 0, file: NO_FILE };
+        let base_sp = PmSpan { lo: 16, hi: 21, ctx: 0, file: 0 };
+        let mk_stream = |prefix: &str, count: usize| -> Vec<PmTok> {
+            let mut v = Vec::with_capacity(count * 3);
+            for i in 0..count {
+                v.push(PmTok {
+                    tag: tag::IDENT,
+                    text: "alpha".to_owned(),
+                    spacing: spacing::ALONE,
+                    span: base_sp,
+                    ..Default::default()
+                });
+                v.push(PmTok {
+                    tag: tag::OP,
+                    text: "+".to_owned(),
+                    spacing: spacing::ALONE,
+                    span: sp,
+                    ..Default::default()
+                });
+                v.push(PmTok {
+                    tag: tag::IDENT,
+                    text: format!("{prefix}_{i}"),
+                    spacing: spacing::ALONE,
+                    span: sp,
+                    ..Default::default()
+                });
+            }
+            v
+        };
+        let streams = vec![mk_stream("pm_a", 400), mk_stream("pm_b", 400), mk_stream("pm_c", 400)];
+        let mk_results = || -> Vec<Option<Result<PmOut, String>>> {
+            streams.iter().cloned().map(|t| Some(Ok(PmOut { tokens: Ok(t), diags: vec![] }))).collect()
+        };
+        let nodes = vec![0u32; streams.len()];
+
+        // Reference: direct `pm_commit_staged` in serial order, interleaved with a single token between #1 and #2.
+        let mut ex_ref = make_ex();
+        let mut raw_ref = mk_results();
+        let staged_ref = ex_ref.pm_stage_outputs(&nodes, &mut raw_ref);
+        assert_eq!(staged_ref.len(), 3);
+        let mut s_ref = staged_ref.into_iter().map(|o| o.unwrap().unwrap());
+        ex_ref.pm_commit_staged(s_ref.next().unwrap());
+        let (ilo, ihi) = ex_ref.src.add(b"99");
+        let mid_sym = ex_ref.syms.intern(&mut ex_ref.src, b"mid_tok");
+        ex_ref.toks.push(kind::IDENT, 0, ilo, ihi, mid_sym, 7);
+        ex_ref.pm_commit_staged(s_ref.next().unwrap());
+        ex_ref.pm_commit_staged(s_ref.next().unwrap());
+
+        // Under test: `pm_prepare_staged` + `Placed::StagedPm` + `Placed::Single` flushed once via `flush_with`.
+        let mut ex_bat = make_ex();
+        let mut raw_bat = mk_results();
+        let staged_bat = ex_bat.pm_stage_outputs(&nodes, &mut raw_bat);
+        let mut s_bat = staged_bat.into_iter().map(|o| o.unwrap().unwrap());
+        let mut placed: Vec<(usize, Placed)> = Vec::new();
+        let mut end = ex_bat.toks.len();
+        let (t0, lb0, sh0, hl0) = ex_bat.pm_prepare_staged(s_bat.next().unwrap());
+        let n0 = t0.len();
+        placed.push((end, Placed::StagedPm(Box::new(t0), lb0, sh0, hl0)));
+        end += n0;
+
+        let (ilo2, ihi2) = ex_bat.src.add(b"99");
+        let mid_sym2 = ex_bat.syms.intern(&mut ex_bat.src, b"mid_tok");
+        placed.push((end, Placed::Single(kind::IDENT, ilo2, ihi2, mid_sym2, 7)));
+        end += 1;
+
+        for st in s_bat {
+            let (tk, lb, sh, hl) = ex_bat.pm_prepare_staged(st);
+            let n = tk.len();
+            placed.push((end, Placed::StagedPm(Box::new(tk), lb, sh, hl)));
+            end += n;
+        }
+        let mut builtin_res = Vec::new();
+        ex_bat.flush_with(&mut placed, end, &[], &[], &mut builtin_res);
+        ex_bat.join_bg_drops();
+
+        assert_eq!(ex_bat.toks.len(), ex_ref.toks.len());
+        assert_eq!(ex_bat.toks.kind, ex_ref.toks.kind);
+        assert_eq!(ex_bat.toks.flags, ex_ref.toks.flags);
+        assert_eq!(ex_bat.toks.aux, ex_ref.toks.aux);
+        assert_eq!(ex_bat.toks.ctx, ex_ref.toks.ctx);
+        assert_eq!(ex_bat.src.ext, ex_ref.src.ext);
+        for i in 0..ex_ref.toks.len() {
+            assert_eq!(ex_bat.toks.lo[i], ex_ref.toks.lo[i], "lo mismatch at {i}");
+            assert_eq!(ex_bat.toks.hi[i], ex_ref.toks.hi[i], "hi mismatch at {i}");
+            assert_eq!(
+                ex_bat.src.text(ex_bat.toks.lo[i], ex_bat.toks.hi[i]),
+                ex_ref.src.text(ex_ref.toks.lo[i], ex_ref.toks.hi[i]),
+                "text mismatch at {i}"
+            );
+        }
+    }
 }

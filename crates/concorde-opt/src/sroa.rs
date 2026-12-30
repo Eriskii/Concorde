@@ -14,7 +14,7 @@
 //!    clean scalar field strictly below `min_esc_off` (or anywhere in non-escaping slots) into its own scalar
 //!    `StackSlot` ready for `mem2reg` SSA promotion.
 
-use concorde_cpu::FxMap;
+use concorde_cpu::{FxMap, FxSet};
 
 use crate::attrs::FnAttrs;
 use crate::ir::*;
@@ -66,6 +66,13 @@ fn run_with_attrs_pass(
     let mut progress = 0usize;
     let (p1, mut ptr_origin) = rewrite_stack_addr_derefs(f, dom_preds, false);
     progress += p1;
+    let p_realign = elide_unobserved_stack_realign(f, dom_preds);
+    if p_realign > 0 {
+        progress += p_realign;
+        let (p1a, po_a) = rewrite_stack_addr_derefs(f, dom_preds, true);
+        progress += p1a;
+        ptr_origin = po_a;
+    }
     let p_ro = elide_readonly_rodata_slot_copies(f, attrs, dom_preds);
     if p_ro > 0 {
         progress += p_ro;
@@ -1279,6 +1286,915 @@ fn elide_readonly_rodata_slot_copies(
     }
 
     total_elided
+}
+
+/// Wave 135 (`#4199`/`#4203` `base64-simd` `#[repr(align(32))]` `V256`):
+/// Elides unobserved dynamic stack realignment `(StackAddr(s, base_off) + mask) & !mask` (where `align = mask + 1`
+/// is a power of two in `16..=4096`) when EVERY transitive use of that aligned pointer (including through a single-
+/// write unescaped `ptr_slot` `SlotStore -> SlotLoad` emitted by `concorde-lower/src/fx.rs` before `mem2reg`) is a
+/// strictly non-escaping constant-offset memory access (`Load`/`Store`/`VecLoad`/`VecStore`/`MemCpy`/const `LoadIdx`/
+/// `StoreIdx`) within `[0 .. s.size - base_off - mask]` AND zero competing accesses/escapes on `s` overlap
+/// `[base_off .. base_off + max_hi + mask)`.
+///
+/// Rewrites non-escaping aligned roots back to `StackAddr(s, base_off)`, converts their `VecLoad`/`VecStore`s to
+/// `SlotLoad`/`SlotStore(Ty::V128)`, and cleans dead `raw_p`/`sum` temp stores so `rewrite_stack_addr_derefs` +
+/// `split_aggregate_slots` + `mem2reg` promote value-only `V256` locals to registers BEFORE `inline`, while keeping
+/// every escaping over-aligned local (`&Aligned64` passed to calls or `as usize % 64`) 100% dynamically aligned!
+fn elide_unobserved_stack_realign(
+    f: &mut SsaFn,
+    dom_preds: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> usize {
+    let mut has_sa = false;
+    let mut has_and = false;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match *inst {
+                Inst::StackAddr { .. } => has_sa = true,
+                Inst::IntBin { op: IntBinOp::And, ty: Ty::I64 | Ty::Ptr, .. }
+                | Inst::IntBinImm { op: IntBinOp::And, ty: Ty::I64 | Ty::Ptr, .. } => has_and = true,
+                _ => {}
+            }
+            if has_sa && has_and {
+                break;
+            }
+        }
+        if has_sa && has_and {
+            break;
+        }
+    }
+    if !has_sa || !has_and {
+        return 0;
+    }
+
+    #[inline]
+    fn is_valid_realign_mask(m: u64) -> bool {
+        m >= 15 && m <= 4095 && (m + 1).is_power_of_two()
+    }
+
+    #[derive(Clone, Copy)]
+    struct RealignRoot {
+        bb: BlockId,
+        ii: usize,
+        dst: Val,
+        dst_ty: Ty,
+        slot: SlotId,
+        base_off: u32,
+        raw_sa_val: Val,
+        group: usize,
+    }
+
+    let (dom, _) = dom_preds.get_or_insert_with(|| DomTree::compute_with_preds(f));
+    let rpo = dom.rpo.clone();
+    let nv = f.val_ty.len();
+    let ns = f.slots.len();
+
+    // Step 1: Identify all `(StackAddr(slot, base_off) + mask) & !mask` roots (supporting both direct SSA and
+    // intra-block `SlotStore -> SlotLoad` temp forwarding emitted by `lift.rs` before `mem2reg`).
+    let mut const_val: Vec<Option<u64>> = vec![None; nv];
+    let mut raw_sa: Vec<Option<(SlotId, i64, Val)>> = vec![None; nv];
+    let mut add_realign: Vec<Option<(SlotId, i64, u64, Val)>> = vec![None; nv];
+    let mut roots: Vec<RealignRoot> = Vec::new();
+    let mut group_map: FxMap<(u32, u32, u32), usize> = FxMap::default();
+    let mut groups: Vec<(SlotId, u32, u32)> = Vec::new();
+    let mut chain_vals: FxSet<u32> = FxSet::default();
+    let mut blk_const: FxMap<(u32, u32), u64> = FxMap::default();
+    let mut blk_raw_sa: FxMap<(u32, u32), (SlotId, i64, Val)> = FxMap::default();
+    let mut blk_add_realign: FxMap<(u32, u32), (SlotId, i64, u64, Val)> = FxMap::default();
+
+    for &bb in &rpo {
+        blk_const.clear();
+        blk_raw_sa.clear();
+        blk_add_realign.clear();
+        for (ii, inst) in f.blocks[bb.index()].insts.iter().enumerate() {
+            match *inst {
+                Inst::Const { dst, ty, val } if matches!(ty, Ty::I64 | Ty::Ptr) => {
+                    const_val[dst.index()] = Some(val);
+                }
+                Inst::StackAddr { dst, slot, off } => {
+                    raw_sa[dst.index()] = Some((slot, off as i64, dst));
+                }
+                Inst::Copy { dst, src, .. } => {
+                    const_val[dst.index()] = const_val[src.index()];
+                    raw_sa[dst.index()] = raw_sa[src.index()];
+                    add_realign[dst.index()] = add_realign[src.index()];
+                }
+                Inst::Bitcast { dst, dst_ty, src }
+                    if matches!(dst_ty, Ty::Ptr | Ty::I64)
+                        && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64) =>
+                {
+                    const_val[dst.index()] = const_val[src.index()];
+                    raw_sa[dst.index()] = raw_sa[src.index()];
+                    add_realign[dst.index()] = add_realign[src.index()];
+                }
+                Inst::SlotStore { ty, slot, off, val } => {
+                    let lo = off;
+                    let hi = off.saturating_add(ty.bytes());
+                    blk_const.retain(|&(s, o), _| s != slot.0 || o + 8 <= lo || o >= hi);
+                    blk_raw_sa.retain(|&(s, o), _| s != slot.0 || o + 8 <= lo || o >= hi);
+                    blk_add_realign.retain(|&(s, o), _| s != slot.0 || o + 8 <= lo || o >= hi);
+                    if ty.bytes() == 8 {
+                        if let Some(c) = const_val[val.index()] {
+                            blk_const.insert((slot.0, off), c);
+                        }
+                        if let Some(r) = raw_sa[val.index()] {
+                            blk_raw_sa.insert((slot.0, off), r);
+                        }
+                        if let Some(a) = add_realign[val.index()] {
+                            blk_add_realign.insert((slot.0, off), a);
+                        }
+                    }
+                }
+                Inst::SlotLoad { dst, ty, slot, off } if ty.bytes() == 8 => {
+                    if let Some(&c) = blk_const.get(&(slot.0, off)) {
+                        const_val[dst.index()] = Some(c);
+                    }
+                    if let Some(&r) = blk_raw_sa.get(&(slot.0, off)) {
+                        raw_sa[dst.index()] = Some(r);
+                    }
+                    if let Some(&a) = blk_add_realign.get(&(slot.0, off)) {
+                        add_realign[dst.index()] = Some(a);
+                    }
+                }
+                Inst::SlotCopy { dst_slot, dst_off, len, .. } => {
+                    let lo = dst_off;
+                    let hi = dst_off.saturating_add(len);
+                    blk_const.retain(|&(s, o), _| s != dst_slot.0 || o + 8 <= lo || o >= hi);
+                    blk_raw_sa.retain(|&(s, o), _| s != dst_slot.0 || o + 8 <= lo || o >= hi);
+                    blk_add_realign.retain(|&(s, o), _| s != dst_slot.0 || o + 8 <= lo || o >= hi);
+                }
+                Inst::Store { .. }
+                | Inst::StoreIdx { .. }
+                | Inst::VecStore { .. }
+                | Inst::MemCpy { .. }
+                | Inst::Call(_)
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCas { .. }
+                | Inst::Fence { .. } => {
+                    blk_const.clear();
+                    blk_raw_sa.clear();
+                    blk_add_realign.clear();
+                }
+                Inst::IntBinImm { dst, ty: Ty::I64 | Ty::Ptr, op: IntBinOp::Add, lhs, imm }
+                    if is_valid_realign_mask(imm) =>
+                {
+                    if let Some((slot, bo, sa_v)) = raw_sa[lhs.index()] {
+                        add_realign[dst.index()] = Some((slot, bo, imm, sa_v));
+                        chain_vals.insert(lhs.0);
+                        chain_vals.insert(dst.0);
+                    }
+                }
+                Inst::IntBin { dst, ty: Ty::I64 | Ty::Ptr, op: IntBinOp::Add, lhs, rhs } => {
+                    let hit = raw_sa[lhs.index()]
+                        .zip(const_val[rhs.index()])
+                        .or_else(|| raw_sa[rhs.index()].zip(const_val[lhs.index()]));
+                    if let Some(((slot, bo, sa_v), m)) = hit
+                        && is_valid_realign_mask(m)
+                    {
+                        add_realign[dst.index()] = Some((slot, bo, m, sa_v));
+                        chain_vals.insert(lhs.0);
+                        chain_vals.insert(rhs.0);
+                        chain_vals.insert(dst.0);
+                    }
+                }
+                Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm }
+                    if matches!(ty, Ty::I64 | Ty::Ptr) =>
+                {
+                    if let Some((slot, bo, m, sa_v)) = add_realign[lhs.index()]
+                        && bo >= 0
+                        && bo <= i32::MAX as i64
+                        && imm == !m
+                    {
+                        let key = (slot.0, bo as u32, m as u32);
+                        let gid = *group_map.entry(key).or_insert_with(|| {
+                            let id = groups.len();
+                            groups.push((slot, bo as u32, m as u32));
+                            id
+                        });
+                        chain_vals.insert(lhs.0);
+                        roots.push(RealignRoot {
+                            bb,
+                            ii,
+                            dst,
+                            dst_ty: ty,
+                            slot,
+                            base_off: bo as u32,
+                            raw_sa_val: sa_v,
+                            group: gid,
+                        });
+                    }
+                }
+                Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs }
+                    if matches!(ty, Ty::I64 | Ty::Ptr) =>
+                {
+                    let hit = add_realign[lhs.index()]
+                        .zip(const_val[rhs.index()])
+                        .or_else(|| add_realign[rhs.index()].zip(const_val[lhs.index()]));
+                    if let Some(((slot, bo, m, sa_v), k)) = hit
+                        && bo >= 0
+                        && bo <= i32::MAX as i64
+                        && k == !m
+                    {
+                        let key = (slot.0, bo as u32, m as u32);
+                        let gid = *group_map.entry(key).or_insert_with(|| {
+                            let id = groups.len();
+                            groups.push((slot, bo as u32, m as u32));
+                            id
+                        });
+                        chain_vals.insert(lhs.0);
+                        chain_vals.insert(rhs.0);
+                        roots.push(RealignRoot {
+                            bb,
+                            ii,
+                            dst,
+                            dst_ty: ty,
+                            slot,
+                            base_off: bo as u32,
+                            raw_sa_val: sa_v,
+                            group: gid,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if roots.is_empty() {
+        return 0;
+    }
+
+    // Step 2: Classify clean sole-write 8-byte `ptr_slot`s (`SlotStore(ps, po, p_al)` -> dominated 8-byte
+    // `SlotLoad(ps, po)`) using `O(1)` per-offset maps + `min_addr_off` (supporting BOTH dedicated 8B slots
+    // AND monolithic `lift.rs` frame slots like `s2172` where `ptr_slot`/`s_raw`/`s_sum` live below `min_addr_off`!).
+    let mut min_addr_off = vec![u32::MAX; ns];
+    let mut has_neg_ptr_off = false;
+    let mut exact8_writes: FxMap<(u32, u32), u32> = FxMap::default();
+    let mut exact8_loads: FxMap<(u32, u32), Vec<(BlockId, usize)>> = FxMap::default();
+    let mut other_mem_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        for (ii, inst) in b.insts.iter().enumerate() {
+            match *inst {
+                Inst::StackAddr { slot, off, .. } => {
+                    let eo = if off < 0 { 0 } else { off as u32 };
+                    if eo < min_addr_off[slot.index()] {
+                        min_addr_off[slot.index()] = eo;
+                    }
+                }
+                Inst::Store { off, .. } | Inst::Load { off, .. } if off < 0 => has_neg_ptr_off = true,
+                Inst::IntBinImm { op: IntBinOp::Sub, ty: Ty::Ptr | Ty::I64, .. } => has_neg_ptr_off = true,
+                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                    other_mem_ranges[dst_slot.index()].push((dst_off, dst_off.saturating_add(len)));
+                    other_mem_ranges[src_slot.index()].push((src_off, src_off.saturating_add(len)));
+                }
+                Inst::SlotStore { ty, slot, off, .. } => {
+                    if ty.bytes() == 8 && (off & 7) == 0 {
+                        *exact8_writes.entry((slot.0, off)).or_insert(0) += 1;
+                    } else {
+                        other_mem_ranges[slot.index()].push((off, off.saturating_add(ty.bytes())));
+                    }
+                }
+                Inst::SlotLoad { ty, slot, off, .. } => {
+                    if ty.bytes() == 8 && (off & 7) == 0 {
+                        exact8_loads.entry((slot.0, off)).or_default().push((bb, ii));
+                    } else {
+                        other_mem_ranges[slot.index()].push((off, off.saturating_add(ty.bytes())));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let dom_ref = &dom_preds.as_ref().unwrap().0;
+    let is_clean_ptr_slot = |ps: SlotId, po: u32, w_bb: BlockId, w_ii: usize| -> bool {
+        if (po & 7) != 0 {
+            return false;
+        }
+        let si = ps.index();
+        let end = po.saturating_add(8);
+        let safe_from_addr = if has_neg_ptr_off {
+            min_addr_off[si] == u32::MAX
+        } else {
+            end <= min_addr_off[si]
+        };
+        if !safe_from_addr {
+            return false;
+        }
+        if exact8_writes.get(&(ps.0, po)).copied().unwrap_or(0) != 1 {
+            return false;
+        }
+        if other_mem_ranges[si].iter().any(|&(lo, hi)| lo < end && po < hi) {
+            return false;
+        }
+        if let Some(loads) = exact8_loads.get(&(ps.0, po)) {
+            for &(l_bb, l_ii) in loads {
+                let dom_ok = (w_bb == l_bb && w_ii < l_ii) || (w_bb != l_bb && dom_ref.dominates(w_bb, l_bb));
+                if !dom_ok {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // Step 3: Propagate `aligned_origin[v] -> Option<(group_id, rel_off)>` across pure pointer ops & clean `ptr_slot`s.
+    let ng = groups.len();
+    let mut group_ok = vec![true; ng];
+    let mut group_max_hi = vec![0u64; ng];
+    let mut aligned_origin: Vec<Option<(usize, i64)>> = vec![None; nv];
+    let mut root_sa_vals: FxSet<u32> = FxSet::default();
+    for r in &roots {
+        aligned_origin[r.dst.index()] = Some((r.group, 0));
+        root_sa_vals.insert(r.raw_sa_val.0);
+    }
+    let mut clean_ptr_slots: FxMap<(u32, u32), (usize, i64)> = FxMap::default();
+
+    for &bb in &rpo {
+        let bi = bb.index();
+        for phi in &f.blocks[bi].phis {
+            let mut same: Option<(usize, i64)> = None;
+            let mut ok = !phi.args.is_empty();
+            let mut any_al = false;
+            for &(_, av) in &phi.args {
+                if av == phi.dst {
+                    continue;
+                }
+                if let Some(o) = aligned_origin[av.index()] {
+                    any_al = true;
+                    match same {
+                        None => same = Some(o),
+                        Some(p) if p == o => {}
+                        _ => ok = false,
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            if ok && let Some(o) = same {
+                aligned_origin[phi.dst.index()] = Some(o);
+            } else if any_al {
+                for &(_, av) in &phi.args {
+                    if let Some((g, _)) = aligned_origin[av.index()] {
+                        group_ok[g] = false;
+                    }
+                }
+            }
+        }
+        for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
+            match *inst {
+                Inst::Copy { dst, src, .. } => {
+                    if let Some(o) = aligned_origin[src.index()] {
+                        aligned_origin[dst.index()] = Some(o);
+                    }
+                }
+                Inst::Bitcast { dst, dst_ty, src } => {
+                    if let Some((g, rel)) = aligned_origin[src.index()] {
+                        if matches!(dst_ty, Ty::Ptr | Ty::I64) {
+                            aligned_origin[dst.index()] = Some((g, rel));
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::IntBinImm { dst, ty, op: op @ (IntBinOp::Add | IntBinOp::Sub), lhs, imm } => {
+                    if let Some((g, rel)) = aligned_origin[lhs.index()] {
+                        if matches!(ty, Ty::Ptr | Ty::I64) {
+                            let no = if op == IntBinOp::Add {
+                                rel.checked_add(imm as i64)
+                            } else {
+                                rel.checked_sub(imm as i64)
+                            };
+                            if let Some(v) = no {
+                                aligned_origin[dst.index()] = Some((g, v));
+                            } else {
+                                group_ok[g] = false;
+                            }
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs, rhs } => {
+                    if let Some((g, rel)) = aligned_origin[lhs.index()] {
+                        if matches!(ty, Ty::Ptr | Ty::I64)
+                            && let Some(c) = const_val[rhs.index()]
+                            && let Some(v) = rel.checked_add(c as i64)
+                        {
+                            aligned_origin[dst.index()] = Some((g, v));
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    } else if let Some((g, rel)) = aligned_origin[rhs.index()] {
+                        if matches!(ty, Ty::Ptr | Ty::I64)
+                            && let Some(c) = const_val[lhs.index()]
+                            && let Some(v) = rel.checked_add(c as i64)
+                        {
+                            aligned_origin[dst.index()] = Some((g, v));
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::PtrIdx { dst, base, idx, scale } => {
+                    if let Some((g, _)) = aligned_origin[idx.index()] {
+                        group_ok[g] = false;
+                    }
+                    if let Some((g, rel)) = aligned_origin[base.index()] {
+                        if scale <= 4
+                            && let Some(c) = const_val[idx.index()]
+                            && let Some(delta) = (c as i64).checked_shl(scale as u32)
+                            && let Some(v) = rel.checked_add(delta)
+                        {
+                            aligned_origin[dst.index()] = Some((g, v));
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::SlotStore { ty, slot, off, val } => {
+                    if let Some((g, rel)) = aligned_origin[val.index()] {
+                        if ty.bytes() == 8 && is_clean_ptr_slot(slot, off, bb, ii) {
+                            clean_ptr_slots.insert((slot.0, off), (g, rel));
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::SlotLoad { dst, ty, slot, off } if ty.bytes() == 8 => {
+                    if let Some(&orig) = clean_ptr_slots.get(&(slot.0, off)) {
+                        aligned_origin[dst.index()] = Some(orig);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Step 4: Exhaustively verify EVERY use of EVERY aligned-origin value is a strictly non-escaping
+    // in-bounds memory access within `[0 .. slot.size - base_off - mask]`.
+    let record_access = |g: usize, rel: i64, bytes: u32, group_ok: &mut [bool], group_max_hi: &mut [u64]| {
+        let (slot, base_off, mask) = groups[g];
+        let Some(hi) = rel.checked_add(bytes as i64) else {
+            group_ok[g] = false;
+            return;
+        };
+        if rel < 0 || hi < 0 {
+            group_ok[g] = false;
+            return;
+        }
+        let hi_u = hi as u64;
+        let max_allowed = (f.slots[slot.index()].size as u64)
+            .saturating_sub(base_off as u64)
+            .saturating_sub(mask as u64);
+        if hi_u > max_allowed {
+            group_ok[g] = false;
+            return;
+        }
+        if hi_u > group_max_hi[g] {
+            group_max_hi[g] = hi_u;
+        }
+    };
+
+    for b in &f.blocks {
+        for phi in &b.phis {
+            if aligned_origin[phi.dst.index()].is_none() {
+                for &(_, av) in &phi.args {
+                    if let Some((g, _)) = aligned_origin[av.index()] {
+                        group_ok[g] = false;
+                    }
+                }
+            }
+        }
+        b.term.for_each_use(|v| {
+            if let Some((g, _)) = aligned_origin[v.index()] {
+                group_ok[g] = false;
+            }
+        });
+        for inst in &b.insts {
+            match *inst {
+                Inst::Copy { dst, .. }
+                | Inst::Bitcast { dst, .. }
+                | Inst::IntBinImm { dst, op: IntBinOp::Add | IntBinOp::Sub, .. }
+                | Inst::IntBin { dst, op: IntBinOp::Add, .. }
+                | Inst::PtrIdx { dst, .. }
+                    if aligned_origin[dst.index()].is_some() => {}
+                Inst::SlotStore { slot, off, val, .. } => {
+                    if let Some((g, _)) = aligned_origin[val.index()]
+                        && !clean_ptr_slots.contains_key(&(slot.0, off))
+                    {
+                        group_ok[g] = false;
+                    }
+                }
+                Inst::Load { ty, ptr, off, .. } => {
+                    if let Some((g, rel)) = aligned_origin[ptr.index()] {
+                        if let Some(tot) = rel.checked_add(off as i64) {
+                            record_access(g, tot, ty.bytes(), &mut group_ok, &mut group_max_hi);
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::Store { ty, ptr, off, val } => {
+                    if let Some((g, _)) = aligned_origin[val.index()] {
+                        group_ok[g] = false;
+                    }
+                    if let Some((g, rel)) = aligned_origin[ptr.index()] {
+                        if let Some(tot) = rel.checked_add(off as i64) {
+                            record_access(g, tot, ty.bytes(), &mut group_ok, &mut group_max_hi);
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::VecLoad { ptr, off, .. } => {
+                    if let Some((g, rel)) = aligned_origin[ptr.index()] {
+                        if let Some(tot) = rel.checked_add(off as i64) {
+                            record_access(g, tot, 16, &mut group_ok, &mut group_max_hi);
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::VecStore { ptr, off, val } => {
+                    if let Some((g, _)) = aligned_origin[val.index()] {
+                        group_ok[g] = false;
+                    }
+                    if let Some((g, rel)) = aligned_origin[ptr.index()] {
+                        if let Some(tot) = rel.checked_add(off as i64) {
+                            record_access(g, tot, 16, &mut group_ok, &mut group_max_hi);
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::MemCpy { dst, src, len } => {
+                    for p in [dst, src] {
+                        if let Some((g, rel)) = aligned_origin[p.index()] {
+                            record_access(g, rel, len, &mut group_ok, &mut group_max_hi);
+                        }
+                    }
+                }
+                Inst::LoadIdx { ty, base, idx, scale, .. } => {
+                    if let Some((g, _)) = aligned_origin[idx.index()] {
+                        group_ok[g] = false;
+                    }
+                    if let Some((g, rel)) = aligned_origin[base.index()] {
+                        if scale <= 4
+                            && let Some(c) = const_val[idx.index()]
+                            && let Some(delta) = (c as i64).checked_shl(scale as u32)
+                            && let Some(tot) = rel.checked_add(delta)
+                        {
+                            record_access(g, tot, ty.bytes(), &mut group_ok, &mut group_max_hi);
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::StoreIdx { ty, base, idx, scale, val } => {
+                    if let Some((g, _)) = aligned_origin[idx.index()] {
+                        group_ok[g] = false;
+                    }
+                    if let Some((g, _)) = aligned_origin[val.index()] {
+                        group_ok[g] = false;
+                    }
+                    if let Some((g, rel)) = aligned_origin[base.index()] {
+                        if scale <= 4
+                            && let Some(c) = const_val[idx.index()]
+                            && let Some(delta) = (c as i64).checked_shl(scale as u32)
+                            && let Some(tot) = rel.checked_add(delta)
+                        {
+                            record_access(g, tot, ty.bytes(), &mut group_ok, &mut group_max_hi);
+                        } else {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                _ => {
+                    inst.for_each_use(|v| {
+                        if let Some((g, _)) = aligned_origin[v.index()] {
+                            group_ok[g] = false;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // Step 5: Disjointness & side-use verification on each target slot:
+    // - No two groups on the same slot may overlap `[base_off .. base_off + max_hi + mask)`.
+    // - No direct `SlotLoad`/`SlotStore`/`SlotCopy` on `slot` may overlap a surviving group's range.
+    // - No other `StackAddr` on `slot` (outside this group's realign roots) may exist on `slot` unless
+    //   it belongs to another non-overlapping group, AND each root's `raw_sa_val` must have ZERO uses
+    //   outside the realign chain (ignoring unescaped write-only temp slots).
+    let mut group_ranges: Vec<(u64, u64)> = Vec::with_capacity(ng);
+    for g in 0..ng {
+        let (slot, base_off, mask) = groups[g];
+        let lo = base_off as u64;
+        let hi = lo.saturating_add(group_max_hi[g].max(1)).saturating_add(mask as u64);
+        if hi > f.slots[slot.index()].size as u64 {
+            group_ok[g] = false;
+        }
+        group_ranges.push((lo, hi));
+    }
+    for g1 in 0..ng {
+        for g2 in (g1 + 1)..ng {
+            if groups[g1].0 == groups[g2].0 {
+                let (l1, h1) = group_ranges[g1];
+                let (l2, h2) = group_ranges[g2];
+                if l1 < h2 && l2 < h1 {
+                    group_ok[g1] = false;
+                    group_ok[g2] = false;
+                }
+            }
+        }
+    }
+    let mut slot_groups: FxMap<u32, Vec<usize>> = FxMap::default();
+    for g in 0..ng {
+        if group_ok[g] {
+            slot_groups.entry(groups[g].0.0).or_default().push(g);
+        }
+    }
+    if slot_groups.is_empty() {
+        return 0;
+    }
+
+    // Track unescaped/below-min_addr temp slots that hold `raw_sa` / `add_realign` intermediates, plus identify
+    // dead write-only `StackAddr`s (stored only into unread clean slots) so they never poison sibling groups!
+    let mut temp_sa_slots: FxSet<(u32, u32)> = FxSet::default();
+    let mut non_realign_sa_live: FxSet<u32> = FxSet::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if let Inst::SlotStore { ty, slot, off, val } = *inst
+                && ty.bytes() == 8
+                && (raw_sa[val.index()].is_some() || add_realign[val.index()].is_some())
+                && is_clean_ptr_slot(slot, off, bb, ii)
+            {
+                temp_sa_slots.insert((slot.0, off));
+                let has_read = exact8_loads.get(&(slot.0, off)).is_some_and(|v| !v.is_empty());
+                if has_read && raw_sa[val.index()].is_some() && !root_sa_vals.contains(&val.0) {
+                    non_realign_sa_live.insert(val.0);
+                }
+            } else {
+                inst.for_each_use(|v| {
+                    if raw_sa[v.index()].is_some() && !root_sa_vals.contains(&v.0) {
+                        non_realign_sa_live.insert(v.0);
+                    }
+                });
+            }
+        }
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                if raw_sa[v.index()].is_some() && !root_sa_vals.contains(&v.0) {
+                    non_realign_sa_live.insert(v.0);
+                }
+            }
+        }
+        b.term.for_each_use(|v| {
+            if raw_sa[v.index()].is_some() && !root_sa_vals.contains(&v.0) {
+                non_realign_sa_live.insert(v.0);
+            }
+        });
+    }
+    let mut allowed_sa_use_vals: FxSet<u32> = FxSet::default();
+    for r in &roots {
+        allowed_sa_use_vals.insert(r.dst.0);
+    }
+
+    for b in &f.blocks {
+        for phi in &b.phis {
+            for &(_, av) in &phi.args {
+                if let Some((s, _, _)) = raw_sa[av.index()]
+                    && let Some(gs) = slot_groups.get(&s.0)
+                {
+                    for &g in gs {
+                        group_ok[g] = false;
+                    }
+                }
+            }
+        }
+        b.term.for_each_use(|v| {
+            if let Some((s, _, _)) = raw_sa[v.index()]
+                && let Some(gs) = slot_groups.get(&s.0)
+            {
+                for &g in gs {
+                    group_ok[g] = false;
+                }
+            }
+        });
+        for inst in &b.insts {
+            match *inst {
+                Inst::StackAddr { dst, slot, off } => {
+                    if !root_sa_vals.contains(&dst.0)
+                        && non_realign_sa_live.contains(&dst.0)
+                        && let Some(gs) = slot_groups.get(&slot.0)
+                    {
+                        for &g in gs {
+                            let (_, gh) = group_ranges[g];
+                            if has_neg_ptr_off || off < 0 || (off as u64) < gh {
+                                group_ok[g] = false;
+                            }
+                        }
+                    }
+                }
+                Inst::SlotLoad { ty, slot, off, .. } => {
+                    if let Some(gs) = slot_groups.get(&slot.0) {
+                        let lo = off as u64;
+                        let hi = lo.saturating_add(ty.bytes() as u64);
+                        for &g in gs {
+                            let (gl, gh) = group_ranges[g];
+                            if lo < gh && gl < hi {
+                                group_ok[g] = false;
+                            }
+                        }
+                    }
+                }
+                Inst::SlotStore { ty, slot, off, val } => {
+                    if let Some(gs) = slot_groups.get(&slot.0) {
+                        let lo = off as u64;
+                        let hi = lo.saturating_add(ty.bytes() as u64);
+                        for &g in gs {
+                            let (gl, gh) = group_ranges[g];
+                            if lo < gh && gl < hi {
+                                group_ok[g] = false;
+                            }
+                        }
+                    }
+                    if let Some((s, _, _)) = raw_sa[val.index()]
+                        && !temp_sa_slots.contains(&(slot.0, off))
+                        && let Some(gs) = slot_groups.get(&s.0)
+                    {
+                        for &g in gs {
+                            group_ok[g] = false;
+                        }
+                    }
+                }
+                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                    for (slot, off) in [(dst_slot, dst_off), (src_slot, src_off)] {
+                        if let Some(gs) = slot_groups.get(&slot.0) {
+                            let lo = off as u64;
+                            let hi = lo.saturating_add(len as u64);
+                            for &g in gs {
+                                let (gl, gh) = group_ranges[g];
+                                if lo < gh && gl < hi {
+                                    group_ok[g] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                Inst::Copy { dst, .. } | Inst::Bitcast { dst, .. }
+                    if raw_sa[dst.index()].is_some() || add_realign[dst.index()].is_some() => {}
+                Inst::IntBinImm { dst, op: IntBinOp::Add, .. } | Inst::IntBin { dst, op: IntBinOp::Add, .. }
+                    if add_realign[dst.index()].is_some() => {}
+                Inst::IntBinImm { dst, op: IntBinOp::And, .. } | Inst::IntBin { dst, op: IntBinOp::And, .. }
+                    if allowed_sa_use_vals.contains(&dst.0) => {}
+                _ => {
+                    inst.for_each_use(|v| {
+                        if let Some((s, _, _)) = raw_sa[v.index()]
+                            && let Some(gs) = slot_groups.get(&s.0)
+                        {
+                            for &g in gs {
+                                group_ok[g] = false;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    if !group_ok.iter().any(|&ok| ok) {
+        return 0;
+    }
+
+    // Step 6: Rewrite surviving aligned roots -> `StackAddr(slot, base_off)` (and `VecLoad`/`VecStore` ->
+    // `SlotLoad`/`SlotStore(Ty::V128)`), then clean up dead `raw_sa`/`add_realign` chain ops & write-only temp stores!
+    let mut rewrites = 0usize;
+    let mut root_sites: FxMap<(u32, usize), usize> = FxMap::default();
+    for (ri, r) in roots.iter().enumerate() {
+        if group_ok[r.group] {
+            root_sites.insert((r.bb.0, r.ii), ri);
+        }
+    }
+
+    for bi in 0..f.blocks.len() {
+        let bb_u32 = bi as u32;
+        let blk_needs = (0..f.blocks[bi].insts.len()).any(|ii| root_sites.contains_key(&(bb_u32, ii)))
+            || f.blocks[bi].insts.iter().any(|inst| match *inst {
+                Inst::VecLoad { ptr, .. } | Inst::VecStore { ptr, .. } => {
+                    aligned_origin[ptr.index()].is_some_and(|(g, _)| group_ok[g])
+                }
+                _ => false,
+            });
+        if !blk_needs {
+            continue;
+        }
+        let old = std::mem::take(&mut f.blocks[bi].insts);
+        let mut out = Vec::with_capacity(old.len() + 4);
+        for (ii, inst) in old.into_iter().enumerate() {
+            if let Some(&ri) = root_sites.get(&(bb_u32, ii)) {
+                let r = roots[ri];
+                if r.dst_ty == Ty::Ptr {
+                    out.push(Inst::StackAddr { dst: r.dst, slot: r.slot, off: r.base_off as i32 });
+                } else {
+                    let tmp = f.new_val(Ty::Ptr);
+                    out.push(Inst::StackAddr { dst: tmp, slot: r.slot, off: r.base_off as i32 });
+                    out.push(Inst::Bitcast { dst: r.dst, dst_ty: r.dst_ty, src: tmp });
+                }
+                rewrites += 1;
+                continue;
+            }
+            match inst {
+                Inst::VecLoad { dst, ptr, off }
+                    if aligned_origin[ptr.index()].is_some_and(|(g, _)| group_ok[g]) =>
+                {
+                    let (g, rel) = aligned_origin[ptr.index()].unwrap();
+                    let (slot, base_off, _) = groups[g];
+                    let eff = (base_off as i64 + rel + off as i64) as u32;
+                    out.push(Inst::SlotLoad { dst, ty: Ty::V128, slot, off: eff });
+                    rewrites += 1;
+                }
+                Inst::VecStore { ptr, off, val }
+                    if aligned_origin[ptr.index()].is_some_and(|(g, _)| group_ok[g]) =>
+                {
+                    let (g, rel) = aligned_origin[ptr.index()].unwrap();
+                    let (slot, base_off, _) = groups[g];
+                    let eff = (base_off as i64 + rel + off as i64) as u32;
+                    out.push(Inst::SlotStore { ty: Ty::V128, slot, off: eff, val });
+                    rewrites += 1;
+                }
+                other => out.push(other),
+            }
+        }
+        f.blocks[bi].insts = out;
+    }
+
+    // Step 7: Immediately clean dead realign-chain ops & unescaped write-only `temp_sa_slots` stores so the
+    // original `raw_p = StackAddr(slot, base_off)` dies BEFORE `compute_slot_esc_ranges` / `split_aggregate_slots`!
+    for _ in 0..4 {
+        let mut use_cnt = vec![0u32; f.val_ty.len()];
+        let mut slot_read: FxSet<(u32, u32)> = FxSet::default();
+        for b in &f.blocks {
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    if v.is_valid() {
+                        use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                    }
+                }
+            }
+            for inst in &b.insts {
+                inst.for_each_use(|v| {
+                    if v.is_valid() {
+                        use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                    }
+                });
+                if let Inst::SlotLoad { slot, off, .. } = *inst {
+                    slot_read.insert((slot.0, off));
+                }
+            }
+            b.term.for_each_use(|v| {
+                if v.is_valid() {
+                    use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                }
+            });
+        }
+        let mut removed = false;
+        for b in &mut f.blocks {
+            let before = b.insts.len();
+            b.insts.retain(|inst| match *inst {
+                Inst::SlotStore { slot, off, .. }
+                    if temp_sa_slots.contains(&(slot.0, off)) && !slot_read.contains(&(slot.0, off)) =>
+                {
+                    false
+                }
+                Inst::StackAddr { dst, .. }
+                    if (root_sa_vals.contains(&dst.0) || !non_realign_sa_live.contains(&dst.0))
+                        && use_cnt[dst.index()] == 0 =>
+                {
+                    false
+                }
+                Inst::Copy { dst, .. }
+                | Inst::Bitcast { dst, .. }
+                | Inst::IntBin { dst, .. }
+                | Inst::IntBinImm { dst, .. }
+                | Inst::SlotLoad { dst, .. }
+                    if chain_vals.contains(&dst.0) && use_cnt[dst.index()] == 0 =>
+                {
+                    false
+                }
+                _ => true,
+            });
+            if b.insts.len() != before {
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+
+    rewrites
 }
 
 /// Phase 1: Rewrites `Load`/`Store`/`MemCpy` through constant-offset `StackAddr` pointer trees (including
@@ -3723,7 +4639,8 @@ fn promote_uncaptured_escaped_fields(
                             || matches!(
                                 blk.term,
                                 Terminator::Jump(cont)
-                                    if cont.index() < nb
+                                    if cont.index() != 0
+                                        && cont.index() < nb
                                         && pred_cnt[cont.index()] == 1
                                         && !lpad_reach[cont.index()]
                                         && cont != bb
@@ -4008,7 +4925,8 @@ fn promote_uncaptured_escaped_fields(
         let lpad_cont_ok = matches!(
             f.blocks[bi].term,
             Terminator::Jump(cont)
-                if cont.index() < nb
+                if cont.index() != 0
+                    && cont.index() < nb
                     && pred_cnt[cont.index()] == 1
                     && !lpad_reach[cont.index()]
                     && cont != bb
@@ -5674,5 +6592,203 @@ mod tests {
             assert!(!f.blocks .iter() .flat_map(|b| &b.insts) .any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. })), "Case B must promote to 0 stack ops:\n{}", crate::dump::text(&f));
             assert!(!matches!(f.blocks[0].term, Terminator::BrIf { .. } | Terminator::BrICmpImm { .. }), "Case B must constant-fold the Ok (0) tag check and eliminate the panic branch:\n{}", crate::dump::text(&f));
         }
+    }
+
+    /// Wave 135 (`#4199`/`#4203` `base64-simd` `V256`):
+    /// Unobserved dynamic stack realignment `(StackAddr(s, 0) + 31) & !31` (including Stage-1 `ptr_slot`/
+    /// `s_raw`/`s_sum` temp slots + `VecStore`/`VecLoad`) MUST elide and promote value-only `V256` locals to
+    /// 0 stack bytes, while escaping `&Aligned64` locals (passed to external calls or observing `ptr & 63`)
+    /// MUST preserve dynamic 64-byte alignment bit-exact!
+    #[test]
+    fn wave135_elide_unobserved_stack_realign_v256_and_preserve_escaped_align64_live_jit() {
+        // Case 1: Stage-1 `fx.rs` `over_aligned` V256 (`size=32, align=32 -> 63B slot`) with `s_raw`/`s_sum`/
+        // `s_ptr` temp slots + `VecStore`/`VecLoad` -> MUST promote to 0 live stack slots!
+        let mut f_v256 = SsaFn::new(0, "_w135_realign_v256_promote".into());
+        let [b0, b1] = new_blocks(&mut f_v256);
+        let s_v256 = f_v256.new_slot(63, 16, 0);
+        let s_raw = f_v256.new_slot(8, 8, 64);
+        let s_sum = f_v256.new_slot(8, 8, 72);
+        let s_ptr = f_v256.new_slot(8, 8, 80);
+        f_v256.slots[s_v256.index()].escaped = true;
+        let [pin, pout, raw_p, ld_raw_p, p_al_ptr, p_use] = new_vals(&mut f_v256, Ty::Ptr);
+        let [raw_i, sum, ld_sum, mask_k, p_al] = new_vals(&mut f_v256, Ty::I64);
+        let [v0, v1, r0, r1] = new_vals(&mut f_v256, Ty::V128);
+        f_v256.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pin), (AbiReg::Gpr(1), Ty::Ptr, pout)];
+        f_v256.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: pin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: pout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::StackAddr { dst: raw_p, slot: s_v256, off: 0 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: s_raw, off: 0, val: raw_p },
+            Inst::SlotLoad { dst: ld_raw_p, ty: Ty::Ptr, slot: s_raw, off: 0 },
+            Inst::Bitcast { dst: raw_i, dst_ty: Ty::I64, src: ld_raw_p },
+            Inst::IntBinImm { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: raw_i, imm: 31 },
+            Inst::SlotStore { ty: Ty::I64, slot: s_sum, off: 0, val: sum },
+            Inst::SlotLoad { dst: ld_sum, ty: Ty::I64, slot: s_sum, off: 0 },
+            Inst::Const { dst: mask_k, ty: Ty::I64, val: !31u64 },
+            Inst::IntBin { dst: p_al, ty: Ty::I64, op: IntBinOp::And, lhs: ld_sum, rhs: mask_k },
+            Inst::Bitcast { dst: p_al_ptr, dst_ty: Ty::Ptr, src: p_al },
+            Inst::SlotStore { ty: Ty::Ptr, slot: s_ptr, off: 0, val: p_al_ptr },
+        ];
+        f_v256.blocks[b0.index()].term = Terminator::Jump(b1);
+        f_v256.blocks[b1.index()].insts = vec![
+            Inst::VecLoad { dst: v0, ptr: pin, off: 0 },
+            Inst::VecLoad { dst: v1, ptr: pin, off: 16 },
+            Inst::SlotLoad { dst: p_use, ty: Ty::Ptr, slot: s_ptr, off: 0 },
+            Inst::VecStore { ptr: p_use, off: 0, val: v0 },
+            Inst::VecStore { ptr: p_use, off: 16, val: v1 },
+            Inst::VecLoad { dst: r0, ptr: p_use, off: 0 },
+            Inst::VecLoad { dst: r1, ptr: p_use, off: 16 },
+            Inst::VecStore { ptr: pout, off: 0, val: r1 },
+            Inst::VecStore { ptr: pout, off: 16, val: r0 },
+        ];
+        f_v256.blocks[b1.index()].term = Terminator::Ret(vec![]);
+
+        assert!(run(&mut f_v256) > 0, "SROA must elide unobserved V256 dynamic realign!");
+        crate::mem2reg::run(&mut f_v256);
+        f_v256.verify().unwrap();
+        assert!(
+            !f_v256.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::StackAddr { .. })),
+            "value-only V256 realign must leave zero StackAddr!\n{}",
+            crate::dump::text(&f_v256)
+        );
+        assert!(
+            f_v256.slots.iter().all(|sl| sl.dead),
+            "value-only V256 + temp slots must all be dead!\n{}",
+            crate::dump::text(&f_v256)
+        );
+
+        // Case 2 (Hostile Negative 1): Escaped `&Aligned64` passed to external Call MUST keep dynamic alignment!
+        let mut f_esc = SsaFn::new(1, "_w135_realign_esc_call_neg".into());
+        let eb0 = f_esc.new_block();
+        let s_al = f_esc.new_slot(127, 16, 0);
+        f_esc.slots[s_al.index()].escaped = true;
+        let [eraw, epal] = new_vals(&mut f_esc, Ty::Ptr);
+        let [ei, esum, emask, eand] = new_vals(&mut f_esc, Ty::I64);
+        f_esc.blocks[eb0.index()].insts = vec![
+            Inst::StackAddr { dst: eraw, slot: s_al, off: 0 },
+            Inst::Bitcast { dst: ei, dst_ty: Ty::I64, src: eraw },
+            Inst::IntBinImm { dst: esum, ty: Ty::I64, op: IntBinOp::Add, lhs: ei, imm: 63 },
+            Inst::Const { dst: emask, ty: Ty::I64, val: !63u64 },
+            Inst::IntBin { dst: eand, ty: Ty::I64, op: IntBinOp::And, lhs: esum, rhs: emask },
+            Inst::Bitcast { dst: epal, dst_ty: Ty::Ptr, src: eand },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, epal)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_esc.blocks[eb0.index()].term = Terminator::Ret(vec![]);
+        run(&mut f_esc);
+        f_esc.verify().unwrap();
+        assert!(
+            f_esc.blocks[0].insts.iter().any(|i| matches!(i, Inst::IntBin { op: IntBinOp::And, .. })),
+            "escaped &Aligned64 passed to Call MUST keep dynamic alignment!"
+        );
+
+        // Case 3 (Hostile Negative 2): Observing `ptr as usize & 63` MUST preserve dynamic alignment and return 0!
+        let mut f_obs = SsaFn::new(2, "_w135_realign_obs_align64".into());
+        let ob0 = f_obs.new_block();
+        let s_obs = f_obs.new_slot(127, 16, 0);
+        f_obs.slots[s_obs.index()].escaped = true;
+        let oraw = f_obs.new_val(Ty::Ptr);
+        let [oi, osum, omask, oand, orem] = new_vals(&mut f_obs, Ty::I64);
+        f_obs.blocks[ob0.index()].insts = vec![
+            Inst::StackAddr { dst: oraw, slot: s_obs, off: 0 },
+            Inst::Bitcast { dst: oi, dst_ty: Ty::I64, src: oraw },
+            Inst::IntBinImm { dst: osum, ty: Ty::I64, op: IntBinOp::Add, lhs: oi, imm: 63 },
+            Inst::Const { dst: omask, ty: Ty::I64, val: !63u64 },
+            Inst::IntBin { dst: oand, ty: Ty::I64, op: IntBinOp::And, lhs: osum, rhs: omask },
+            Inst::IntBinImm { dst: orem, ty: Ty::I64, op: IntBinOp::And, lhs: oand, imm: 63 },
+        ];
+        f_obs.blocks[ob0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, orem)]);
+        run(&mut f_obs);
+        f_obs.verify().unwrap();
+        assert!(
+            f_obs.blocks[0].insts.iter().any(|i| matches!(i, Inst::IntBin { op: IntBinOp::And, .. })),
+            "alignment-observing (ptr & 63) MUST NOT elide dynamic alignment!"
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf_v = crate::emit_a64::compile_fn(&f_v256).expect("compile _w135_realign_v256_promote");
+            let nf_o = crate::emit_a64::compile_fn(&f_obs).expect("compile _w135_realign_obs_align64");
+            let jit = jit_load_natives(vec![
+                ("_w135_realign_v256_promote", nf_v),
+                ("_w135_realign_obs_align64", nf_o),
+            ]);
+            let fv: extern "C" fn(*const u8, *mut u8) = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w135_realign_v256_promote")).unwrap() as usize)
+            };
+            let inp: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+            let mut out = [0u8; 32];
+            fv(inp.as_ptr(), out.as_mut_ptr());
+            assert_eq!(&out[..16], &inp[16..]);
+            assert_eq!(&out[16..], &inp[..16]);
+
+            let fo: extern "C" fn() -> u64 = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w135_realign_obs_align64")).unwrap() as usize)
+            };
+            assert_eq!(fo(), 0, "dynamically aligned 64B local MUST have (ptr & 63) == 0 at runtime!");
+        }
+
+        // Case 4: Monolithic `lift.rs` frame slot (`s2172` shape in `base64-simd::decode_simd<SSSE3>`) where
+        // `ptr_slot`, `s_raw`, `s_sum`, `mask_k` live below `min_addr_off`, dead `StackAddr`s sit in write-only
+        // temps, and two non-overlapping `V256` buffers live at `off=2960` & `off=3024` inside ONE slot!
+        let mut f_mono = SsaFn::new(3, "_w135_realign_monolithic_s2172".into());
+        let mb0 = f_mono.new_block();
+        let sm = f_mono.new_slot(4096, 16, 0);
+        f_mono.slots[sm.index()].escaped = true;
+        let [mpin, mpout, dead_sa, sa0, sa1, p0, p1] = new_vals(&mut f_mono, Ty::Ptr);
+        let [mk, r0, a0, s0_ld, m0_ld, al0, r1, a1, s1_ld, m1_ld, al1, w0, w1, ld0, ld1] =
+            new_vals(&mut f_mono, Ty::I64);
+        f_mono.params = vec![(AbiReg::Gpr(0), Ty::Ptr, mpin), (AbiReg::Gpr(1), Ty::Ptr, mpout)];
+        f_mono.blocks[mb0.index()].insts = vec![
+            Inst::Param { dst: mpin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: mpout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::StackAddr { dst: dead_sa, slot: sm, off: 2320 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: sm, off: 1856, val: dead_sa },
+            Inst::Const { dst: mk, ty: Ty::I64, val: !31u64 },
+            Inst::SlotStore { ty: Ty::I64, slot: sm, off: 1864, val: mk },
+            Inst::StackAddr { dst: sa0, slot: sm, off: 2960 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: sm, off: 2024, val: sa0 },
+            Inst::SlotLoad { dst: r0, ty: Ty::I64, slot: sm, off: 2024 },
+            Inst::IntBinImm { dst: a0, ty: Ty::I64, op: IntBinOp::Add, lhs: r0, imm: 31 },
+            Inst::SlotStore { ty: Ty::I64, slot: sm, off: 2032, val: a0 },
+            Inst::SlotLoad { dst: s0_ld, ty: Ty::I64, slot: sm, off: 2032 },
+            Inst::SlotLoad { dst: m0_ld, ty: Ty::I64, slot: sm, off: 1864 },
+            Inst::IntBin { dst: al0, ty: Ty::I64, op: IntBinOp::And, lhs: s0_ld, rhs: m0_ld },
+            Inst::SlotStore { ty: Ty::I64, slot: sm, off: 184, val: al0 },
+            Inst::StackAddr { dst: sa1, slot: sm, off: 3024 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: sm, off: 2040, val: sa1 },
+            Inst::SlotLoad { dst: r1, ty: Ty::I64, slot: sm, off: 2040 },
+            Inst::IntBinImm { dst: a1, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, imm: 31 },
+            Inst::SlotStore { ty: Ty::I64, slot: sm, off: 2048, val: a1 },
+            Inst::SlotLoad { dst: s1_ld, ty: Ty::I64, slot: sm, off: 2048 },
+            Inst::SlotLoad { dst: m1_ld, ty: Ty::I64, slot: sm, off: 1864 },
+            Inst::IntBin { dst: al1, ty: Ty::I64, op: IntBinOp::And, lhs: s1_ld, rhs: m1_ld },
+            Inst::SlotStore { ty: Ty::I64, slot: sm, off: 208, val: al1 },
+            Inst::Load { dst: w0, ty: Ty::I64, ptr: mpin, off: 0 },
+            Inst::Load { dst: w1, ty: Ty::I64, ptr: mpin, off: 8 },
+            Inst::SlotLoad { dst: p0, ty: Ty::Ptr, slot: sm, off: 184 },
+            Inst::SlotLoad { dst: p1, ty: Ty::Ptr, slot: sm, off: 208 },
+            Inst::Store { ty: Ty::I64, ptr: p0, off: 0, val: w0 },
+            Inst::Store { ty: Ty::I64, ptr: p1, off: 0, val: w1 },
+            Inst::Load { dst: ld0, ty: Ty::I64, ptr: p0, off: 0 },
+            Inst::Load { dst: ld1, ty: Ty::I64, ptr: p1, off: 0 },
+            Inst::Store { ty: Ty::I64, ptr: mpout, off: 0, val: ld1 },
+            Inst::Store { ty: Ty::I64, ptr: mpout, off: 8, val: ld0 },
+        ];
+        f_mono.blocks[mb0.index()].term = Terminator::Ret(vec![]);
+        assert!(run(&mut f_mono) > 0, "monolithic s2172 V256 realign MUST elide!");
+        crate::mem2reg::run(&mut f_mono);
+        f_mono.verify().unwrap();
+        assert!(
+            f_mono.slots.iter().all(|sl| sl.dead),
+            "monolithic 4096B s2172 frame slot must dissolve to 0 live stack slots!\n{}",
+            crate::dump::text(&f_mono)
+        );
     }
 }

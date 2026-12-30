@@ -8,6 +8,7 @@
 
 pub mod ast;
 pub mod bodies;
+pub mod brace_index;
 pub mod classes;
 pub mod cpu;
 pub mod deep;
@@ -28,6 +29,7 @@ use concorde_gpu::MetalContext;
 /// a second cold, `tests/compile_time.rs`), with the scan, ops and compaction libraries it uses declared. Idempotent.
 pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     concorde_gpu::compact::register(ctx)?;
+    concorde_gpu::radix::register(ctx)?;
     for spec in specs() {
         ctx.add_libraries(&[spec])?;
     }
@@ -54,6 +56,11 @@ fn build_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
             label: "concorde-syntax/tokens",
             sources: src(vec![("header", header), ("tokens.metal", include_str!("../shaders/tokens.metal"))]),
             kernels: tree::KERNELS,
+        },
+        concorde_gpu::LibrarySpec {
+            label: "concorde-syntax/brace_index",
+            sources: src(vec![("header", header), ("brace_index.metal", include_str!("../shaders/brace_index.metal"))]),
+            kernels: brace_index::KERNELS,
         },
         concorde_gpu::LibrarySpec {
             label: "concorde-syntax/parse",

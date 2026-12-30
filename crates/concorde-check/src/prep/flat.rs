@@ -3,9 +3,7 @@
 //! `preflat.rs`) into the batch. `prepare_flat_ahead` does the same with the expander read only, beside the tables'
 //! serial tail, and can put the front's body records onto the bodies there too.
 
-use super::bodies::{
-    BodyBatch, BodySrc, fingerprint, on_threads, par_body_leaf_chunks, par_index_on, progress, why,
-};
+use super::bodies::{BodyBatch, BodySrc, fingerprint, on_threads, par_index_on, progress, why};
 use super::{WorldRefs, flatten, ms};
 use crate::ast::{Body, k};
 use concorde_expand::driver::Expander;
@@ -124,7 +122,7 @@ pub fn prepare_flat_ahead(
     if let (Some((br, merged_old)), Some(leaf_rec)) = (records, leaf_rec.as_ref()) {
         let _span = concorde_cpu::trace::span("prep: records onto the flat bodies (beside the tables)");
         let t = Instant::now();
-        let parts = par_body_leaf_chunks(true, &mut flat.out.bodies, &flat.leaf_of, 128, threads, |_, bs, ls, buf| {
+        let parts = par_body_leaf_lpt(&mut flat.out.bodies, &flat.leaf_of, threads, |bs, ls, buf| {
             bs.iter_mut()
                 .zip(ls.iter().copied())
                 .map(|(b, leaf)| {
@@ -345,10 +343,59 @@ fn take(
     let block = if pre.is_some() { TAKE_BLOCK } else { FLATTEN_BLOCK };
     let n_blocks = n.div_ceil(block);
     if n_blocks > 0 {
+        let lpt = if pre.is_none() && n > 1 && threads > 1 {
+            plan_flatten_lpt(exr, defs_info, &picked)
+        } else {
+            FlattenLpt::default()
+        };
         let base = SendPtr(slots.buf.as_mut_ptr());
         let present = SendPtr(slots.present.as_mut_ptr());
+        let next_split = std::sync::atomic::AtomicUsize::new(0);
+        let next_giant = std::sync::atomic::AtomicUsize::new(0);
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let write_body = |i: usize, body: Body| {
+            // SAFETY: each pick index `i < n == capacity` is claimed exclusively once across split/giant/block queues.
+            unsafe {
+                base.get().add(i).write(body);
+                *present.get().add(i) = 1;
+            }
+        };
         let work = || {
+            loop {
+                let si = next_split.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if si >= lpt.split_tasks.len() {
+                    break;
+                }
+                let (ji, gi) = lpt.split_tasks[si];
+                let job = &lpt.split_jobs[ji];
+                let sub = flatten::flatten_child_group(exr, job.def, &job.groups[gi]);
+                job.done.lock().unwrap()[gi] = Some(sub);
+                if job.remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    let subs: Vec<flatten::SubFlat> =
+                        std::mem::take(&mut *job.done.lock().unwrap()).into_iter().map(Option::unwrap).collect();
+                    if let Some(body) = flatten::flatten_fn_with_split(
+                        exr,
+                        job.fnode,
+                        job.leaf,
+                        job.def,
+                        job.container,
+                        job.first_child,
+                        &subs,
+                    ) {
+                        write_body(job.pick_idx, body);
+                    }
+                }
+            }
+            loop {
+                let gi = next_giant.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if gi >= lpt.giants.len() {
+                    break;
+                }
+                let i = lpt.giants[gi];
+                if let Some(body) = fresh(&picked[i]) {
+                    write_body(i, body);
+                }
+            }
             loop {
                 let bi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if bi >= n_blocks {
@@ -358,6 +405,10 @@ fn take(
                 let hi = (lo + block).min(n);
                 let (mut taken_n, mut missed_n) = (0usize, 0usize);
                 for (off, pk) in picked[lo..hi].iter().enumerate() {
+                    let i = lo + off;
+                    if lpt.is_special(i) {
+                        continue;
+                    }
                     let &(d, fnode, leaf) = pk;
                     let got = match pre {
                         Some(p) => match p.take_uncounted(fnode, leaf, d) {
@@ -385,12 +436,7 @@ fn take(
                         None => fresh(pk),
                     };
                     if let Some(body) = got {
-                        let i = lo + off;
-                        // SAFETY: each index `i` in `lo..hi` is exclusively owned by block `bi`, `< n == capacity`.
-                        unsafe {
-                            base.get().add(i).write(body);
-                            *present.get().add(i) = 1;
-                        }
+                        write_body(i, body);
                     }
                 }
                 if let Some(p) = pre {
@@ -398,7 +444,8 @@ fn take(
                 }
             }
         };
-        if threads.max(1).min(n_blocks) > 1 {
+        let total_units = n_blocks + lpt.giants.len() + lpt.split_tasks.len();
+        if threads.max(1).min(total_units) > 1 {
             on_threads(own, threads, &work);
         } else {
             work();
@@ -453,6 +500,193 @@ const FLATTEN_BLOCK: usize = 64;
 
 /// Defs per block of the pick (`prepare_flat`).
 const PICK_BLOCK: usize = 2048;
+
+/// Token-span prefilter before checking exact arena size for LPT giant flattening (`plan_flatten_lpt`).
+const GIANT_FLATTEN_TOKS: u32 = 1024;
+/// Minimum arena node count to isolate a body into the LPT giant flattening queue.
+const GIANT_FLATTEN_NODES: u32 = 2048;
+
+/// Multi-worker state for a single giant `E_MATCH` / `E_BLOCK` body whose child groups flatten in parallel.
+struct SplitJob {
+    pick_idx: usize,
+    def: u32,
+    fnode: u32,
+    leaf: u32,
+    container: u32,
+    first_child: u32,
+    groups: Vec<Vec<u32>>,
+    remaining: std::sync::atomic::AtomicUsize,
+    done: std::sync::Mutex<Vec<Option<flatten::SubFlat>>>,
+}
+
+/// LPT dispatch plan for from-scratch flattening: parallel giant-match/block child groups first, then LPT-sorted
+/// solo giant bodies, then normal `FLATTEN_BLOCK` sweeps skipping already-claimed indices.
+#[derive(Default)]
+struct FlattenLpt {
+    split_jobs: Vec<SplitJob>,
+    split_tasks: Vec<(usize, usize)>,
+    giants: Vec<usize>,
+    special_bits: Vec<u64>,
+}
+
+impl FlattenLpt {
+    #[inline]
+    fn is_special(&self, i: usize) -> bool {
+        let w = i >> 6;
+        w < self.special_bits.len() && ((self.special_bits[w] >> (i & 63)) & 1) != 0
+    }
+
+    fn mark_special(&mut self, i: usize, n: usize) {
+        if self.special_bits.is_empty() {
+            self.special_bits.resize(n.div_ceil(64), 0);
+        }
+        self.special_bits[i >> 6] |= 1u64 << (i & 63);
+    }
+}
+
+fn plan_flatten_lpt(exr: &Expander, defs_info: &[impl DefMeta], picked: &[(u32, u32, u32)]) -> FlattenLpt {
+    let mut plan = FlattenLpt::default();
+    let mut scored_giants: Vec<(u32, usize)> = Vec::new();
+    let mut scored_splits: Vec<(u32, usize)> = Vec::new();
+    let n = picked.len();
+    for (i, &(d, fnode, leaf)) in picked.iter().enumerate() {
+        let lo = exr.arena.tok_lo.get(leaf as usize).copied().unwrap_or(0);
+        let hi = exr.arena.tok_hi.get(leaf as usize).copied().unwrap_or(0);
+        if hi.saturating_sub(lo) < GIANT_FLATTEN_TOKS {
+            continue;
+        }
+        let Some(&root) = exr.body_root.get(&leaf) else { continue };
+        let sz = exr.arena.size.get(root as usize).copied().unwrap_or(0);
+        if sz < GIANT_FLATTEN_NODES {
+            continue;
+        }
+        let is_fn = !matches!(
+            defs_info.get(d as usize).map_or(0, DefMeta::def_kind),
+            dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD
+        );
+        if is_fn
+            && sz >= flatten::SPLIT_MIN_ARENA_NODES
+            && let Some(spec) = flatten::find_giant_split(exr, leaf)
+        {
+            let ng = spec.groups.len();
+            let ji = plan.split_jobs.len();
+            plan.split_jobs.push(SplitJob {
+                pick_idx: i,
+                def: d,
+                fnode,
+                leaf,
+                container: spec.container,
+                first_child: spec.first_child,
+                groups: spec.groups,
+                remaining: std::sync::atomic::AtomicUsize::new(ng),
+                done: std::sync::Mutex::new((0..ng).map(|_| None).collect()),
+            });
+            scored_splits.push((sz, ji));
+            plan.mark_special(i, n);
+        } else {
+            scored_giants.push((sz, i));
+            plan.mark_special(i, n);
+        }
+    }
+    scored_splits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, ji) in scored_splits {
+        let ng = plan.split_jobs[ji].groups.len();
+        for gi in 0..ng {
+            plan.split_tasks.push((ji, gi));
+        }
+    }
+    scored_giants.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    plan.giants = scored_giants.into_iter().map(|x| x.1).collect();
+    plan
+}
+
+/// Builds node-budgeted contiguous chunk ranges and an LPT dispatch order (largest total AST nodes first, giant
+/// bodies `>= 2048` nodes isolated solo) for parallel GPU body record application.
+fn plan_record_chunks_lpt(bodies: &[Body]) -> (Vec<std::ops::Range<usize>>, Vec<usize>) {
+    const MAX_BODIES: usize = 128;
+    const MAX_NODES: usize = 16_384;
+    const GIANT_NODES: usize = 2048;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(bodies.len() / 64 + 8);
+    let mut costs: Vec<(usize, usize)> = Vec::with_capacity(bodies.len() / 64 + 8);
+    let (mut start, mut nodes) = (0usize, 0usize);
+    for (i, b) in bodies.iter().enumerate() {
+        let bl = b.len();
+        if bl >= GIANT_NODES {
+            if i > start {
+                let ci = ranges.len();
+                ranges.push(start..i);
+                costs.push((nodes, ci));
+            }
+            let ci = ranges.len();
+            ranges.push(i..i + 1);
+            costs.push((bl, ci));
+            start = i + 1;
+            nodes = 0;
+            continue;
+        }
+        if i > start && (i - start >= MAX_BODIES || nodes + bl > MAX_NODES) {
+            let ci = ranges.len();
+            ranges.push(start..i);
+            costs.push((nodes, ci));
+            start = i;
+            nodes = 0;
+        }
+        nodes += bl;
+    }
+    if bodies.len() > start {
+        let ci = ranges.len();
+        ranges.push(start..bodies.len());
+        costs.push((nodes, ci));
+    }
+    costs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let order = costs.into_iter().map(|x| x.1).collect();
+    (ranges, order)
+}
+
+/// Applies `f` to node-budgeted `(bodies, leaves)` chunks dispatched in LPT descending-cost order while returning
+/// per-chunk results in original chunk order.
+fn par_body_leaf_lpt<R: Send>(
+    bodies: &mut [Body],
+    leaves: &[u32],
+    threads: usize,
+    f: impl Fn(&mut [Body], &[u32], &mut Vec<(u32, u32)>) -> R + Sync,
+) -> Vec<R> {
+    if bodies.is_empty() {
+        return Vec::new();
+    }
+    let (ranges, order) = plan_record_chunks_lpt(bodies);
+    let n_chunks = ranges.len();
+    let n_threads = threads.max(1).min(n_chunks);
+    if n_threads == 1 {
+        let mut buf = Vec::with_capacity(256);
+        return ranges
+            .into_iter()
+            .map(|r| f(&mut bodies[r.clone()], &leaves[r], &mut buf))
+            .collect();
+    }
+    let bodies_ptr = SendPtr(bodies.as_mut_ptr());
+    let mut slots: Vec<Option<R>> = (0..n_chunks).map(|_| None).collect();
+    let slots_ptr = SendPtr(slots.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(true, n_threads, &|| {
+        let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
+        loop {
+            let oi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if oi >= n_chunks {
+                break;
+            }
+            let ci = order[oi];
+            let r = ranges[ci].clone();
+            // SAFETY: each `ci` is claimed strictly once via `order[oi]`, so `bodies[r]` and `slots[ci]` are disjoint.
+            let res = unsafe {
+                let bs = std::slice::from_raw_parts_mut(bodies_ptr.get().add(r.start), r.len());
+                f(bs, &leaves[r], &mut buf)
+            };
+            unsafe { *slots_ptr.get().add(ci) = Some(res) };
+        }
+    });
+    slots.into_iter().map(|s| s.expect("every LPT record chunk completed")).collect()
+}
 
 /// A raw pointer handed to a scoped thread.
 struct SendPtr<T>(*mut T);
@@ -596,5 +830,188 @@ mod tests {
             }
         }
         assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn wave136_record_chunks_lpt_isolates_giants_and_preserves_exact_order() {
+        use super::{par_body_leaf_lpt, plan_record_chunks_lpt};
+        use crate::ast::Body;
+
+        let sized = |def: u32, n: usize| Body { def, kind: vec![0; n], ..Default::default() };
+        let mut bodies = vec![
+            sized(0, 100),
+            sized(1, 200),
+            sized(2, 3000), // giant solo
+            sized(3, 150),
+            sized(4, 5000), // largest giant solo
+            sized(5, 50),
+        ];
+        let leaves: Vec<u32> = (10..16).collect();
+        let (ranges, order) = plan_record_chunks_lpt(&bodies);
+        assert_eq!(ranges, vec![0..2, 2..3, 3..4, 4..5, 5..6]);
+        // Dispatch order: chunk 3 (5000) -> chunk 1 (3000) -> chunk 0 (300) -> chunk 2 (150) -> chunk 4 (50).
+        assert_eq!(order, vec![3, 1, 0, 2, 4]);
+
+        let parts = par_body_leaf_lpt(&mut bodies, &leaves, 4, |bs, ls, _buf| {
+            bs.iter_mut()
+                .zip(ls.iter().copied())
+                .map(|(b, l)| {
+                    b.n_items = l;
+                    (b.def, l)
+                })
+                .collect::<Vec<_>>()
+        });
+        let flat: Vec<(u32, u32)> = parts.into_iter().flatten().collect();
+        assert_eq!(flat, vec![(0, 10), (1, 11), (2, 12), (3, 13), (4, 14), (5, 15)]);
+        assert_eq!(bodies.iter().map(|b| b.n_items).collect::<Vec<_>>(), leaves);
+    }
+
+    #[test]
+    fn wave136_take_lpt_and_split_match_matches_single_thread_bit_exact() {
+        use super::{Picks, plan_flatten_lpt, take};
+        use crate::ast::{NONE, k};
+        use concorde_expand::arena::Arena;
+        use concorde_expand::driver::{ExpandInput, Expander};
+        use concorde_expand::tok::{Source, Symbols, Toks};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::solve_cpu::world::DefInfo;
+
+        let push_a = |a: &mut Arena, kind: u16, parent: u32| -> usize {
+            let i = a.len();
+            a.head.push(kind as u32);
+            a.parent.push(parent);
+            a.size.push(1);
+            a.tok_lo.push(0);
+            a.tok_hi.push(0);
+            a.payload.push(NONE);
+            i
+        };
+        let close_a = |a: &mut Arena, i: usize| {
+            a.size[i] = (a.len() - i) as u32;
+        };
+
+        let mut src_bytes = Vec::new();
+        let mut toks = Toks::default();
+        let mut push_tok = |kind: u8, s: &str| -> u32 {
+            let idx = toks.kind.len() as u32;
+            let lo = src_bytes.len() as u32;
+            src_bytes.extend_from_slice(s.as_bytes());
+            let hi = src_bytes.len() as u32;
+            toks.kind.push(kind);
+            toks.flags.push(0);
+            toks.lo.push(lo);
+            toks.hi.push(hi);
+            toks.aux.push(NONE);
+            toks.ctx.push(0);
+            idx
+        };
+        let str_tok = push_tok(4, "\"hello\"");
+        let int_tok = push_tok(2, "7");
+
+        let mut a = Arena::default();
+        let mut picked = Vec::new();
+        let mut defs_info = Vec::new();
+        let mut body_roots = Vec::new();
+
+        // Body 0: small fn; Body 1: giant 72-arm E_MATCH (> 4096 arena nodes -> SplitJob); Body 2: small fn.
+        for bi in 0..3u32 {
+            let fnode = push_a(&mut a, k::FN, NONE);
+            let ps = push_a(&mut a, k::PARAMS, fnode as u32);
+            close_a(&mut a, ps);
+            let leaf = push_a(&mut a, k::FN_BODY, fnode as u32);
+            if bi == 1 {
+                a.tok_lo[leaf] = 0;
+                a.tok_hi[leaf] = 5000;
+            }
+            close_a(&mut a, leaf);
+            close_a(&mut a, fnode);
+
+            let root = push_a(&mut a, k::E_BLOCK, NONE);
+            let st = push_a(&mut a, k::STMT_EXPR, root as u32);
+            if bi == 1 {
+                let m = push_a(&mut a, k::E_MATCH, st as u32);
+                let sc = push_a(&mut a, k::E_LIT, m as u32);
+                a.payload[sc] = int_tok;
+                a.tok_lo[sc] = int_tok;
+                a.tok_hi[sc] = int_tok + 1;
+                close_a(&mut a, sc);
+                // 72 arms * ~60 nodes each = ~4320 arena nodes (>= SPLIT_MIN_ARENA_NODES = 4096).
+                for _ in 0..72 {
+                    let arm = push_a(&mut a, k::ARM, m as u32);
+                    let pat = push_a(&mut a, k::PAT_LIT, arm as u32);
+                    a.tok_lo[pat] = int_tok;
+                    a.tok_hi[pat] = int_tok + 1;
+                    close_a(&mut a, pat);
+                    let ablk = push_a(&mut a, k::E_BLOCK, arm as u32);
+                    for _ in 0..28 {
+                        let ast = push_a(&mut a, k::STMT_SEMI, ablk as u32);
+                        let lit = push_a(&mut a, k::E_LIT, ast as u32);
+                        a.payload[lit] = str_tok;
+                        a.tok_lo[lit] = str_tok;
+                        a.tok_hi[lit] = str_tok + 1;
+                        close_a(&mut a, lit);
+                        close_a(&mut a, ast);
+                    }
+                    close_a(&mut a, ablk);
+                    close_a(&mut a, arm);
+                }
+                close_a(&mut a, m);
+            } else {
+                let lit = push_a(&mut a, k::E_LIT, st as u32);
+                a.payload[lit] = int_tok;
+                a.tok_lo[lit] = int_tok;
+                a.tok_hi[lit] = int_tok + 1;
+                close_a(&mut a, lit);
+            }
+            close_a(&mut a, st);
+            close_a(&mut a, root);
+
+            body_roots.push((leaf as u32, root as u32));
+            picked.push((bi, fnode as u32, leaf as u32));
+            defs_info.push(DefInfo { kind: dk::FN, parent: NONE, name: 0, node: fnode as u32 });
+        }
+
+        let mut ex = Expander::new(ExpandInput {
+            src: Source::new(src_bytes),
+            syms: Symbols::new(vec![], vec![]),
+            toks,
+            arena: a,
+            crates: vec![],
+        });
+        for (leaf, root) in body_roots {
+            ex.body_root.insert(leaf, root);
+        }
+
+        let lpt = plan_flatten_lpt(&ex, &defs_info, &picked);
+        assert_eq!(lpt.split_jobs.len(), 1, "72-arm >4096-node E_MATCH must become a parallel SplitJob");
+        assert!(lpt.split_tasks.len() >= 2, "must spawn >= 2 parallel arm groups");
+
+        let seq = take(
+            true,
+            &ex,
+            None,
+            &defs_info,
+            Picks { out: Default::default(), picked: picked.clone(), deleg: vec![], leaves: vec![] },
+            None,
+            1,
+        );
+        let par = take(
+            true,
+            &ex,
+            None,
+            &defs_info,
+            Picks { out: Default::default(), picked, deleg: vec![], leaves: vec![] },
+            None,
+            4,
+        );
+        assert_eq!(seq.out.bodies.len(), 3);
+        assert_eq!(par.out.bodies.len(), 3);
+        assert_eq!(seq.leaf_of, par.leaf_of);
+        for (i, (sb, pb)) in seq.out.bodies.iter().zip(&par.out.bodies).enumerate() {
+            assert!(
+                super::super::preflat::same(sb, pb),
+                "body {i} differs between 1-thread and 4-thread LPT split take"
+            );
+        }
     }
 }

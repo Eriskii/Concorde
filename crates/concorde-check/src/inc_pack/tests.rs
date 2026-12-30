@@ -516,3 +516,125 @@ pub fn compute(x: u32, opt: Option<u32>) -> u32 {
         recheck_ms,
     );
 }
+
+#[test]
+fn wave136_checked_pack_sig_consts_roundtrip_and_version_guard() {
+    use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig};
+    use crate::typed::ClosT;
+    use concorde_resolve::consts::dk;
+
+    let mut tcx = base_tcx();
+    let usize_ty = ty::UINT0 + 5;
+    let sig_usize = fn_sig(&mut tcx, &[], usize_ty);
+    tcx.freeze();
+
+    let mut w = empty_world(4);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 1), def(dk::FN, 0, 2), def(dk::FN, 0, 3)];
+    w.ty_of[1] = sig_usize;
+    w.ty_of[2] = sig_usize;
+    w.ty_of[3] = sig_usize;
+    let mut f = empty_facts(&w);
+    f.sig_consts = vec![(1, 77), (2, 12)];
+
+    let mut tb1 = TypedBody {
+        body: Ast::fn_lit(1, 4, false).0,
+        def: 1,
+        ty: vec![usize_ty; 4],
+        pexp: vec![0; 4],
+        bm: vec![0; 4],
+        ret: usize_ty,
+        ..Default::default()
+    };
+    tb1.closures.push(ClosT {
+        def: 11,
+        node: 2,
+        kind: 0,
+        caps: vec![],
+        ty: usize_ty,
+        params: vec![],
+        ret: usize_ty,
+    });
+    let tb2 = TypedBody {
+        body: Ast::fn_lit(2, 16, false).0,
+        def: 2,
+        ty: vec![usize_ty; 4],
+        pexp: vec![0; 4],
+        bm: vec![0; 4],
+        ret: usize_ty,
+        ..Default::default()
+    };
+
+    // Insert keys in opposite orders across two maps and verify deterministic blob encoding.
+    let mut map_a: FxMap<(u32, u32), Arc<TypedBody>> = FxMap::default();
+    map_a.insert((2, 12), Arc::new(tb2.clone()));
+    map_a.insert((1, 77), Arc::new(tb1.clone()));
+    let mut map_b: FxMap<(u32, u32), Arc<TypedBody>> = FxMap::default();
+    map_b.insert((1, 77), Arc::new(tb1.clone()));
+    map_b.insert((2, 12), Arc::new(tb2.clone()));
+
+    let blob_a = encode_sig_consts_blob(&map_a);
+    let blob_b = encode_sig_consts_blob(&map_b);
+    assert_eq!(blob_a, blob_b, "encode_sig_consts_blob must be key-order deterministic");
+    let decoded_blob = decode_sig_consts_blob(&blob_a).expect("decode_sig_consts_blob");
+    assert_eq!(decoded_blob.len(), 2);
+    assert_typed_body_eq(&decoded_blob[&(1, 77)], &tb1, "blob (1, 77)");
+    assert_typed_body_eq(&decoded_blob[&(2, 12)], &tb2, "blob (2, 12)");
+    assert!(decode_sig_consts_blob(&blob_a[..blob_a.len() - 1]).is_err(), "truncated blob must fail");
+    let mut trailing = blob_a.clone();
+    trailing.push(0);
+    assert!(decode_sig_consts_blob(&trailing).is_err(), "trailing bytes in blob must fail");
+
+    let sig_arc = Arc::new(map_a);
+    let stamps = vec![CrateStamp { krate: 0, name: "sig_pack_test".into(), edition: 2021, fingerprint: 0x42 }];
+    let pack = CheckedPack::new("aarch64-apple-darwin", stamps.clone(), f, w, tcx, vec![], vec![])
+        .with_sig_consts(Arc::clone(&sig_arc));
+    assert_eq!(pack.next_closure_def, 12, "closure inside sig_const must advance next_closure_def");
+
+    let bytes = pack.to_bytes();
+    assert_eq!(bytes, pack.to_bytes(), "CheckedPack::to_bytes must be deterministic");
+
+    // Verify `save_parts_with_sig_consts` emits bit-identical bytes to `CheckedPack::to_bytes`.
+    let path = std::env::temp_dir().join(format!("concorde_w136_sig_pack_{}.cpack", std::process::id()));
+    CheckedPack::save_parts_with_sig_consts(
+        &path,
+        &pack.target,
+        &pack.crates,
+        &pack.facts,
+        &pack.world,
+        &pack.tcx,
+        &pack.entries,
+        &sig_arc,
+        pack.prefix_defs,
+    )
+    .expect("save_parts_with_sig_consts");
+    let disk_bytes = std::fs::read(&path).expect("read saved pack");
+    assert_eq!(disk_bytes, bytes, "save_parts_with_sig_consts must match CheckedPack::to_bytes bit-for-bit");
+
+    let loaded = CheckedPack::load(&path).expect("load pack");
+    let loaded_trusted = CheckedPack::load_trusted(&path).expect("load_trusted pack");
+    let _ = std::fs::remove_file(&path);
+    for (label, lp) in [("load", &loaded), ("load_trusted", &loaded_trusted)] {
+        assert_eq!(lp.next_closure_def, 12, "{label}: next_closure_def");
+        assert_eq!(lp.sig_consts.len(), 2, "{label}: sig_consts.len");
+        assert_typed_body_eq(&lp.sig_consts[&(1, 77)], &tb1, label);
+        assert_typed_body_eq(&lp.sig_consts[&(2, 12)], &tb2, label);
+    }
+
+    // Restore directly into a `Session` with O(1) `Arc::clone`.
+    let mut sess = crate::session::Session::new(&loaded.facts, &loaded.world);
+    sess.sig_consts = Arc::clone(&loaded.sig_consts);
+    assert!(sess.sig_consts.contains_key(&(1, 77)));
+    assert!(sess.sig_consts.contains_key(&(2, 12)));
+
+    // Stale PACK_VERSION = 3 must be rejected cleanly (even with recomputed/bypassed checksum).
+    let mut old_ver = bytes.clone();
+    old_ver[PACK_MAGIC.len()..PACK_MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
+    let err = CheckedPack::from_bytes_trusted(&old_ver).err().expect("v3 pack must be rejected");
+    assert!(err.contains("unsupported version 3"), "unexpected version error: {err}");
+
+    // Flipping a byte inside the trailing sig_consts section must fail checksum.
+    let mut bad_sig = bytes.clone();
+    let idx = bad_sig.len() - 12;
+    bad_sig[idx] ^= 0xFF;
+    assert!(CheckedPack::from_bytes(&bad_sig).is_err(), "corrupted sig_consts section must fail checksum");
+}

@@ -205,9 +205,13 @@ enum ExprKey {
     Bitcast(Ty, Val),
     PtrIdx(Val, Val, u8),
     VecSplat(VecElem, Val),
+    VecConst(u64, u64),
     VecBin(VecElem, VecBinOp, Val, Val),
     VecUn(VecElem, VecUnOp, Val),
     VecBsl(Val, Val, Val),
+    VecTbl(Val, Val),
+    VecExtract(VecElem, Ty, Val, u8),
+    VecExt(Val, Val, u8),
     /// Dominator-scoped load from immutable memory (`GlobalKind::Rodata` or Rust freeze `&T` `PARAM_READONLY`).
     RoLoad(crate::mem_opt::MemBase, i64, Ty),
     /// Dominator-scoped indexed load from immutable memory (`Rodata` or `PARAM_READONLY`).
@@ -282,6 +286,28 @@ pub(crate) fn is_cheap_a64_imm(ty: Ty, op: IntBinOp, c: u64) -> bool {
 }
 
 #[inline]
+fn is_commutative_vec(op: VecBinOp) -> bool {
+    matches!(
+        op,
+        VecBinOp::Add
+            | VecBinOp::Mul
+            | VecBinOp::And
+            | VecBinOp::Or
+            | VecBinOp::Xor
+            | VecBinOp::MinS
+            | VecBinOp::MaxS
+            | VecBinOp::MinU
+            | VecBinOp::MaxU
+            | VecBinOp::CmEq
+            | VecBinOp::AbsDiffU
+            | VecBinOp::AbsDiffS
+            | VecBinOp::AddSatS
+            | VecBinOp::AddSatU
+            | VecBinOp::AvgU
+    )
+}
+
+#[inline]
 fn expr_key(inst: &Inst) -> Option<ExprKey> {
     Some(match *inst {
         Inst::Const { ty, val, .. } => ExprKey::Const(ty, val & ty.mask_u64()),
@@ -317,9 +343,16 @@ fn expr_key(inst: &Inst) -> Option<ExprKey> {
         Inst::Bitcast { dst_ty, src, .. } => ExprKey::Bitcast(dst_ty, src),
         Inst::PtrIdx { base, idx, scale, .. } => ExprKey::PtrIdx(base, idx, scale),
         Inst::VecSplat { elem, src, .. } => ExprKey::VecSplat(elem, src),
-        Inst::VecBin { elem, op, lhs, rhs, .. } => ExprKey::VecBin(elem, op, lhs, rhs),
+        Inst::VecConst { lo, hi, .. } => ExprKey::VecConst(lo, hi),
+        Inst::VecBin { elem, op, lhs, rhs, .. } => {
+            let (a, b) = if is_commutative_vec(op) && rhs < lhs { (rhs, lhs) } else { (lhs, rhs) };
+            ExprKey::VecBin(elem, op, a, b)
+        }
         Inst::VecUn { elem, op, src, .. } => ExprKey::VecUn(elem, op, src),
         Inst::VecBsl { mask, tval, fval, .. } => ExprKey::VecBsl(mask, tval, fval),
+        Inst::VecTbl { table, idx, .. } => ExprKey::VecTbl(table, idx),
+        Inst::VecExtract { dst_ty, elem, vec, lane, .. } => ExprKey::VecExtract(elem, dst_ty, vec, lane),
+        Inst::VecExt { lo, hi, amt, .. } => ExprKey::VecExt(lo, hi, amt),
         _ => return None,
     })
 }
@@ -2923,6 +2956,8 @@ enum DefInfo {
     VecExtract(VecElem, Val, u8),
     VecInsert(VecElem, Val, u8, Val),
     VecSplat(VecElem, Val),
+    VecConst(u64, u64),
+    VecNot(Val),
     VecDup64,
 }
 
@@ -2937,6 +2972,91 @@ impl DefInfo {
             _ => return None,
         };
         inst.address_step().map(|s| s.1)
+    }
+}
+
+#[inline]
+fn is_vec_dup64(defs: &[DefInfo], v: Val) -> bool {
+    match defs.get(v.index()).copied() {
+        Some(DefInfo::VecDup64 | DefInfo::VecSplat(..)) => true,
+        Some(DefInfo::VecConst(lo, hi)) => lo == hi,
+        _ => false,
+    }
+}
+
+#[inline]
+fn splat_int_const_u64(elem: VecElem, val: u64) -> Option<u64> {
+    match elem {
+        VecElem::I8 => Some(u64::from_le_bytes([val as u8; 8])),
+        VecElem::I16 => {
+            let w = val & 0xFFFF;
+            Some(w | (w << 16) | (w << 32) | (w << 48))
+        }
+        VecElem::I32 => {
+            let w = val & 0xFFFF_FFFF;
+            Some(w | (w << 32))
+        }
+        VecElem::I64 => Some(val),
+        VecElem::F32 | VecElem::F64 => None,
+    }
+}
+
+fn fold_vec_bin_const(
+    elem: VecElem,
+    op: VecBinOp,
+    al: u64,
+    ah: u64,
+    bl: u64,
+    bh: u64,
+) -> Option<(u64, u64)> {
+    match op {
+        VecBinOp::And => Some((al & bl, ah & bh)),
+        VecBinOp::Or => Some((al | bl, ah | bh)),
+        VecBinOp::Xor => Some((al ^ bl, ah ^ bh)),
+        VecBinOp::Add | VecBinOp::Sub => {
+            let is_add = op == VecBinOp::Add;
+            let fold64 = |a: u64, b: u64| -> Option<u64> {
+                match elem {
+                    VecElem::I8 => {
+                        let ab = a.to_le_bytes();
+                        let bb = b.to_le_bytes();
+                        let mut out = [0u8; 8];
+                        for i in 0..8 {
+                            out[i] = if is_add { ab[i].wrapping_add(bb[i]) } else { ab[i].wrapping_sub(bb[i]) };
+                        }
+                        Some(u64::from_le_bytes(out))
+                    }
+                    VecElem::I16 => {
+                        let mut out = 0u64;
+                        for i in 0..4 {
+                            let sh = i * 16;
+                            let x = ((a >> sh) & 0xFFFF) as u16;
+                            let y = ((b >> sh) & 0xFFFF) as u16;
+                            let r = if is_add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                            out |= (r as u64) << sh;
+                        }
+                        Some(out)
+                    }
+                    VecElem::I32 => {
+                        let lo = if is_add {
+                            (a as u32).wrapping_add(b as u32)
+                        } else {
+                            (a as u32).wrapping_sub(b as u32)
+                        };
+                        let hi = if is_add {
+                            ((a >> 32) as u32).wrapping_add((b >> 32) as u32)
+                        } else {
+                            ((a >> 32) as u32).wrapping_sub((b >> 32) as u32)
+                        };
+                        Some((lo as u64) | ((hi as u64) << 32))
+                    }
+                    VecElem::I64 => Some(if is_add { a.wrapping_add(b) } else { a.wrapping_sub(b) }),
+                    VecElem::F32 | VecElem::F64 => None,
+                }
+            };
+            Some((fold64(al, bl)?, fold64(ah, bh)?))
+        }
+        _ => None,
     }
 }
 
@@ -2978,21 +3098,16 @@ fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
             defs[dst.index()] = DefInfo::VecInsert(elem, vec, lane, val);
         }
         Inst::VecSplat { dst, elem, src } => defs[dst.index()] = DefInfo::VecSplat(elem, src),
-        Inst::VecBin { dst, lhs, rhs, .. }
-            if matches!(defs.get(lhs.index()), Some(DefInfo::VecDup64 | DefInfo::VecSplat(..)))
-                && matches!(defs.get(rhs.index()), Some(DefInfo::VecDup64 | DefInfo::VecSplat(..))) =>
-        {
+        Inst::VecConst { dst, lo, hi } => defs[dst.index()] = DefInfo::VecConst(lo, hi),
+        Inst::VecUn { dst, op: VecUnOp::Not, src, .. } => defs[dst.index()] = DefInfo::VecNot(src),
+        Inst::VecBin { dst, lhs, rhs, .. } if is_vec_dup64(defs, lhs) && is_vec_dup64(defs, rhs) => {
             defs[dst.index()] = DefInfo::VecDup64;
         }
-        Inst::VecUn { dst, src, .. }
-            if matches!(defs.get(src.index()), Some(DefInfo::VecDup64 | DefInfo::VecSplat(..))) =>
-        {
+        Inst::VecUn { dst, src, .. } if is_vec_dup64(defs, src) => {
             defs[dst.index()] = DefInfo::VecDup64;
         }
         Inst::VecBsl { dst, mask, tval, fval }
-            if matches!(defs.get(mask.index()), Some(DefInfo::VecDup64 | DefInfo::VecSplat(..)))
-                && matches!(defs.get(tval.index()), Some(DefInfo::VecDup64 | DefInfo::VecSplat(..)))
-                && matches!(defs.get(fval.index()), Some(DefInfo::VecDup64 | DefInfo::VecSplat(..))) =>
+            if is_vec_dup64(defs, mask) && is_vec_dup64(defs, tval) && is_vec_dup64(defs, fval) =>
         {
             defs[dst.index()] = DefInfo::VecDup64;
         }
@@ -6381,9 +6496,15 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         changed = true;
                     }
                 }
-                Inst::VecSplat { dst, elem: VecElem::I64, src } => {
-                    if let Some(DefInfo::VecExtract(VecElem::I64, vec, 0)) = defs.get(src.index()).copied()
-                        && matches!(defs.get(vec.index()).copied(), Some(DefInfo::VecDup64 | DefInfo::VecSplat(..)))
+                Inst::VecSplat { dst, elem, src } => {
+                    if let Some(DefInfo::Const(c)) = defs.get(src.index()).copied()
+                        && let Some(w) = splat_int_const_u64(elem, c)
+                    {
+                        inst = Inst::VecConst { dst, lo: w, hi: w };
+                        changed = true;
+                    } else if elem == VecElem::I64
+                        && let Some(DefInfo::VecExtract(VecElem::I64, vec, 0)) = defs.get(src.index()).copied()
+                        && is_vec_dup64(&defs, vec)
                     {
                         repl[dst.index()] = vec;
                         changed = true;
@@ -6391,7 +6512,18 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                     }
                 }
                 Inst::VecInsert { dst, elem, vec, lane, val } => {
-                    if let Some(DefInfo::VecExtract(e1, v1, l1)) = defs.get(val.index()).copied()
+                    if elem == VecElem::I64
+                        && lane <= 1
+                        && let (Some(DefInfo::VecConst(lo, hi)), Some(DefInfo::Const(c))) =
+                            (defs.get(vec.index()).copied(), defs.get(val.index()).copied())
+                    {
+                        inst = Inst::VecConst {
+                            dst,
+                            lo: if lane == 0 { c } else { lo },
+                            hi: if lane == 1 { c } else { hi },
+                        };
+                        changed = true;
+                    } else if let Some(DefInfo::VecExtract(e1, v1, l1)) = defs.get(val.index()).copied()
                         && e1 == elem
                         && l1 == lane
                     {
@@ -6426,6 +6558,14 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                 }
                 Inst::VecExtract { dst, dst_ty, elem, vec, lane } => {
                     match defs.get(vec.index()).copied() {
+                        Some(DefInfo::VecConst(lo, hi))
+                            if dst_ty.is_scalar_gpr() && !elem.is_float() && lane < elem.lanes() =>
+                        {
+                            let full = u128::from(lo) | (u128::from(hi) << 64);
+                            let val = ((full >> ((lane as u32) * elem.bits())) as u64) & dst_ty.mask_u64();
+                            inst = Inst::Const { dst, ty: dst_ty, val };
+                            changed = true;
+                        }
                         Some(DefInfo::VecInsert(e1, base, l1, val1)) if e1 == elem => {
                             if l1 == lane && f.val_ty(val1) == dst_ty {
                                 repl[dst.index()] = val1;
@@ -6440,6 +6580,155 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                             repl[dst.index()] = src;
                             changed = true;
                             continue;
+                        }
+                        _ => {}
+                    }
+                }
+                Inst::VecBin { dst, elem, op, lhs, rhs } => {
+                    let lc = match defs.get(lhs.index()).copied() {
+                        Some(DefInfo::VecConst(lo, hi)) => Some((lo, hi)),
+                        _ => None,
+                    };
+                    let rc = match defs.get(rhs.index()).copied() {
+                        Some(DefInfo::VecConst(lo, hi)) => Some((lo, hi)),
+                        _ => None,
+                    };
+                    if let (Some((al, ah)), Some((bl, bh))) = (lc, rc)
+                        && let Some((lo, hi)) = fold_vec_bin_const(elem, op, al, ah, bl, bh)
+                    {
+                        inst = Inst::VecConst { dst, lo, hi };
+                        changed = true;
+                    } else if lhs == rhs {
+                        match op {
+                            VecBinOp::Xor
+                            | VecBinOp::Sub
+                            | VecBinOp::AbsDiffU
+                            | VecBinOp::AbsDiffS
+                            | VecBinOp::SubSatS
+                            | VecBinOp::SubSatU => {
+                                inst = Inst::VecConst { dst, lo: 0, hi: 0 };
+                                changed = true;
+                            }
+                            VecBinOp::And
+                            | VecBinOp::Or
+                            | VecBinOp::MinS
+                            | VecBinOp::MinU
+                            | VecBinOp::MaxS
+                            | VecBinOp::MaxU
+                            | VecBinOp::AvgU => {
+                                repl[dst.index()] = lhs;
+                                changed = true;
+                                continue;
+                            }
+                            VecBinOp::CmEq | VecBinOp::CmGeS | VecBinOp::CmGeU if !elem.is_float() => {
+                                inst = Inst::VecConst { dst, lo: u64::MAX, hi: u64::MAX };
+                                changed = true;
+                            }
+                            VecBinOp::CmGtS | VecBinOp::CmLtS | VecBinOp::CmGtU if !elem.is_float() => {
+                                inst = Inst::VecConst { dst, lo: 0, hi: 0 };
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        let l0 = lc == Some((0, 0));
+                        let r0 = rc == Some((0, 0));
+                        let l1 = lc == Some((u64::MAX, u64::MAX));
+                        let r1 = rc == Some((u64::MAX, u64::MAX));
+                        match op {
+                            VecBinOp::And if l0 || r0 => {
+                                inst = Inst::VecConst { dst, lo: 0, hi: 0 };
+                                changed = true;
+                            }
+                            VecBinOp::And if r1 => {
+                                repl[dst.index()] = lhs;
+                                changed = true;
+                                continue;
+                            }
+                            VecBinOp::And if l1 => {
+                                repl[dst.index()] = rhs;
+                                changed = true;
+                                continue;
+                            }
+                            VecBinOp::Or if l1 || r1 => {
+                                inst = Inst::VecConst { dst, lo: u64::MAX, hi: u64::MAX };
+                                changed = true;
+                            }
+                            VecBinOp::Or | VecBinOp::Xor | VecBinOp::Add | VecBinOp::AddSatS | VecBinOp::AddSatU
+                                if r0 =>
+                            {
+                                repl[dst.index()] = lhs;
+                                changed = true;
+                                continue;
+                            }
+                            VecBinOp::Or | VecBinOp::Xor | VecBinOp::Add | VecBinOp::AddSatS | VecBinOp::AddSatU
+                                if l0 =>
+                            {
+                                repl[dst.index()] = rhs;
+                                changed = true;
+                                continue;
+                            }
+                            VecBinOp::Sub | VecBinOp::SubSatS | VecBinOp::SubSatU if r0 => {
+                                repl[dst.index()] = lhs;
+                                changed = true;
+                                continue;
+                            }
+                            VecBinOp::Mul if l0 || r0 => {
+                                inst = Inst::VecConst { dst, lo: 0, hi: 0 };
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Inst::VecUn { dst, op, src, .. } => match op {
+                    VecUnOp::Not => match defs.get(src.index()).copied() {
+                        Some(DefInfo::VecConst(lo, hi)) => {
+                            inst = Inst::VecConst { dst, lo: !lo, hi: !hi };
+                            changed = true;
+                        }
+                        Some(DefInfo::VecNot(inner)) => {
+                            repl[dst.index()] = inner;
+                            changed = true;
+                            continue;
+                        }
+                        _ => {}
+                    },
+                    VecUnOp::ShlImm(0) | VecUnOp::SShrImm(0) | VecUnOp::UShrImm(0) => {
+                        repl[dst.index()] = src;
+                        changed = true;
+                        continue;
+                    }
+                    _ => {}
+                },
+                Inst::VecBsl { dst, mask, tval, fval } => {
+                    if tval == fval {
+                        repl[dst.index()] = tval;
+                        changed = true;
+                        continue;
+                    }
+                    match defs.get(mask.index()).copied() {
+                        Some(DefInfo::VecConst(0, 0)) => {
+                            repl[dst.index()] = fval;
+                            changed = true;
+                            continue;
+                        }
+                        Some(DefInfo::VecConst(u64::MAX, u64::MAX)) => {
+                            repl[dst.index()] = tval;
+                            changed = true;
+                            continue;
+                        }
+                        Some(DefInfo::VecConst(ml, mh)) => {
+                            if let (Some(DefInfo::VecConst(tl, th)), Some(DefInfo::VecConst(fl, fh))) =
+                                (defs.get(tval.index()).copied(), defs.get(fval.index()).copied())
+                            {
+                                inst = Inst::VecConst {
+                                    dst,
+                                    lo: (tl & ml) | (fl & !ml),
+                                    hi: (th & mh) | (fh & !mh),
+                                };
+                                changed = true;
+                            }
                         }
                         _ => {}
                     }
@@ -18972,6 +19261,124 @@ mod tests {
             fsw(inp.as_ptr(), out.as_mut_ptr());
             assert_eq!(&out[..8], &inp[8..]);
             assert_eq!(&out[8..], &inp[..8]);
+        }
+    }
+
+    #[test]
+    fn wave136_vec_instcombine_and_cse_with_jit() {
+        // Exercises VecSplat(Const)->VecConst, VecBin constant/self/identity folds, VecUn(Not(Not(v)))->v,
+        // VecBsl(0, t, f)->f, VecExtract(VecConst)->Const, and dom_gvn CSE on VecTbl + VecExtract!
+        let mut f = SsaFn::new(0, "_w136_vec_ic_cse".into());
+        let b0 = f.new_block();
+        let [pin, ptbl, pout] = new_vals(&mut f, Ty::Ptr);
+        let [v, tbl, c0, c1, c_all, v_xor_self, v_or_0, v_and_all, v_n1, v_n2, v_bsl, t1, t2, sum] =
+            new_vals(&mut f, Ty::V128);
+        let [k_b, k_ff, e1, e2, ex_c, ret_v] = new_vals(&mut f, Ty::I64);
+        let [k8, k8_ff] = new_vals(&mut f, Ty::I8);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, pin),
+            (AbiReg::Gpr(1), Ty::Ptr, ptbl),
+            (AbiReg::Gpr(2), Ty::Ptr, pout),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: pin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: ptbl, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: pout, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::VecLoad { dst: v, ptr: pin, off: 0 },
+            Inst::VecLoad { dst: tbl, ptr: ptbl, off: 0 },
+            Inst::Const { dst: k8, ty: Ty::I8, val: 0x0F },
+            Inst::Const { dst: k8_ff, ty: Ty::I8, val: 0xFF },
+            Inst::VecSplat { dst: c0, elem: VecElem::I8, src: k8 },
+            Inst::VecSplat { dst: c_all, elem: VecElem::I8, src: k8_ff },
+            Inst::VecBin { dst: v_xor_self, elem: VecElem::I8, op: VecBinOp::Xor, lhs: v, rhs: v },
+            Inst::VecBin { dst: v_or_0, elem: VecElem::I8, op: VecBinOp::Or, lhs: v, rhs: v_xor_self },
+            Inst::VecBin { dst: v_and_all, elem: VecElem::I8, op: VecBinOp::And, lhs: v_or_0, rhs: c_all },
+            Inst::VecUn { dst: v_n1, elem: VecElem::I8, op: VecUnOp::Not, src: v_and_all },
+            Inst::VecUn { dst: v_n2, elem: VecElem::I8, op: VecUnOp::Not, src: v_n1 },
+            Inst::VecBsl { dst: v_bsl, mask: v_xor_self, tval: c_all, fval: v_n2 },
+            Inst::VecBin { dst: c1, elem: VecElem::I8, op: VecBinOp::And, lhs: v_bsl, rhs: c0 },
+            Inst::VecTbl { dst: t1, table: tbl, idx: c1 },
+            Inst::VecTbl { dst: t2, table: tbl, idx: c1 },
+            Inst::VecBin { dst: sum, elem: VecElem::I8, op: VecBinOp::Add, lhs: t1, rhs: t2 },
+            Inst::VecStore { ptr: pout, off: 0, val: sum },
+            Inst::VecExtract { dst: e1, dst_ty: Ty::I64, elem: VecElem::I64, vec: sum, lane: 0 },
+            Inst::VecExtract { dst: e2, dst_ty: Ty::I64, elem: VecElem::I64, vec: sum, lane: 0 },
+            Inst::VecExtract { dst: ex_c, dst_ty: Ty::I64, elem: VecElem::I64, vec: c0, lane: 1 },
+            Inst::IntBin { dst: k_b, ty: Ty::I64, op: IntBinOp::Xor, lhs: e1, rhs: e2 },
+            Inst::IntBin { dst: k_ff, ty: Ty::I64, op: IntBinOp::Add, lhs: k_b, rhs: ex_c },
+            Inst::Copy { dst: ret_v, ty: Ty::I64, src: k_ff },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+
+        assert!(run(&mut f, 3));
+        f.verify().unwrap();
+        assert_eq!(
+            f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VecTbl { .. })).count(),
+            1,
+            "duplicate VecTbl must be CSE'd!\n{}",
+            crate::dump::text(&f)
+        );
+        assert_eq!(
+            f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VecExtract { .. })).count(),
+            1,
+            "duplicate VecExtract(sum, 0) must CSE to 1 while VecExtract(VecConst) folds!\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(
+            !f.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::VecSplat { .. } | Inst::VecUn { .. } | Inst::VecBsl { .. })),
+            "VecSplat(const), Not(Not(v)), and VecBsl(0) must all fold!\n{}",
+            crate::dump::text(&f)
+        );
+        // Round 2 folds `Xor(e1, e1) -> 0` exposed by `VecExtract` CSE and DCEs `e1`!
+        assert!(run(&mut f, 3));
+        f.verify().unwrap();
+        assert!(
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecExtract { .. })),
+            "CSE-exposed Xor(e1, e1) -> 0 must allow DCE to remove the remaining VecExtract!\n{}",
+            crate::dump::text(&f)
+        );
+
+        // Negative guard: `F32` `CmEq(v, v)` MUST NOT fold to all-ones (NaN != NaN!).
+        let mut f_nan = SsaFn::new(1, "_w136_vec_f32_nan_neg".into());
+        let nb0 = f_nan.new_block();
+        let [npin, npout] = new_vals(&mut f_nan, Ty::Ptr);
+        let [nv, ncmp] = new_vals(&mut f_nan, Ty::V128);
+        f_nan.params = vec![(AbiReg::Gpr(0), Ty::Ptr, npin), (AbiReg::Gpr(1), Ty::Ptr, npout)];
+        f_nan.blocks[nb0.index()].insts = vec![
+            Inst::Param { dst: npin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: npout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::VecLoad { dst: nv, ptr: npin, off: 0 },
+            Inst::VecBin { dst: ncmp, elem: VecElem::F32, op: VecBinOp::CmEq, lhs: nv, rhs: nv },
+            Inst::VecStore { ptr: npout, off: 0, val: ncmp },
+        ];
+        f_nan.blocks[nb0.index()].term = Terminator::Ret(vec![]);
+        run(&mut f_nan, 3);
+        f_nan.verify().unwrap();
+        assert!(
+            f_nan.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { op: VecBinOp::CmEq, .. })),
+            "F32 CmEq(v, v) must NOT fold to all-ones because of NaN!"
+        );
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile _w136_vec_ic_cse");
+            let jit = jit_load_natives(vec![("_w136_vec_ic_cse", nf)]);
+            let fun: extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w136_vec_ic_cse")).unwrap() as usize)
+            };
+            let inp: [u8; 16] = std::array::from_fn(|i| (i as u8) + 0xA0);
+            let tbl_b: [u8; 16] = std::array::from_fn(|i| (i as u8) * 3 + 1);
+            let mut out = [0u8; 16];
+            let got = fun(inp.as_ptr(), tbl_b.as_ptr(), out.as_mut_ptr());
+            assert_eq!(got, 0x0F0F_0F0F_0F0F_0F0Fu64);
+            for i in 0..16 {
+                let want = tbl_b[(inp[i] & 0x0F) as usize].wrapping_mul(2);
+                assert_eq!(out[i], want);
+            }
         }
     }
 }

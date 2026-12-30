@@ -526,6 +526,16 @@ impl Cx<'_> {
         }
         let tl = self.tl(t)?;
         self.const_active.push(ckey.clone());
+        if let Some(v) = self.builtin_core_const(&key, tl.size) {
+            self.const_active.pop();
+            let v = Rc::new(v);
+            self.const_vals.insert(ckey, v.clone());
+            return Ok(v);
+        }
+        if self.ceval.need.is_some() {
+            self.const_active.pop();
+            return Err(NEEDED.into());
+        }
         let mode = std::mem::replace(&mut self.ceval.mode, true);
         let static_refs = self.static_refs.len();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -557,6 +567,25 @@ impl Cx<'_> {
         self.share_const(&key, Ok(&v));
         self.const_vals.insert(ckey, v.clone());
         Ok(v)
+    }
+
+    /// Direct const-eval shortcut for pure type-layout associated constants in `core::mem::SizedTypeProperties`
+    /// (`SIZE`, `ALIGN`, `ALIGNMENT`, `IS_ZST`, `MAX_SLICE_LEN`): computes the value straight from `self.tl(args[0])`
+    /// without spinning up the scratch interpreter or needing the `core` trait body in `Session` (pack-only dirty
+    /// lowering).
+    fn builtin_core_const(&mut self, key: &Key, ret_size: u32) -> Option<CVal> {
+        if key.kind != crate::inst::kind::ITEM || key.args.len() != 1 || !self.in_core_or_alloc(key.def) {
+            return None;
+        }
+        let name = self.name_str(key.def);
+        if !matches!(name, "SIZE" | "ALIGN" | "ALIGNMENT" | "IS_ZST" | "MAX_SLICE_LEN") {
+            return None;
+        }
+        if !self.path_str(key.def).starts_with("core::mem::SizedTypeProperties::") {
+            return None;
+        }
+        let etl = self.tl(key.args[0]).ok()?;
+        sized_type_prop_cval(name, etl.l.size, etl.align, ret_size)
     }
 
     /// Runs `key` in the scratch module `m`, lowering each function only when the run first calls it (lowering
@@ -1740,5 +1769,58 @@ mod tests {
         let fn_def_args = tcx.intern_list(&[CONST_TAG | uneval_c]);
         let fn_def = tcx.mk(tk::FN_DEF, 1, fn_def_args);
         assert!(!unevaluated(&tcx, fn_def), "FN_DEF is always ZST regardless of const args");
+    }
+
+    #[test]
+    fn wave136_sized_type_properties_const_eval_values() {
+        use super::sized_type_prop_cval;
+
+        let sz = sized_type_prop_cval("SIZE", 8, 8, 8).expect("SIZE for *const ()");
+        assert_eq!(sz.bytes, 8u64.to_le_bytes());
+        assert_eq!(sz.align, 8);
+        assert!(sz.ptrs.is_empty());
+
+        let al = sized_type_prop_cval("ALIGN", 64, 64, 8).expect("ALIGN for 64-byte aligned type");
+        assert_eq!(al.bytes, 64u64.to_le_bytes());
+        assert_eq!(al.align, 8);
+
+        let al_ty = sized_type_prop_cval("ALIGNMENT", 8, 16, 8).expect("ALIGNMENT");
+        assert_eq!(al_ty.bytes, 16u64.to_le_bytes());
+
+        let zst_t = sized_type_prop_cval("IS_ZST", 0, 1, 1).expect("IS_ZST true");
+        assert_eq!(zst_t.bytes, vec![1]);
+        assert_eq!(zst_t.align, 1);
+
+        let zst_f = sized_type_prop_cval("IS_ZST", 8, 8, 1).expect("IS_ZST false");
+        assert_eq!(zst_f.bytes, vec![0]);
+
+        let max_zst = sized_type_prop_cval("MAX_SLICE_LEN", 0, 1, 8).expect("MAX_SLICE_LEN for ZST");
+        assert_eq!(max_zst.bytes, u64::MAX.to_le_bytes());
+
+        let max_ptr = sized_type_prop_cval("MAX_SLICE_LEN", 8, 8, 8).expect("MAX_SLICE_LEN for 8B");
+        assert_eq!(max_ptr.bytes, ((i64::MAX as u64) / 8).to_le_bytes());
+
+        assert!(sized_type_prop_cval("SIZE", 8, 8, 4).is_none(), "wrong return width must fall through");
+        assert!(sized_type_prop_cval("IS_ZST", 0, 1, 8).is_none(), "wrong bool width must fall through");
+        assert!(sized_type_prop_cval("LAYOUT", 8, 8, 16).is_none(), "LAYOUT must fall through");
+    }
+}
+
+/// Pure `CVal` builder for `core::mem::SizedTypeProperties::{SIZE, ALIGN, ALIGNMENT, IS_ZST, MAX_SLICE_LEN}`.
+fn sized_type_prop_cval(name: &str, elem_size: u64, elem_align: u32, ret_size: u32) -> Option<CVal> {
+    match name {
+        "SIZE" if ret_size == 8 => Some(CVal { bytes: elem_size.to_le_bytes().to_vec(), align: 8, ptrs: vec![] }),
+        "ALIGN" | "ALIGNMENT" if ret_size == 8 => {
+            let a = elem_align.max(1) as u64;
+            Some(CVal { bytes: a.to_le_bytes().to_vec(), align: 8, ptrs: vec![] })
+        }
+        "IS_ZST" if ret_size == 1 => {
+            Some(CVal { bytes: vec![u8::from(elem_size == 0)], align: 1, ptrs: vec![] })
+        }
+        "MAX_SLICE_LEN" if ret_size == 8 => {
+            let v = if elem_size == 0 { u64::MAX } else { (i64::MAX as u64) / elem_size };
+            Some(CVal { bytes: v.to_le_bytes().to_vec(), align: 8, ptrs: vec![] })
+        }
+        _ => None,
     }
 }

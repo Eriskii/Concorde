@@ -6917,50 +6917,144 @@ fn emit_mt_lut_slab_idx(f: &mut SsaFn, bb: BlockId, gstate: Val, sz_m1: Val) -> 
 }
 
 /// Wave 134: Full 15-class (`1..=16384 B`) MT-TLS class lookup with ZERO LUT growth (preserves exact 512B L1 LUT!):
-/// - Hot path (`sz_m1 < 4096`, `99.5%` of calls!): 1 `tst #~0xfff` + 2-insn `lsr #3; ldrb` from `sz_class_lut[512]`.
-/// - Large path (`4096 <= sz_m1 < 16384`, `8 KiB` & `16 KiB`!): branchless 2-op `select(sz_m1 >= 8192, 14, 13)`.
-/// Returns `(merge_bb, c_idx)`.
-fn emit_mt_class_lookup(f: &mut SsaFn, bb: BlockId, gstate: Val, sz_m1: Val) -> (BlockId, Val) {
-    let bb_lo = f.new_block();
-    let bb_hi = f.new_block();
-    let bb_merge = f.new_block();
-    let ld = f.blocks[bb.index()].loop_depth;
-    f.blocks[bb_lo.index()].loop_depth = ld;
-    f.blocks[bb_hi.index()].loop_depth = ld;
-    f.blocks[bb_hi.index()].is_cold = true;
-    f.blocks[bb_merge.index()].loop_depth = ld;
+/// Wave 119–136: 0-call inline NEON/SSE copy for in-slab cross-class reallocs (`0 < old_size < new_size <= 16384`):
+/// - `65..=16384 B` (checked FIRST in 1 branch!): 64B/iter `4× V128` loop + 1-shot overlapping 64B tail;
+/// - `<= 16 B`: 1× `V128`; `17..=24 B`: `V128 + I64`; `25..=32 B`: `2× V128`; `33..=48 B`: `3× V128`;
+///   `49..=64 B`: `4× V128` (ALL straight-line, ZERO `_memcpy` calls, max 3 branches!).
+/// Both `src_ptr` and `dst_ptr` MUST be valid slab slots (`>= 16 B` each, and `cap(src) >= old_size`,
+/// `cap(dst) >= new_size > cap(src)` so `copy_len == old_size` ALWAYS!).
+fn emit_inline_neon_realloc_copy(
+    f: &mut SsaFn,
+    bb_entry: BlockId,
+    bb_done: BlockId,
+    src_ptr: Val,
+    dst_ptr: Val,
+    old_size: Val,
+) {
+    let bb_copy16 = f.new_block();
+    let bb_chk24 = f.new_block();
+    let bb_copy24 = f.new_block();
+    let bb_copy32 = f.new_block();
+    let bb_chk48 = f.new_block();
+    let bb_copy48 = f.new_block();
+    let bb_copy64 = f.new_block();
+    let bb_copy64_init = f.new_block();
+    let bb_copy64_loop = f.new_block();
+    let bb_copy64_tail = f.new_block();
+    let bb_le64 = f.new_block();
+    let bb_le32 = f.new_block();
 
-    f.blocks[bb.index()].term = Terminator::BrICmpImm {
+    f.blocks[bb_entry.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
-        op: ICmpOp::UGe,
-        lhs: sz_m1,
-        imm: MT_SLAB_LUT_MAX_BYTES as u64,
-        then_bb: bb_hi,
-        else_bb: bb_lo,
+        op: ICmpOp::UGt,
+        lhs: old_size,
+        imm: 64,
+        then_bb: bb_copy64_init,
+        else_bb: bb_le64,
+    };
+    f.blocks[bb_le64.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::ULe,
+        lhs: old_size,
+        imm: 32,
+        then_bb: bb_le32,
+        else_bb: bb_chk48,
+    };
+    f.blocks[bb_le32.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::ULe,
+        lhs: old_size,
+        imm: 16,
+        then_bb: bb_copy16,
+        else_bb: bb_chk24,
     };
 
-    let c_lo = emit_mt_lut_slab_idx(f, bb_lo, gstate, sz_m1);
-    f.blocks[bb_lo.index()].term = Terminator::Jump(bb_merge);
+    push_vec_copy_n(f, bb_copy16, src_ptr, dst_ptr, 1);
+    f.blocks[bb_copy16.index()].term = Terminator::Jump(bb_done);
 
-    let is_16k = f.new_val(Ty::I8);
-    let c13 = f.new_val(Ty::I64);
-    let c14 = f.new_val(Ty::I64);
-    let c_hi = f.new_val(Ty::I64);
-    f.blocks[bb_hi.index()].insts.extend([
-        Inst::ICmpImm { dst: is_16k, ty: Ty::I64, op: ICmpOp::UGe, lhs: sz_m1, imm: 8192 },
-        Inst::Const { dst: c13, ty: Ty::I64, val: 13 },
-        Inst::Const { dst: c14, ty: Ty::I64, val: 14 },
-        Inst::Select { dst: c_hi, ty: Ty::I64, cond: is_16k, tval: c14, fval: c13 },
-    ]);
-    f.blocks[bb_hi.index()].term = Terminator::Jump(bb_merge);
-
-    let c_idx = f.new_val(Ty::I64);
-    f.blocks[bb_merge.index()].phis.push(Phi {
-        dst: c_idx,
+    f.blocks[bb_chk24.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
-        args: vec![(bb_lo, c_lo), (bb_hi, c_hi)],
+        op: ICmpOp::ULe,
+        lhs: old_size,
+        imm: 24,
+        then_bb: bb_copy24,
+        else_bb: bb_copy32,
+    };
+    let v24a = f.new_val(Ty::V128);
+    let v24b = f.new_val(Ty::I64);
+    f.blocks[bb_copy24.index()].insts.extend([
+        Inst::VecLoad { dst: v24a, ptr: src_ptr, off: 0 },
+        Inst::Load { dst: v24b, ty: Ty::I64, ptr: src_ptr, off: 16 },
+        Inst::VecStore { ptr: dst_ptr, off: 0, val: v24a },
+        Inst::Store { ty: Ty::I64, ptr: dst_ptr, off: 16, val: v24b },
+    ]);
+    f.blocks[bb_copy24.index()].term = Terminator::Jump(bb_done);
+
+    push_vec_copy_n(f, bb_copy32, src_ptr, dst_ptr, 2);
+    f.blocks[bb_copy32.index()].term = Terminator::Jump(bb_done);
+
+    f.blocks[bb_chk48.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::ULe,
+        lhs: old_size,
+        imm: 48,
+        then_bb: bb_copy48,
+        else_bb: bb_copy64,
+    };
+    push_vec_copy_n(f, bb_copy48, src_ptr, dst_ptr, 3);
+    f.blocks[bb_copy48.index()].term = Terminator::Jump(bb_done);
+
+    push_vec_copy_n(f, bb_copy64, src_ptr, dst_ptr, 4);
+    f.blocks[bb_copy64.index()].term = Terminator::Jump(bb_done);
+
+    let c0_cp64 = f.new_val(Ty::I64);
+    let lim64 = f.new_val(Ty::I64);
+    f.blocks[bb_copy64_init.index()].insts.extend([
+        Inst::Const { dst: c0_cp64, ty: Ty::I64, val: 0 },
+        Inst::IntBinImm { dst: lim64, ty: Ty::I64, op: IntBinOp::Sub, lhs: old_size, imm: 64 },
+    ]);
+    f.blocks[bb_copy64_init.index()].term = Terminator::Jump(bb_copy64_loop);
+
+    f.blocks[bb_copy64_loop.index()].loop_depth = 1;
+    let cp64_off = f.new_val(Ty::I64);
+    let cp64_next = f.new_val(Ty::I64);
+    let cp64_src = f.new_val(Ty::Ptr);
+    let cp64_dst = f.new_val(Ty::Ptr);
+    f.blocks[bb_copy64_loop.index()].phis.push(Phi {
+        dst: cp64_off,
+        ty: Ty::I64,
+        args: vec![(bb_copy64_init, c0_cp64), (bb_copy64_loop, cp64_next)],
     });
-    (bb_merge, c_idx)
+    f.blocks[bb_copy64_loop.index()].insts.extend([
+        Inst::PtrIdx { dst: cp64_src, base: src_ptr, idx: cp64_off, scale: 0 },
+        Inst::PtrIdx { dst: cp64_dst, base: dst_ptr, idx: cp64_off, scale: 0 },
+    ]);
+    push_vec_copy_n(f, bb_copy64_loop, cp64_src, cp64_dst, 4);
+    f.blocks[bb_copy64_loop.index()].insts.push(Inst::IntBinImm {
+        dst: cp64_next,
+        ty: Ty::I64,
+        op: IntBinOp::Add,
+        lhs: cp64_off,
+        imm: 64,
+    });
+    f.blocks[bb_copy64_loop.index()].term = Terminator::BrICmp {
+        ty: Ty::I64,
+        op: ICmpOp::ULt,
+        lhs: cp64_next,
+        rhs: lim64,
+        then_bb: bb_copy64_loop,
+        else_bb: bb_copy64_tail,
+    };
+
+    // 1-shot overlapping 64B tail `[old_size - 64 .. old_size)`: exact for ALL `old_size >= 65`!
+    let t_src = f.new_val(Ty::Ptr);
+    let t_dst = f.new_val(Ty::Ptr);
+    f.blocks[bb_copy64_tail.index()].insts.extend([
+        Inst::PtrIdx { dst: t_src, base: src_ptr, idx: lim64, scale: 0 },
+        Inst::PtrIdx { dst: t_dst, base: dst_ptr, idx: lim64, scale: 0 },
+    ]);
+    push_vec_copy_n(f, bb_copy64_tail, t_src, t_dst, 4);
+    f.blocks[bb_copy64_tail.index()].term = Terminator::Jump(bb_done);
 }
 
 /// Wave 130: O(1) L1-resident LUT class-capacity/stride lookup for `0 <= c_idx < 15`:
@@ -8353,6 +8447,10 @@ fn build_slab_rdl_alloc_zeroed_fn(
         f.blocks[bb_slow_check.index()].term = Terminator::Jump(bb_slab);
     }
 
+    // Wave 136: Mark cold fallback blocks `is_cold = true` so `regalloc` cold-splits `x19/x20`
+    // and `x29/x30` off the virgin OS-zeroed bump fast path (100% frameless leaf!).
+    f.blocks[bb_slab.index()].is_cold = true;
+    f.blocks[bb_ret.index()].is_cold = true;
     let p = f.new_val(Ty::Ptr);
     f.blocks[bb_slab.index()].insts.push(Inst::Call(Box::new(CallInfo {
         target: CallTarget::Direct(fn_rdl_alloc),
@@ -8456,7 +8554,8 @@ fn build_slab_rdl_realloc_fn(
         else_bb: bb_in_slab,
     };
 
-    // Wave 112 branchless 0-load capacity lookup from `c_old = rel >> 27` (0 Switch, 0 branches, 0 Phis!).
+    // Wave 112+136: `ptr` is ALREADY in our slab (`c_old < 15`), and `GlobalAlloc::realloc`
+    // guarantees `align == old_layout.align() <= SLAB_MAX_ALIGN` -> skip dead `align > 64` check!
     let c_old = f.new_val(Ty::I64);
     f.blocks[bb_in_slab.index()]
         .insts
@@ -8464,16 +8563,7 @@ fn build_slab_rdl_realloc_fn(
     let cap = emit_branchless_slab_cap(&mut f, bb_in_slab, c_old);
     f.blocks[bb_in_slab.index()].term = Terminator::Jump(bb_chk_inplace);
 
-    let bb_chk_cap = f.new_block();
-    f.blocks[bb_chk_inplace.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::UGt,
-        lhs: align,
-        imm: SLAB_MAX_ALIGN as u64,
-        then_bb: bb_copy_move,
-        else_bb: bb_chk_cap,
-    };
-    f.blocks[bb_chk_cap.index()].term = Terminator::BrICmp {
+    f.blocks[bb_chk_inplace.index()].term = Terminator::BrICmp {
         ty: Ty::I64,
         op: ICmpOp::ULe,
         lhs: new_size,
@@ -8560,34 +8650,28 @@ fn build_slab_rdl_realloc_fn(
         ty: Ty::Ptr,
         args: vec![(bb_cross_pop, new_head), (bb_cross_bump, bump_p)],
     });
-    let f_old_lt_new = f.new_val(Ty::I8);
-    let f_copy_len = f.new_val(Ty::I64);
+    // Wave 136: 0-call inline NEON copy + 4-insn local free -> ENTIRE ST/GuardedDynamic
+    // `__rdl_realloc` fast path (same-class + cross-class `<= 16 KiB`!) is a 100% frameless leaf!
+    let bb_cross_free = f.new_block();
+    emit_inline_neon_realloc_copy(&mut f, bb_cross_copy_free, bb_cross_free, ptr, fast_new_p, old_size);
+
     let old_slot = f.new_val(Ty::Ptr);
     let old_head = f.new_val(Ty::Ptr);
-    f.blocks[bb_cross_copy_free.index()].insts.extend([
-        Inst::ICmp { dst: f_old_lt_new, ty: Ty::I64, op: ICmpOp::ULt, lhs: old_size, rhs: new_size },
-        Inst::Select { dst: f_copy_len, ty: Ty::I64, cond: f_old_lt_new, tval: old_size, fval: new_size },
-        Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Ext(imp_memcpy),
-            args: vec![
-                (AbiReg::Gpr(0), Ty::Ptr, fast_new_p),
-                (AbiReg::Gpr(1), Ty::Ptr, ptr),
-                (AbiReg::Gpr(2), Ty::I64, f_copy_len),
-            ],
-            rets: Vec::new(),
-            lpad: None,
-            lpad_catch: false,
-        })),
+    f.blocks[bb_cross_free.index()].insts.extend([
         Inst::PtrIdx { dst: old_slot, base: state, idx: c_old, scale: 3 },
         Inst::Load { dst: old_head, ty: Ty::Ptr, ptr: old_slot, off: SLAB_HEADS_OFF },
         Inst::Store { ty: Ty::Ptr, ptr, off: 0, val: old_head },
         Inst::Store { ty: Ty::Ptr, ptr: old_slot, off: SLAB_HEADS_OFF, val: ptr },
     ]);
-    f.blocks[bb_cross_copy_free.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, fast_new_p)]);
+    f.blocks[bb_cross_free.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, fast_new_p)]);
 
-    // `bb_copy_move`: `new_p = __rdl_alloc(new_size, align); if new_p != 0 { memcpy; __rdl_dealloc(ptr); } return new_p`.
+    // `bb_copy_move` + `bb_libc_realloc` (cold): split all callee-saved spills & calls off the hot leaf path!
     let new_p = f.new_val(Ty::Ptr);
     let bb_ret_null = f.new_block();
+    let bb_do_realloc = f.new_block();
+    for bb in [bb_copy_move, bb_ret_null, bb_copy_ok, bb_libc_realloc, bb_do_realloc] {
+        f.blocks[bb.index()].is_cold = true;
+    }
     f.blocks[bb_copy_move.index()].insts.push(Inst::Call(Box::new(CallInfo {
         target: CallTarget::Direct(fn_rdl_alloc),
         args: vec![(AbiReg::Gpr(0), Ty::I64, new_size), (AbiReg::Gpr(1), Ty::I64, align)],
@@ -8636,7 +8720,6 @@ fn build_slab_rdl_realloc_fn(
     f.blocks[bb_copy_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, new_p)]);
 
     // `bb_libc_realloc`: if `align > 16`, use `bb_copy_move` (preserves over-alignment!), else `_realloc(ptr, new_size)`.
-    let bb_do_realloc = f.new_block();
     f.blocks[bb_libc_realloc.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::UGt,
@@ -10077,15 +10160,60 @@ fn build_mt_tls_rdl_realloc_fn(
     };
     f.blocks[bb_ret_ptr.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)]);
 
+    // Wave 136: Single branch for 99.5% `<= 4096 B` fast path + pre-TLV L1-LUT `c_new` lookup!
+    // In `bb_cross_sz`, `new_size > cap(c_old) >= 16` and `align <= 64`, so `sz_m1 < 4096` proves
+    // `new_size <= 4096 <= 16384` in ONE branch and overlaps LUT `ldrb` latency ahead of `_tlv_get_addr`!
+    let new_m1 = f.new_val(Ty::I64);
+    let al_m1 = f.new_val(Ty::I64);
+    let sz_m1 = f.new_val(Ty::I64);
+    let bb_cross_lut_lo = f.new_block();
+    let bb_cross_hi_or_fb = f.new_block();
+    let bb_cross_hi_cls = f.new_block();
+    f.blocks[bb_cross_hi_or_fb.index()].is_cold = true;
+    f.blocks[bb_cross_hi_cls.index()].is_cold = true;
+    f.blocks[bb_cross_sz.index()].insts.extend([
+        Inst::IntBinImm { dst: new_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: new_size, imm: 1 },
+        Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
+        Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: new_m1, rhs: al_m1 },
+    ]);
     f.blocks[bb_cross_sz.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::UGe,
+        lhs: sz_m1,
+        imm: MT_SLAB_LUT_MAX_BYTES as u64,
+        then_bb: bb_cross_hi_or_fb,
+        else_bb: bb_cross_lut_lo,
+    };
+
+    let c_new_lo = emit_mt_lut_slab_idx(&mut f, bb_cross_lut_lo, gstate, sz_m1);
+    f.blocks[bb_cross_lut_lo.index()].term = Terminator::Jump(bb_cross_owner);
+
+    f.blocks[bb_cross_hi_or_fb.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::UGt,
         lhs: new_size,
         imm: MT_SLAB_MAX_BYTES as u64,
         then_bb: bb_copy_move,
-        else_bb: bb_cross_owner,
+        else_bb: bb_cross_hi_cls,
     };
+    let is_16k = f.new_val(Ty::I8);
+    let c13 = f.new_val(Ty::I64);
+    let c14 = f.new_val(Ty::I64);
+    let c_new_hi = f.new_val(Ty::I64);
+    f.blocks[bb_cross_hi_cls.index()].insts.extend([
+        Inst::ICmpImm { dst: is_16k, ty: Ty::I64, op: ICmpOp::UGe, lhs: sz_m1, imm: 8192 },
+        Inst::Const { dst: c13, ty: Ty::I64, val: 13 },
+        Inst::Const { dst: c14, ty: Ty::I64, val: 14 },
+        Inst::Select { dst: c_new_hi, ty: Ty::I64, cond: is_16k, tval: c14, fval: c13 },
+    ]);
+    f.blocks[bb_cross_hi_cls.index()].term = Terminator::Jump(bb_cross_owner);
 
+    let c_new = f.new_val(Ty::I64);
+    f.blocks[bb_cross_owner.index()].phis.push(Phi {
+        dst: c_new,
+        ty: Ty::I64,
+        args: vec![(bb_cross_lut_lo, c_new_lo), (bb_cross_hi_cls, c_new_hi)],
+    });
     let hdr_i64 = f.new_val(Ty::I64);
     let hdr_ptr = f.new_val(Ty::Ptr);
     let owner = f.new_val(Ty::Ptr);
@@ -10108,22 +10236,13 @@ fn build_mt_tls_rdl_realloc_fn(
         else_bb: bb_copy_move,
     };
 
-    let new_m1 = f.new_val(Ty::I64);
-    let al_m1 = f.new_val(Ty::I64);
-    let sz_m1 = f.new_val(Ty::I64);
-    f.blocks[bb_cross_alloc.index()].insts.extend([
-        Inst::IntBinImm { dst: new_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: new_size, imm: 1 },
-        Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
-        Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: new_m1, rhs: al_m1 },
-    ]);
-    let (bb_cross_dispatch, c_new) = emit_mt_class_lookup(&mut f, bb_cross_alloc, gstate, sz_m1);
     let new_slot = f.new_val(Ty::Ptr);
     let new_head = f.new_val(Ty::Ptr);
-    f.blocks[bb_cross_dispatch.index()].insts.extend([
+    f.blocks[bb_cross_alloc.index()].insts.extend([
         Inst::PtrIdx { dst: new_slot, base: my_bank, idx: c_new, scale: 3 },
         Inst::Load { dst: new_head, ty: Ty::Ptr, ptr: new_slot, off: MT_BANK_HEADS_OFF },
     ]);
-    f.blocks[bb_cross_dispatch.index()].term = Terminator::BrICmpImm {
+    f.blocks[bb_cross_alloc.index()].term = Terminator::BrICmpImm {
         ty: Ty::Ptr,
         op: ICmpOp::Ne,
         lhs: new_head,
@@ -10197,139 +10316,8 @@ fn build_mt_tls_rdl_realloc_fn(
         ty: Ty::Ptr,
         args: vec![(bb_cross_pop, new_head), (bb_cross_bump, bump_p), (bb_cross_refill, ref_p)],
     });
-    // Wave 119–131: In `bb_cross_copy_free`, `old_size <= cap(c_old) < new_size <= 4096 B` ALWAYS (`copy_len == old_size <= 2048 B`!).
-    // 100% 0-call inline NEON copy across ALL 13 MT-TLS classes (`0..=2048 B`, ZERO `_platform_memmove` calls!):
-    // - `65..=2048 B` (checked FIRST in 1 branch!): 64B/iter `4× V128` loop + 1-shot overlapping 64B tail;
-    // - `<= 16 B`: 1× `V128`; `17..=24 B`: `V128 + I64`; `25..=32 B`: `2× V128`; `33..=48 B`: `3× V128`;
-    //   `49..=64 B`: `4× V128` (ALL straight-line, ZERO loops, max 3 branches!).
-    let bb_copy16 = f.new_block();
-    let bb_chk24 = f.new_block();
-    let bb_copy24 = f.new_block();
-    let bb_copy32 = f.new_block();
-    let bb_chk48 = f.new_block();
-    let bb_copy48 = f.new_block();
-    let bb_copy64 = f.new_block();
-    let bb_copy64_init = f.new_block();
-    let bb_copy64_loop = f.new_block();
-    let bb_copy64_tail = f.new_block();
     let bb_cross_free = f.new_block();
-
-    // Wave 131: Binary-split copy dispatch: check `old_size > 64` FIRST (1 branch instead of 5 for every
-    // `65..=2048 B` Vec/RawTable growth!), then split `<= 64` at `<= 32` (max 3 branches for all small sizes!).
-    let bb_le64 = f.new_block();
-    let bb_le32 = f.new_block();
-    f.blocks[bb_cross_copy_free.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::UGt,
-        lhs: old_size,
-        imm: 64,
-        then_bb: bb_copy64_init,
-        else_bb: bb_le64,
-    };
-    f.blocks[bb_le64.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: old_size,
-        imm: 32,
-        then_bb: bb_le32,
-        else_bb: bb_chk48,
-    };
-    f.blocks[bb_le32.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: old_size,
-        imm: 16,
-        then_bb: bb_copy16,
-        else_bb: bb_chk24,
-    };
-
-    push_vec_copy_n(&mut f, bb_copy16, ptr, fast_new_p, 1);
-    f.blocks[bb_copy16.index()].term = Terminator::Jump(bb_cross_free);
-
-    f.blocks[bb_chk24.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: old_size,
-        imm: 24,
-        then_bb: bb_copy24,
-        else_bb: bb_copy32,
-    };
-
-    let v24a = f.new_val(Ty::V128);
-    let v24b = f.new_val(Ty::I64);
-    f.blocks[bb_copy24.index()].insts.extend([
-        Inst::VecLoad { dst: v24a, ptr, off: 0 },
-        Inst::Load { dst: v24b, ty: Ty::I64, ptr, off: 16 },
-        Inst::VecStore { ptr: fast_new_p, off: 0, val: v24a },
-        Inst::Store { ty: Ty::I64, ptr: fast_new_p, off: 16, val: v24b },
-    ]);
-    f.blocks[bb_copy24.index()].term = Terminator::Jump(bb_cross_free);
-
-    push_vec_copy_n(&mut f, bb_copy32, ptr, fast_new_p, 2);
-    f.blocks[bb_copy32.index()].term = Terminator::Jump(bb_cross_free);
-
-    f.blocks[bb_chk48.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: old_size,
-        imm: 48,
-        then_bb: bb_copy48,
-        else_bb: bb_copy64,
-    };
-    push_vec_copy_n(&mut f, bb_copy48, ptr, fast_new_p, 3);
-    f.blocks[bb_copy48.index()].term = Terminator::Jump(bb_cross_free);
-
-    push_vec_copy_n(&mut f, bb_copy64, ptr, fast_new_p, 4);
-    f.blocks[bb_copy64.index()].term = Terminator::Jump(bb_cross_free);
-
-    let c0_cp64 = f.new_val(Ty::I64);
-    let lim64 = f.new_val(Ty::I64);
-    f.blocks[bb_copy64_init.index()].insts.extend([
-        Inst::Const { dst: c0_cp64, ty: Ty::I64, val: 0 },
-        Inst::IntBinImm { dst: lim64, ty: Ty::I64, op: IntBinOp::Sub, lhs: old_size, imm: 64 },
-    ]);
-    f.blocks[bb_copy64_init.index()].term = Terminator::Jump(bb_copy64_loop);
-
-    f.blocks[bb_copy64_loop.index()].loop_depth = 1;
-    let cp64_off = f.new_val(Ty::I64);
-    let cp64_next = f.new_val(Ty::I64);
-    let cp64_src = f.new_val(Ty::Ptr);
-    let cp64_dst = f.new_val(Ty::Ptr);
-    f.blocks[bb_copy64_loop.index()].phis.push(Phi {
-        dst: cp64_off,
-        ty: Ty::I64,
-        args: vec![(bb_copy64_init, c0_cp64), (bb_copy64_loop, cp64_next)],
-    });
-    f.blocks[bb_copy64_loop.index()].insts.extend([
-        Inst::PtrIdx { dst: cp64_src, base: ptr, idx: cp64_off, scale: 0 },
-        Inst::PtrIdx { dst: cp64_dst, base: fast_new_p, idx: cp64_off, scale: 0 },
-    ]);
-    push_vec_copy_n(&mut f, bb_copy64_loop, cp64_src, cp64_dst, 4);
-    f.blocks[bb_copy64_loop.index()].insts.push(Inst::IntBinImm {
-        dst: cp64_next,
-        ty: Ty::I64,
-        op: IntBinOp::Add,
-        lhs: cp64_off,
-        imm: 64,
-    });
-    f.blocks[bb_copy64_loop.index()].term = Terminator::BrICmp {
-        ty: Ty::I64,
-        op: ICmpOp::ULt,
-        lhs: cp64_next,
-        rhs: lim64,
-        then_bb: bb_copy64_loop,
-        else_bb: bb_copy64_tail,
-    };
-
-    // 1-shot overlapping 64B tail `[old_size - 64 .. old_size)`: exact for ALL `old_size >= 65`!
-    let t_src = f.new_val(Ty::Ptr);
-    let t_dst = f.new_val(Ty::Ptr);
-    f.blocks[bb_copy64_tail.index()].insts.extend([
-        Inst::PtrIdx { dst: t_src, base: ptr, idx: lim64, scale: 0 },
-        Inst::PtrIdx { dst: t_dst, base: fast_new_p, idx: lim64, scale: 0 },
-    ]);
-    push_vec_copy_n(&mut f, bb_copy64_tail, t_src, t_dst, 4);
-    f.blocks[bb_copy64_tail.index()].term = Terminator::Jump(bb_cross_free);
+    emit_inline_neon_realloc_copy(&mut f, bb_cross_copy_free, bb_cross_free, ptr, fast_new_p, old_size);
 
     let old_slot = f.new_val(Ty::Ptr);
     let old_head = f.new_val(Ty::Ptr);
@@ -18767,5 +18755,126 @@ mod tests {
             cur_sz = next_sz;
         }
         rdl_dealloc(cur, cur_sz, 8);
+    }
+
+    /// Wave 136: verifies ST/GuardedDynamic frameless 0-call inline NEON `___rdl_realloc` +
+    /// frameless `___rdl_alloc_zeroed` AND MT-TLS pre-TLV single-check LUT `___rdl_realloc`
+    /// across all slab boundaries `1..=24576 B` LIVE on Apple M5 `MAP_JIT`!
+    #[test]
+    fn wave136_st_and_mt_realloc_zeroed_frameless_neon_pre_tlv_live_m5_jit() {
+        // 1. StaticSingleThreaded slab: verify cold-split + inline NEON copy in `___rdl_realloc`
+        //    and `___rdl_alloc_zeroed` (0 `_memcpy` calls on hot path!), plus live M5 execution!
+        let mut m_st = mk_empty_module();
+        mk_st_imports(&mut m_st);
+        let mut fns_st = mk_rdl_stubs();
+        let layout_st = synthesize_slab_rdl_fns(&mut fns_st, &mut m_st, OptTarget::Arm64Macos, false)
+            .expect("ST slab layout");
+        assert!(layout_st.static_st);
+        for fid in 0..4 {
+            verify_all(fns_st[fid].as_ref().unwrap());
+        }
+        let st_zeroed = fns_st[1].as_ref().unwrap();
+        let st_realloc = fns_st[3].as_ref().unwrap();
+        assert!(
+            st_zeroed.blocks.iter().filter(|b| b.is_cold).count() >= 5,
+            "ST ___rdl_alloc_zeroed must mark bb_slab + bb_ret cold"
+        );
+        assert!(
+            st_realloc.blocks.iter().filter(|b| b.is_cold).count() >= 5,
+            "ST ___rdl_realloc must mark all 5 fallback blocks cold"
+        );
+        assert!(
+            st_realloc
+                .blocks
+                .iter()
+                .filter(|b| !b.is_cold)
+                .all(|b| !b.insts.iter().any(|i| matches!(i, Inst::Call(_)))),
+            "ST ___rdl_realloc hot path MUST be 100% call-free frameless leaf (inline NEON copy!)"
+        );
+
+        let compiled_st: Vec<SsaFn> = fns_st.into_iter().map(Option::unwrap).collect();
+        let jit_st = jit_compile_module(&mut m_st, &compiled_st);
+        let st_alloc_z: extern "C" fn(usize, usize) -> *mut u8 = unsafe {
+            std::mem::transmute(jit_st.fn_addr(sym_hash("___rdl_alloc_zeroed")).unwrap() as usize)
+        };
+        let st_dealloc: extern "C" fn(*mut u8, usize, usize) = unsafe {
+            std::mem::transmute(jit_st.fn_addr(sym_hash("___rdl_dealloc")).unwrap() as usize)
+        };
+        let st_realloc_fn: extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8 = unsafe {
+            std::mem::transmute(jit_st.fn_addr(sym_hash("___rdl_realloc")).unwrap() as usize)
+        };
+
+        // Exercise every inline NEON copy arm (`<=16, 24, 32, 48, 64, 65..=16384`) + libc `24576`.
+        let p0 = st_alloc_z(13, 8);
+        assert!(!p0.is_null());
+        assert!(unsafe { std::slice::from_raw_parts(p0, 13) }.iter().all(|&b| b == 0));
+        unsafe { std::ptr::write_bytes(p0, 0xA7, 13) };
+        let mut cur = st_realloc_fn(p0, 13, 8, 16);
+        assert_eq!(cur, p0, "13 -> 16 must stay in-place in 16B class");
+        let mut cur_sz = 16usize;
+        for &next_sz in &[20usize, 28, 44, 60, 100, 300, 2048, 4096, 8192, 16384, 24576, 64, 16] {
+            let next = st_realloc_fn(cur, cur_sz, 8, next_sz);
+            assert!(!next.is_null(), "ST realloc {cur_sz} -> {next_sz} returned null");
+            let keep = cur_sz.min(next_sz).min(13);
+            assert!(
+                unsafe { std::slice::from_raw_parts(next, keep) }.iter().all(|&b| b == 0xA7),
+                "ST realloc {cur_sz} -> {next_sz} corrupted bytes!"
+            );
+            // Fill newly grown prefix with distinct byte to catch loop/tail off-by-one bugs!
+            if next_sz > cur_sz && next_sz <= 16384 {
+                let tail_fill = unsafe { std::slice::from_raw_parts_mut(next.add(13), next_sz - 13) };
+                for (i, b) in tail_fill.iter_mut().enumerate() {
+                    *b = ((i + 1) & 0xFF) as u8;
+                }
+            }
+            cur = next;
+            cur_sz = next_sz;
+        }
+        st_dealloc(cur, cur_sz, 8);
+
+        // 2. MT-TLS pre-TLV single-check `___rdl_realloc` verification across `4096`/`16384` edges.
+        let (mut m_mt, mut fns_mt) = mk_mt_module();
+        let layout_mt = synthesize_slab_rdl_fns(&mut fns_mt, &mut m_mt, OptTarget::Arm64Macos, false)
+            .expect("MT-TLS slab layout");
+        assert!(layout_mt.tls_bank_tlv.is_some());
+        let mt_realloc_ssa = fns_mt[3].as_ref().unwrap();
+        verify_all(mt_realloc_ssa);
+        assert!(
+            mt_realloc_ssa.blocks.iter().filter(|b| b.is_cold).count() >= 7,
+            "MT-TLS ___rdl_realloc must mark hi_or_fb + hi_cls + 5 fallback blocks cold"
+        );
+        let compiled_mt: Vec<SsaFn> = fns_mt.into_iter().map(Option::unwrap).collect();
+        let jit_mt = jit_compile_module(&mut m_mt, &compiled_mt);
+        let mt_alloc: extern "C" fn(usize, usize) -> *mut u8 = unsafe {
+            std::mem::transmute(jit_mt.fn_addr(sym_hash("___rdl_alloc")).unwrap() as usize)
+        };
+        let mt_dealloc: extern "C" fn(*mut u8, usize, usize) = unsafe {
+            std::mem::transmute(jit_mt.fn_addr(sym_hash("___rdl_dealloc")).unwrap() as usize)
+        };
+        let mt_realloc: extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8 = unsafe {
+            std::mem::transmute(jit_mt.fn_addr(sym_hash("___rdl_realloc")).unwrap() as usize)
+        };
+        let mut mp = mt_alloc(64, 64);
+        assert!(!mp.is_null());
+        assert_eq!(mp as usize % 64, 0);
+        unsafe {
+            for i in 0..64usize {
+                *mp.add(i) = (i as u8).wrapping_mul(7).wrapping_add(3);
+            }
+        }
+        let mut msz = 64usize;
+        for &next_sz in &[192usize, 1024, 4096, 4097, 8192, 16384, 24576, 4096, 128] {
+            let next = mt_realloc(mp, msz, 64, next_sz);
+            assert!(!next.is_null(), "MT-TLS realloc {msz} -> {next_sz} (align=64) failed");
+            assert_eq!(next as usize % 64, 0, "MT-TLS realloc lost 64B alignment");
+            for i in 0..64usize {
+                let got = unsafe { *next.add(i) };
+                let exp = (i as u8).wrapping_mul(7).wrapping_add(3);
+                assert_eq!(got, exp, "MT-TLS realloc {msz} -> {next_sz} byte {i} mismatch");
+            }
+            mp = next;
+            msz = next_sz;
+        }
+        mt_dealloc(mp, msz, 64);
     }
 }

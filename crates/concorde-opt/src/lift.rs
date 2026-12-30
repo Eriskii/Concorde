@@ -320,9 +320,10 @@ fn trap_null(f: &mut SsaFn) {
     debug_assert!(behind.is_empty(), "the block behind a call comes after it");
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NeonBin128 {
     Tbl1,
+    Ext(u8),
     Bin(VecElem, VecBinOp),
     Pairwise(VecElem, VecBinOp),
 }
@@ -398,6 +399,7 @@ fn decode_neon_un128(w: u32) -> Option<(VecElem, VecUnOp)> {
         0x6E20_B800 => return Some((VecElem::I8, VecUnOp::Neg)),    // neg.16b v0, v0
         0x6E60_B800 => return Some((VecElem::I16, VecUnOp::Neg)),   // neg.8h v0, v0
         0x6EA0_B800 => return Some((VecElem::I32, VecUnOp::Neg)),   // neg.4s v0, v0
+        0x6EE0_B800 => return Some((VecElem::I64, VecUnOp::Neg)),   // neg.2d v0, v0
         0x6EA0_F800 => return Some((VecElem::F32, VecUnOp::Neg)),   // fneg.4s v0, v0
         0x6EE0_F800 => return Some((VecElem::F64, VecUnOp::Neg)),   // fneg.2d v0, v0
         0x4EA0_F800 => return Some((VecElem::F32, VecUnOp::Abs)),   // fabs.4s v0, v0
@@ -634,6 +636,9 @@ fn decode_neon_bin128(w: u32) -> Option<NeonBin128> {
         0x6e21_1c00 => return Some(NeonBin128::Bin(VecElem::I64, VecBinOp::Xor)),
         _ => {}
     }
+    if (w & 0xFFFF_87FF) == 0x6E01_0000 {
+        return Some(NeonBin128::Ext(((w >> 11) & 15) as u8));
+    }
     let f_elem = if (w & 0x0040_0000) == 0 { VecElem::F32 } else { VecElem::F64 };
     match w & !0x0040_0000 {
         0x4e21_d400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::FAdd)),
@@ -651,14 +656,15 @@ fn decode_neon_bin128(w: u32) -> Option<NeonBin128> {
         0 => VecElem::I8,
         1 => VecElem::I16,
         2 => VecElem::I32,
-        _ => return None,
+        _ => VecElem::I64,
     };
+    let is_i64 = i_elem == VecElem::I64;
     Some(match w & !0x00C0_0000 {
-        0x6e21_a400 => NeonBin128::Pairwise(i_elem, VecBinOp::MaxU),
-        0x4e21_a400 => NeonBin128::Pairwise(i_elem, VecBinOp::MaxS),
-        0x6e21_ac00 => NeonBin128::Pairwise(i_elem, VecBinOp::MinU),
-        0x4e21_ac00 => NeonBin128::Pairwise(i_elem, VecBinOp::MinS),
-        0x6e21_1400 => NeonBin128::Bin(i_elem, VecBinOp::AvgU),
+        0x6e21_a400 if !is_i64 => NeonBin128::Pairwise(i_elem, VecBinOp::MaxU),
+        0x4e21_a400 if !is_i64 => NeonBin128::Pairwise(i_elem, VecBinOp::MaxS),
+        0x6e21_ac00 if !is_i64 => NeonBin128::Pairwise(i_elem, VecBinOp::MinU),
+        0x4e21_ac00 if !is_i64 => NeonBin128::Pairwise(i_elem, VecBinOp::MinS),
+        0x6e21_1400 if !is_i64 => NeonBin128::Bin(i_elem, VecBinOp::AvgU),
         0x4e21_bc00 => NeonBin128::Bin(i_elem, VecBinOp::AddP),
         0x4e21_8400 => NeonBin128::Bin(i_elem, VecBinOp::Add),
         0x6e21_8400 => NeonBin128::Bin(i_elem, VecBinOp::Sub),
@@ -675,11 +681,11 @@ fn decode_neon_bin128(w: u32) -> Option<NeonBin128> {
         0x4e01_5800 => NeonBin128::Bin(i_elem, VecBinOp::UnzipOdd),
         0x4e01_3800 => NeonBin128::Bin(i_elem, VecBinOp::ZipLo),
         0x4e01_7800 => NeonBin128::Bin(i_elem, VecBinOp::ZipHi),
-        0x4e21_9c00 => NeonBin128::Bin(i_elem, VecBinOp::Mul),
-        0x4e21_6400 => NeonBin128::Bin(i_elem, VecBinOp::MaxS),
-        0x6e21_6400 => NeonBin128::Bin(i_elem, VecBinOp::MaxU),
-        0x4e21_6c00 => NeonBin128::Bin(i_elem, VecBinOp::MinS),
-        0x6e21_6c00 => NeonBin128::Bin(i_elem, VecBinOp::MinU),
+        0x4e21_9c00 if !is_i64 => NeonBin128::Bin(i_elem, VecBinOp::Mul),
+        0x4e21_6400 if !is_i64 => NeonBin128::Bin(i_elem, VecBinOp::MaxS),
+        0x6e21_6400 if !is_i64 => NeonBin128::Bin(i_elem, VecBinOp::MaxU),
+        0x4e21_6c00 if !is_i64 => NeonBin128::Bin(i_elem, VecBinOp::MinS),
+        0x6e21_6c00 if !is_i64 => NeonBin128::Bin(i_elem, VecBinOp::MinU),
         0x6e21_4400 => NeonBin128::Bin(i_elem, VecBinOp::Shl),
         _ => return None,
     })
@@ -690,6 +696,11 @@ fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, kind: NeonBin128, v0: Val, v1: Va
         NeonBin128::Tbl1 => {
             let dst = f.new_val(Ty::V128);
             f.blocks[bi].insts.push(Inst::VecTbl { dst, table: v0, idx: v1 });
+            dst
+        }
+        NeonBin128::Ext(amt) => {
+            let dst = f.new_val(Ty::V128);
+            f.blocks[bi].insts.push(Inst::VecExt { dst, lo: v0, hi: v1, amt });
             dst
         }
         NeonBin128::Bin(elem, op) => {
@@ -5721,6 +5732,140 @@ mod tests {
                     .any(|i| matches!(i, Inst::VecBin { elem, op, .. } if *elem == want_elem && *op == want_op)),
                 "sub={sub} must lift to VecBin({want_elem:?}, {want_op:?})"
             );
+        }
+    }
+
+    /// Wave 136 (`W136-11`): ARM64 NEON `sqadd`/`uqadd`/`sqsub`/`uqsub` (`I8|I16|I32|I64`), `neg` (`I8|I16|I32|I64`),
+    /// and `.2d` (`I64`) `add`/`sub`/`cmeq`/`cmgt`/`cmge`/`cmhi`/`cmhs` lift cleanly & execute bit-exact on live M5
+    /// `MAP_JIT`, while invalid `.2d` words (`mul`/`smax`/`umax`/`urhadd`/`umaxp`) return `None`.
+    #[test]
+    fn wave136_lift_neon_saturating_neg_and_i64_live_jit() {
+        for bad in [0x4EE1_9C00u32, 0x4EE1_6400, 0x6EE1_6400, 0x4EE1_6C00, 0x6EE1_6C00, 0x6EE1_1400, 0x6EE1_A400] {
+            assert!(decode_neon_bin128(bad).is_none(), "invalid .2d word {bad:#010x} must be rejected");
+        }
+        assert_eq!(decode_neon_un128(0x6EE0_B800), Some((VecElem::I64, VecUnOp::Neg)));
+        assert_eq!(decode_neon_bin128(0x6E01_2800), Some(NeonBin128::Ext(5)));
+        let bin_words = [
+            (0x4E21_0C00u32, VecElem::I8, VecBinOp::AddSatS),
+            (0x6E21_0C00, VecElem::I8, VecBinOp::AddSatU),
+            (0x4E21_2C00, VecElem::I8, VecBinOp::SubSatS),
+            (0x6E21_2C00, VecElem::I8, VecBinOp::SubSatU),
+            (0x4E61_0C00, VecElem::I16, VecBinOp::AddSatS),
+            (0x6E61_2C00, VecElem::I16, VecBinOp::SubSatU),
+            (0x4EA1_0C00, VecElem::I32, VecBinOp::AddSatS),
+            (0x6EA1_2C00, VecElem::I32, VecBinOp::SubSatU),
+            (0x4EE1_0C00, VecElem::I64, VecBinOp::AddSatS),
+            (0x6EE1_0C00, VecElem::I64, VecBinOp::AddSatU),
+            (0x4EE1_2C00, VecElem::I64, VecBinOp::SubSatS),
+            (0x6EE1_2C00, VecElem::I64, VecBinOp::SubSatU),
+            (0x4EE1_8400, VecElem::I64, VecBinOp::Add),
+            (0x6EE1_8400, VecElem::I64, VecBinOp::Sub),
+            (0x6EE1_8C00, VecElem::I64, VecBinOp::CmEq),
+            (0x4EE1_3400, VecElem::I64, VecBinOp::CmGtS),
+            (0x4EE1_3C00, VecElem::I64, VecBinOp::CmGeS),
+            (0x6EE1_3400, VecElem::I64, VecBinOp::CmGtU),
+            (0x6EE1_3C00, VecElem::I64, VecBinOp::CmGeU),
+        ];
+        for (w, elem, op) in bin_words {
+            assert_eq!(decode_neon_bin128(w), Some(NeonBin128::Bin(elem, op)), "word={w:#010x}");
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use crate::vectorize::neon_tests::jit;
+            use concorde_codegen::patch::sym_hash;
+            let build_bin = |id: u32, name: &str, word: u32| -> SsaFn {
+                let ctx = MetalContext::host_only();
+                let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+                let fid = m.declare_func();
+                m.names = vec![name.into()];
+                let mut b = FuncBuilder::new(&mut m, fid, 0);
+                let (pa, pb, po) = (b.param(TY_PTR, 0), b.param(TY_PTR, 1), b.param(TY_PTR, 2));
+                b.vld(TY_I128, 0, pa, 0);
+                b.vld(TY_I128, 1, pb, 0);
+                b.insn(word);
+                b.vst(TY_I128, 0, po, 0);
+                b.ret();
+                b.finish();
+                let mut ssa = lift_fn(&m, fid.0).expect("lift neon bin128");
+                ssa.verify().unwrap();
+                ssa.func_id = id;
+                ssa
+            };
+            let build_un = |id: u32, name: &str, word: u32| -> SsaFn {
+                let ctx = MetalContext::host_only();
+                let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+                let fid = m.declare_func();
+                m.names = vec![name.into()];
+                let mut b = FuncBuilder::new(&mut m, fid, 0);
+                let (pa, po) = (b.param(TY_PTR, 0), b.param(TY_PTR, 1));
+                b.vld(TY_I128, 0, pa, 0);
+                b.insn(word);
+                b.vst(TY_I128, 0, po, 0);
+                b.ret();
+                b.finish();
+                let mut ssa = lift_fn(&m, fid.0).expect("lift neon un128");
+                ssa.verify().unwrap();
+                ssa.func_id = id;
+                ssa
+            };
+            let f_sqadd8 = build_bin(0, "_f0", 0x4E21_0C00);
+            let f_uqsub8 = build_bin(1, "_f1", 0x6E21_2C00);
+            let f_sqadd64 = build_bin(2, "_f2", 0x4EE1_0C00);
+            let f_cmhi64 = build_bin(3, "_f3", 0x6EE1_3400);
+            let f_ext5 = build_bin(4, "_f4", 0x6E01_2800);
+            let f_neg64 = build_un(5, "_f5", 0x6EE0_B800);
+            let j = jit(vec![
+                crate::emit_a64::compile_fn(&f_sqadd8).unwrap(),
+                crate::emit_a64::compile_fn(&f_uqsub8).unwrap(),
+                crate::emit_a64::compile_fn(&f_sqadd64).unwrap(),
+                crate::emit_a64::compile_fn(&f_cmhi64).unwrap(),
+                crate::emit_a64::compile_fn(&f_ext5).unwrap(),
+                crate::emit_a64::compile_fn(&f_neg64).unwrap(),
+            ]);
+            let run2 = |sym: &str, a: [u8; 16], b: [u8; 16]| -> [u8; 16] {
+                let f: extern "C" fn(*const u8, *const u8, *mut u8) =
+                    unsafe { std::mem::transmute(j.fn_addr(sym_hash(sym)).unwrap()) };
+                let mut out = [0u8; 16];
+                f(a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+                out
+            };
+            let run1 = |sym: &str, a: [u8; 16]| -> [u8; 16] {
+                let f: extern "C" fn(*const u8, *mut u8) =
+                    unsafe { std::mem::transmute(j.fn_addr(sym_hash(sym)).unwrap()) };
+                let mut out = [0u8; 16];
+                f(a.as_ptr(), out.as_mut_ptr());
+                out
+            };
+            let a8: [u8; 16] = [0, 1, 127, 128, 255, 100, 200, 50, 120, 130, 10, 240, 64, 192, 1, 254];
+            let b8: [u8; 16] = [0, 1, 1, 128, 255, 50, 200, 100, 20, 140, 20, 20, 64, 192, 255, 5];
+            let got_sq8 = run2("_f0", a8, b8);
+            let want_sq8: [u8; 16] = std::array::from_fn(|k| (a8[k] as i8).saturating_add(b8[k] as i8) as u8);
+            assert_eq!(got_sq8, want_sq8, "sqadd.16b mismatch");
+            let got_uqs8 = run2("_f1", a8, b8);
+            let want_uqs8: [u8; 16] = std::array::from_fn(|k| a8[k].saturating_sub(b8[k]));
+            assert_eq!(got_uqs8, want_uqs8, "uqsub.16b mismatch");
+            let got_ext5 = run2("_f4", a8, b8);
+            let want_ext5: [u8; 16] = std::array::from_fn(|k| if k + 5 < 16 { a8[k + 5] } else { b8[k + 5 - 16] });
+            assert_eq!(got_ext5, want_ext5, "ext.16b #5 mismatch");
+
+            let a64: [i64; 2] = [i64::MAX - 3, i64::MIN + 2];
+            let b64: [i64; 2] = [10, -10];
+            let to16 = |x: [i64; 2]| -> [u8; 16] {
+                let mut o = [0u8; 16];
+                o[..8].copy_from_slice(&x[0].to_le_bytes());
+                o[8..].copy_from_slice(&x[1].to_le_bytes());
+                o
+            };
+            let from16 = |o: [u8; 16]| -> [i64; 2] {
+                [i64::from_le_bytes(o[..8].try_into().unwrap()), i64::from_le_bytes(o[8..].try_into().unwrap())]
+            };
+            assert_eq!(
+                from16(run2("_f2", to16(a64), to16(b64))),
+                [a64[0].saturating_add(b64[0]), a64[1].saturating_add(b64[1])],
+                "sqadd.2d mismatch"
+            );
+            assert_eq!(from16(run2("_f3", to16([10, -1]), to16([20, 5]))), [0, -1], "cmhi.2d mismatch");
+            assert_eq!(from16(run1("_f5", to16([42, i64::MIN]))), [-42, i64::MIN], "neg.2d mismatch");
         }
     }
 }

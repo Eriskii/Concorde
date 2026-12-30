@@ -44,7 +44,7 @@ impl Fx<'_, '_, '_> {
                 self.zero(p, tl.size);
                 return Ok(Some(self.load_v(p, &tl)));
             }
-            if !self.cx.ceval.mode && self.cx.in_core_or_alloc(def) && self.cx.opt_policy().inline_max_depth > 0 {
+            if self.cx.in_core_or_alloc(def) {
                 let name = self.cx.name_str(def);
                 if matches!(name, "size_of" | "align_of") {
                     let path = self.cx.path_str(def);
@@ -63,6 +63,22 @@ impl Fx<'_, '_, '_> {
                 {
                     let nd = self.cx.needs_drop(args[0]);
                     return Ok(Some(V::Sc(self.konst(TY_I8, nd as u64), TY_I8)));
+                } else if !self.cx.ceval.mode
+                    && self.cx.prov.is_none()
+                    && name == "of"
+                    && self.cx.path_str(def) == "core::any::TypeId::of"
+                {
+                    let rtl = self.tl(ret)?;
+                    if rtl.size == 16 {
+                        let out = self.obj(rtl.size, rtl.align);
+                        self.zero(out, rtl.size);
+                        let h = crate::canon::type_hash(&self.cx.lc.tcx.solver.tcx, args[0]);
+                        for (i, at) in (0..rtl.size.min(16)).step_by(8).enumerate() {
+                            let w = self.konst(TY_I64, (h >> (64 * i)) as u64);
+                            self.st(out.at(at), TY_I64, w);
+                        }
+                        return Ok(Some(self.load_v(out, &rtl)));
+                    }
                 }
             }
             return Ok(None);

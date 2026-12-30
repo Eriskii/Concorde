@@ -63,6 +63,7 @@ pub(crate) mod place_expr;
 pub mod prior;
 pub mod prior_io;
 pub(crate) mod quad;
+pub mod reach_bfs;
 pub(crate) mod refs;
 pub(crate) mod shards;
 pub(crate) mod shared;

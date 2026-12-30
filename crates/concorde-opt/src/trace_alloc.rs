@@ -80,8 +80,8 @@ pub struct TraceAllocConfig {
 impl Default for TraceAllocConfig {
     fn default() -> Self {
         Self {
-            max_cluster_size: 24,
-            max_cluster_depth: 4,
+            max_cluster_size: 32,
+            max_cluster_depth: 6,
             min_cluster_edges: 1,
             allow_fpr_custom_abi: true,
             prefer_caller_passthrough: true,
@@ -633,7 +633,10 @@ fn supports_trace_abi_types(
     ret_shape: &[(AbiReg, Ty)],
     allow_fpr: bool,
 ) -> Result<(), TraceBoundaryExclusion> {
-    if f.has_sret {
+    // Wave 136: Unlock internal `has_sret` functions (`Result`/`Option`/`Vec`/struct returns)
+    // whenever `params[0]` is the standard hidden `(Gpr(0), Ptr)` sret buffer (pinned to `Gpr(0)`
+    // during register assignment so `I-02` `ctx_pin` and `sret` invariants stay 100% intact!).
+    if f.has_sret && !matches!(f.params.first(), Some(&(AbiReg::Gpr(0), Ty::Ptr, _))) {
         return Err(TraceBoundaryExclusion::HasSretOrStackArgs);
     }
     let mut gpr_p = 0usize;
@@ -962,19 +965,24 @@ fn depth_preferred_fprs(depth: u32) -> &'static [u8] {
 }
 
 /// Interprocedural caller-affinity summary for one internal callee `callee_fid`:
-/// - `param_votes[pi][r]`: total PGO/loop-weighted votes for receiving param `pi` in `Gpr(r)`.
-/// - `ret_votes[ri][r]`: total PGO/loop-weighted votes for returning slot `ri` in `Gpr(r)`
-///   (when callers directly return or forward the callee's return value in `Gpr(r)`).
-/// - `live_conflict_weight[r]`: total PGO/loop-weighted cost of clobbering `Gpr(r)` across
-///   call sites where callers actually keep `Gpr(r)` LIVE past the call!
+/// - `param_votes[pi][r]` / `fpr_param_votes[pi][r]`: total PGO/loop-weighted votes for receiving
+///   param `pi` in `Gpr(r)` / `Fpr(r)`.
+/// - `ret_votes[ri][r]` / `fpr_ret_votes[ri][r]`: total PGO/loop-weighted votes for returning slot
+///   `ri` in `Gpr(r)` / `Fpr(r)` when callers directly return or forward the callee's return value.
+/// - `live_conflict_weight[r]` / `fpr_live_conflict_weight[r]`: total PGO/loop-weighted cost of
+///   clobbering `Gpr(r)` / `Fpr(r)` across call sites where callers keep either a caller parameter
+///   OR a prior sibling call's return value LIVE past the call!
 struct CallerAffinity {
     param_votes: Vec<[u64; 9]>,
     ret_votes: Vec<[u64; 9]>,
     live_conflict_weight: [u64; 9],
+    fpr_param_votes: Vec<[u64; 8]>,
+    fpr_ret_votes: Vec<[u64; 8]>,
+    fpr_live_conflict_weight: [u64; 8],
 }
 
-/// Computes exact intra-caller live-across-call parameter GPRs, accumulated PGO-weighted
-/// pass-through parameter votes, and caller return-forwarding votes for `callee_fid`.
+/// Computes exact intra-caller live-across-call parameter & sibling-call return GPR/FPR masks,
+/// accumulated PGO-weighted pass-through votes, and caller return-forwarding votes for `callee_fid`.
 fn analyze_caller_register_affinity(
     callee_fid: u32,
     callee_param_count: usize,
@@ -987,6 +995,9 @@ fn analyze_caller_register_affinity(
     let mut param_votes = vec![[0u64; 9]; callee_param_count];
     let mut ret_votes = vec![[0u64; 9]; callee_ret_count];
     let mut live_conflict_weight = [0u64; 9];
+    let mut fpr_param_votes = vec![[0u64; 8]; callee_param_count];
+    let mut fpr_ret_votes = vec![[0u64; 8]; callee_ret_count];
+    let mut fpr_live_conflict_weight = [0u64; 8];
 
     // Deduplicate incoming callers while preserving the strongest edge weight per caller so a
     // caller with K sites targeting `callee_fid` is scanned once (never K^2).
@@ -1004,77 +1015,148 @@ fn analyze_caller_register_affinity(
         let Some(caller) = fns[caller_fid as usize].as_ref() else { continue };
         let nb = caller.blocks.len();
 
-        // Map caller's parameter `Val`s -> effective entry physical GPR (honoring any custom ABI
-        // already assigned to `caller` in topological depth order).
+        // Map caller's parameter `Val`s -> effective entry physical GPR/FPR (honoring any custom
+        // ABI already assigned to `caller` in topological depth order).
         let mut val_to_gpr: FxMap<Val, u8> = FxMap::default();
+        let mut val_to_fpr: FxMap<Val, u8> = FxMap::default();
         for (pi, &(orig_reg, _, pv)) in caller.params.iter().enumerate() {
             let eff_reg = planned
                 .get(&caller_fid)
                 .and_then(|ca| ca.param_regs.get(pi).copied())
                 .unwrap_or(orig_reg);
-            if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = eff_reg
-                && r <= MAX_TRACE_GPR
-            {
-                val_to_gpr.insert(pv, r);
+            match eff_reg {
+                AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                    val_to_gpr.insert(pv, r);
+                }
+                AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                    val_to_fpr.insert(pv, r);
+                }
+                _ => {}
             }
         }
-        // Track trivial copies inside `caller` so `Copy { dst, src, .. }` preserves affinity.
-        for b in &caller.blocks {
-            for inst in &b.insts {
-                if let Inst::Copy { dst, src, .. } = *inst
-                    && let Some(&r) = val_to_gpr.get(&src)
-                {
-                    val_to_gpr.insert(dst, r);
+        // Track up to 32 prior sibling call return `Val`s `(is_fpr, reg, def_bi, def_ii)` so
+        // multi-call sequences (`let r1 = f1(a); let r2 = f2(b); r1 + r2`) partition into disjoint
+        // return banks instead of clobbering `r1` and forcing callee-saved spills!
+        let mut prior_defs: Vec<(bool, u8, usize, usize)> = Vec::new();
+        let mut val_to_prior: FxMap<Val, u32> = FxMap::default();
+        for (bi, b) in caller.blocks.iter().enumerate() {
+            for (ii, inst) in b.insts.iter().enumerate() {
+                match inst {
+                    Inst::Copy { dst, src, .. } => {
+                        if let Some(&r) = val_to_gpr.get(src) {
+                            val_to_gpr.insert(*dst, r);
+                        }
+                        if let Some(&r) = val_to_fpr.get(src) {
+                            val_to_fpr.insert(*dst, r);
+                        }
+                        if let Some(&idx) = val_to_prior.get(src) {
+                            val_to_prior.insert(*dst, idx);
+                        }
+                    }
+                    Inst::Call(ci)
+                        if prior_defs.len() < 32
+                            && !matches!(
+                                ci.target,
+                                CallTarget::Direct(raw)
+                                    if resolve_canon(canon, raw) == Some(callee_fid)
+                            ) =>
+                    {
+                        let prior_custom = match ci.target {
+                            CallTarget::Direct(raw) => {
+                                resolve_canon(canon, raw).and_then(|cf| planned.get(&cf))
+                            }
+                            _ => None,
+                        };
+                        for (ri, &(orig_reg, _, rval)) in ci.rets.iter().enumerate() {
+                            if prior_defs.len() >= 32 {
+                                break;
+                            }
+                            let eff_reg = prior_custom
+                                .and_then(|ca| ca.ret_regs.get(ri).copied())
+                                .unwrap_or(orig_reg);
+                            let entry = match eff_reg {
+                                AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                    Some((false, r))
+                                }
+                                AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => Some((true, r)),
+                                _ => None,
+                            };
+                            if let Some((is_fpr, r)) = entry {
+                                let idx = prior_defs.len() as u32;
+                                prior_defs.push((is_fpr, r, bi, ii));
+                                val_to_prior.insert(rval, idx);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
-        // Precompute per-block param-GPR use masks (`blk_uses[bi]`) and outgoing Phi edge uses
-        // (`phi_out_uses[bi]`) for exact live-across-call liveness at each call site.
-        let mut blk_uses = vec![0u16; nb];
-        let mut phi_out_uses = vec![0u16; nb];
-        let mut any_param_uses = 0u16;
-        if !val_to_gpr.is_empty() {
+        // Precompute per-block `(gpr_mask, fpr_mask, prior_mask)` use masks and outgoing Phi edge
+        // uses for exact live-across-call liveness at every call site in O(1) bitmask ops.
+        let mut blk_uses = vec![(0u16, 0u8, 0u32); nb];
+        let mut phi_out_uses = vec![(0u16, 0u8, 0u32); nb];
+        let mut any_uses = false;
+        let has_tracked = !val_to_gpr.is_empty() || !val_to_fpr.is_empty() || !val_to_prior.is_empty();
+        if has_tracked {
             for (bi, b) in caller.blocks.iter().enumerate() {
-                let mut m = 0u16;
-                for inst in &b.insts {
-                    inst.for_each_use(|v| {
-                        if let Some(&r) = val_to_gpr.get(&v) {
-                            m |= 1u16 << r;
-                        }
-                    });
-                }
-                b.term.for_each_use(|v| {
+                let (mut gm, mut fm, mut pm) = (0u16, 0u8, 0u32);
+                let mut mark_use = |v: Val| {
                     if let Some(&r) = val_to_gpr.get(&v) {
-                        m |= 1u16 << r;
+                        gm |= 1u16 << r;
                     }
-                });
-                blk_uses[bi] = m;
-                any_param_uses |= m;
+                    if let Some(&r) = val_to_fpr.get(&v) {
+                        fm |= 1u8 << r;
+                    }
+                    if let Some(&idx) = val_to_prior.get(&v) {
+                        pm |= 1u32 << idx;
+                    }
+                };
+                for inst in &b.insts {
+                    inst.for_each_use(&mut mark_use);
+                }
+                b.term.for_each_use(&mut mark_use);
+                blk_uses[bi] = (gm, fm, pm);
+                if (gm | u16::from(fm)) != 0 || pm != 0 {
+                    any_uses = true;
+                }
                 for phi in &b.phis {
                     for &(pred_bb, v) in &phi.args {
                         let pi = pred_bb.index();
-                        if pi < nb
-                            && let Some(&r) = val_to_gpr.get(&v)
-                        {
-                            phi_out_uses[pi] |= 1u16 << r;
-                            any_param_uses |= 1u16 << r;
+                        if pi < nb {
+                            if let Some(&r) = val_to_gpr.get(&v) {
+                                phi_out_uses[pi].0 |= 1u16 << r;
+                                any_uses = true;
+                            }
+                            if let Some(&r) = val_to_fpr.get(&v) {
+                                phi_out_uses[pi].1 |= 1u8 << r;
+                                any_uses = true;
+                            }
+                            if let Some(&idx) = val_to_prior.get(&v) {
+                                phi_out_uses[pi].2 |= 1u32 << idx;
+                                any_uses = true;
+                            }
                         }
                     }
                 }
             }
         }
-        let mut succ_reach_cache: Vec<Option<u16>> = vec![None; nb];
+        let mut succ_reach_cache: Vec<Option<(u16, u8, u32)>> = vec![None; nb];
         let mut ret_val_to_slot: FxMap<Val, usize> = FxMap::default();
 
         for (bi, b) in caller.blocks.iter().enumerate() {
-            // Track the most recent prior call's return GPRs within block `b` (cleared on any
-            // subsequent call so clobbered return regs never generate false votes).
-            let mut fresh_call_ret: FxMap<Val, u8> = FxMap::default();
+            // Track the most recent prior call's return GPR/FPRs within block `b` (cleared on any
+            // subsequent call so clobbered return regs never generate false pass-through votes).
+            let mut fresh_call_gpr: FxMap<Val, u8> = FxMap::default();
+            let mut fresh_call_fpr: FxMap<Val, u8> = FxMap::default();
             for (ii, inst) in b.insts.iter().enumerate() {
                 if let Inst::Copy { dst, src, .. } = *inst {
-                    if let Some(&r) = fresh_call_ret.get(&src) {
-                        fresh_call_ret.insert(dst, r);
+                    if let Some(&r) = fresh_call_gpr.get(&src) {
+                        fresh_call_gpr.insert(dst, r);
+                    }
+                    if let Some(&r) = fresh_call_fpr.get(&src) {
+                        fresh_call_fpr.insert(dst, r);
                     }
                     continue;
                 }
@@ -1084,13 +1166,28 @@ fn analyze_caller_register_affinity(
                     CallTarget::Direct(raw) if resolve_canon(canon, raw) == Some(callee_fid)
                 );
                 if is_target {
-                    for (ai, &(_, _, aval)) in ci.args.iter().enumerate() {
-                        if ai < callee_param_count
-                            && let Some(&src_r) =
-                                val_to_gpr.get(&aval).or_else(|| fresh_call_ret.get(&aval))
-                        {
-                            param_votes[ai][src_r as usize] =
-                                param_votes[ai][src_r as usize].saturating_add(weight);
+                    for (ai, &(arg_reg, _, aval)) in ci.args.iter().enumerate() {
+                        if ai >= callee_param_count {
+                            continue;
+                        }
+                        match arg_reg {
+                            AbiReg::Gpr(_) | AbiReg::GprSext(_) => {
+                                if let Some(&src_r) =
+                                    val_to_gpr.get(&aval).or_else(|| fresh_call_gpr.get(&aval))
+                                {
+                                    param_votes[ai][src_r as usize] =
+                                        param_votes[ai][src_r as usize].saturating_add(weight);
+                                }
+                            }
+                            AbiReg::Fpr(_) => {
+                                if let Some(&src_r) =
+                                    val_to_fpr.get(&aval).or_else(|| fresh_call_fpr.get(&aval))
+                                {
+                                    fpr_param_votes[ai][src_r as usize] =
+                                        fpr_param_votes[ai][src_r as usize].saturating_add(weight);
+                                }
+                            }
+                            AbiReg::Stack { .. } => {}
                         }
                     }
                     for (ri, &(_, _, rval)) in ci.rets.iter().enumerate() {
@@ -1099,27 +1196,30 @@ fn analyze_caller_register_affinity(
                         }
                     }
 
-                    // Exact live-across-call caller param GPR mask at `(bi, ii)`.
-                    if any_param_uses != 0 {
-                        let mut live_mask = phi_out_uses[bi];
-                        for later in &b.insts[ii + 1..] {
-                            later.for_each_use(|v| {
-                                if let Some(&r) = val_to_gpr.get(&v) {
-                                    live_mask |= 1u16 << r;
-                                }
-                            });
-                        }
-                        b.term.for_each_use(|v| {
+                    // Exact live-across-call caller param + sibling-call return mask at `(bi, ii)`.
+                    if any_uses {
+                        let (mut live_g, mut live_f, mut live_p) = phi_out_uses[bi];
+                        let mut add_use = |v: Val| {
                             if let Some(&r) = val_to_gpr.get(&v) {
-                                live_mask |= 1u16 << r;
+                                live_g |= 1u16 << r;
                             }
-                        });
-                        let succ_mask = if let Some(cached) = succ_reach_cache[bi] {
+                            if let Some(&r) = val_to_fpr.get(&v) {
+                                live_f |= 1u8 << r;
+                            }
+                            if let Some(&idx) = val_to_prior.get(&v) {
+                                live_p |= 1u32 << idx;
+                            }
+                        };
+                        for later in &b.insts[ii + 1..] {
+                            later.for_each_use(&mut add_use);
+                        }
+                        b.term.for_each_use(&mut add_use);
+                        let (sg, sf, sp) = if let Some(cached) = succ_reach_cache[bi] {
                             cached
                         } else if nb <= 256 {
                             let mut visited = vec![false; nb];
                             let mut stack = Vec::new();
-                            let mut sm = 0u16;
+                            let (mut gm, mut fm, mut pm) = (0u16, 0u8, 0u32);
                             b.for_each_succ(|s| {
                                 let si = s.index();
                                 if si < nb && !visited[si] {
@@ -1128,7 +1228,9 @@ fn analyze_caller_register_affinity(
                                 }
                             });
                             while let Some(u) = stack.pop() {
-                                sm |= blk_uses[u] | phi_out_uses[u];
+                                gm |= blk_uses[u].0 | phi_out_uses[u].0;
+                                fm |= blk_uses[u].1 | phi_out_uses[u].1;
+                                pm |= blk_uses[u].2 | phi_out_uses[u].2;
                                 caller.blocks[u].for_each_succ(|s| {
                                     let si = s.index();
                                     if si < nb && !visited[si] {
@@ -1137,28 +1239,54 @@ fn analyze_caller_register_affinity(
                                     }
                                 });
                             }
-                            succ_reach_cache[bi] = Some(sm);
-                            sm
+                            succ_reach_cache[bi] = Some((gm, fm, pm));
+                            (gm, fm, pm)
                         } else {
-                            let mut sm = 0u16;
-                            for (oj, &u) in blk_uses.iter().enumerate() {
+                            let (mut gm, mut fm, mut pm) = (0u16, 0u8, 0u32);
+                            for (oj, &(ug, uf, up)) in blk_uses.iter().enumerate() {
                                 if oj != bi {
-                                    sm |= u | phi_out_uses[oj];
+                                    gm |= ug | phi_out_uses[oj].0;
+                                    fm |= uf | phi_out_uses[oj].1;
+                                    pm |= up | phi_out_uses[oj].2;
                                 }
                             }
-                            succ_reach_cache[bi] = Some(sm);
-                            sm
+                            succ_reach_cache[bi] = Some((gm, fm, pm));
+                            (gm, fm, pm)
                         };
-                        live_mask |= succ_mask;
+                        live_g |= sg;
+                        live_f |= sf;
+                        live_p |= sp;
+                        // Fold live prior-call sibling returns defined strictly before `(bi, ii)`
+                        // (same block `def_ii < ii`, or dominating entry block `def_bi == 0`).
+                        let mut rem_p = live_p;
+                        while rem_p != 0 {
+                            let idx = rem_p.trailing_zeros() as usize;
+                            rem_p &= rem_p - 1;
+                            let (is_fpr, r, def_bi, def_ii) = prior_defs[idx];
+                            if (def_bi == bi && def_ii < ii) || (def_bi == 0 && bi != 0) {
+                                if is_fpr {
+                                    live_f |= 1u8 << r;
+                                } else {
+                                    live_g |= 1u16 << r;
+                                }
+                            }
+                        }
                         for (r, slot) in live_conflict_weight.iter_mut().enumerate() {
-                            if (live_mask & (1u16 << r)) != 0 {
+                            if (live_g & (1u16 << r)) != 0 {
+                                *slot = slot.saturating_add(weight);
+                            }
+                        }
+                        for (r, slot) in fpr_live_conflict_weight.iter_mut().enumerate() {
+                            if (live_f & (1u8 << r)) != 0 {
                                 *slot = slot.saturating_add(weight);
                             }
                         }
                     }
-                    fresh_call_ret.clear();
+                    fresh_call_gpr.clear();
+                    fresh_call_fpr.clear();
                 } else {
-                    fresh_call_ret.clear();
+                    fresh_call_gpr.clear();
+                    fresh_call_fpr.clear();
                     let prior_custom = match ci.target {
                         CallTarget::Direct(raw) => {
                             resolve_canon(canon, raw).and_then(|cf| planned.get(&cf))
@@ -1169,10 +1297,14 @@ fn analyze_caller_register_affinity(
                         let eff_reg = prior_custom
                             .and_then(|ca| ca.ret_regs.get(ri).copied())
                             .unwrap_or(orig_reg);
-                        if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = eff_reg
-                            && r <= MAX_TRACE_GPR
-                        {
-                            fresh_call_ret.insert(rval, r);
+                        match eff_reg {
+                            AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                fresh_call_gpr.insert(rval, r);
+                            }
+                            AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                                fresh_call_fpr.insert(rval, r);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1181,20 +1313,35 @@ fn analyze_caller_register_affinity(
                 && resolve_canon(canon, *raw) == Some(callee_fid)
             {
                 // Tail call: zero caller params live across the call, only record arg votes!
-                for (ai, &(_, _, aval)) in args.iter().enumerate() {
-                    if ai < callee_param_count
-                        && let Some(&src_r) =
-                            val_to_gpr.get(&aval).or_else(|| fresh_call_ret.get(&aval))
-                    {
-                        param_votes[ai][src_r as usize] =
-                            param_votes[ai][src_r as usize].saturating_add(weight);
+                for (ai, &(arg_reg, _, aval)) in args.iter().enumerate() {
+                    if ai >= callee_param_count {
+                        continue;
+                    }
+                    match arg_reg {
+                        AbiReg::Gpr(_) | AbiReg::GprSext(_) => {
+                            if let Some(&src_r) =
+                                val_to_gpr.get(&aval).or_else(|| fresh_call_gpr.get(&aval))
+                            {
+                                param_votes[ai][src_r as usize] =
+                                    param_votes[ai][src_r as usize].saturating_add(weight);
+                            }
+                        }
+                        AbiReg::Fpr(_) => {
+                            if let Some(&src_r) =
+                                val_to_fpr.get(&aval).or_else(|| fresh_call_fpr.get(&aval))
+                            {
+                                fpr_param_votes[ai][src_r as usize] =
+                                    fpr_param_votes[ai][src_r as usize].saturating_add(weight);
+                            }
+                        }
+                        AbiReg::Stack { .. } => {}
                     }
                 }
             }
         }
 
         // Propagate callee return `Val`s through `Copy` to detect direct caller return/call
-        // forwarding (avoids redundant `mov x0, x4` before `ret` and preserves `bl leaf; ret`!).
+        // forwarding (avoids redundant `mov x0, x4` / `fmov d0, d4` and preserves `bl leaf; ret`!).
         if !ret_val_to_slot.is_empty() && nb <= 256 {
             for b in &caller.blocks {
                 for inst in &b.insts {
@@ -1214,12 +1361,18 @@ fn analyze_caller_register_affinity(
                         )
                     {
                         for &(reg, _, aval) in &ci.args {
-                            if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = reg
-                                && r <= MAX_TRACE_GPR
-                                && let Some(&ri) = ret_val_to_slot.get(&aval)
-                            {
-                                ret_votes[ri][r as usize] =
-                                    ret_votes[ri][r as usize].saturating_add(weight);
+                            if let Some(&ri) = ret_val_to_slot.get(&aval) {
+                                match reg {
+                                    AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                        ret_votes[ri][r as usize] =
+                                            ret_votes[ri][r as usize].saturating_add(weight);
+                                    }
+                                    AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                                        fpr_ret_votes[ri][r as usize] =
+                                            fpr_ret_votes[ri][r as usize].saturating_add(weight);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1232,23 +1385,34 @@ fn analyze_caller_register_affinity(
                                     .get(&caller_fid)
                                     .and_then(|ca| ca.ret_regs.get(k).copied())
                                     .unwrap_or(orig_reg);
-                                if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = eff_reg
-                                    && r <= MAX_TRACE_GPR
-                                {
-                                    ret_votes[ri][r as usize] =
-                                        ret_votes[ri][r as usize].saturating_add(weight);
+                                match eff_reg {
+                                    AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                        ret_votes[ri][r as usize] =
+                                            ret_votes[ri][r as usize].saturating_add(weight);
+                                    }
+                                    AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                                        fpr_ret_votes[ri][r as usize] =
+                                            fpr_ret_votes[ri][r as usize].saturating_add(weight);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                     }
                     Terminator::TailCall { args, .. } => {
                         for &(reg, _, aval) in args {
-                            if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = reg
-                                && r <= MAX_TRACE_GPR
-                                && let Some(&ri) = ret_val_to_slot.get(&aval)
-                            {
-                                ret_votes[ri][r as usize] =
-                                    ret_votes[ri][r as usize].saturating_add(weight);
+                            if let Some(&ri) = ret_val_to_slot.get(&aval) {
+                                match reg {
+                                    AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                        ret_votes[ri][r as usize] =
+                                            ret_votes[ri][r as usize].saturating_add(weight);
+                                    }
+                                    AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                                        fpr_ret_votes[ri][r as usize] =
+                                            fpr_ret_votes[ri][r as usize].saturating_add(weight);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1258,13 +1422,22 @@ fn analyze_caller_register_affinity(
         }
     }
 
-    CallerAffinity { param_votes, ret_votes, live_conflict_weight }
+    CallerAffinity {
+        param_votes,
+        ret_votes,
+        live_conflict_weight,
+        fpr_param_votes,
+        fpr_ret_votes,
+        fpr_live_conflict_weight,
+    }
 }
 
 /// Downstream standard-ABI forwarding and self-return affinity for a candidate callee.
 struct DownstreamAffinity {
     param_fwd: Vec<Option<u8>>,
     param_votes: Vec<[u64; 9]>,
+    fpr_param_fwd: Vec<Option<u8>>,
+    fpr_param_votes: Vec<[u64; 8]>,
     ret_pin: Vec<bool>,
     ret_from_param: Vec<Option<usize>>,
 }
@@ -1272,9 +1445,10 @@ struct DownstreamAffinity {
 /// Computes downstream standard-ABI forwarding affinity and direct param-to-return passthroughs
 /// for `callee` (`f`) on returning paths only (cold `!can_return` blocks never hijack hot-path
 /// register affinity!):
-/// - `param_votes[pi][r]`: loop-weighted outgoing standard-ABI forwarding cost for `param[pi]`
-///   into `Gpr(r)` (so multi-site or in-loop downstream forwarding outweighs 1 caller move!).
-/// - `param_fwd[pi]`: peak-voted outgoing standard-ABI GPR for `param[pi]`.
+/// - `param_votes[pi][r]` / `fpr_param_votes[pi][r]`: loop-weighted outgoing standard-ABI
+///   forwarding cost for `param[pi]` into `Gpr(r)` / `Fpr(r)` (so multi-site or in-loop
+///   downstream forwarding outweighs 1 caller move!).
+/// - `param_fwd[pi]` / `fpr_param_fwd[pi]`: peak-voted outgoing standard-ABI GPR / FPR.
 /// - `ret_pin[ri]`: `true` if return slot `ri` directly returns a non-cluster call's result.
 /// - `ret_from_param[ri]`: `Some(pi)` if EVERY returning `Terminator::Ret` returns `param[pi]`
 ///   at slot `ri` (eliminating `mov x1, x2` in passthroughs like `raw_vec::layout_array`!).
@@ -1286,6 +1460,7 @@ fn analyze_downstream_abi_affinity(
     callee_incoming_weight: u64,
 ) -> DownstreamAffinity {
     let mut param_votes: Vec<[u64; 9]> = vec![[0u64; 9]; f.params.len()];
+    let mut fpr_param_votes: Vec<[u64; 8]> = vec![[0u64; 8]; f.params.len()];
     let mut ret_pin: Vec<bool> = vec![false; ret_count];
     let mut ret_from_param: Vec<Option<usize>> = vec![None; ret_count];
     let mut ret_from_param_seen: Vec<bool> = vec![false; ret_count];
@@ -1320,12 +1495,18 @@ fn analyze_downstream_abi_affinity(
                 }
                 Inst::Call(ci) if is_std_target(&ci.target) => {
                     for &(reg, _, aval) in &ci.args {
-                        if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = reg
-                            && r <= MAX_TRACE_GPR
-                            && let Some(&pi) = val_to_param.get(&aval)
-                        {
-                            param_votes[pi][r as usize] =
-                                param_votes[pi][r as usize].saturating_add(site_w);
+                        if let Some(&pi) = val_to_param.get(&aval) {
+                            match reg {
+                                AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                    param_votes[pi][r as usize] =
+                                        param_votes[pi][r as usize].saturating_add(site_w);
+                                }
+                                AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                                    fpr_param_votes[pi][r as usize] =
+                                        fpr_param_votes[pi][r as usize].saturating_add(site_w);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     for &(reg, _, rval) in &ci.rets {
@@ -1338,12 +1519,18 @@ fn analyze_downstream_abi_affinity(
         match &b.term {
             Terminator::TailCall { target, args } if is_std_target(target) => {
                 for &(reg, _, aval) in args {
-                    if let AbiReg::Gpr(r) | AbiReg::GprSext(r) = reg
-                        && r <= MAX_TRACE_GPR
-                        && let Some(&pi) = val_to_param.get(&aval)
-                    {
-                        param_votes[pi][r as usize] =
-                            param_votes[pi][r as usize].saturating_add(site_w);
+                    if let Some(&pi) = val_to_param.get(&aval) {
+                        match reg {
+                            AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                param_votes[pi][r as usize] =
+                                    param_votes[pi][r as usize].saturating_add(site_w);
+                            }
+                            AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                                fpr_param_votes[pi][r as usize] =
+                                    fpr_param_votes[pi][r as usize].saturating_add(site_w);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -1374,7 +1561,22 @@ fn analyze_downstream_abi_affinity(
                 .max_by_key(|&r| (votes[r as usize], std::cmp::Reverse(r)))
         })
         .collect();
-    DownstreamAffinity { param_fwd, param_votes, ret_pin, ret_from_param }
+    let fpr_param_fwd = fpr_param_votes
+        .iter()
+        .map(|votes| {
+            (0..=MAX_TRACE_FPR)
+                .filter(|&r| votes[r as usize] > 0)
+                .max_by_key(|&r| (votes[r as usize], std::cmp::Reverse(r)))
+        })
+        .collect();
+    DownstreamAffinity {
+        param_fwd,
+        param_votes,
+        fpr_param_fwd,
+        fpr_param_votes,
+        ret_pin,
+        ret_from_param,
+    }
 }
 
 /// Computes a complete **P2-3 Interprocedural Trace Allocation** plan across `fns`.
@@ -1575,8 +1777,16 @@ pub fn plan_trace_allocation_with_pool(
         if members.is_empty() || edge_count < cfg.min_cluster_edges {
             continue;
         }
-        // Topological order by ascending depth so caller custom ABIs are finalized before callees!
-        members.sort_by_key(|&fid| (depth[fid as usize], fid));
+        // Topological order by ascending depth, then descending incoming PGO/loop weight so
+        // callers are finalized before callees AND the hottest sibling claims the primary bank
+        // first while later siblings automatically partition around its live return registers!
+        members.sort_by_key(|&fid| {
+            let in_w = cg.incoming[fid as usize]
+                .iter()
+                .map(|e| e.weight)
+                .fold(0u64, u64::saturating_add);
+            (depth[fid as usize], std::cmp::Reverse(in_w), fid)
+        });
         let mut root_fids: Vec<u32> = roots.into_iter().collect();
         root_fids.sort_unstable();
         let max_depth = members.iter().map(|&fid| depth[fid as usize]).max().unwrap_or(1);
@@ -1623,14 +1833,25 @@ pub fn plan_trace_allocation_with_pool(
                 || !use_disjoint_bank;
             if pin_standard_rets {
                 for (ri, &(orig_reg, _)) in ret_shape.iter().enumerate() {
-                    if let Some(pi) = downstream.ret_from_param.get(ri).copied().flatten()
-                        && let AbiReg::Gpr(r) | AbiReg::GprSext(r) = orig_reg
-                        && r <= MAX_TRACE_GPR
-                    {
-                        downstream.param_votes[pi][r as usize] =
-                            downstream.param_votes[pi][r as usize].saturating_add(callee_in_w);
-                        if downstream.param_fwd[pi].is_none() {
-                            downstream.param_fwd[pi] = Some(r);
+                    if let Some(pi) = downstream.ret_from_param.get(ri).copied().flatten() {
+                        match orig_reg {
+                            AbiReg::Gpr(r) | AbiReg::GprSext(r) if r <= MAX_TRACE_GPR => {
+                                downstream.param_votes[pi][r as usize] = downstream.param_votes[pi]
+                                    [r as usize]
+                                    .saturating_add(callee_in_w);
+                                if downstream.param_fwd[pi].is_none() {
+                                    downstream.param_fwd[pi] = Some(r);
+                                }
+                            }
+                            AbiReg::Fpr(r) if r <= MAX_TRACE_FPR => {
+                                downstream.fpr_param_votes[pi][r as usize] = downstream
+                                    .fpr_param_votes[pi][r as usize]
+                                    .saturating_add(callee_in_w);
+                                if downstream.fpr_param_fwd[pi].is_none() {
+                                    downstream.fpr_param_fwd[pi] = Some(r);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1650,15 +1871,30 @@ pub fn plan_trace_allocation_with_pool(
             let mut used_param_gpr = 0u32;
             let mut used_param_fpr = 0u8;
             let mut param_regs = vec![AbiReg::Gpr(0); f.params.len()];
-
-            // First pass: claim highest-voted caller-matched pass-through GPRs (zero arg shuffling!),
-            // unless multi-site or in-loop downstream standard-ABI forwarding outweighs it!
             let mut assigned = vec![false; f.params.len()];
+
+            // Pin hidden `sret` buffer pointer (`params[0] == Gpr(0)`) so `I-02` `ctx_pin` and
+            // sret return-slot invariants stay 100% intact while `params[1..]` get full custom ABI!
+            if f.has_sret && !f.params.is_empty() {
+                param_regs[0] = AbiReg::Gpr(0);
+                used_param_gpr |= 1u32;
+                assigned[0] = true;
+            }
+
+            // First pass: claim highest-voted caller-matched pass-through GPRs & FPRs (zero arg
+            // shuffling!), unless multi-site or in-loop downstream forwarding outweighs it!
             if cfg.prefer_caller_passthrough {
-                // Sort parameters by peak pass-through vote descending so PGO-hot pass-throughs
-                // win contested registers first!
                 let mut porder: Vec<(u64, usize)> = (0..f.params.len())
-                    .map(|pi| (aff.param_votes[pi].iter().copied().max().unwrap_or(0), pi))
+                    .filter(|&pi| !assigned[pi])
+                    .map(|pi| {
+                        let peak = match f.params[pi].0 {
+                            AbiReg::Fpr(_) => {
+                                aff.fpr_param_votes[pi].iter().copied().max().unwrap_or(0)
+                            }
+                            _ => aff.param_votes[pi].iter().copied().max().unwrap_or(0),
+                        };
+                        (peak, pi)
+                    })
                     .collect();
                 porder.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 for (peak_w, pi) in porder {
@@ -1666,80 +1902,135 @@ pub fn plan_trace_allocation_with_pool(
                         continue;
                     }
                     let (orig_reg, _, _) = f.params[pi];
-                    let max_r = if matches!(orig_reg, AbiReg::GprSext(_)) {
-                        MAX_TRACE_GPR_SEXT
-                    } else {
-                        MAX_TRACE_GPR
-                    };
-                    if let AbiReg::Gpr(orig_r) | AbiReg::GprSext(orig_r) = orig_reg
-                        && let Some((src_r, src_w)) = (0..=max_r)
-                            .filter(|&r| {
-                                aff.param_votes[pi][r as usize] > 0
-                                    && (used_param_gpr & (1u32 << r)) == 0
-                            })
-                            .map(|r| (r, aff.param_votes[pi][r as usize]))
-                            .max_by(|&(ra, wa), &(rb, wb)| {
-                                wa.cmp(&wb)
-                                    .then_with(|| {
-                                        aff.live_conflict_weight[rb as usize]
-                                            .cmp(&aff.live_conflict_weight[ra as usize])
+                    match orig_reg {
+                        AbiReg::Gpr(orig_r) | AbiReg::GprSext(orig_r) => {
+                            let max_r = if matches!(orig_reg, AbiReg::GprSext(_)) {
+                                MAX_TRACE_GPR_SEXT
+                            } else {
+                                MAX_TRACE_GPR
+                            };
+                            if let Some((src_r, src_w)) = (0..=max_r)
+                                .filter(|&r| {
+                                    aff.param_votes[pi][r as usize] > 0
+                                        && (used_param_gpr & (1u32 << r)) == 0
+                                })
+                                .map(|r| (r, aff.param_votes[pi][r as usize]))
+                                .max_by(|&(ra, wa), &(rb, wb)| {
+                                    wa.cmp(&wb)
+                                        .then_with(|| {
+                                            aff.live_conflict_weight[rb as usize]
+                                                .cmp(&aff.live_conflict_weight[ra as usize])
+                                        })
+                                        .then_with(|| rb.cmp(&ra))
+                                })
+                            {
+                                let down_best = (0..=max_r)
+                                    .filter(|&r| {
+                                        downstream.param_votes[pi][r as usize] > 0
+                                            && (used_param_gpr & (1u32 << r)) == 0
                                     })
-                                    .then_with(|| rb.cmp(&ra))
-                            })
-                    {
-                        let down_best = (0..=max_r)
-                            .filter(|&r| {
-                                downstream.param_votes[pi][r as usize] > 0
-                                    && (used_param_gpr & (1u32 << r)) == 0
-                            })
-                            .map(|r| (r, downstream.param_votes[pi][r as usize]))
-                            .max_by_key(|&(r, w)| (w, std::cmp::Reverse(r)));
-                        if let Some((down_r, down_w)) = down_best
-                            && down_r != src_r
-                            && down_w > src_w
-                        {
-                            continue;
+                                    .map(|r| (r, downstream.param_votes[pi][r as usize]))
+                                    .max_by_key(|&(r, w)| (w, std::cmp::Reverse(r)));
+                                if let Some((down_r, down_w)) = down_best
+                                    && down_r != src_r
+                                    && down_w > src_w
+                                {
+                                    continue;
+                                }
+                                param_regs[pi] = match orig_reg {
+                                    AbiReg::GprSext(_) => AbiReg::GprSext(src_r),
+                                    _ => AbiReg::Gpr(src_r),
+                                };
+                                used_param_gpr |= 1u32 << src_r;
+                                assigned[pi] = true;
+                                if src_r != orig_r {
+                                    plan.estimated_arg_moves_saved += 1;
+                                }
+                            }
                         }
-                        param_regs[pi] = match orig_reg {
-                            AbiReg::GprSext(_) => AbiReg::GprSext(src_r),
-                            _ => AbiReg::Gpr(src_r),
-                        };
-                        used_param_gpr |= 1u32 << src_r;
-                        assigned[pi] = true;
-                        if src_r != orig_r {
-                            plan.estimated_arg_moves_saved += 1;
+                        AbiReg::Fpr(orig_f) => {
+                            if let Some((src_f, src_w)) = (0..=MAX_TRACE_FPR)
+                                .filter(|&r| {
+                                    aff.fpr_param_votes[pi][r as usize] > 0
+                                        && (used_param_fpr & (1u8 << r)) == 0
+                                })
+                                .map(|r| (r, aff.fpr_param_votes[pi][r as usize]))
+                                .max_by(|&(ra, wa), &(rb, wb)| {
+                                    wa.cmp(&wb)
+                                        .then_with(|| {
+                                            aff.fpr_live_conflict_weight[rb as usize]
+                                                .cmp(&aff.fpr_live_conflict_weight[ra as usize])
+                                        })
+                                        .then_with(|| rb.cmp(&ra))
+                                })
+                            {
+                                let down_best = (0..=MAX_TRACE_FPR)
+                                    .filter(|&r| {
+                                        downstream.fpr_param_votes[pi][r as usize] > 0
+                                            && (used_param_fpr & (1u8 << r)) == 0
+                                    })
+                                    .map(|r| (r, downstream.fpr_param_votes[pi][r as usize]))
+                                    .max_by_key(|&(r, w)| (w, std::cmp::Reverse(r)));
+                                if let Some((down_f, down_w)) = down_best
+                                    && down_f != src_f
+                                    && down_w > src_w
+                                {
+                                    continue;
+                                }
+                                param_regs[pi] = AbiReg::Fpr(src_f);
+                                used_param_fpr |= 1u8 << src_f;
+                                assigned[pi] = true;
+                                if src_f != orig_f {
+                                    plan.estimated_arg_moves_saved += 1;
+                                }
+                            }
                         }
+                        AbiReg::Stack { .. } => {}
                     }
                 }
             }
 
-            // Pass 1.5: honor downstream standard-ABI forwarding (e.g. `self` forwarded in `x0` to
-            // an external/outline call) so we never introduce `mov x0, x4` inside `callee`!
+            // Pass 1.5: honor downstream standard-ABI forwarding (e.g. `self` forwarded in `x0` /
+            // `d0` to an external/outline call) so we never introduce extra moves inside `callee`!
             for (pi, &(orig_reg, _, _)) in f.params.iter().enumerate() {
                 if assigned[pi] {
                     continue;
                 }
-                let max_r = if matches!(orig_reg, AbiReg::GprSext(_)) {
-                    MAX_TRACE_GPR_SEXT
-                } else {
-                    MAX_TRACE_GPR
-                };
-                if let AbiReg::Gpr(_) | AbiReg::GprSext(_) = orig_reg
-                    && let Some(dst_r) = downstream.param_fwd[pi]
-                    && dst_r <= max_r
-                    && (used_param_gpr & (1u32 << dst_r)) == 0
-                {
-                    param_regs[pi] = match orig_reg {
-                        AbiReg::GprSext(_) => AbiReg::GprSext(dst_r),
-                        _ => AbiReg::Gpr(dst_r),
-                    };
-                    used_param_gpr |= 1u32 << dst_r;
-                    assigned[pi] = true;
+                match orig_reg {
+                    AbiReg::Gpr(_) | AbiReg::GprSext(_) => {
+                        let max_r = if matches!(orig_reg, AbiReg::GprSext(_)) {
+                            MAX_TRACE_GPR_SEXT
+                        } else {
+                            MAX_TRACE_GPR
+                        };
+                        if let Some(dst_r) = downstream.param_fwd[pi]
+                            && dst_r <= max_r
+                            && (used_param_gpr & (1u32 << dst_r)) == 0
+                        {
+                            param_regs[pi] = match orig_reg {
+                                AbiReg::GprSext(_) => AbiReg::GprSext(dst_r),
+                                _ => AbiReg::Gpr(dst_r),
+                            };
+                            used_param_gpr |= 1u32 << dst_r;
+                            assigned[pi] = true;
+                        }
+                    }
+                    AbiReg::Fpr(_) => {
+                        if let Some(dst_f) = downstream.fpr_param_fwd[pi]
+                            && dst_f <= MAX_TRACE_FPR
+                            && (used_param_fpr & (1u8 << dst_f)) == 0
+                        {
+                            param_regs[pi] = AbiReg::Fpr(dst_f);
+                            used_param_fpr |= 1u8 << dst_f;
+                            assigned[pi] = true;
+                        }
+                    }
+                    AbiReg::Stack { .. } => {}
                 }
             }
 
             // Second pass: assign remaining non-passthrough params to depth-disjoint bank regs
-            // minimizing PGO-weighted `live_conflict_weight[r]` so IPRA keeps hot caller values
+            // minimizing PGO-weighted live conflict so IPRA keeps hot caller & sibling values
             // live without spills! Preserve `Gpr(0..=5)` `Ty::Ptr` slots (`I-02` context pinning).
             for (pi, &(orig_reg, pty, _)) in f.params.iter().enumerate() {
                 if assigned[pi] {
@@ -1795,25 +2086,30 @@ pub fn plan_trace_allocation_with_pool(
                         } else {
                             pref_fprs
                                 .iter()
-                                .copied()
-                                .find(|&r| (used_param_fpr & (1u8 << r)) == 0)
-                                .unwrap_or(0)
+                                .enumerate()
+                                .filter(|&(_, &r)| (used_param_fpr & (1u8 << r)) == 0)
+                                .min_by_key(|&(rank, &r)| {
+                                    (aff.fpr_live_conflict_weight[r as usize], rank)
+                                })
+                                .map_or(0, |(_, &r)| r)
                         };
                         param_regs[pi] = AbiReg::Fpr(pick);
                         used_param_fpr |= 1u8 << pick;
+                        if aff.fpr_live_conflict_weight[pick as usize] == 0 {
+                            plan.depth_partitioned_edges += 1;
+                        }
                     }
                     AbiReg::Stack { .. } => param_regs[pi] = orig_reg,
                 }
             }
 
-            // Assign custom return registers:
+            // Assign custom return registers (GPR + FPR):
             // 1. Honor downstream return pins (`bl ext; ret -> b ext`).
             // 2. If callers directly return/forward the return value in `r` AND `r` has ZERO
-            //    live-across-call conflict (`live_conflict_weight[r] == 0`), return directly in `r`
-            //    (eliminating caller `mov x0, x4` and enabling `bl leaf; ret -> b leaf`!).
+            //    live-across-call conflict, return directly in `r`.
             // 3. If every `Ret` passes `param[pi]` straight through (`ret_from_param[ri]`), return
-            //    in `param_regs[pi]` (eliminating `mov x1, x2` inside `raw_vec::layout_array`!).
-            // 4. Otherwise choose the depth-disjoint bank reg minimizing `live_conflict_weight[r]`.
+            //    in `param_regs[pi]` (eliminating internal `mov`/`fmov`!).
+            // 4. Otherwise choose the depth-disjoint bank reg minimizing live conflict weight.
             let mut ret_regs = Vec::with_capacity(ret_shape.len());
             if pin_standard_rets {
                 for &(orig_reg, _) in ret_shape {
@@ -1888,11 +2184,40 @@ pub fn plan_trace_allocation_with_pool(
                             used_ret_gpr |= 1u32 << pick;
                         }
                         AbiReg::Fpr(_) => {
-                            let pick = pref_fprs
-                                .iter()
+                            let fwd_pick = (0..=MAX_TRACE_FPR)
+                                .filter(|&r| {
+                                    aff.fpr_ret_votes[ri][r as usize] > 0
+                                        && aff.fpr_live_conflict_weight[r as usize] == 0
+                                        && (used_ret_fpr & (1u8 << r)) == 0
+                                })
+                                .max_by_key(|&r| {
+                                    (aff.fpr_ret_votes[ri][r as usize], std::cmp::Reverse(r))
+                                });
+                            let self_ret_pick = downstream
+                                .ret_from_param
+                                .get(ri)
                                 .copied()
-                                .find(|&r| (used_ret_fpr & (1u8 << r)) == 0)
-                                .unwrap_or(0);
+                                .flatten()
+                                .and_then(|pi| match param_regs.get(pi).copied() {
+                                    Some(AbiReg::Fpr(pf))
+                                        if pf <= MAX_TRACE_FPR
+                                            && aff.fpr_live_conflict_weight[pf as usize] == 0
+                                            && (used_ret_fpr & (1u8 << pf)) == 0 =>
+                                    {
+                                        Some(pf)
+                                    }
+                                    _ => None,
+                                });
+                            let pick = fwd_pick.or(self_ret_pick).unwrap_or_else(|| {
+                                pref_fprs
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(_, &r)| (used_ret_fpr & (1u8 << r)) == 0)
+                                    .min_by_key(|&(rank, &r)| {
+                                        (aff.fpr_live_conflict_weight[r as usize], rank)
+                                    })
+                                    .map_or(0, |(_, &r)| r)
+                            });
                             ret_regs.push(AbiReg::Fpr(pick));
                             used_ret_fpr |= 1u8 << pick;
                         }
@@ -5061,5 +5386,277 @@ mod tests {
         };
         assert_eq!(run(100, 7), 100 + ((7 * 2) + 3 + 10));
         assert_eq!(run(5, 20), 5 + ((20 * 2) + 3 + 10));
+    }
+
+    /// Wave 136: verifies internal `has_sret` helpers (`Result`/`Option`/struct returns) are
+    /// unlocked with `params[0]` strictly pinned to `AbiReg::Gpr(0)` while `params[1..]` receive
+    /// full caller-matched pass-through custom ABIs, verified LIVE on Apple M5 `MAP_JIT`!
+    #[test]
+    fn wave136_sret_internal_helper_unlocked_and_pinned_gpr0_live_m5_jit() {
+        use crate::ir::{SlotId, StackSlot};
+        // fid 0 (`_w136_sret_root(a: x0, b: x1, c: x2) -> u64`): allocates 24B stack slot, calls
+        // sret helper `fid 1(&mut out, c, a, b)` (swapped args!), reads back `out[0]+out[1]+out[2]`.
+        let mut f_root = SsaFn::new(0, "_w136_sret_root".into());
+        f_root.is_exported = true;
+        {
+            let b0 = f_root.new_block();
+            let slot = SlotId(f_root.slots.len() as u32);
+            f_root.slots.push(StackSlot {
+                size: 24,
+                align: 8,
+                orig_off: u32::MAX,
+                escaped: true,
+                dead: false,
+            });
+            let a = f_root.new_val(Ty::I64);
+            let b = f_root.new_val(Ty::I64);
+            let c = f_root.new_val(Ty::I64);
+            let sret_p = f_root.new_val(Ty::Ptr);
+            let v0 = f_root.new_val(Ty::I64);
+            let v1 = f_root.new_val(Ty::I64);
+            let v2 = f_root.new_val(Ty::I64);
+            let t0 = f_root.new_val(Ty::I64);
+            let sum = f_root.new_val(Ty::I64);
+            f_root.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, a),
+                (AbiReg::Gpr(1), Ty::I64, b),
+                (AbiReg::Gpr(2), Ty::I64, c),
+            ]);
+            f_root.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: c, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::StackAddr { dst: sret_p, slot, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::Ptr, sret_p),
+                        (AbiReg::Gpr(1), Ty::I64, c),
+                        (AbiReg::Gpr(2), Ty::I64, a),
+                        (AbiReg::Gpr(3), Ty::I64, b),
+                    ],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Load { dst: v0, ty: Ty::I64, ptr: sret_p, off: 0 },
+                Inst::Load { dst: v1, ty: Ty::I64, ptr: sret_p, off: 8 },
+                Inst::Load { dst: v2, ty: Ty::I64, ptr: sret_p, off: 16 },
+                Inst::IntBin { dst: t0, ty: Ty::I64, op: IntBinOp::Add, lhs: v0, rhs: v1 },
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: t0, rhs: v2 },
+            ]);
+            f_root.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        }
+
+        // fid 1 (`_w136_sret_fill`): `has_sret = true`, writes `(p1 * 3, p2 + 5, p3 * 7)` into `*sret`.
+        let mut f_sret = SsaFn::new(1, "_w136_sret_fill".into());
+        f_sret.has_sret = true;
+        {
+            let b0 = f_sret.new_block();
+            let sp = f_sret.new_val(Ty::Ptr);
+            let p1 = f_sret.new_val(Ty::I64);
+            let p2 = f_sret.new_val(Ty::I64);
+            let p3 = f_sret.new_val(Ty::I64);
+            let w0 = f_sret.new_val(Ty::I64);
+            let w1 = f_sret.new_val(Ty::I64);
+            let w2 = f_sret.new_val(Ty::I64);
+            f_sret.params.extend([
+                (AbiReg::Gpr(0), Ty::Ptr, sp),
+                (AbiReg::Gpr(1), Ty::I64, p1),
+                (AbiReg::Gpr(2), Ty::I64, p2),
+                (AbiReg::Gpr(3), Ty::I64, p3),
+            ]);
+            f_sret.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: sp, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: p2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Param { dst: p3, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+                Inst::IntBinImm { dst: w0, ty: Ty::I64, op: IntBinOp::Mul, lhs: p1, imm: 3 },
+                Inst::IntBinImm { dst: w1, ty: Ty::I64, op: IntBinOp::Add, lhs: p2, imm: 5 },
+                Inst::IntBinImm { dst: w2, ty: Ty::I64, op: IntBinOp::Mul, lhs: p3, imm: 7 },
+                Inst::Store { ty: Ty::I64, ptr: sp, off: 0, val: w0 },
+                Inst::Store { ty: Ty::I64, ptr: sp, off: 8, val: w1 },
+                Inst::Store { ty: Ty::I64, ptr: sp, off: 16, val: w2 },
+            ]);
+            f_sret.blocks[b0.index()].term = Terminator::Ret(Vec::new());
+        }
+
+        let mut fns = vec![Some(f_root), Some(f_sret)];
+        let canon = [0u32, 1];
+        let exports = [0u32];
+        let plan = plan_trace_allocation(
+            &fns,
+            &canon,
+            &exports,
+            &[],
+            None,
+            None,
+            &TraceAllocConfig::default(),
+        );
+        let cabi = plan
+            .custom_abis
+            .get(&1)
+            .expect("internal has_sret helper must be unlocked by Wave 136!");
+        assert_eq!(cabi.param_regs[0], AbiReg::Gpr(0), "sret ptr must stay pinned in Gpr(0)!");
+        assert_eq!(cabi.param_regs[1], AbiReg::Gpr(2), "p1 (`c`) must arrive directly in x2!");
+        assert_eq!(cabi.param_regs[3], AbiReg::Gpr(1), "p3 (`b`) must arrive directly in x1!");
+        assert!(cabi.ret_regs.is_empty());
+
+        apply_trace_allocation(&mut fns, &canon, &plan);
+        verify_trace_rewritten_module(&fns, &canon, &exports, &[], &plan).expect("SSA valid");
+        let (_natives, jit) = compile_and_jit_with_ipra(&fns, &canon);
+        let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_w136_sret_root")).unwrap() as usize)
+        };
+        assert_eq!(run(10, 4, 7), (7 * 3) + (10 + 5) + (4 * 7));
+        assert_eq!(run(100, 9, 2), (2 * 3) + (100 + 5) + (9 * 7));
+    }
+
+    /// Wave 136: verifies multi-call sibling live-range partitioning for BOTH GPR (`x4` vs `x5`)
+    /// and FPR (`v4` vs `v5`) plus zero-`fmov` caller FPR pass-through, live on Apple M5 `MAP_JIT`!
+    #[test]
+    fn wave136_multicall_sibling_disjoint_gpr_and_fpr_live_m5_jit() {
+        use crate::ir::FltBinOp;
+        // fid 0: exported root `(a: x0, b: x1, fx: v0, fy: v1) -> (u64, f64)` calling:
+        //  - `r1 = f1(a)` (live across `f2`!)
+        //  - `r2 = f2(b)` -> MUST NOT clobber `r1`'s return GPR!
+        //  - `fr1 = g1(fy)` (zero-`fmov` pass-through in `v1`, live across `g2`!)
+        //  - `fr2 = g2(fx)` -> MUST NOT clobber `fr1`'s return FPR!
+        let mut f_root = SsaFn::new(0, "_w136_sibling_root".into());
+        f_root.is_exported = true;
+        {
+            let b0 = f_root.new_block();
+            let a = f_root.new_val(Ty::I64);
+            let b = f_root.new_val(Ty::I64);
+            let fx = f_root.new_val(Ty::F64);
+            let fy = f_root.new_val(Ty::F64);
+            let r1 = f_root.new_val(Ty::I64);
+            let r2 = f_root.new_val(Ty::I64);
+            let gsum = f_root.new_val(Ty::I64);
+            let fr1 = f_root.new_val(Ty::F64);
+            let fr2 = f_root.new_val(Ty::F64);
+            let fsum = f_root.new_val(Ty::F64);
+            let fbits = f_root.new_val(Ty::I64);
+            let out = f_root.new_val(Ty::I64);
+            f_root.params.extend([
+                (AbiReg::Gpr(0), Ty::I64, a),
+                (AbiReg::Gpr(1), Ty::I64, b),
+                (AbiReg::Fpr(0), Ty::F64, fx),
+                (AbiReg::Fpr(1), Ty::F64, fy),
+            ]);
+            f_root.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: fx, ty: Ty::F64, reg: AbiReg::Fpr(0) },
+                Inst::Param { dst: fy, ty: Ty::F64, reg: AbiReg::Fpr(1) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, a)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, b)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(3),
+                    args: vec![(AbiReg::Fpr(0), Ty::F64, fy)],
+                    rets: vec![(AbiReg::Fpr(0), Ty::F64, fr1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(4),
+                    args: vec![(AbiReg::Fpr(0), Ty::F64, fx)],
+                    rets: vec![(AbiReg::Fpr(0), Ty::F64, fr2)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBin { dst: gsum, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: r2 },
+                Inst::FltBin { dst: fsum, ty: Ty::F64, op: FltBinOp::FAdd, lhs: fr1, rhs: fr2 },
+                Inst::FltToInt { dst: fbits, src_ty: Ty::F64, dst_ty: Ty::I64, signed: true, src: fsum },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: gsum, rhs: fbits },
+            ]);
+            f_root.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        }
+
+        let mk_gpr_leaf = |fid: u32, name: &str, k: u64| {
+            let mut f = SsaFn::new(fid, name.into());
+            let b0 = f.new_block();
+            let x = f.new_val(Ty::I64);
+            let y = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::I64, x));
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: y, ty: Ty::I64, op: IntBinOp::Mul, lhs: x, imm: k },
+            ]);
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, y)]);
+            f
+        };
+        let mk_fpr_leaf = |fid: u32, name: &str, scale: f64| {
+            let mut f = SsaFn::new(fid, name.into());
+            let b0 = f.new_block();
+            let x = f.new_val(Ty::F64);
+            let c = f.new_val(Ty::F64);
+            let y = f.new_val(Ty::F64);
+            f.params.push((AbiReg::Fpr(0), Ty::F64, x));
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: x, ty: Ty::F64, reg: AbiReg::Fpr(0) },
+                Inst::Const { dst: c, ty: Ty::F64, val: scale.to_bits() },
+                Inst::FltBin { dst: y, ty: Ty::F64, op: FltBinOp::FMul, lhs: x, rhs: c },
+            ]);
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Fpr(0), Ty::F64, y)]);
+            f
+        };
+
+        let mut fns = vec![
+            Some(f_root),
+            Some(mk_gpr_leaf(1, "_w136_sib_g1", 3)),
+            Some(mk_gpr_leaf(2, "_w136_sib_g2", 5)),
+            Some(mk_fpr_leaf(3, "_w136_sib_f1", 2.0)),
+            Some(mk_fpr_leaf(4, "_w136_sib_f2", 4.0)),
+        ];
+        let canon = [0u32, 1, 2, 3, 4];
+        let exports = [0u32];
+        let plan = plan_trace_allocation(
+            &fns,
+            &canon,
+            &exports,
+            &[],
+            None,
+            None,
+            &TraceAllocConfig::default(),
+        );
+        let c1 = plan.custom_abis.get(&1).expect("fid 1 customized");
+        let c2 = plan.custom_abis.get(&2).expect("fid 2 customized");
+        let c3 = plan.custom_abis.get(&3).expect("fid 3 customized");
+        let c4 = plan.custom_abis.get(&4).expect("fid 4 customized");
+        assert_ne!(
+            c1.ret_regs[0], c2.ret_regs[0],
+            "sibling GPR callees MUST return in disjoint registers (no caller spill of r1!)"
+        );
+        assert_eq!(
+            c3.param_regs[0],
+            AbiReg::Fpr(1),
+            "FPR caller pass-through must deliver fy directly in v1 (zero fmov!)"
+        );
+        assert_ne!(
+            c3.ret_regs[0], c4.ret_regs[0],
+            "sibling FPR callees MUST return in disjoint registers (no caller spill of fr1!)"
+        );
+
+        apply_trace_allocation(&mut fns, &canon, &plan);
+        verify_trace_rewritten_module(&fns, &canon, &exports, &[], &plan).expect("SSA valid");
+        let (_natives, jit) = compile_and_jit_with_ipra(&fns, &canon);
+        let run: extern "C" fn(u64, u64, f64, f64) -> u64 = unsafe {
+            std::mem::transmute(jit.fn_addr(sym_hash("_w136_sibling_root")).unwrap() as usize)
+        };
+        assert_eq!(run(10, 7, 3.0, 5.0), (10 * 3 + 7 * 5) + (5.0 * 2.0 + 3.0 * 4.0) as u64);
+        assert_eq!(run(4, 9, 10.0, 6.0), (4 * 3 + 9 * 5) + (6.0 * 2.0 + 10.0 * 4.0) as u64);
     }
 }

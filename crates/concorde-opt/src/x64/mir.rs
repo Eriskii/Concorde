@@ -582,6 +582,8 @@ pub enum X64Inst {
     /// Baseline SSE2 `punpcklqdq dst, hi` (tied `dst == lo`, or 3-op `vpunpcklqdq` under `+avx`): packs low 64 bits
     /// of `lo` and low 64 bits of `hi` into `dst[0..64]` and `dst[64..128]`.
     VecUnpackLo64 { dst: X64Reg, lo: X64Reg, hi: X64Reg },
+    /// Baseline SSE2 `pandn dst, rhs` (tied `dst == not_lhs`, or 3-op `vpandn` under `+avx`): `dst = (!not_lhs) & rhs`.
+    VecAndNot { dst: X64Reg, not_lhs: X64Reg, rhs: X64Reg },
     /// Baseline SSE2/SSSE3/AVX 32-bit lane rotate-right by `ror_amt` (`1..=31`):
     /// `ror_amt == 16`: `pshuflw+pshufhw 0xB1`; `pshufb`: 1-insn SSSE3/AVX `[v]pshufb [rip+mask]` (`ror_amt = 8|24`);
     /// else `psrld + pslld + por` via `SCRATCH_XMM` (0 spills!).
@@ -675,6 +677,7 @@ impl X64Inst {
             X64Inst::VecInsert { dst, vec, .. } => Some((dst, vec)),
             X64Inst::VecTbl { dst, table, .. } => Some((dst, table)),
             X64Inst::VecUnpackLo64 { dst, lo, .. } => Some((dst, lo)),
+            X64Inst::VecAndNot { dst, not_lhs, .. } => Some((dst, not_lhs)),
             _ => None,
         }
     }
@@ -801,10 +804,20 @@ impl X64Inst {
         match *self {
             X64Inst::MemCpy { .. }
             | X64Inst::SlotCopy { .. }
-            | X64Inst::FltToInt { .. }
-            | X64Inst::FltUn { op: FltUnOp::FNeg, .. }
-            | X64Inst::VecUn { .. }
-            | X64Inst::VecReduceAdd { .. } => (true, true),
+            | X64Inst::FltToInt { .. } => (true, true),
+            X64Inst::VecReduceAdd { elem, .. } => {
+                (!matches!(elem, VecElem::I64 | VecElem::F32 | VecElem::F64), true)
+            }
+            X64Inst::VecUn { elem, op, .. } => {
+                use crate::ir::VecUnOp;
+                let uses_sx = match (elem, op) {
+                    (_, VecUnOp::Not | VecUnOp::ExtLoU | VecUnOp::ExtHiU) => true,
+                    (VecElem::I8 | VecElem::I16 | VecElem::I32 | VecElem::I64, VecUnOp::Neg) => true,
+                    (VecElem::I64, VecUnOp::Abs | VecUnOp::SShrImm(_)) => true,
+                    _ => false,
+                };
+                (false, uses_sx)
+            }
             X64Inst::JmpTable { .. }
             | X64Inst::TailCall { .. }
             | X64Inst::AtomicStore { ord: AtomicOrd::AcqRel, .. }
@@ -849,6 +862,7 @@ impl X64Inst {
                 }
             }
             X64Inst::VecUnpackLo64 { dst, lo, hi } => (false, dst != lo && dst == hi),
+            X64Inst::VecAndNot { dst, not_lhs, rhs } => (false, dst != not_lhs && dst == rhs),
             _ => (false, false),
         }
     }
@@ -961,7 +975,8 @@ impl X64Inst {
             | X64Inst::UComi { lhs, rhs, .. }
             | X64Inst::VecBin { lhs, rhs, .. }
             | X64Inst::VecTbl { table: lhs, idx: rhs, .. }
-            | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. } => {
+            | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. }
+            | X64Inst::VecAndNot { not_lhs: lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -1138,7 +1153,8 @@ impl X64Inst {
             | X64Inst::UComi { lhs, rhs, .. }
             | X64Inst::VecBin { lhs, rhs, .. }
             | X64Inst::VecTbl { table: lhs, idx: rhs, .. }
-            | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. } => {
+            | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. }
+            | X64Inst::VecAndNot { not_lhs: lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
@@ -1272,6 +1288,7 @@ impl X64Inst {
             | X64Inst::VecFirstTrue { dst, .. }
             | X64Inst::VecTbl { dst, .. }
             | X64Inst::VecUnpackLo64 { dst, .. }
+            | X64Inst::VecAndNot { dst, .. }
             | X64Inst::VecRot32Imm { dst, .. } => f(*dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
@@ -1403,6 +1420,7 @@ impl X64Inst {
             | X64Inst::VecFirstTrue { dst, .. }
             | X64Inst::VecTbl { dst, .. }
             | X64Inst::VecUnpackLo64 { dst, .. }
+            | X64Inst::VecAndNot { dst, .. }
             | X64Inst::VecRot32Imm { dst, .. } => f(dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {

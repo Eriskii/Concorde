@@ -1748,6 +1748,33 @@ impl<'a> SelCx<'a> {
         v
     }
 
+    /// Matches single-use intra-block `VecUn(Not, a)` on either operand of `VecBin(And, lhs, rhs)` for 1-insn `pandn`.
+    fn match_vec_and_not(&self, bi: usize, lhs: Val, rhs: Val) -> Option<(usize, Val, Val)> {
+        for (cand, other) in [(lhs, rhs), (rhs, lhs)] {
+            if let Some(ni) = self.single_use_in_block(cand, bi)
+                && !self.fused[bi][ni]
+                && let Inst::VecUn { op: VecUnOp::Not, src, .. } = self.f.blocks[bi].insts[ni]
+            {
+                return Some((ni, src, other));
+            }
+        }
+        None
+    }
+
+    /// Resolves a previously fused `VecUn(Not, a)` operand of `VecBin(And, lhs, rhs)` -> `(not_src, other)`.
+    fn resolve_fused_vec_and_not(&self, bi: usize, lhs: Val, rhs: Val) -> Option<(Val, Val)> {
+        for (cand, other) in [(lhs, rhs), (rhs, lhs)] {
+            if let Some((db, di)) = self.def_loc.get(cand.index()).copied().flatten()
+                && db == bi
+                && self.fused[bi][di]
+                && let Inst::VecUn { op: VecUnOp::Not, src, .. } = self.f.blocks[bi].insts[di]
+            {
+                return Some((src, other));
+            }
+        }
+        None
+    }
+
     /// Matches `Bitcast(F32|F64, IntBinImm(And, Bitcast(I32|I64, f), sign_clear_mask))` -> pure XMM `VecUn(Abs)`.
     fn match_bitcast_flt_abs(&self, dst_ty: Ty, src: Val) -> Option<(crate::ir::VecElem, Val)> {
         let (int_ty, mask, elem) = match dst_ty {
@@ -3250,6 +3277,22 @@ impl<'a> SelCx<'a> {
                         && let Some((_, src)) = self.match_swar_vec_shift_i32(lhs, rhs)
                     {
                         self.replace_pure_operands(bi, &[src], &[lhs, rhs]);
+                        continue;
+                    }
+                    if op == VecBinOp::And
+                        && self.paired_vec[dst.index()].is_none()
+                        && self.paired_hi_to_lo[dst.index()].is_none()
+                        && let Some((ni, not_src, other)) = self.match_vec_and_not(bi, lhs, rhs)
+                    {
+                        self.mark_fused(bi, ni);
+                        if self.vec_lo64_only[dst.index()] {
+                            if not_src.is_valid() && self.rem_uses[not_src.index()] == 1 {
+                                self.vec_lo64_only[not_src.index()] = true;
+                            }
+                            if other.is_valid() && self.rem_uses[other.index()] == 1 {
+                                self.vec_lo64_only[other.index()] = true;
+                            }
+                        }
                         continue;
                     }
                     if self.vec_lo64_only[dst.index()] {
@@ -5832,6 +5875,14 @@ impl<'a> SelCx<'a> {
                         op: sh_op,
                         src: self.vreg(src),
                     });
+                    return Some(());
+                }
+                if op == VecBinOp::And
+                    && self.paired_vec[dst.index()].is_none()
+                    && self.paired_hi_to_lo[dst.index()].is_none()
+                    && let Some((not_src, other)) = self.resolve_fused_vec_and_not(bi, lhs, rhs)
+                {
+                    out.push(X64Inst::VecAndNot { dst: d, not_lhs: self.vreg(not_src), rhs: self.vreg(other) });
                     return Some(());
                 }
                 if super::regalloc::can_fold_vec_bin_mem(self.target.features, elem, op) {

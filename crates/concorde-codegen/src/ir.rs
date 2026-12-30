@@ -12,8 +12,9 @@ include!(concat!(env!("OUT_DIR"), "/stencil_meta.rs"));
 /// catching landing pad (`catch_unwind`) rather than a cleanup (`IR.md`, "Unwinding").
 pub const LPAD_CATCH: u32 = 1 << 31;
 
-/// One IR operation, 16 bytes. `d`, `a`, `b` meanings per opcode are documented in `IR.md`.
-#[repr(C)]
+/// One IR operation, strictly 16 bytes with 16-byte alignment (`uint4` coalesced GPU/SIMD loads & stores).
+/// `d`, `a`, `b` meanings per opcode are documented in `IR.md`.
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Op {
     pub code: u8,
@@ -24,7 +25,38 @@ pub struct Op {
     pub b: u32,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<Op>() == 16);
+    assert!(std::mem::align_of::<Op>() == 16);
+    assert!(std::mem::offset_of!(Op, code) == 0);
+    assert!(std::mem::offset_of!(Op, ty) == 1);
+    assert!(std::mem::offset_of!(Op, flags) == 2);
+    assert!(std::mem::offset_of!(Op, d) == 4);
+    assert!(std::mem::offset_of!(Op, a) == 8);
+    assert!(std::mem::offset_of!(Op, b) == 12);
+};
+
 impl Op {
+    /// Packs `self` into a 4-word (`uint4`) representation matching Metal's little-endian layout.
+    #[inline]
+    pub const fn to_u32x4(self) -> [u32; 4] {
+        let w0 = (self.code as u32) | ((self.ty as u32) << 8) | ((self.flags as u32) << 16);
+        [w0, self.d, self.a, self.b]
+    }
+
+    /// Unpacks a 4-word (`uint4`) representation back into an [`Op`].
+    #[inline]
+    pub const fn from_u32x4(w: [u32; 4]) -> Self {
+        Self {
+            code: (w[0] & 0xFF) as u8,
+            ty: ((w[0] >> 8) & 0xFF) as u8,
+            flags: (w[0] >> 16) as u16,
+            d: w[1],
+            a: w[2],
+            b: w[3],
+        }
+    }
+
     /// An addition that stays inside of an object (`IR.md`), which only `concorde-opt` tells from a plain one: the same
     /// op as the plain one, for which there is a stencil.
     #[inline]
@@ -947,5 +979,18 @@ mod tests {
             let op0 = m.ops()[i as usize * 2];
             assert_eq!((op0.code, op0.d, op0.a, op0.b), (OP_CONST, i, i * 3, i * 7));
         }
+    }
+
+    #[test]
+    fn op_is_strictly_16b_aligned_uint4_layout() {
+        assert_eq!(std::mem::size_of::<Op>(), 16);
+        assert_eq!(std::mem::align_of::<Op>(), 16);
+        let op = Op { code: OP_ADDI, ty: TY_I64, flags: 0x1234, d: 0xDEAD_BEEF, a: 0xCAFE_BABE, b: 0x0102_0304 };
+        let w = op.to_u32x4();
+        assert_eq!(Op::from_u32x4(w), op);
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 1, blocks: 1 }).unwrap();
+        m.push(op);
+        assert_eq!(m.ops().as_ptr() as usize % 16, 0, "ModuleBuf::ops must be 16-byte uint4 aligned");
     }
 }

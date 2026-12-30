@@ -57,11 +57,60 @@ pub(crate) struct ChunkPlan {
     pub(crate) any_gpu_cand: bool,
 }
 
+/// AST complexity summary used by [`plan_chunks`] to isolate giant `match`-heavy stragglers (`>= 64` arms) and
+/// order LPT heavy chunks by true type-checking cost rather than raw node count alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BodyCost {
+    nodes: usize,
+    cost: usize,
+    giant_match: bool,
+}
+
+const GIANT_MATCH_ARMS: usize = 64;
+const GIANT_MATCH_MIN_NODES: usize = 256;
+
+#[inline]
+fn body_complexity(b: &Body) -> BodyCost {
+    use crate::ast::k;
+    let nodes = b.len();
+    if nodes < GIANT_MATCH_MIN_NODES {
+        return BodyCost { nodes, cost: nodes, giant_match: false };
+    }
+    let mut total_arms = 0usize;
+    let mut max_match_arms = 0usize;
+    let mut calls = 0usize;
+    let mut closures = 0usize;
+    for (n, &kd) in b.kind.iter().enumerate() {
+        match kd {
+            k::ARM => total_arms += 1,
+            k::E_CALL | k::E_METHOD => calls += 1,
+            k::E_CLOSURE => closures += 1,
+            k::E_MATCH if b.size.get(n).copied().unwrap_or(0) >= 128 => {
+                let mut arms = 0usize;
+                for c in b.children(n as u32) {
+                    if b.kind[c as usize] == k::ARM {
+                        arms += 1;
+                    }
+                }
+                if arms > max_match_arms {
+                    max_match_arms = arms;
+                }
+            }
+            _ => {}
+        }
+    }
+    let giant_match = max_match_arms >= GIANT_MATCH_ARMS || total_arms >= GIANT_MATCH_ARMS * 2;
+    let bonus = if giant_match { max_match_arms.max(total_arms) * 8 } else { 0 };
+    let cost = nodes + total_arms * 4 + calls * 2 + closures * 8 + bonus;
+    BodyCost { nodes, cost, giant_match }
+}
+
 /// Node-budgeted single-crate contiguous chunk plan for `run_typed_shared`:
 /// - caps multi-body chunks at `max_nodes.min(3584)` AST nodes and `96` bodies (respecting explicit small caller
 ///   body caps `< 64` such as unit tests), keeping `std` at ~620 crate-contiguous chunks with warm `Solver` caches,
-/// - isolates genuine mega-bodies (`>= 2048` AST nodes, e.g. `regex_automata` DFAs) into solo 1-body chunks so LPT
-///   dispatch starts them at `t = 0` without splitting normal `500–2000`-node `std` bodies across crate boundaries,
+/// - isolates genuine mega-bodies (`>= 2048` AST nodes, e.g. `regex_automata` DFAs) AND giant `match`-heavy bodies
+///   (`>= 64` arms, e.g. `syn`, `rustc_middle`, `bevy_pbr`) into solo 1-body chunks so LPT dispatch starts them at
+///   `t = 0` without blocking sibling bodies,
 /// - splits on crate boundaries so `Solver::set_krate` never clears its cache mid-chunk,
 /// - collects lightweight `(def, ret_override)` metadata for `< 256`-node chunks in the same pass when `collect_gpu`.
 pub(crate) fn plan_chunks(
@@ -75,6 +124,7 @@ pub(crate) fn plan_chunks(
     const MAX_BODIES: usize = 96;
     const GIANT_BODY_NODES: usize = 2048;
     const HEAVY_BODY_NODES: usize = 512;
+    const HEAVY_BODY_COST: usize = 768;
     const GPU_MAX_BODY: usize = 256;
     let node_cap = max_nodes.clamp(1, MAX_NODES);
     let body_cap = if max_bodies >= 64 { MAX_BODIES } else { max_bodies.max(1) };
@@ -82,7 +132,7 @@ pub(crate) fn plan_chunks(
     struct Acc {
         collect_gpu: bool,
         ranges: Vec<std::ops::Range<usize>>,
-        /// `(tier, max_body_nodes, total_nodes, chunk_idx)` for LPT heavy scheduling.
+        /// `(tier, max_body_cost, total_chunk_cost, chunk_idx)` for LPT heavy scheduling.
         heavy_scored: Vec<(u8, usize, usize, usize)>,
         gpu_meta: Vec<(u32, u32)>,
         gpu_meta_ranges: Vec<std::ops::Range<usize>>,
@@ -90,7 +140,9 @@ pub(crate) fn plan_chunks(
         start: usize,
         count: usize,
         nodes: usize,
+        cost: usize,
         max_body: usize,
+        max_body_cost: usize,
         all_small: bool,
         meta_lo: usize,
     }
@@ -101,8 +153,8 @@ pub(crate) fn plan_chunks(
             }
             let c = self.ranges.len();
             self.ranges.push(self.start..self.start + self.count);
-            if self.max_body >= HEAVY_BODY_NODES {
-                self.heavy_scored.push((1, self.max_body, self.nodes, c));
+            if self.max_body >= HEAVY_BODY_NODES || self.max_body_cost >= HEAVY_BODY_COST {
+                self.heavy_scored.push((1, self.max_body_cost, self.cost, c));
             }
             if self.collect_gpu {
                 let need = (self.count / 2).max(1);
@@ -114,8 +166,8 @@ pub(crate) fn plan_chunks(
                     self.gpu_meta_ranges.push(0..0);
                 }
             }
-            (self.count, self.nodes, self.max_body, self.all_small, self.meta_lo) =
-                (0, 0, 0, true, self.gpu_meta.len());
+            (self.count, self.nodes, self.cost, self.max_body, self.max_body_cost, self.all_small, self.meta_lo) =
+                (0, 0, 0, 0, 0, true, self.gpu_meta.len());
         }
     }
     let mut acc = Acc {
@@ -128,21 +180,24 @@ pub(crate) fn plan_chunks(
         start: 0,
         count: 0,
         nodes: 0,
+        cost: 0,
         max_body: 0,
+        max_body_cost: 0,
         all_small: true,
         meta_lo: 0,
     };
     let mut ck = None;
 
     for (i, b) in bodies.iter().enumerate() {
-        let bl = b.len();
+        let bc = body_complexity(b);
+        let bl = bc.nodes;
         let bk = krate.get(b.def as usize).copied();
-        if bl >= solo_nodes {
+        if bl >= solo_nodes || bc.giant_match {
             acc.flush();
             let c = acc.ranges.len();
             acc.ranges.push(i..i + 1);
-            if bl >= GIANT_BODY_NODES {
-                acc.heavy_scored.push((2, bl, bl, c));
+            if bl >= GIANT_BODY_NODES || bc.giant_match {
+                acc.heavy_scored.push((2, bc.cost, bc.cost, c));
             }
             if collect_gpu {
                 acc.gpu_meta_ranges.push(0..0);
@@ -163,7 +218,9 @@ pub(crate) fn plan_chunks(
         ck = bk;
         acc.count += 1;
         acc.nodes += bl;
+        acc.cost += bc.cost;
         acc.max_body = acc.max_body.max(bl);
+        acc.max_body_cost = acc.max_body_cost.max(bc.cost);
         if bl > GPU_MAX_BODY {
             acc.all_small = false;
             if collect_gpu {
@@ -180,10 +237,9 @@ pub(crate) fn plan_chunks(
         }
     }
     acc.flush();
-    // Schedule solo mega-bodies (`tier 2`, `>= 2048` nodes) strictly largest-first from `t = 0`, followed by
-    // complex multi-body chunks (`tier 1`, `max_body >= 512`) ordered by largest single body first, then total
-    // chunk nodes, then late crate (`c DESC`) so hard workspace/`rustc_*` bodies never tail-straggle behind
-    // easy chunks of many small bodies.
+    // Schedule solo mega-bodies / giant-match bodies (`tier 2`) strictly highest-AST-cost-first from `t = 0`,
+    // followed by complex multi-body chunks (`tier 1`) ordered by max body cost, total chunk cost, then late crate
+    // (`c DESC`) so hard workspace/`rustc_*`/`bevy_*` bodies never tail-straggle behind easy small-body chunks.
     acc.heavy_scored.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
@@ -649,5 +705,53 @@ mod tests {
         assert!(!saw_stale, "cross-crate chunk must clear warm solver caches");
         assert_eq!(scratch.as_ref().unwrap().warm_krate, Some(Some(1)));
         assert_eq!(p2.verdicts, vec![super::Verdict::Clean]);
+    }
+
+    #[test]
+    fn wave136_plan_chunks_isolates_giant_match_bodies_and_ranks_by_ast_cost() {
+        use super::plan_chunks;
+        use crate::ast::{NONE, k};
+
+        fn match_body(def: u32, n_arms: usize) -> Body {
+            let mut b = Body { def, ..Default::default() };
+            let root = b.push(k::FN, 0, NONE, NONE, [NONE, NONE]);
+            let blk = b.push(k::E_BLOCK, 0, NONE, root, [NONE, NONE]);
+            let m = b.push(k::E_MATCH, 0, NONE, blk, [NONE, NONE]);
+            let scrut = b.push(k::E_LIT, 0, NONE, m, [NONE, NONE]);
+            b.size[scrut as usize] = 1;
+            for _ in 0..n_arms {
+                let arm = b.push(k::ARM, 0, NONE, m, [NONE, NONE]);
+                let pat = b.push(k::PAT_WILD, 0, NONE, arm, [NONE, NONE]);
+                let call = b.push(k::E_CALL, 0, NONE, arm, [NONE, NONE]);
+                let lit = b.push(k::E_LIT, 0, NONE, call, [NONE, NONE]);
+                b.size[pat as usize] = 1;
+                b.size[lit as usize] = 1;
+                b.size[call as usize] = 2;
+                b.size[arm as usize] = 4;
+            }
+            b.size[m as usize] = b.len() as u32 - m;
+            b.size[blk as usize] = b.len() as u32 - blk;
+            b.size[root as usize] = b.len() as u32;
+            b
+        }
+
+        // Body 0 (crate 0): small 100-node body
+        // Body 1 (crate 0): 72-arm match (292 nodes < 2048!) -> MUST be isolated solo as Tier 2!
+        // Body 2 (crate 0): small 100-node body
+        // Body 3 (crate 1): 128-arm match (516 nodes < 2048!) -> MUST be isolated solo & outrank 72-arm match!
+        // Body 4 (crate 2): plain 2100-node mega-body -> Tier 2, ranked by AST cost vs giant matches
+        let krate = vec![0, 0, 0, 1, 2];
+        let bodies = vec![
+            sized_body(0, 100),
+            match_body(1, 72),
+            sized_body(2, 100),
+            match_body(3, 128),
+            sized_body(4, 2100),
+        ];
+        assert!(bodies[1].len() < 2048 && bodies[3].len() < 2048);
+        let plan = plan_chunks(&bodies, &krate, 4000, 64, false);
+        assert_eq!(plan.ranges, vec![0..1, 1..2, 2..3, 3..4, 4..5]);
+        // Costs: chunk 3 (128-arm: 2308) > chunk 4 (2100) > chunk 1 (72-arm: 1300).
+        assert_eq!(plan.heavy, vec![3, 4, 1]);
     }
 }

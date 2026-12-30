@@ -3854,3 +3854,122 @@ custom_punctuation!(TwoMinus, --);
         assert!(text.contains("0 + 1 + 1") || text.contains("0 + 2"), "unexpected ARRAY_LEN tokens: {text}");
     }
 }
+
+#[test]
+fn wave136_x86_64_sse2_avx_xmm_asm_lowers_constant_time_eq_intel_and_att() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! asm { () => {}; }
+        pub struct M128;
+
+        pub fn sse2_cmpeq(a: M128, b: M128) -> M128 {
+            let mut c;
+            unsafe {
+                asm!("pcmpeqb {a}, {b}", a = inlateout(xmm_reg) a => c, b = in(xmm_reg) b,
+                    options(pure, nomem, preserves_flags, nostack));
+            }
+            c
+        }
+        pub fn avx_cmpeq(a: M128, b: M128) -> M128 {
+            let mut c;
+            unsafe {
+                asm!("vpcmpeqb {c}, {a}, {b}", c = lateout(xmm_reg) c, a = in(xmm_reg) a, b = in(xmm_reg) b,
+                    options(pure, nomem, preserves_flags, nostack));
+            }
+            c
+        }
+        pub fn sse2_and(a: M128, b: M128) -> M128 {
+            let mut c;
+            unsafe {
+                asm!("pand {a}, {b}", a = inlateout(xmm_reg) a => c, b = in(xmm_reg) b,
+                    options(pure, nomem, preserves_flags, nostack));
+            }
+            c
+        }
+        pub fn avx_and(a: M128, b: M128) -> M128 {
+            let mut c;
+            unsafe {
+                asm!("vpand {c}, {a}, {b}", c = lateout(xmm_reg) c, a = in(xmm_reg) a, b = in(xmm_reg) b,
+                    options(pure, nomem, preserves_flags, nostack));
+            }
+            c
+        }
+        pub fn sse2_movemask(a: M128) -> u32 {
+            let mut mask;
+            unsafe {
+                asm!("pmovmskb {mask:e}, {a}", mask = lateout(reg) mask, a = in(xmm_reg) a,
+                    options(pure, nomem, preserves_flags, nostack));
+            }
+            mask
+        }
+        pub fn avx_movemask(a: M128) -> u32 {
+            let mut mask;
+            unsafe {
+                asm!("vpmovmskb {mask:e}, {a}", mask = lateout(reg) mask, a = in(xmm_reg) a,
+                    options(pure, nomem, preserves_flags, nostack));
+            }
+            mask
+        }
+        pub fn att_ops(a: M128, b: M128) -> u32 {
+            let mut c;
+            let mut d;
+            let mut e;
+            let mut mask;
+            unsafe {
+                asm!("por {b}, {a}", b = in(xmm_reg) b, a = inlateout(xmm_reg) a => c, options(att_syntax, nostack));
+                asm!("vpxor {b}, {a}, {out}", b = in(xmm_reg) b, a = in(xmm_reg) c, out = lateout(xmm_reg) d,
+                    options(att_syntax, nostack));
+                asm!("vpcmpeqd {b}, {a}, {out}", b = in(xmm_reg) b, a = in(xmm_reg) d, out = lateout(xmm_reg) e,
+                    options(att_syntax, nostack));
+                asm!("pmovmskb {src}, {dst:e}", src = in(xmm_reg) e, dst = lateout(reg) mask,
+                    options(att_syntax, nostack));
+            }
+            mask
+        }
+        pub fn ymm_falls_back(a: M128, b: M128) -> M128 {
+            let mut c;
+            unsafe {
+                asm!("vpand {c}, {a}, {b}", c = lateout(ymm_reg) c, a = in(ymm_reg) a, b = in(ymm_reg) b);
+            }
+            c
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    ex.opts.target_x86_64 = true;
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 8);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert!(ex.inline_asms.is_empty());
+    let mut exps: Vec<String> = Vec::new();
+    for e in &ex.expansions {
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        exps.push(tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi));
+    }
+    assert_eq!(exps.len(), 11);
+    for (idx, exp) in exps[..10].iter().enumerate() {
+        assert!(!exp.contains("MaybeUninit"), "SSE2/AVX xmm op #{idx} fell back to MaybeUninit: {exp}");
+    }
+    assert!(exps[0].contains("_mm_cmpeq_epi8"), "pcmpeqb: {}", exps[0]);
+    assert!(exps[1].contains("_mm_cmpeq_epi8"), "vpcmpeqb: {}", exps[1]);
+    assert!(exps[2].contains("_mm_and_si128"), "pand: {}", exps[2]);
+    assert!(exps[3].contains("_mm_and_si128"), "vpand: {}", exps[3]);
+    assert!(exps[4].contains("_mm_movemask_epi8"), "pmovmskb: {}", exps[4]);
+    assert!(exps[5].contains("_mm_movemask_epi8"), "vpmovmskb: {}", exps[5]);
+    assert!(exps[6].contains("_mm_or_si128"), "att por: {}", exps[6]);
+    assert!(exps[7].contains("_mm_xor_si128"), "att vpxor: {}", exps[7]);
+    assert!(exps[8].contains("_mm_cmpeq_epi32"), "att vpcmpeqd: {}", exps[8]);
+    assert!(exps[9].contains("_mm_movemask_epi8"), "att pmovmskb: {}", exps[9]);
+    // 256-bit `ymm_reg` must NOT be mis-lowered to 128-bit `_mm_and_si128`.
+    assert!(!exps[10].contains("_mm_and_si128"), "ymm_reg must not emit 128-bit _mm_and_si128: {}", exps[10]);
+}

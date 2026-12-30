@@ -265,6 +265,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
     let mut x86_same_out: Vec<Option<(usize, usize)>> = Vec::new();
     let mut noreturn = false;
     let mut is_raw = false;
+    let mut att_syntax = false;
 
     for &(a, b) in &parts[idx..] {
         let (a, b) = ex.strip_invis_parens(a, b);
@@ -290,7 +291,8 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
                     match ex.sym_text(t.aux[oa]).as_str() {
                         "noreturn" => noreturn = true,
                         "raw" => is_raw = true,
-                        "pure" | "nomem" | "readonly" | "preserves_flags" | "nostack" | "att_syntax" | "may_unwind" => {}
+                        "att_syntax" => att_syntax = true,
+                        "pure" | "nomem" | "readonly" | "preserves_flags" | "nostack" | "may_unwind" => {}
                         other if !is_x86_64 => return Err(format!("unknown asm! option `{other}`")),
                         _ => {}
                     }
@@ -374,7 +376,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         if all_templates_known
             && !noreturn
             && (try_emit_x86_div(ex, call, &stripped, &ops, &x86_regs, &x86_same_out)
-                || try_emit_x86_sse_math(ex, call, &stripped, &ops, &x86_same_out))
+                || try_emit_x86_sse_math(ex, call, &stripped, &ops, &x86_regs, &x86_same_out, att_syntax))
         {
             return Ok(());
         }
@@ -1962,15 +1964,27 @@ fn try_emit_x86_div(
     true
 }
 
-/// Lowers x86_64 scalar SSE/FMA math `asm!` (`sqrtss`, `sqrtsd`, `vfmadd{213,132,231}{ss,sd}`, `vfmadd{ss,sd}`,
-/// e.g. `libm::math::arch::x86::{sqrt,sqrtf,fma,fmaf}`) directly to `#![no_std]`-safe `::core::arch::x86_64`
-/// intrinsics / expressions instead of leaving outputs uninitialized.
+/// Whether an x86_64 register spec names a 128-bit XMM register or class (`xmm_reg`, `xmm0`..`xmm15`).
+fn is_x86_xmm_spec(spec: Option<&str>) -> bool {
+    let Some(s) = spec else { return false };
+    if s == "xmm_reg" {
+        return true;
+    }
+    s.strip_prefix("xmm").is_some_and(|n| n.parse::<u8>().is_ok_and(|k| k < 16))
+}
+
+/// Lowers x86_64 SSE/FMA/AVX `asm!` (`sqrtss`, `sqrtsd`, `vfmadd*`, and 128-bit `xmm_reg` bitwise/compare/movemask
+/// ops `pcmpeqb`/`pcmpeqw`/`pcmpeqd`/`pand`/`pandn`/`por`/`pxor`/`pmovmskb` + `v*` VEX forms, e.g. `libm` &
+/// `constant_time_eq`) directly to `#![no_std]`-safe `::core::arch::x86_64` intrinsics instead of leaving outputs
+/// uninitialized.
 fn try_emit_x86_sse_math(
     ex: &mut Expander,
     call: &Call,
     stripped: &str,
     ops: &[ParsedOp],
+    x86_regs: &[Option<String>],
     outs: &[Option<(usize, usize)>],
+    att_syntax: bool,
 ) -> bool {
     let line = stripped.trim().trim_end_matches(';').trim();
     if line.is_empty() || line.contains('\n') || line.contains(';') {
@@ -1981,11 +1995,14 @@ fn try_emit_x86_sse_math(
         None => return false,
     };
     let args: Vec<&str> = rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    let resolve_op = |arg: &str| -> Option<usize> {
+    let mut next_pos = 0usize;
+    let mut resolve_op = |arg: &str| -> Option<usize> {
         let inner = arg.strip_prefix('{')?.strip_suffix('}')?;
         let op_ref = inner.split_once(':').map_or(inner, |(r, _)| r);
         let idx = if op_ref.is_empty() {
-            0
+            let p = next_pos;
+            next_pos += 1;
+            p
         } else if let Ok(i) = op_ref.parse::<usize>() {
             i
         } else {
@@ -2019,8 +2036,9 @@ fn try_emit_x86_sse_math(
     };
 
     match (mnem, args.as_slice()) {
-        ("sqrtss" | "sqrtsd", [dst_a, src_a]) => {
-            let (Some(di), Some(si)) = (resolve_op(dst_a), resolve_op(src_a)) else { return false };
+        ("sqrtss" | "sqrtsd", [a0, a1]) => {
+            let (Some(i0), Some(i1)) = (resolve_op(a0), resolve_op(a1)) else { return false };
+            let (di, si) = if att_syntax { (i1, i0) } else { (i0, i1) };
             let (Some(out_expr), Some(src_in)) = (outs.get(di).copied().flatten(), ops[si].in_expr) else {
                 return false;
             };
@@ -2051,6 +2069,123 @@ fn try_emit_x86_sse_math(
                     ],
                 );
             }
+            true
+        }
+        (
+            "pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pand" | "pandn" | "por" | "pxor",
+            [a0, a1],
+        ) => {
+            let (Some(i0), Some(i1)) = (resolve_op(a0), resolve_op(a1)) else { return false };
+            let (di, si) = if att_syntax { (i1, i0) } else { (i0, i1) };
+            let reg_of = |idx: usize| x86_regs.get(idx).and_then(|r| r.as_deref());
+            if !is_x86_xmm_spec(reg_of(di)) || !is_x86_xmm_spec(reg_of(si)) {
+                return false;
+            }
+            let Some(out_expr) = outs.get(di).copied().flatten() else { return false };
+            if mnem == "pxor" && di == si && ops[di].in_expr.is_none() {
+                emit_s(ex, &["{"]);
+                ex.toks.copy_range(out_expr.0, out_expr.1);
+                emit_s(
+                    ex,
+                    &["=", "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_setzero_si128", "(", ")", ";", "}"],
+                );
+                return true;
+            }
+            let (Some(a_in), Some(b_in)) = (ops[di].in_expr, ops[si].in_expr) else { return false };
+            let intr = match mnem {
+                "pcmpeqb" => "_mm_cmpeq_epi8",
+                "pcmpeqw" => "_mm_cmpeq_epi16",
+                "pcmpeqd" => "_mm_cmpeq_epi32",
+                "pand" => "_mm_and_si128",
+                "pandn" => "_mm_andnot_si128",
+                "por" => "_mm_or_si128",
+                "pxor" => "_mm_xor_si128",
+                _ => return false,
+            };
+            emit_s(ex, &["{", "let", "__concorde_sse_a", "=", "("]);
+            ex.toks.copy_range(a_in.0, a_in.1);
+            emit_s(ex, &[")", ";", "let", "__concorde_sse_b", "=", "("]);
+            ex.toks.copy_range(b_in.0, b_in.1);
+            emit_s(ex, &[")", ";"]);
+            ex.toks.copy_range(out_expr.0, out_expr.1);
+            emit_s(
+                ex,
+                &[
+                    "=", "::", "core", "::", "arch", "::", "x86_64", "::", intr, "(",
+                    "__concorde_sse_a", ",", "__concorde_sse_b", ")", ";", "}",
+                ],
+            );
+            true
+        }
+        (
+            "vpcmpeqb" | "vpcmpeqw" | "vpcmpeqd" | "vpand" | "vpandn" | "vpor" | "vpxor",
+            [a0, a1, a2],
+        ) => {
+            let (Some(i0), Some(i1), Some(i2)) = (resolve_op(a0), resolve_op(a1), resolve_op(a2)) else {
+                return false;
+            };
+            let (di, si1, si2) = if att_syntax { (i2, i1, i0) } else { (i0, i1, i2) };
+            let reg_of = |idx: usize| x86_regs.get(idx).and_then(|r| r.as_deref());
+            if !is_x86_xmm_spec(reg_of(di)) || !is_x86_xmm_spec(reg_of(si1)) || !is_x86_xmm_spec(reg_of(si2)) {
+                return false;
+            }
+            let Some(out_expr) = outs.get(di).copied().flatten() else { return false };
+            if mnem == "vpxor" && si1 == si2 && ops[si1].in_expr.is_none() {
+                emit_s(ex, &["{"]);
+                ex.toks.copy_range(out_expr.0, out_expr.1);
+                emit_s(
+                    ex,
+                    &["=", "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_setzero_si128", "(", ")", ";", "}"],
+                );
+                return true;
+            }
+            let (Some(a_in), Some(b_in)) = (ops[si1].in_expr, ops[si2].in_expr) else { return false };
+            let intr = match mnem {
+                "vpcmpeqb" => "_mm_cmpeq_epi8",
+                "vpcmpeqw" => "_mm_cmpeq_epi16",
+                "vpcmpeqd" => "_mm_cmpeq_epi32",
+                "vpand" => "_mm_and_si128",
+                "vpandn" => "_mm_andnot_si128",
+                "vpor" => "_mm_or_si128",
+                "vpxor" => "_mm_xor_si128",
+                _ => return false,
+            };
+            emit_s(ex, &["{", "let", "__concorde_sse_a", "=", "("]);
+            ex.toks.copy_range(a_in.0, a_in.1);
+            emit_s(ex, &[")", ";", "let", "__concorde_sse_b", "=", "("]);
+            ex.toks.copy_range(b_in.0, b_in.1);
+            emit_s(ex, &[")", ";"]);
+            ex.toks.copy_range(out_expr.0, out_expr.1);
+            emit_s(
+                ex,
+                &[
+                    "=", "::", "core", "::", "arch", "::", "x86_64", "::", intr, "(",
+                    "__concorde_sse_a", ",", "__concorde_sse_b", ")", ";", "}",
+                ],
+            );
+            true
+        }
+        ("pmovmskb" | "vpmovmskb", [a0, a1]) => {
+            let (Some(i0), Some(i1)) = (resolve_op(a0), resolve_op(a1)) else { return false };
+            let (di, si) = if att_syntax { (i1, i0) } else { (i0, i1) };
+            let reg_of = |idx: usize| x86_regs.get(idx).and_then(|r| r.as_deref());
+            if !is_x86_xmm_spec(reg_of(si)) || is_x86_xmm_spec(reg_of(di)) {
+                return false;
+            }
+            let (Some(out_expr), Some(src_in)) = (outs.get(di).copied().flatten(), ops[si].in_expr) else {
+                return false;
+            };
+            emit_s(ex, &["{", "let", "__concorde_sse_src", "=", "("]);
+            ex.toks.copy_range(src_in.0, src_in.1);
+            emit_s(ex, &[")", ";"]);
+            ex.toks.copy_range(out_expr.0, out_expr.1);
+            emit_s(
+                ex,
+                &[
+                    "=", "(", "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_movemask_epi8", "(",
+                    "__concorde_sse_src", ")", "as", "u32", ")", "as", "_", ";", "}",
+                ],
+            );
             true
         }
         (

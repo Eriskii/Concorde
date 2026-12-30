@@ -115,10 +115,20 @@ impl Chk<'_> {
             return self.arm_lub(i).map_or(Many::Open, Many::Ty);
         }
         let bi = self.pend[i].body as usize;
-        if let Some(e) = self.expected_of(i)
-            && srcs.iter().all(|&s| self.coerces_to(bi, s, e))
-        {
-            return Many::Ty(e);
+        if let Some(e) = self.expected_of(i) {
+            let mut last_ok = 0u32;
+            if srcs.iter().all(|&s| {
+                if s == e || s == last_ok {
+                    return true;
+                }
+                let ok = self.coerces_to(bi, s, e);
+                if ok {
+                    last_ok = s;
+                }
+                ok
+            }) {
+                return Many::Ty(e);
+            }
         }
         // References to arrays of different lengths meet only in what the arms are expected to be (rustc's
         // `CoerceMany` towards the expectation; without one, they are a mismatch): they wait through phase 0 and the
@@ -140,13 +150,23 @@ impl Chk<'_> {
             }
         }
         let mut m = srcs[0];
+        let mut checked = [0u32; 8];
+        let mut n_checked = 0usize;
         for k in 1..srcs.len() {
             let t = srcs[k];
-            if self.coerces_to(bi, t, m) {
+            if t == m || checked[..n_checked].contains(&t) {
                 continue;
             }
-            if srcs[..k].iter().all(|&s| self.coerces_to(bi, s, t)) {
+            if self.coerces_to(bi, t, m) {
+                if n_checked < checked.len() {
+                    checked[n_checked] = t;
+                    n_checked += 1;
+                }
+                continue;
+            }
+            if srcs[..k].iter().all(|&s| s == t || self.coerces_to(bi, s, t)) {
                 m = t;
+                n_checked = 0;
             }
         }
         // Arms that are references all agreeing with the merged type at the top (the same kind, pointees of one head,
@@ -719,5 +739,70 @@ mod tests {
         assert_eq!(verdicts, vec![Verdict::Clean], "tuple pattern must peel `&` after if arms merge: {:?}", verdicts[0]);
         assert_eq!(typed[0].ty[pat_x as usize], ref_u32);
         assert_eq!(typed[0].ty[pat_y as usize], ref_bool);
+    }
+
+    #[test]
+    fn wave136_giant_128_arm_match_merges_with_deferred_arm_and_dedup() {
+        let mut tcx = base_tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
+        let ref_ref_u32 = tcx.mk(tk::REF, ref_u32, 0);
+        let test_sig = fn_sig(&mut tcx, &[u32_ty, ref_u32, ref_ref_u32], ref_u32);
+        tcx.freeze();
+
+        let mut w = empty_world(2);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0)];
+        w.ty_of[1] = test_sig;
+        let mut f = empty_facts(&w);
+        for name in ["m", "m::big_match"] {
+            f.paths.push_child(NONE, name);
+        }
+
+        // fn big_match(tag: u32, r: &u32, rr: &&u32) -> &u32 {
+        //     let late; late = r;
+        //     let out = match tag { 0..=126 => rr, _ => late };
+        //     out
+        // }
+        let mut match_n = 0u32;
+        let b = Ast::fn_body(1, 0, 3, |a, blk, p| {
+            let mut pat_late = 0u32;
+            a.wrap(k::STMT_LET, 0, 0, blk, |a, sl| {
+                pat_late = a.node(k::PAT_IDENT, 0, 0, sl);
+            });
+            a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+                a.wrap(k::E_ASSIGN, 0, 0, st, |a, asgn| {
+                    a.local(asgn, pat_late);
+                    a.local(asgn, p[1]);
+                });
+            });
+            let mut pat_out = 0u32;
+            a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+                pat_out = a.node(k::PAT_IDENT, 0, 0, sl);
+                match_n = a.wrap(k::E_MATCH, 0, 0, sl, |a, m| {
+                    a.local(m, p[0]);
+                    for _ in 0..127 {
+                        a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                            a.node(k::PAT_WILD, 0, 0, arm);
+                            a.local(arm, p[2]);
+                        });
+                    }
+                    a.wrap(k::ARM, 0, 0, m, |a, arm| {
+                        a.node(k::PAT_WILD, 0, 0, arm);
+                        a.local(arm, pat_late);
+                    });
+                    m
+                });
+            });
+            a.wrap(k::STMT_EXPR, 0, 0, blk, |a, s| {
+                a.local(s, pat_out);
+            });
+        });
+
+        let lang = Lang::new(&f);
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts, vec![Verdict::Clean], "128-arm match must merge cleanly: {:?}", verdicts[0]);
+        assert_eq!(typed[0].ty[match_n as usize], ref_u32);
     }
 }

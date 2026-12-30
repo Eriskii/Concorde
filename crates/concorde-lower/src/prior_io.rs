@@ -3,10 +3,10 @@
 //! Enables precompiled `std` / dependency `.cpack` frontiers and incremental compilation sessions to reload
 //! pre-lowered IR modules and canonical `Prior` tables in milliseconds without re-lowering unchanged functions.
 //!
-//! Wire format (`CCPR\x00\x06\x00\x00`):
+//! Wire format (`CCPR\x00\x07\x00\x00`):
 //! - 8-byte magic header (`HEADER_LEN = 8`)
 //! - `[8..dirty_mod_off]`: `Settings` + `Prior` dirty-essential tables (`tcx`, `prefix`, flat `forms`, `fid`, `items`,
-//!   `statics`, `init_of`, `val_of`, `n_funcs`, `adts`, `attr_bits`)
+//!   `statics`, `init_of`, `val_of`, `n_funcs`, `adts`, `attr_bits`, `sig_consts`)
 //! - `[dirty_mod_off..full_tail_off]`: `ModuleBuf` dirty-essential tables (`n_funcs`, `entry_func`, `rodata`,
 //!   `rodata_items`, `data`, `relocs`, `tdata`, `imports`, `dylibs`, `import_lib`, `tlvs`, `tdata_relocs`, `tbss_len`,
 //!   `personality`, `data_items`, flat `names`)
@@ -43,7 +43,7 @@ use crate::refs::{Ev, Refs};
 use crate::shared::Shared;
 use crate::worklist::{OptPolicy, Stub, What, class};
 
-const MAGIC: [u8; 8] = *b"CCPR\x00\x06\x00\x00";
+const MAGIC: [u8; 8] = *b"CCPR\x00\x07\x00\x00";
 const HEADER_LEN: usize = 8;
 const FOOTER_LEN: usize = 24; // `dirty_mod_off: u64` + `full_tail_off: u64` + `csum: u64`
 
@@ -720,6 +720,13 @@ fn write_prior_dirty(w: &mut Writer, p: &Prior) {
         None => w.u8(0),
     }
     w.u32_slice(&p.attr_bits);
+    if p.sig_consts.is_empty() {
+        w.u32(0);
+    } else {
+        let blob = concorde_check::inc_pack::encode_sig_consts_blob(&p.sig_consts);
+        w.u32(blob.len() as u32);
+        w.bytes(&blob);
+    }
 }
 
 fn write_prior_tail(w: &mut Writer, p: &Prior) {
@@ -876,6 +883,12 @@ fn read_prior_dirty(r: &mut Reader<'_>, settings: Settings) -> R<Prior> {
         t => return Err(format!("PriorPack: invalid adts tag {t}")),
     };
     let attr_bits = r.u32_vec()?;
+    let n_sc = r.u32()? as usize;
+    let sig_consts = if n_sc == 0 {
+        Arc::default()
+    } else {
+        Arc::new(concorde_check::inc_pack::decode_sig_consts_blob(r.take(n_sc)?)?)
+    };
 
     Ok(Prior {
         tcx,
@@ -900,6 +913,7 @@ fn read_prior_dirty(r: &mut Reader<'_>, settings: Settings) -> R<Prior> {
         settings,
         adts,
         attr_bits,
+        sig_consts,
     })
 }
 
@@ -1578,6 +1592,16 @@ pub fn lower_dirty_fns_pack_only<'a>(
     let use_tcx = if env_ents.len() >= prior_ents.len() { env.tcx } else { prior.tcx.clone() };
     let (targets, by_def, closures) = resolve_dirty_targets(on_prior, base_mod, dirty)?;
     sess.fill_shared(by_def, closures);
+    if !prior.sig_consts.is_empty() {
+        if sess.sig_consts.is_empty() {
+            sess.sig_consts = Arc::clone(&prior.sig_consts);
+        } else {
+            let map = Arc::make_mut(&mut sess.sig_consts);
+            for (&k, v) in prior.sig_consts.iter() {
+                map.entry(k).or_insert_with(|| Arc::clone(v));
+            }
+        }
+    }
 
     let hcx = HeaderCx::with_table_no_dump(env.sworld, use_tcx, Arc::clone(adts));
     let sh = Arc::new(Shared::new(env.sworld.defs.len(), 0));
@@ -1646,6 +1670,16 @@ pub fn lower_dirty_fns<'a>(
     }
     let (targets, by_def, closures) = resolve_dirty_targets(on_prior, base_mod, dirty)?;
     sess.fill_shared(by_def, closures);
+    if !on_prior.prior.sig_consts.is_empty() {
+        if sess.sig_consts.is_empty() {
+            sess.sig_consts = Arc::clone(&on_prior.prior.sig_consts);
+        } else {
+            let map = Arc::make_mut(&mut sess.sig_consts);
+            for (&k, v) in on_prior.prior.sig_consts.iter() {
+                map.entry(k).or_insert_with(|| Arc::clone(v));
+            }
+        }
+    }
 
     let hcx = match env.adts {
         Some(t) => HeaderCx::with_adts(env.dump, env.sworld, env.tcx, t),
@@ -2029,6 +2063,7 @@ mod tests {
             },
             adts: Some(Arc::new(AdtTable::default())),
             attr_bits: vec![0, 0x1234_5678, 0],
+            sig_consts: Arc::default(),
         };
 
         let ctx = MetalContext::host_only();
@@ -2192,5 +2227,88 @@ mod tests {
         let mut bad_magic = bytes;
         bad_magic[0] = b'X';
         assert!(PriorPack::from_bytes(&bad_magic, None).is_err());
+    }
+
+    #[test]
+    fn wave136_prior_pack_sig_consts_roundtrip_and_version_guard() {
+        use concorde_check::ast::Body;
+
+        let tcx = Tcx::from_view(TyView { ents: &[[0; 4], [1, 2, 3, 4]], pool: &[0, 99], n_types: 2 }, 2);
+        let mut sc_map: FxMap<(u32, u32), Arc<TypedBody>> = FxMap::default();
+        let make_tb = |def: u32, ret: u32| -> Arc<TypedBody> {
+            Arc::new(TypedBody {
+                def,
+                body: Body::default(),
+                ty: vec![ret],
+                pexp: vec![0],
+                ret,
+                ..TypedBody::default()
+            })
+        };
+        sc_map.insert((42, 7), make_tb(42, 11));
+        sc_map.insert((120, 3), make_tb(120, 19));
+
+        let mut prior = Prior {
+            tcx,
+            prefix: Prefix { types: 2, pool: 2 },
+            forms: Vec::new(),
+            by_hash: crate::prior::FormIndex::default(),
+            fid: Vec::new(),
+            items: vec![(42, 0), (120, 1)],
+            keys: vec![PKey::Item(42), PKey::Item(120)],
+            statics: FxMap::default(),
+            init_of: FxMap::default(),
+            val_of: FxMap::default(),
+            logs: Vec::new(),
+            lowered: vec![None, None],
+            stubs: Vec::new(),
+            what: vec![What::NONE; 2],
+            ok: [0; class::N],
+            stubbed: [0; class::N],
+            tls_zeroed: Vec::new(),
+            ext_calls: Vec::new(),
+            n_funcs: 2,
+            settings: Settings {
+                target: TargetSpec::HOST,
+                panic_handler: None,
+                global_alloc: None,
+                exports: false,
+                panic_abort: false,
+                user_ovf: false,
+                opt_mode: crate::opt_mode::FAST,
+            },
+            adts: Some(Arc::new(AdtTable::default())),
+            attr_bits: vec![0; 4],
+            sig_consts: Arc::new(sc_map),
+        };
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 4 }).unwrap();
+        let _ = m.declare_func();
+        let _ = m.declare_func();
+        m.names = vec!["_f0".into(), "_f1".into()];
+
+        let bytes = PriorPack::to_bytes(&prior, &m);
+        // Full load + dirty-only load must both preserve `sig_consts` bit-exact.
+        let (p_full, _) = PriorPack::from_bytes(&bytes, None).unwrap();
+        assert_eq!(p_full.sig_consts.len(), 2);
+        assert_eq!(p_full.sig_consts.get(&(42, 7)).map(|tb| (tb.def, tb.ret)), Some((42, 11)));
+        assert_eq!(p_full.sig_consts.get(&(120, 3)).map(|tb| (tb.def, tb.ret)), Some((120, 19)));
+
+        let (p_dirty, _) = PriorPack::from_bytes_for_dirty_patch(&bytes).unwrap();
+        assert_eq!(p_dirty.sig_consts.len(), 2);
+        assert_eq!(p_dirty.sig_consts.get(&(42, 7)).map(|tb| (tb.def, tb.ret)), Some((42, 11)));
+        assert_eq!(p_dirty.sig_consts.get(&(120, 3)).map(|tb| (tb.def, tb.ret)), Some((120, 19)));
+
+        // Old v6 magic (`CCPR\x00\x06\x00\x00`) must be rejected cleanly.
+        let mut v6 = bytes;
+        v6[5] = 6;
+        assert!(PriorPack::from_bytes(&v6, None).is_err());
+        assert!(PriorPack::from_bytes_for_dirty_patch(&v6).is_err());
+
+        // `prune_to_prefix` must drop workspace `sig_consts` (`owner >= max_prefix_def`) while keeping prefix entries.
+        prior.prune_to_prefix(100);
+        assert_eq!(prior.sig_consts.len(), 1);
+        assert!(prior.sig_consts.contains_key(&(42, 7)));
+        assert!(!prior.sig_consts.contains_key(&(120, 3)));
     }
 }

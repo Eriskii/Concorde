@@ -1805,7 +1805,7 @@ impl<'a> Tree<'a> {
     // ── Cost ──
 
     /// How many uses of each lane of the bundles the tree itself replaces; the others need the lane as a scalar.
-    pub fn wanted(&self) -> Vec<(usize, usize)> {
+    fn inside_uses(&self) -> Vec<(Val, u32)> {
         let mut inside: Vec<(Val, u32)> = Vec::new();
         for n in &self.nodes {
             if !matches!(n.kind, Kind::Bundle(_)) || matches!(n.kind, Kind::Bundle(Shape::TupleOut)) {
@@ -1843,6 +1843,12 @@ impl<'a> Tree<'a> {
             inside.push((src, 1));
         }
         inside.sort_unstable();
+        inside
+    }
+
+    /// How many uses of each lane of the bundles the tree itself replaces; the others need the lane as a scalar.
+    pub fn wanted(&self) -> Vec<(usize, usize)> {
+        let inside = self.inside_uses();
         let mut out = Vec::new();
         for (i, n) in self.nodes.iter().enumerate() {
             if !matches!(n.kind, Kind::Bundle(_)) {
@@ -2070,7 +2076,7 @@ impl<'a> Tree<'a> {
                     if used_by_mask_nz || self.before_loop(v) || self.only_factor(i) { 0 } else { -2 }
                 }
                 Kind::Gather => {
-                    if self.gather_before_loop(&n.lanes) {
+                    if self.gather_before_loop(&n.lanes) || self.gather_from_promotable_phi(n) {
                         0
                     } else if let Some((base_vec, diff_k)) = (n.lanes.len() >= 2
                         && n.lanes.len() * n.elem.bits() as usize == 128)
@@ -2148,9 +2154,10 @@ impl<'a> Tree<'a> {
         }
         // Every `VecSplat(I64)` whose uses are 100% eliminated by `Simd64Bin` bundles saves 1 GPR->NEON crossing (`+4`).
         gain += 4 * self.dead_simd64_splats().len() as i32;
+        let inside = self.inside_uses();
         for (n, k) in self.wanted() {
             if let Arg::Val(v) = self.nodes[n].lanes[k]
-                && (self.sink_extract_target(v).is_some() || self.feeds_promotable_phi(n))
+                && (self.sink_extract_target(v).is_some() || self.feeds_promotable_phi(n, &inside))
             {
                 continue;
             }
@@ -2163,14 +2170,296 @@ impl<'a> Tree<'a> {
         gain
     }
 
-    /// True when `node_idx` is a 4-lane 32-bit `TupleOut` child whose outputs only feed promotable successor `Phi`s
-    /// (every other edge of those `Phi`s is a `Const` or `VecExtract`), so `promote_vec_phis` eliminates the extracts.
-    fn feeds_promotable_phi(&self, node_idx: usize) -> bool {
+    /// True when every incoming edge `bb != from` of `phis` in block `s` is directly promotable by
+    /// `promote_vec_phis` (`SelfLoop`, `Const`, `VecExtract`, or a dominating non-unwinding preheader pack).
+    fn phi_other_edges_promotable(&self, s: BlockId, from: BlockId, phis: &[&crate::ir::Phi]) -> bool {
+        let dom = self.pre.map(|(_, d)| d);
+        let is_backedge = from == s || dom.is_some_and(|d| d.dominates(s, from));
+        let ends_unwind =
+            |bb: BlockId| matches!(self.w.f.blocks[bb.index()].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some());
+        phis.iter().all(|p| {
+            p.args.iter().all(|&(bb, a)| {
+                bb == from
+                    || a == p.dst
+                    || matches!(self.w.defs.inst(self.w.f, a), Some(Inst::Const { .. } | Inst::VecExtract { .. }))
+                    || (is_backedge && bb != s && dom.is_some_and(|d| d.dominates(bb, s)) && !ends_unwind(bb))
+            })
+        })
+    }
+
+    /// True when `v` has zero in-loop uses outside `ignored_insts` (i.e. every use in `self.seg.block` is in an
+    /// owned tree instruction or `ignored_insts`, and every use in any other block is in a non-`Phi` instruction of
+    /// a block that cannot reach `loop_hdr`).
+    fn has_no_other_in_loop_uses(&self, v: Val, loop_hdr: BlockId, ignored_insts: &[Val]) -> bool {
+        let reaches_hdr = |start: BlockId| -> bool {
+            let n = self.w.f.blocks.len();
+            let mut seen = vec![false; n];
+            let mut stack = vec![start];
+            seen[start.index()] = true;
+            while let Some(bb) = stack.pop() {
+                if bb == loop_hdr {
+                    return true;
+                }
+                self.w.f.blocks[bb.index()].term.for_each_succ(|s| {
+                    if !seen[s.index()] {
+                        seen[s.index()] = true;
+                        stack.push(s);
+                    }
+                });
+            }
+            false
+        };
+        for (bi, blk) in self.w.f.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            if blk.phis.iter().any(|p| p.args.iter().any(|&(_, a)| a == v)) {
+                return false;
+            }
+            if bi == self.seg.block {
+                for (ii, inst) in blk.insts.iter().enumerate() {
+                    let is_owned = ii >= self.seg.start && ii < self.seg.end && self.owner[ii - self.seg.start] != NONE;
+                    let is_ignored = inst.dst().is_some_and(|d| ignored_insts.contains(&d));
+                    if !is_owned && !is_ignored {
+                        let mut hit = false;
+                        inst.for_each_use(|u| {
+                            if u == v {
+                                hit = true;
+                            }
+                        });
+                        if hit {
+                            return false;
+                        }
+                    }
+                }
+                let mut term_hit = false;
+                blk.term.for_each_use(|u| {
+                    if u == v {
+                        term_hit = true;
+                    }
+                });
+                if term_hit {
+                    return false;
+                }
+                continue;
+            }
+            let mut used = false;
+            for inst in &blk.insts {
+                inst.for_each_use(|u| {
+                    if u == v {
+                        used = true;
+                    }
+                });
+            }
+            blk.term.for_each_use(|u| {
+                if u == v {
+                    used = true;
+                }
+            });
+            if used && reaches_hdr(bb) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Matches 4x 32-bit lanes unpacked via `[Bitcast,] Trunc(I32, [LShr 32] p_lo | p_hi)` from two `I64` `Phi`s
+    /// `(p_lo, p_hi)` in the same block, returning `(p_lo, p_hi, helper_vals)` where `helper_vals` are the unpack
+    /// instructions consuming `p_lo`/`p_hi` inside `self.seg.block`.
+    fn packed_i64_phi_pair(&self, lanes: &[Arg]) -> Option<([Val; 2], Vec<Val>)> {
+        if lanes.len() != 4 {
+            return None;
+        }
+        let mut helpers = Vec::with_capacity(10);
+        let mut half_of = |a: Arg| -> Option<(Val, bool)> {
+            let Arg::Val(mut x) = a else { return None };
+            if let Some(&Inst::Bitcast { src, .. }) = self.w.defs.inst(self.w.f, x)
+                && self.w.f.val_ty(src).bytes() == 4
+            {
+                helpers.push(x);
+                x = src;
+            }
+            let &Inst::Trunc { dst_ty: crate::ir::Ty::I32, src_ty: crate::ir::Ty::I64, src, .. } =
+                self.w.defs.inst(self.w.f, x)?
+            else {
+                return None;
+            };
+            helpers.push(x);
+            if let Some(&Inst::IntBinImm { ty: crate::ir::Ty::I64, op: IntBinOp::LShr, lhs, imm: 32, .. }) =
+                self.w.defs.inst(self.w.f, src)
+            {
+                helpers.push(src);
+                Some((lhs, true))
+            } else {
+                Some((src, false))
+            }
+        };
+        let [Some((lo0, false)), Some((lo1, true)), Some((hi0, false)), Some((hi1, true))] =
+            [half_of(lanes[0]), half_of(lanes[1]), half_of(lanes[2]), half_of(lanes[3])]
+        else {
+            return None;
+        };
+        (lo0 == lo1 && hi0 == hi1 && lo0 != hi0).then_some(([lo0, hi0], helpers))
+    }
+
+    /// Matches when 4x 32-bit lane outputs `[o0, o1, o2, o3]` are repacked into two `I64` words
+    /// `Or(ZExt([Bitcast] o0), Shl(ZExt([Bitcast] o1), 32))` and `Or(ZExt([Bitcast] o2), Shl(ZExt([Bitcast] o3), 32))`
+    /// in `self.seg.block` (which `fold_vec_packs` collapses to `VecExtract(I64, v, 0/1)`).
+    fn repacked_i64_pair(&self, lanes: &[Arg]) -> Option<[Val; 2]> {
+        if lanes.len() != 4 {
+            return None;
+        }
+        let mut os = [Val::INVALID; 4];
+        for (k, &a) in lanes.iter().enumerate() {
+            let Arg::Val(v) = a else { return None };
+            os[k] = v;
+        }
+        let blk = &self.w.f.blocks[self.seg.block];
+        let zext_of = |x: Val| -> Option<Val> {
+            let &Inst::ZExt { src_ty: crate::ir::Ty::I32, dst_ty: crate::ir::Ty::I64, src, .. } =
+                self.w.defs.inst(self.w.f, x)?
+            else {
+                return None;
+            };
+            if let Some(&Inst::Bitcast { src: bs, .. }) = self.w.defs.inst(self.w.f, src)
+                && self.w.f.val_ty(bs).bytes() == 4
+            {
+                Some(bs)
+            } else {
+                Some(src)
+            }
+        };
+        let find_pack = |lo_v: Val, hi_v: Val| -> Option<Val> {
+            for inst in &blk.insts[self.seg.start..self.seg.end] {
+                if let Inst::IntBin { dst, ty: crate::ir::Ty::I64, op: IntBinOp::Or, lhs, rhs } = *inst {
+                    for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+                        if let Some(&Inst::IntBinImm {
+                            ty: crate::ir::Ty::I64,
+                            op: IntBinOp::Shl,
+                            lhs: hz,
+                            imm: 32,
+                            ..
+                        }) = self.w.defs.inst(self.w.f, b)
+                            && zext_of(a) == Some(lo_v)
+                            && zext_of(hz) == Some(hi_v)
+                        {
+                            return Some(dst);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        Some([find_pack(os[0], os[1])?, find_pack(os[2], os[3])?])
+    }
+
+    /// True when `node` is a 4x32-bit or 2x64-bit `Kind::Gather` of loop-carried `Phi`s (directly or via `I64`-packed
+    /// 32-bit halves) with zero other in-loop scalar uses, whose backedge from `self.seg.block` matches a
+    /// `Kind::Bundle` node in `self.nodes` (so `promote_vec_phis` + `fold_vec_packs` eliminate this gather!).
+    fn gather_from_promotable_phi(&self, node: &Node) -> bool {
+        let want = node.lanes.len();
+        if !((node.elem.bits() == 32 && want == 4) || (node.elem.bits() == 64 && want == 2)) {
+            return false;
+        }
+        let from = BlockId(self.seg.block as u32);
+        // Case A: 4x 32-bit lanes unpacked from a paired `(Phi<I64>, Phi<I64>)` (`glam` `a3` accumulator!).
+        if node.elem.bits() == 32
+            && want == 4
+            && let Some(([p_lo, p_hi], helpers)) = self.packed_i64_phi_pair(&node.lanes)
+        {
+            let phi_bb = self.w.defs.block(p_lo);
+            if phi_bb.index() < self.w.f.blocks.len() && self.w.defs.block(p_hi) == phi_bb {
+                let mut is_succ = false;
+                self.w.f.blocks[self.seg.block].term.for_each_succ(|s| {
+                    if s == phi_bb {
+                        is_succ = true;
+                    }
+                });
+                let phis = &self.w.f.blocks[phi_bb.index()].phis;
+                if is_succ
+                    && let (Some(pl), Some(ph)) = (
+                        phis.iter().find(|p| p.dst == p_lo && p.ty == crate::ir::Ty::I64),
+                        phis.iter().find(|p| p.dst == p_hi && p.ty == crate::ir::Ty::I64),
+                    )
+                    && let (Some(&(_, b_lo)), Some(&(_, b_hi))) =
+                        (pl.args.iter().find(|&&(bb, _)| bb == from), ph.args.iter().find(|&&(bb, _)| bb == from))
+                    && self.nodes.iter().any(|bn| {
+                        matches!(bn.kind, Kind::Bundle(_))
+                            && !matches!(bn.kind, Kind::Bundle(Shape::TupleOut))
+                            && self.repacked_i64_pair(&bn.lanes) == Some([b_lo, b_hi])
+                    })
+                    && self.has_no_other_in_loop_uses(p_lo, phi_bb, &helpers)
+                    && self.has_no_other_in_loop_uses(p_hi, phi_bb, &helpers)
+                    && self.phi_other_edges_promotable(phi_bb, from, &[pl, ph])
+                {
+                    return true;
+                }
+            }
+        }
+        // Case B: Direct 4x32-bit (`I32|F32`) or 2x64-bit (`I64|F64`) loop-carried `Phi`s.
+        let mut vals = Vec::with_capacity(want);
+        for &a in &node.lanes {
+            let Arg::Val(v) = a else { return false };
+            if vals.contains(&v) {
+                return false;
+            }
+            vals.push(v);
+        }
+        let ty0 = self.w.f.val_ty(vals[0]);
+        if !matches!(ty0, crate::ir::Ty::I32 | crate::ir::Ty::F32 | crate::ir::Ty::I64 | crate::ir::Ty::F64) {
+            return false;
+        }
+        let phi_bb = self.w.defs.block(vals[0]);
+        if phi_bb.index() >= self.w.f.blocks.len() || !vals.iter().all(|&v| self.w.defs.block(v) == phi_bb) {
+            return false;
+        }
+        let mut is_succ = false;
+        self.w.f.blocks[self.seg.block].term.for_each_succ(|s| {
+            if s == phi_bb {
+                is_succ = true;
+            }
+        });
+        if !is_succ {
+            return false;
+        }
+        let phis = &self.w.f.blocks[phi_bb.index()].phis;
+        let mut matched: Vec<&crate::ir::Phi> = Vec::with_capacity(want);
+        let mut back_lanes: Vec<Arg> = Vec::with_capacity(want);
+        for &v in &vals {
+            let Some(p) = phis.iter().find(|p| p.dst == v && p.ty == ty0) else {
+                return false;
+            };
+            let Some(&(_, back_v)) = p.args.iter().find(|&&(bb, _)| bb == from) else {
+                return false;
+            };
+            matched.push(p);
+            back_lanes.push(Arg::Val(back_v));
+        }
+        let back_is_bundled = self.nodes.iter().any(|bn| {
+            matches!(bn.kind, Kind::Bundle(_))
+                && !matches!(bn.kind, Kind::Bundle(Shape::TupleOut))
+                && bn.lanes == back_lanes
+        });
+        back_is_bundled
+            && vals.iter().all(|&v| self.has_no_other_in_loop_uses(v, phi_bb, &[]))
+            && self.phi_other_edges_promotable(phi_bb, from, &matched)
+    }
+
+    /// True when `node_idx` is a 4x32-bit or 2x64-bit `Kind::Bundle` whose external-to-tree outputs only feed
+    /// promotable successor `Phi`s (directly or via `I64`-packed 2x32-bit `Or(ZExt, Shl)` pairs, plus optional
+    /// loop-exit uses sunk out of the loop), so `promote_vec_phis` eliminates the per-iteration scalar extracts.
+    fn feeds_promotable_phi(&self, node_idx: usize, inside: &[(Val, u32)]) -> bool {
         let n = &self.nodes[node_idx];
-        if self.nodes.first().is_none_or(|r| !matches!(r.kind, Kind::Bundle(Shape::TupleOut)))
-            || !self.nodes[0].args.contains(&node_idx)
-            || n.elem.bits() != 32
-            || n.lanes.len() != 4
+        let want = n.lanes.len();
+        if !matches!(n.kind, Kind::Bundle(_))
+            || matches!(n.kind, Kind::Bundle(Shape::TupleOut))
+            || !((n.elem.bits() == 32 && want == 4) || (n.elem.bits() == 64 && want == 2))
+        {
+            return false;
+        }
+        if let Some(&Arg::Val(v0)) = n.lanes.first()
+            && !matches!(
+                self.w.f.val_ty(v0),
+                crate::ir::Ty::I32 | crate::ir::Ty::F32 | crate::ir::Ty::I64 | crate::ir::Ty::F64
+            )
         {
             return false;
         }
@@ -2181,12 +2470,42 @@ impl<'a> Tree<'a> {
                 succs.push(s);
             }
         });
+        // Case A: 4x 32-bit outputs repacked via `Or(ZExt, Shl 32)` into `(w_lo, w_hi)` feeding a promotable
+        // `(Phi<I64>, Phi<I64>)` pair (`glam` `a3` accumulator on x86_64!).
+        if n.elem.bits() == 32
+            && want == 4
+            && let Some([w_lo, w_hi]) = self.repacked_i64_pair(&n.lanes)
+        {
+            let lanes_only_repack = n.lanes.iter().all(|&a| {
+                let Arg::Val(v) = a else { return false };
+                let pos = inside.partition_point(|x| x.0 < v);
+                let in_uses = inside[pos..].iter().take_while(|x| x.0 == v).count();
+                self.uses[v.index()] as usize == in_uses + 1
+            });
+            if lanes_only_repack {
+                for &s in &succs {
+                    let phis = &self.w.f.blocks[s.index()].phis;
+                    if let (Some(pl), Some(ph)) = (
+                        phis.iter().find(|p| {
+                            p.ty == crate::ir::Ty::I64 && p.args.iter().any(|&(b, a)| b == from && a == w_lo)
+                        }),
+                        phis.iter().find(|p| {
+                            p.ty == crate::ir::Ty::I64 && p.args.iter().any(|&(b, a)| b == from && a == w_hi)
+                        }),
+                    ) && pl.dst != ph.dst
+                        && self.phi_other_edges_promotable(s, from, &[pl, ph])
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
         for &s in &succs {
             let phis = &self.w.f.blocks[s.index()].phis;
-            if phis.len() < 4 {
+            if phis.len() < want {
                 continue;
             }
-            let mut matched_phis: Vec<&crate::ir::Phi> = Vec::with_capacity(4);
+            let mut matched_phis: Vec<&crate::ir::Phi> = Vec::with_capacity(want);
             let mut ok = true;
             for (k, &lane) in n.lanes.iter().enumerate() {
                 let Arg::Val(v) = lane else {
@@ -2204,27 +2523,93 @@ impl<'a> Tree<'a> {
                     break;
                 }
             }
-            if !ok || matched_phis.len() < 4 {
+            if !ok || matched_phis.len() < want {
                 continue;
             }
-            // Verify every distinct lane `v` has ALL its uses solely inside `matched_phis` on edge `from`, and every
-            // other edge of `matched_phis` supplies a `Const` or `VecExtract`.
-            let all_phi_only = n.lanes.iter().enumerate().all(|(k, &lane)| {
+            let all_ext_ok = n.lanes.iter().enumerate().all(|(k, &lane)| {
                 if n.lanes[..k].contains(&lane) {
                     return true;
                 }
                 let Arg::Val(v) = lane else { return false };
+                let pos = inside.partition_point(|x| x.0 < v);
+                let in_uses = inside[pos..].iter().take_while(|x| x.0 == v).count();
                 let phi_uses =
                     matched_phis.iter().flat_map(|p| p.args.iter()).filter(|&&(bb, a)| bb == from && a == v).count();
-                phi_uses > 0 && phi_uses == self.uses[v.index()] as usize
+                if phi_uses == 0 {
+                    return false;
+                }
+                let total = self.uses[v.index()] as usize;
+                if in_uses + phi_uses == total {
+                    return true;
+                }
+                // Bottom-tested loop exit: allow remaining uses solely in blocks strictly outside the loop
+                // (dominated by an exit successor `!= s`, with no non-tree/non-matched uses inside `from`).
+                let Some((_, dom)) = self.pre else { return false };
+                let exit_succs: Vec<BlockId> =
+                    succs.iter().copied().filter(|&e| e != s && dom.dominates(from, e)).collect();
+                if exit_succs.is_empty() {
+                    return false;
+                }
+                let mut local_uses = 0usize;
+                for (ii, inst) in self.w.f.blocks[self.seg.block].insts.iter().enumerate() {
+                    let is_tree_inst =
+                        ii >= self.seg.start && ii < self.seg.end && self.owner[ii - self.seg.start] != NONE;
+                    if !is_tree_inst {
+                        inst.for_each_use(|u| {
+                            if u == v {
+                                local_uses += 1;
+                            }
+                        });
+                    }
+                }
+                self.w.f.blocks[self.seg.block].term.for_each_use(|u| {
+                    if u == v {
+                        local_uses += 1;
+                    }
+                });
+                if local_uses > 0 {
+                    return false;
+                }
+                for (bi, blk) in self.w.f.blocks.iter().enumerate() {
+                    if bi == self.seg.block {
+                        continue;
+                    }
+                    let bb = BlockId(bi as u32);
+                    let mut used_in_phi = false;
+                    for p in &blk.phis {
+                        if bb == s && matched_phis.iter().any(|mp| mp.dst == p.dst) {
+                            if p.args.iter().any(|&(pr, a)| pr != from && a == v) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        if p.args.iter().any(|&(_, a)| a == v) {
+                            used_in_phi = true;
+                        }
+                    }
+                    if used_in_phi {
+                        return false;
+                    }
+                    let mut used_body = false;
+                    for inst in &blk.insts {
+                        inst.for_each_use(|u| {
+                            if u == v {
+                                used_body = true;
+                            }
+                        });
+                    }
+                    blk.term.for_each_use(|u| {
+                        if u == v {
+                            used_body = true;
+                        }
+                    });
+                    if used_body && !exit_succs.iter().any(|&e| dom.dominates(e, bb)) {
+                        return false;
+                    }
+                }
+                true
             });
-            let other_edges_ok = matched_phis.iter().all(|p| {
-                p.args.iter().all(|&(bb, a)| {
-                    bb == from
-                        || matches!(self.w.defs.inst(self.w.f, a), Some(Inst::Const { .. } | Inst::VecExtract { .. }))
-                })
-            });
-            if all_phi_only && other_edges_ok {
+            if all_ext_ok && self.phi_other_edges_promotable(s, from, &matched_phis) {
                 return true;
             }
         }

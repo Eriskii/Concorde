@@ -192,16 +192,22 @@ pub struct Prior {
     pub adts: Option<std::sync::Arc<concorde_layout::AdtTable>>,
     /// Per-def cached attribute bits (`Shared::snapshot_attr_bits`) for zero-GPU pack-only dirty lowering.
     pub attr_bits: Vec<u32>,
+    /// Checked signature anonymous consts `(owner, header_node) -> TypedBody` (`Session::sig_consts`) for zero-GPU
+    /// pack-only dirty lowering (e.g. `core::any::TypeId::data` array lengths on Bevy `TypeId::of::<T>()` edits).
+    pub sig_consts: Arc<FxMap<(u32, u32), Arc<concorde_check::typed::TypedBody>>>,
 }
 
 impl Prior {
-    /// Retains only prefix-crate (`def < max_prefix_def`) statics, initializers, values, and non-generic items so
-    /// cached registry lowers (`<store>/ccs/`) never leak stale workspace defs across user edits.
+    /// Retains only prefix-crate (`def < max_prefix_def`) statics, initializers, values, non-generic items, and
+    /// signature const bodies so cached registry lowers (`<store>/ccs/`) never leak stale workspace defs across edits.
     pub fn prune_to_prefix(&mut self, max_prefix_def: u32) {
         self.statics.retain(|&d, _| d < max_prefix_def);
         self.init_of.retain(|&d, _| d < max_prefix_def);
         self.val_of.retain(|&d, _| d < max_prefix_def);
         self.items.retain(|&(d, _)| d < max_prefix_def);
+        if self.sig_consts.keys().any(|&(owner, _)| owner >= max_prefix_def) {
+            Arc::make_mut(&mut self.sig_consts).retain(|&(owner, _), _| owner < max_prefix_def);
+        }
     }
 }
 
@@ -619,6 +625,7 @@ pub(crate) fn chain(mut k: Kept, on: &OnPrior, tcx: &mut Tcx) -> Kept {
 impl Prior {
     /// The prior a finished lowering leaves (`k`, its main context's interner `tcx`, its counts and stubs `st`, its
     /// module's `n_funcs`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn of(
         k: Kept,
         tcx: Tcx,
@@ -627,6 +634,7 @@ impl Prior {
         settings: Settings,
         adts: Option<std::sync::Arc<concorde_layout::AdtTable>>,
         attr_bits: Vec<u32>,
+        sig_consts: Arc<FxMap<(u32, u32), Arc<concorde_check::typed::TypedBody>>>,
     ) -> Prior {
         let (mut forms, mut by_hash, mut fid) = k.claims;
         let mut keys = vec![PKey::None; n_funcs];
@@ -690,6 +698,7 @@ impl Prior {
             settings,
             adts,
             attr_bits,
+            sig_consts,
         }
     }
 

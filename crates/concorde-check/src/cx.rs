@@ -464,6 +464,10 @@ pub(crate) struct ChkTmp {
     pub(crate) inh_imp_bounded: FxMap<u32, bool>,
     /// Per-worker cache of `(krate, raw_env) -> normalized_env` across warm single-body `on_demand` checks.
     pub(crate) norm_envs: FxMap<(Option<u32>, u32), u32>,
+    /// Per-round epoch & memoized `(target_var, coerce_mode) -> epoch` for `Many::Wait` in `coerce_many`,
+    /// eliminating repeated O(P_body) scans across all arms of a waiting giant `match`.
+    pub(crate) arm_wait_epoch: u64,
+    pub(crate) arm_wait: FxMap<(u32, u32), u64>,
 }
 
 /// Per-worker reusable storage pooled across chunks (`Chk::new_with_scratch` / `Chk::into_parts`), eliminating

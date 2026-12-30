@@ -359,6 +359,7 @@ fn is_closure_callee_name(name: &str) -> bool {
         || name.contains("NCX")
         || name.contains("NCB")
         || name.contains("NCY")
+        || name.contains("NCC")
         || name.contains("equivalent_key")
         || name.contains("TypeVisitor")
         || name.contains("TypeFolder")
@@ -1963,6 +1964,36 @@ fn run_with_budget(
     }
     let has_higher_caller_ref: &[bool] = &has_higher_caller;
     let vt_opt = cgscc.and_then(|cx| cx.vt_opt);
+    const PGO_FN_HOT: u8 = 1 << 0;
+    const PGO_FN_COLD: u8 = 1 << 1;
+    let pgo_hot_cut_all = active_prof.map_or(1, |p| {
+        if prof_is_sample_based { p.hot_threshold_samples.max(2) } else { p.hot_threshold_samples.max(1) }
+    });
+    let mut pgo_fn_flags: Vec<u8> = if active_prof.is_some() { vec![0u8; n] } else { Vec::new() };
+    if let Some(prof) = active_prof {
+        let flags_mut = DisjointMut::new(&mut pgo_fn_flags);
+        let fns_ro: &[Option<SsaFn>] = fns;
+        shared_pool().for_each_claimed(n, 64, |i| {
+            let Some(f) = fns_ro[i].as_ref() else { return };
+            let mut fl = 0u8;
+            if prof.is_hot_func(&f.name)
+                && (!prof_is_sample_based || prof.self_samples(&f.name) >= pgo_hot_cut_all)
+            {
+                fl |= PGO_FN_HOT;
+            }
+            let is_cold = if prof_is_sample_based {
+                prof.entry_count(&f.name) > 0 && prof.is_cold_func(&f.name)
+            } else {
+                prof.is_cold_func(&f.name)
+            };
+            if is_cold {
+                fl |= PGO_FN_COLD;
+            }
+            // SAFETY: each `i` in `0..n` is claimed by at most one worker thread.
+            unsafe { *flags_mut.get_mut(i) = fl };
+        });
+    }
+    let pgo_fn_flags_ref: &[u8] = &pgo_fn_flags;
 
     // 3. Level-parallel bottom-up Fat-LTO / CGSCC inlining (with bounded thread-safe intra-SCC inlining)!
     // Functions at `lv` read callees at strictly lower levels `< lv` directly AND read compact eligible same-SCC
@@ -2117,7 +2148,8 @@ fn run_with_budget(
             let mut chained_lpad_inlines = 0usize;
             let mut peeled_indirect_sites = 0usize;
             let mut did_const_collapse = false;
-            let mut fold_scratch = FoldScratch::default();
+            let mut fold_scratch_guard = FoldScratchGuard::take();
+            let fold_scratch = &mut fold_scratch_guard.0;
 
             let nb_init = caller.blocks.len();
             let (caller_hot_calls, mut blk_depth, mut blk_loop_sibling_call, mut blk_cold,
@@ -2162,16 +2194,14 @@ fn run_with_budget(
             let mut blk_scc_depth: Vec<u8> = vec![0; nb_init];
             let mut blk_scc_origin: Vec<u32> = vec![fid; nb_init];
             let mut orig_blk_id: Vec<u32> = (0..nb_init as u32).collect();
-            let mut caller_insts: usize = caller
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(b_i, b)| {
-                    let bn = b.insts.len() + b.phis.len();
-                    if blk_cold[b_i] { (bn + 3) / 4 } else { bn }
-                })
-                .sum();
-            let mut raw_caller_insts: usize = caller.inst_count();
+            let mut caller_insts: usize = 0;
+            let mut raw_caller_insts: usize = 0;
+            for (b_i, b) in caller.blocks.iter().enumerate() {
+                let n_inst = b.insts.len();
+                let bn = n_inst + b.phis.len();
+                raw_caller_insts += n_inst;
+                caller_insts += if blk_cold[b_i] { (bn + 3) / 4 } else { bn };
+            }
             let mut caller_slot_bytes: u32 =
                 caller.slots.iter().filter(|s| !s.dead).map(|s| s.size).fold(0u32, u32::saturating_add);
 
@@ -2216,7 +2246,19 @@ fn run_with_budget(
                     && !caller_alloc_grow_only
                     && cur_in_depth <= 2
                     && sole_leaf_cap_ok;
-                if !allow_normal && !allow_always && !allow_tiny && !sole_leaf_budget_ok {
+                let allow_hot_loop_tiny_clos = !bi_is_cold
+                    && !caller_alloc_grow_only
+                    && loop_d > 0
+                    && cur_in_depth <= 5
+                    && caller_insts < 5600
+                    && normal_inlines < budget.max_inlines_per_caller.max(64)
+                    && (budget.hot_small_helper_max >= 80 || budget.is_round2);
+                if !allow_normal
+                    && !allow_always
+                    && !allow_tiny
+                    && !sole_leaf_budget_ok
+                    && !allow_hot_loop_tiny_clos
+                {
                     bi += 1;
                     continue;
                 }
@@ -2291,29 +2333,29 @@ fn run_with_budget(
                     let is_single_caller = call_cnt_ref[cid] == 1 && !addr_ref[cid];
                     let (pgo_callee_cold, pgo_edge_hot, pgo_callee_hot) = match active_prof {
                         Some(prof) => {
-                            let edge_cnt = prof.call_edge_count(&caller_ro.name, &cal.name);
-                            let callee_hot = prof.is_hot_func(&cal.name)
-                                && (!prof_is_sample_based || prof.self_samples(&cal.name) >= pgo_hot_cut);
+                            let cfl = pgo_fn_flags_ref.get(cid).copied().unwrap_or(0);
+                            let callee_hot = (cfl & PGO_FN_HOT) != 0;
+                            let callee_cold = (cfl & PGO_FN_COLD) != 0;
                             // Under `FLAG_SAMPLE_BASED`, require at least one endpoint to be on-CPU hot so
-                            // `0-self / high-inclusive` outer startup wrappers (`main -> run_compiler`) never bloat!
-                            let edge_hot = edge_cnt > 0
-                                && (!prof_is_sample_based || pgo_caller_hot || callee_hot)
-                                && (edge_cnt >= pgo_hot_cut
-                                    || (pgo_caller_hot
-                                        && (!prof_is_sample_based || edge_cnt >= 2)
-                                        && edge_cnt.saturating_mul(10) >= pgo_hot_cut));
-                            // In sampling AutoFDO (`FLAG_SAMPLE_BASED`), `entry_count == 0` includes hot helpers
-                            // already inlined into the training binary; only suppress explicitly-sampled cold callees!
-                            let callee_cold = if prof_is_sample_based {
-                                prof.entry_count(&cal.name) > 0 && prof.is_cold_func(&cal.name)
+                            // `0-self / high-inclusive` outer startup wrappers (`main -> run_compiler`) never bloat;
+                            // short-circuiting here also skips the 2-symbol `call_edge_count` hash on ~98% of sites!
+                            let edge_hot = if prof_is_sample_based && !pgo_caller_hot && !callee_hot {
+                                false
                             } else {
-                                prof.is_cold_func(&cal.name)
+                                let edge_cnt = prof.call_edge_count(&caller_ro.name, &cal.name);
+                                edge_cnt > 0
+                                    && (edge_cnt >= pgo_hot_cut
+                                        || (pgo_caller_hot
+                                            && (!prof_is_sample_based || edge_cnt >= 2)
+                                            && edge_cnt.saturating_mul(10) >= pgo_hot_cut))
                             };
                             (callee_cold, edge_hot, callee_hot)
                         }
                         None => (false, false, false),
                     };
-                    let r2_tiny_cap = if loop_d > 0 && (sum.eff_cost <= TINY_LEAF_MAX_COST || sum.is_tiny_closure) {
+                    let r2_tiny_cap = if loop_d > 0 && sum.is_tiny_closure {
+                        always_cap.max(5600)
+                    } else if loop_d > 0 && sum.eff_cost <= TINY_LEAF_MAX_COST {
                         always_cap.max(3200)
                     } else {
                         budget.max_caller_insts
@@ -2343,7 +2385,7 @@ fn run_with_budget(
                         && cold_tiny_ok
                         && (sum.eff_cost <= TINY_LEAF_MAX_COST
                             || caller_insts < 2400
-                            || (loop_d > 0 && sum.is_tiny_closure && caller_insts < 3200));
+                            || (loop_d > 0 && sum.is_tiny_closure && caller_insts < 5600));
                     let (n_const_args, has_int_const_arg, has_spec_arg, has_stack_arg) =
                         classify_call_args(args, &val_flags);
                     let is_sole_caller_fn_leaf = ci_opt.is_some()
@@ -2368,14 +2410,11 @@ fn run_with_budget(
                         && loop_d >= 1
                         && !sum.has_lpad
                         && sum.total_insts <= 450;
+                    let hot_loop_tiny_clos =
+                        sum.is_tiny_closure && allow_hot_loop_tiny_clos && sum.eff_cost <= 40;
                     let allow_here = allow_normal
                         || is_sole_caller_fn_leaf
-                        || (sum.is_tiny_closure
-                            && loop_d > 0
-                            && !bi_is_cold
-                            && cur_in_depth <= 4
-                            && sum.eff_cost <= 24
-                            && caller_insts < 3200)
+                        || hot_loop_tiny_clos
                         || ((is_always_hint
                             || pgo_edge_hot
                             || has_spec_arg
@@ -2399,7 +2438,7 @@ fn run_with_budget(
                         &const_vals,
                         cold_fns_ref,
                         imports_ref,
-                        &mut fold_scratch,
+                        fold_scratch,
                     );
                     let alloc_wrapper_ok = alloc_wrapper_should_inline(
                         sum,
@@ -2417,7 +2456,13 @@ fn run_with_budget(
                     if caller_alloc_grow_only && !alloc_wrapper_ok && !grow_tiny_clos && !grow_tiny_leaf {
                         return None;
                     }
-                    if pgo_callee_cold && !pgo_edge_hot && !is_always_hint && !use_tiny_bypass && !alloc_wrapper_ok {
+                    if pgo_callee_cold
+                        && !pgo_edge_hot
+                        && !is_always_hint
+                        && !use_tiny_bypass
+                        && !alloc_wrapper_ok
+                        && !hot_loop_tiny_clos
+                    {
                         if pgo_stats {
                             pgo_stat_cold_callees.fetch_add(1, Ordering::Relaxed);
                         }
@@ -3317,8 +3362,8 @@ fn callee_fits_budget(
     caller_slot_bytes: u32,
     budget: &InlineBudget,
 ) -> bool {
-    let tiny_loop_clos_cap = if sum.is_tiny_closure && loop_d > 0 && eff_sum.eff_cost <= 24 {
-        always_cap.max(3200)
+    let tiny_loop_clos_cap = if sum.is_tiny_closure && loop_d > 0 && eff_sum.eff_cost <= 40 {
+        always_cap.max(5600)
     } else {
         always_cap
     };
@@ -3335,7 +3380,7 @@ fn callee_fits_budget(
         || folded
         || sole_loop_closure_r2
         || (is_inline_small && loop_d > 0)
-        || (sum.is_tiny_closure && loop_d > 0 && eff_sum.eff_cost <= 24)
+        || (sum.is_tiny_closure && loop_d > 0 && eff_sum.eff_cost <= 40)
     {
         tiny_loop_clos_cap
     } else if is_single_caller || (call_cnt <= 3 && loop_d >= 1 && !sum.has_lpad) {
@@ -3669,10 +3714,10 @@ fn should_inline_with_raw(
     if is_fast_bypass_decoder || compact_leaf_probe_helper {
         return true;
     }
-    // Wave 119 (#A) / Wave 135 (`#4127`): Tiny `<= 40`-insn Rust closures (`FnOnce`/`FnMut`/`RawTable::find`
-    // `equivalent_key` predicates, `TypeVisitor` callbacks) inline aggressively at `-O3`/`-O4` (R1 & R2),
-    // extending up to `3200`-inst callers inside hot probe loops (`LocalizedConstraintGraph::traverse`)!
-    let tiny_clos_caller_cap = if loop_depth >= 1 && sum.eff_cost <= 24 { 3200 } else { 1600 };
+    // Wave 119 (#A) / Wave 135 (`#4127`) / Wave 136 (`#4147`): Tiny `<= 40`-insn Rust closures (`FnOnce`/`FnMut`/
+    // `RawTable::find::{{closure}}`/`equivalent_key` predicates, `TypeVisitor` callbacks) inline aggressively at
+    // `-O3`/`-O4` (R1 & R2), extending up to `5600`-inst callers in hot probe loops (`LocalizedConstraintGraph`).
+    let tiny_clos_caller_cap = if loop_depth >= 1 && sum.eff_cost <= 40 { 5600 } else { 1600 };
     if sum.is_tiny_closure && (b.is_round2 || b.hot_small_helper_max >= 80) && caller_insts < tiny_clos_caller_cap {
         return true;
     }
@@ -4322,6 +4367,28 @@ struct FoldScratch {
     rpo_pos: Vec<u32>,
     is_loop_hdr: Vec<bool>,
     reachable: Vec<bool>,
+}
+
+thread_local! {
+    static TLS_FOLD_SCRATCH: std::cell::RefCell<FoldScratch> = std::cell::RefCell::new(FoldScratch::default());
+}
+
+/// RAII thread-local lease reusing [`FoldScratch`] buffers across callers inside `run_cgscc`.
+struct FoldScratchGuard(FoldScratch);
+
+impl FoldScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        Self(TLS_FOLD_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut())))
+    }
+}
+
+impl Drop for FoldScratchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let taken = std::mem::take(&mut self.0);
+        TLS_FOLD_SCRATCH.with(|cell| *cell.borrow_mut() = taken);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -9387,5 +9454,66 @@ mod tests {
         let dec = fns[0].as_ref().unwrap();
         dec.verify().unwrap();
         assert!(!has_direct_call(dec, 1), "u8xn_avgr leaf must no longer be an out-of-line call!");
+    }
+
+    #[test]
+    fn wave136_large_traverse_loop_inlines_6x_rawtable_find_closure_even_when_pgo_cold() {
+        // `#4147`: Large (~3,800-inst) caller (`LocalizedConstraintGraph::traverse` shape with 6 inlined
+        // SwissTable probe loops) calling a 32-inst `RawTable::find::{{closure}}` 6x inside its hot loop
+        // MUST inline all 6 calls even when caller_insts > 3,200, eff_cost = 32 > 24, and PGO marks the
+        // closure cold (1 low sample)!
+        let (mut f_trav, b0) = FnB::new(0, "LocalizedConstraintGraph::traverse");
+        let b_loop = f_trav.blk();
+        let b_exit = f_trav.blk();
+        let p = f_trav.param(b0, AbiReg::Gpr(0), Ty::I64);
+        let pad = f_trav.chain(b0, Ty::I64, IntBinOp::Add, p, 3800, |i| (i as u64) + 1);
+        f_trav.jump(b0, b_loop);
+
+        let iv = f_trav.0.new_val(Ty::I64);
+        let mut acc = iv;
+        for _ in 0..6 {
+            acc = f_trav.call1(b_loop, 1, acc);
+        }
+        let next = f_trav.bin_imm(b_loop, Ty::I64, IntBinOp::Sub, acc, 1);
+        f_trav.0.blocks[b_loop.index()].phis.push(Phi {
+            dst: iv,
+            ty: Ty::I64,
+            args: vec![(b0, pad), (b_loop, next)],
+        });
+        f_trav.br_imm(b_loop, ICmpOp::Eq, Ty::I64, acc, 0, b_loop, b_exit);
+        f_trav.ret_i64(b_exit, next);
+
+        let clos_name = "__RINvMNtC9hashbrown3rawINtB3_8RawTablejE4findNCINvNtB5_3map14equivalent_keyjE0E";
+        let f_clos = make_chain_leaf_named(1, clos_name, 32, IntBinOp::Xor);
+
+        let mut fns = vec![Some(f_trav.finish()), Some(f_clos)];
+        let mut m = empty_mod(2, 0);
+        m.names = fns.iter().map(|f| f.as_ref().unwrap().name.clone().into_boxed_str()).collect();
+        m.exports = vec![
+            ("LocalizedConstraintGraph::traverse".into(), 0),
+            (clos_name.into(), 1),
+        ];
+
+        // Construct a sample-based ProfileData where `traverse` is hot and `RawTable::find::{{closure}}` is cold (1).
+        let mut prof = crate::pgo_profile::ProfileData::new();
+        prof.flags |= crate::pgo_profile::FLAG_SAMPLE_BASED;
+        prof.record_sample("LocalizedConstraintGraph::traverse", 9200);
+        prof.record_sample(clos_name, 1);
+        prof.finalize();
+
+        let cfg = OptConfig::for_mode(3);
+        let (inl2, _, _) = run_with_budget(
+            &mut fns,
+            &m,
+            &cfg,
+            None,
+            InlineBudget::for_mode_round2(3),
+            None,
+            Some(&prof),
+        );
+        assert_eq!(inl2, 6, "all 6 RawTable::find::{{closure}} calls must inline in Round 2!");
+        let trav = fns[0].as_ref().unwrap();
+        trav.verify().unwrap();
+        assert!(!has_direct_call(trav, 1), "RawTable::find::{{closure}} must have 0 remaining calls!");
     }
 }

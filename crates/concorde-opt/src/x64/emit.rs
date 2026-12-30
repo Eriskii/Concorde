@@ -1851,20 +1851,23 @@ impl Emitter {
                         }
                     }
                     FltUnOp::FNeg => {
-                        if is64 {
-                            self.emit_mov_imm(true, self.sg(), 0x8000_0000_0000_0000);
-                            self.emit_mov_gpr_xmm(true, self.sx(), self.sg(), true);
-                            if d != s {
-                                self.emit_movaps_rr(d, s);
-                            }
-                            self.emit_sse_rr(Some(0x66), None, 0x57, d, self.sx()); // xorpd
+                        let lo = if is64 { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 };
+                        if mf.features.has(super::X64Features::AVX) {
+                            // 1-insn 3-op AVX `vxorps/vxorpd d, s, [rip + disp32]` (0 scratch, 0 GPR crossing!).
+                            self.b(0xC5);
+                            let r_bit = if d >= 8 { 0 } else { 0x80 };
+                            let pp = if is64 { 1 } else { 0 };
+                            self.b(r_bit | ((!s & 0x0F) << 3) | pp);
+                            self.b(0x57);
+                            self.b(((d & 7) << 3) | 5);
+                            let disp_off = self.pc();
+                            self.i32(0);
+                            self.vec_consts.push(PendingVecConst { disp_off, lo, hi: 0 });
                         } else {
-                            self.emit_mov_imm(false, self.sg(), 0x8000_0000);
-                            self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
                             if d != s {
                                 self.emit_movaps_rr(d, s);
                             }
-                            self.emit_sse_rr(None, None, 0x57, d, self.sx()); // xorps
+                            self.emit_sse_rip_const(if is64 { Some(0x66) } else { None }, None, 0x57, d, lo, 0);
                         }
                     }
                 }
@@ -2482,6 +2485,26 @@ impl Emitter {
                     self.emit_sse_rr(Some(0x66), None, 0x6C, d, eff_h);
                 }
             }
+            X64Inst::VecAndNot { dst, not_lhs, rhs } => {
+                let (d, n, rh) = (r(dst)?, r(not_lhs)?, r(rhs)?);
+                if mf.features.has(super::X64Features::AVX) {
+                    self.emit_vex_rr(Some(0x66), None, 0xDF, d, n, rh); // vpandn d, n, rh
+                } else {
+                    let eff_r = if d != n {
+                        if d == rh {
+                            self.emit_movaps_rr(self.sx(), rh);
+                            self.emit_movaps_rr(d, n);
+                            self.sx()
+                        } else {
+                            self.emit_movaps_rr(d, n);
+                            rh
+                        }
+                    } else {
+                        rh
+                    };
+                    self.emit_sse_rr(Some(0x66), None, 0xDF, d, eff_r); // pandn d, eff_r
+                }
+            }
             X64Inst::VecRot32Imm { dst, src, ror_amt, pshufb } => {
                 let (d, s) = (r(dst)?, r(src)?);
                 let k = ror_amt & 31;
@@ -2489,7 +2512,10 @@ impl Emitter {
                     if d != s {
                         self.emit_movaps_rr(d, s);
                     }
-                } else if pshufb && matches!(k, 8 | 16 | 24) {
+                } else if pshufb
+                    && matches!(k, 8 | 16 | 24)
+                    && (mf.features.has(super::X64Features::AVX) || k != 16 || d == s)
+                {
                     let (lo, hi) = match k {
                         8 => (0x0407_0605_0003_0201u64, 0x0C0F_0E0D_080B_0A09u64),
                         16 => (0x0504_0706_0100_0302u64, 0x0D0C_0F0E_0908_0B0Au64),
@@ -2502,19 +2528,15 @@ impl Emitter {
                         self.b(((!s & 0x0F) << 3) | 0x01);
                         self.b(0x00);
                         self.b(((d & 7) << 3) | 5);
+                        let disp_off = self.pc();
+                        self.i32(0);
+                        self.vec_consts.push(PendingVecConst { disp_off, lo, hi });
                     } else {
                         if d != s {
                             self.emit_movaps_rr(d, s);
                         }
-                        self.b(0x66);
-                        if d >= 8 {
-                            self.b(0x44);
-                        }
-                        self.slice(&[0x0F, 0x38, 0x00, ((d & 7) << 3) | 5]);
+                        self.emit_sse_rip_const(Some(0x66), Some(0x38), 0x00, d, lo, hi);
                     }
-                    let disp_off = self.pc();
-                    self.i32(0);
-                    self.vec_consts.push(PendingVecConst { disp_off, lo, hi });
                 } else if k == 16 {
                     // Baseline SSE2 / AVX 32-bit lane rotate-by-16 (`[v]pshuflw d, s, 0xB1; [v]pshufhw d, d, 0xB1`).
                     if mf.features.has(super::X64Features::AVX) {
@@ -3467,6 +3489,26 @@ impl Emitter {
         Some(())
     }
 
+    /// Emits a 1-instruction SSE2/SSSE3 PC-relative 16B-aligned memory-operand op (`op xmm, [rip + disp32]`)
+    /// referencing the function's deduplicated 16B-aligned `vec_consts` literal pool (0 GPR/XMM scratch!).
+    fn emit_sse_rip_const(&mut self, pfx: Option<u8>, opc2: Option<u8>, opc: u8, d: u8, lo: u64, hi: u64) {
+        if let Some(p) = pfx {
+            self.b(p);
+        }
+        if d >= 8 {
+            self.b(0x44);
+        }
+        self.b(0x0F);
+        if let Some(o2) = opc2 {
+            self.b(o2);
+        }
+        self.b(opc);
+        self.b(((d & 7) << 3) | 5);
+        let disp_off = self.pc();
+        self.i32(0);
+        self.vec_consts.push(PendingVecConst { disp_off, lo, hi });
+    }
+
     fn emit_vec_un(&mut self, d: u8, elem: VecElem, op: VecUnOp, s: u8) -> Option<()> {
         // Read `s` directly into `pshufd` before `movaps d, s` on I64 `Abs`/`SShrImm` to avoid RAW stall!
         if elem == VecElem::I64 && op == VecUnOp::Abs {
@@ -3537,17 +3579,19 @@ impl Emitter {
                     self.emit_movaps_rr(d, self.sx());
                 }
                 VecElem::F32 => {
-                    self.emit_mov_imm(false, self.sg(), 0x8000_0000);
-                    self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
-                    self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx());
-                    self.b(0);
-                    self.emit_sse_rr(None, None, 0x57, d, self.sx()); // xorps
+                    // 1-insn `xorps d, [rip + 0x80000000×4]` (0 GPR/XMM scratch, 0 GPR->XMM crossing!).
+                    self.emit_sse_rip_const(None, None, 0x57, d, 0x8000_0000_8000_0000, 0x8000_0000_8000_0000);
                 }
                 VecElem::F64 => {
-                    self.emit_mov_imm(true, self.sg(), 0x8000_0000_0000_0000);
-                    self.emit_mov_gpr_xmm(true, self.sx(), self.sg(), true);
-                    self.emit_sse_rr(Some(0x66), None, 0x6C, self.sx(), self.sx());
-                    self.emit_sse_rr(Some(0x66), None, 0x57, d, self.sx()); // xorpd
+                    // 1-insn `xorpd d, [rip + 0x8000000000000000×2]` (0 GPR/XMM scratch!).
+                    self.emit_sse_rip_const(
+                        Some(0x66),
+                        None,
+                        0x57,
+                        d,
+                        0x8000_0000_0000_0000,
+                        0x8000_0000_0000_0000,
+                    );
                 }
             },
             VecUnOp::Abs => match elem {
@@ -3567,23 +3611,19 @@ impl Emitter {
                     self.emit_sse_rr(Some(0x66), None, 0xFB, d, self.sx()); // psubq d, xmm15
                 }
                 VecElem::F32 => {
-                    // Pure SSE2 XMM-domain `fabs` mask `0x7FFF_FFFF`: 0 GPR->XMM crossings!
-                    self.emit_sse_rr(Some(0x66), None, 0x76, self.sx(), self.sx()); // pcmpeqd xmm15, xmm15
-                    self.b(0x66);
-                    self.rex(false, 0, 0, self.sx(), false);
-                    self.slice(&[0x0F, 0x72]); // psrld xmm15, 1
-                    self.modrm_rr(2, self.sx());
-                    self.b(1);
-                    self.emit_sse_rr(None, None, 0x54, d, self.sx()); // andps
+                    // 1-insn `andps d, [rip + 0x7FFFFFFF×4]` (0 GPR/XMM scratch!).
+                    self.emit_sse_rip_const(None, None, 0x54, d, 0x7FFF_FFFF_7FFF_FFFF, 0x7FFF_FFFF_7FFF_FFFF);
                 }
                 VecElem::F64 => {
-                    self.emit_sse_rr(Some(0x66), None, 0x76, self.sx(), self.sx()); // pcmpeqd xmm15, xmm15
-                    self.b(0x66);
-                    self.rex(false, 0, 0, self.sx(), false);
-                    self.slice(&[0x0F, 0x73]); // psrlq xmm15, 1
-                    self.modrm_rr(2, self.sx());
-                    self.b(1);
-                    self.emit_sse_rr(Some(0x66), None, 0x54, d, self.sx()); // andpd
+                    // 1-insn `andpd d, [rip + 0x7FFFFFFFFFFFFFFF×2]` (0 GPR/XMM scratch!).
+                    self.emit_sse_rip_const(
+                        Some(0x66),
+                        None,
+                        0x54,
+                        d,
+                        0x7FFF_FFFF_FFFF_FFFF,
+                        0x7FFF_FFFF_FFFF_FFFF,
+                    );
                 }
             },
             VecUnOp::ShlImm(amt) => match elem {
@@ -3591,18 +3631,14 @@ impl Emitter {
                     if amt >= 8 {
                         self.emit_sse_rr(Some(0x66), None, 0xEF, d, d); // pxor d, d
                     } else if amt > 0 {
-                        // Pure baseline SSE2 byte shift left: `psllw d, amt` + clear low `amt` bleed bits per byte.
+                        // 2-insn baseline SSE2 byte shift left: `psllw d, amt; pand d, [rip + mask]` (0 scratch!).
                         self.b(0x66);
                         self.rex(false, 0, 0, d, false);
                         self.slice(&[0x0F, 0x71]); // psllw d, amt
                         self.modrm_rr(6, d);
                         self.b(amt);
-                        let mask32 = ((0xFFu8 << amt) as u32) * 0x0101_0101;
-                        self.emit_mov_imm(false, self.sg(), mask32 as u64);
-                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
-                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
-                        self.b(0);
-                        self.emit_sse_rr(Some(0x66), None, 0xDB, d, self.sx()); // pand d, xmm15
+                        let m64 = ((0xFFu8 << amt) as u64) * 0x0101_0101_0101_0101;
+                        self.emit_sse_rip_const(Some(0x66), None, 0xDB, d, m64, m64); // pand d, [rip+mask]
                     }
                 }
                 VecElem::I16 | VecElem::I32 | VecElem::I64 => {
@@ -3625,18 +3661,14 @@ impl Emitter {
                     if amt >= 8 {
                         self.emit_sse_rr(Some(0x66), None, 0xEF, d, d); // pxor d, d
                     } else if amt > 0 {
-                        // Pure baseline SSE2 logical byte shift right: `psrlw d, amt` + clear high `amt` bleed bits per byte.
+                        // 2-insn baseline SSE2 byte shift right: `psrlw d, amt; pand d, [rip + mask]` (0 scratch!).
                         self.b(0x66);
                         self.rex(false, 0, 0, d, false);
                         self.slice(&[0x0F, 0x71]); // psrlw d, amt
                         self.modrm_rr(2, d);
                         self.b(amt);
-                        let mask32 = ((0xFFu8 >> amt) as u32) * 0x0101_0101;
-                        self.emit_mov_imm(false, self.sg(), mask32 as u64);
-                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
-                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
-                        self.b(0);
-                        self.emit_sse_rr(Some(0x66), None, 0xDB, d, self.sx()); // pand d, xmm15
+                        let m64 = ((0xFFu8 >> amt) as u64) * 0x0101_0101_0101_0101;
+                        self.emit_sse_rip_const(Some(0x66), None, 0xDB, d, m64, m64); // pand d, [rip+mask]
                     }
                 }
                 VecElem::I16 | VecElem::I32 | VecElem::I64 => {
@@ -3657,27 +3689,18 @@ impl Emitter {
             VecUnOp::SShrImm(amt) => match elem {
                 VecElem::I8 => {
                     if amt > 0 {
-                        // Pure baseline SSE2 arithmetic byte shift right: unsigned byte shift by `a = amt.min(7)`,
-                        // then sign-extend from bit `7 - a` via `(u ^ sb) - sb` where `sb = 0x80 >> a`.
+                        // 4-insn baseline SSE2 arithmetic byte shift right via `[rip + const]` (0 scratch!).
                         let a = amt.min(7);
                         self.b(0x66);
                         self.rex(false, 0, 0, d, false);
                         self.slice(&[0x0F, 0x71]); // psrlw d, a
                         self.modrm_rr(2, d);
                         self.b(a);
-                        let mask32 = ((0xFFu8 >> a) as u32) * 0x0101_0101;
-                        self.emit_mov_imm(false, self.sg(), mask32 as u64);
-                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
-                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
-                        self.b(0);
-                        self.emit_sse_rr(Some(0x66), None, 0xDB, d, self.sx()); // pand d, xmm15
-                        let sign32 = ((0x80u8 >> a) as u32) * 0x0101_0101;
-                        self.emit_mov_imm(false, self.sg(), sign32 as u64);
-                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
-                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
-                        self.b(0);
-                        self.emit_sse_rr(Some(0x66), None, 0xEF, d, self.sx()); // pxor d, xmm15
-                        self.emit_sse_rr(Some(0x66), None, 0xF8, d, self.sx()); // psubb d, xmm15
+                        let m64 = ((0xFFu8 >> a) as u64) * 0x0101_0101_0101_0101;
+                        let s64 = ((0x80u8 >> a) as u64) * 0x0101_0101_0101_0101;
+                        self.emit_sse_rip_const(Some(0x66), None, 0xDB, d, m64, m64); // pand
+                        self.emit_sse_rip_const(Some(0x66), None, 0xEF, d, s64, s64); // pxor
+                        self.emit_sse_rip_const(Some(0x66), None, 0xF8, d, s64, s64); // psubb
                     }
                 }
                 VecElem::I16 | VecElem::I32 => {
@@ -3892,15 +3915,20 @@ impl Emitter {
                 self.emit_movzx16(d, d);
             }
             VecElem::I8 => {
-                self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), v);
-                self.b(0xEE);
-                self.emit_sse_rr(Some(0x66), None, 0xFC, self.sx(), v); // paddb
-                self.emit_mov_gpr_xmm(true, self.sx(), self.sg(), false);
-                self.emit_mov_rr(false, d, self.sg());
-                for _ in 0..7 {
-                    self.emit_shift_imm(true, X64ShiftOp::Shr, self.sg(), 8);
-                    self.emit_alu_rr(false, X64AluOp::Add, d, self.sg());
-                }
+                // Baseline SSE2 `psadbw` against 0 sums 16 bytes into `[sum(0..8), sum(8..16)]` (6 insns vs 19!).
+                self.emit_sse_rr(Some(0x66), None, 0xEF, self.sx(), self.sx()); // pxor xmm15, xmm15
+                self.emit_sse_rr(Some(0x66), None, 0xF6, self.sx(), v); // psadbw xmm15, v
+                self.b(0x66);
+                self.rex(false, d, 0, self.sx(), false);
+                self.slice(&[0x0F, 0xC5]); // pextrw d32, xmm15, 0
+                self.modrm_rr(d, self.sx());
+                self.b(0);
+                self.b(0x66);
+                self.rex(false, self.sg(), 0, self.sx(), false);
+                self.slice(&[0x0F, 0xC5]); // pextrw r11d, xmm15, 4
+                self.modrm_rr(self.sg(), self.sx());
+                self.b(4);
+                self.emit_alu_rr(false, X64AluOp::Add, d, self.sg());
                 self.emit_movzx8(d, d);
             }
             VecElem::F64 => {
@@ -4189,8 +4217,15 @@ pub fn emit_fn_with_cold_split(mf: &X64Func, allow_cold_split: bool) -> Option<X
                 match *inst {
                     X64Inst::JmpTable { .. }
                     | X64Inst::FltToInt { .. }
+                    | X64Inst::FltUn { op: FltUnOp::FNeg, .. }
                     | X64Inst::VecConst128 { .. }
-                    | X64Inst::VecRot32Imm { pshufb: true, .. } => {
+                    | X64Inst::VecRot32Imm { pshufb: true, .. }
+                    | X64Inst::VecUn { elem: VecElem::F32 | VecElem::F64, op: VecUnOp::Neg | VecUnOp::Abs, .. }
+                    | X64Inst::VecUn {
+                        elem: VecElem::I8,
+                        op: VecUnOp::ShlImm(_) | VecUnOp::UShrImm(_) | VecUnOp::SShrImm(_),
+                        ..
+                    } => {
                         has_unsupported = true;
                         break;
                     }

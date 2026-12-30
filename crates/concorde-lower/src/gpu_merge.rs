@@ -25,7 +25,7 @@ pub const SPEC: LibrarySpec<'static> = LibrarySpec {
 
 /// Metal shader specs for lowering (prewarmed at boot by `concorde-driver`).
 pub fn specs() -> Vec<LibrarySpec<'static>> {
-    vec![SPEC]
+    vec![SPEC, crate::reach_bfs::SPEC]
 }
 
 /// Declares lowering's Metal merge kernels on `ctx` (lazy, idempotent).

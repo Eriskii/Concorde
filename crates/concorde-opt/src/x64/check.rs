@@ -16,7 +16,7 @@ use super::mir::{CALLEE_SAVED_GPR_MASK, RAX, RBP, RCX, RDI, RDX, RSI, RSP, SCRAT
 use super::mir::{
     X64AluOp, X64CallTarget, X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64UnaryOp,
 };
-use crate::ir::{FltUnOp, VecElem};
+use crate::ir::VecElem;
 
 /// Registers a function may read before it writes them: the arguments (xmm0-7, and rax: the number of vector
 /// arguments of a variadic call), and the stack.
@@ -60,7 +60,8 @@ pub(super) fn phys_rw_masks(inst: &X64Inst, strict: bool) -> (u32, u32) {
         | X64Inst::FltMinMax { dst, lhs, rhs, .. }
         | X64Inst::VecBin { dst, lhs, rhs, .. }
         | X64Inst::VecTbl { dst, table: lhs, idx: rhs, .. }
-        | X64Inst::VecUnpackLo64 { dst, lo: lhs, hi: rhs } => (x(*lhs) | x(*rhs), x(*dst)),
+        | X64Inst::VecUnpackLo64 { dst, lo: lhs, hi: rhs }
+        | X64Inst::VecAndNot { dst, not_lhs: lhs, rhs } => (x(*lhs) | x(*rhs), x(*dst)),
         X64Inst::FltBinMem { dst, lhs, mem: m, .. }
         | X64Inst::FltMinMaxMem { dst, lhs, mem: m, .. }
         | X64Inst::VecBinMem { dst, lhs, mem: m, .. } => {
@@ -358,7 +359,7 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::Fma { .. }
         | X64Inst::FltMinMax { .. }
         | X64Inst::FltMinMaxMem { .. }
-        | X64Inst::FltUn { op: FltUnOp::FSqrt, .. }
+        | X64Inst::FltUn { .. }
         | X64Inst::FpCvt { .. }
         | X64Inst::IntToFlt { signed: true, .. }
         | X64Inst::MovGprXmm { .. }
@@ -378,6 +379,7 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::VecInsert { .. }
         | X64Inst::VecTbl { .. }
         | X64Inst::VecUnpackLo64 { .. }
+        | X64Inst::VecAndNot { .. }
         | X64Inst::VecRot32Imm { .. } => before,
         _ => Flags::Lost,
     }

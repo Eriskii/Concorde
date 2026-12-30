@@ -21,11 +21,34 @@ pub struct Flattener<'a> {
     /// Set during `emit` if any labeled loop or block was emitted (`finish_fn`/`flatten_const` skip `label_hygiene`
     /// otherwise).
     pub(crate) has_labeled: bool,
+    /// Optional pre-flattened parallel child groups for one giant `E_MATCH` / `E_BLOCK` container:
+    /// `(container_arena_node, first_split_child_arena_node, preflattened_groups)`.
+    pre_split: Option<(u32, u32, &'a [SubFlat])>,
 }
 
+/// Pre-flattened contiguous slice of independent children (`k::ARM` of a giant `E_MATCH` or plain statements of a
+/// giant `E_BLOCK`) ready to splice bit-identically into the owning [`Body`].
+pub(super) struct SubFlat {
+    pub(super) body: Body,
+    pub(super) has_async_closure: bool,
+    pub(super) has_labeled: bool,
+}
+
+/// Partition plan for a giant `E_MATCH` (`>= 64` arms) or `E_BLOCK` (`>= 64` plain statements) inside a large body.
+pub(super) struct SplitSpec {
+    pub(super) container: u32,
+    pub(super) first_child: u32,
+    pub(super) groups: Vec<Vec<u32>>,
+}
+
+pub(super) const SPLIT_MIN_CHILDREN: usize = 64;
+pub(super) const SPLIT_MIN_ARENA_NODES: u32 = 4096;
+const SPLIT_GROUP_SIZE: usize = 32;
+const SPLIT_MAX_GROUPS: usize = 16;
+
 impl<'a> Flattener<'a> {
-    pub(crate) fn new(ex: &'a Expander, b: Body, inline_consts: bool) -> Self {
-        Self { ex, b, inline_consts, lazy: None, has_async_closure: false, has_labeled: false }
+    pub(crate) fn new(ex: &Expander, b: Body, inline_consts: bool) -> Flattener<'_> {
+        Flattener { ex, b, inline_consts, lazy: None, has_async_closure: false, has_labeled: false, pre_split: None }
     }
 }
 
@@ -471,6 +494,20 @@ impl<'a> Flattener<'a> {
                     }
                     self.emit(c, me);
                 }
+            } else if let Some((container, first_child, groups)) = self.pre_split
+                && i as u32 == container
+            {
+                for c in a.children(i) {
+                    if c as u32 == first_child {
+                        for g in groups {
+                            splice_sub_flat(&mut self.b, g, me);
+                            self.has_async_closure |= g.has_async_closure;
+                            self.has_labeled |= g.has_labeled;
+                        }
+                        break;
+                    }
+                    self.emit(c, me);
+                }
             } else {
                 for c in a.children(i) {
                     self.emit(c, me);
@@ -635,6 +672,193 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
     let root = *ex.body_root.get(&leaf)?;
     let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
     Some(flatten_fn_inner(ex, fnode, def, s, None, root as usize))
+}
+
+/// Splices a pre-flattened independent child group `sub` directly onto `dst` under parent `attach_parent`,
+/// shifting node indices, `fmt_reqs` node ids, and `lit::STR`/`BYTESTR`/`CSTR` `lits` byte offsets bit-identically.
+fn splice_sub_flat(dst: &mut Body, sub: &SubFlat, attach_parent: u32) {
+    let src = &sub.body;
+    let n = src.kind.len();
+    if n == 0 {
+        dst.n_items += src.n_items;
+        dst.n_unexpanded += src.n_unexpanded;
+        dst.wk |= src.wk;
+        return;
+    }
+    let node_off = dst.kind.len() as u32;
+    let lits_off = dst.lits.len() as u64;
+    dst.kind.extend_from_slice(&src.kind);
+    dst.flags.extend_from_slice(&src.flags);
+    dst.payload.extend_from_slice(&src.payload);
+    dst.size.extend_from_slice(&src.size);
+    dst.parent.reserve(n);
+    for &p in &src.parent {
+        dst.parent.push(if p == NONE { attach_parent } else { p + node_off });
+    }
+    dst.span.extend_from_slice(&src.span);
+    dst.tok.extend_from_slice(&src.tok);
+    dst.res.extend_from_slice(&src.res);
+    dst.rest.extend_from_slice(&src.rest);
+    dst.lit.extend_from_slice(&src.lit);
+    dst.suffix.extend_from_slice(&src.suffix);
+    if lits_off == 0 {
+        dst.litval.extend_from_slice(&src.litval);
+    } else {
+        dst.litval.reserve(n);
+        for (&c, &v) in src.lit.iter().zip(&src.litval) {
+            if matches!(c, lit::STR | lit::BYTESTR | lit::CSTR) {
+                let off = (v >> 32) + lits_off;
+                dst.litval.push((off << 32) | (v & 0xFFFF_FFFF));
+            } else {
+                dst.litval.push(v);
+            }
+        }
+    }
+    dst.alias.extend_from_slice(&src.alias);
+    dst.old.extend_from_slice(&src.old);
+    if !src.lits.is_empty() {
+        dst.lits.extend_from_slice(&src.lits);
+    }
+    dst.n_items += src.n_items;
+    dst.n_unexpanded += src.n_unexpanded;
+    dst.wk |= src.wk;
+    if !src.fmt_reqs.is_empty() {
+        dst.fmt_reqs.reserve(src.fmt_reqs.len());
+        for &(node, idx, code) in &src.fmt_reqs {
+            dst.fmt_reqs.push((node + node_off, idx, code));
+        }
+    }
+}
+
+/// Checks whether a giant body leaf contains a splittable `E_MATCH` (`>= 64` contiguous trailing `ARM`s) or
+/// `E_BLOCK` (`>= 64` contiguous trailing non-macro statements) large enough for parallel group flattening.
+pub(super) fn find_giant_split(ex: &Expander, leaf: u32) -> Option<SplitSpec> {
+    find_giant_split_with_min(ex, leaf, SPLIT_MIN_CHILDREN, SPLIT_MIN_ARENA_NODES)
+}
+
+fn find_giant_split_with_min(
+    ex: &Expander,
+    leaf: u32,
+    min_children: usize,
+    min_arena_nodes: u32,
+) -> Option<SplitSpec> {
+    let a = &ex.arena;
+    let mut cur = *ex.body_root.get(&leaf)? as usize;
+    if a.size.get(cur).copied().unwrap_or(0) < min_arena_nodes {
+        return None;
+    }
+    for _ in 0..16 {
+        if ex.dead.get(cur).is_some_and(|&d| d != 0) || ex.exp_of.contains_key(&(cur as u32)) {
+            return None;
+        }
+        let head = a.head[cur];
+        let kd = (head & 0xFFFF) as u16;
+        let fl = head >> 16;
+        if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO | k::E_FORMAT_ARGS | k::E_YEET)
+            || (kd == k::E_FOR && fl & k::F_FOR_AWAIT != 0)
+            || (kd == k::E_CLOSURE && fl & k::F_ASYNC != 0)
+        {
+            return None;
+        }
+        if kd == k::E_MATCH {
+            let mut split_start: Option<u32> = None;
+            let mut arms: Vec<u32> = Vec::new();
+            let mut valid = true;
+            for c in a.children(cur) {
+                if a.kind(c) == k::ARM {
+                    if split_start.is_none() {
+                        split_start = Some(c as u32);
+                    }
+                    arms.push(c as u32);
+                } else if split_start.is_some() {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && arms.len() >= min_children {
+                return Some(partition_split(cur as u32, split_start.unwrap(), &arms));
+            }
+        } else if kd == k::E_BLOCK {
+            // If a single child (e.g., a giant `E_MATCH`) dominates >= 75% of the block, descend into it instead of
+            // putting the entire giant child into one statement group.
+            let dom_min = (a.size[cur] / 4 * 3).max(min_arena_nodes);
+            if let Some(dom) = a.children(cur).find(|&c| a.size[c] >= dom_min) {
+                cur = dom;
+                continue;
+            }
+            let mut split_start: Option<u32> = None;
+            let mut stmts: Vec<u32> = Vec::new();
+            let mut valid = true;
+            for c in a.children(cur) {
+                let ckd = a.kind(c);
+                let plain_stmt =
+                    matches!(ckd, k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI) && !ex.exp_of.contains_key(&(c as u32));
+                if plain_stmt {
+                    if split_start.is_none() {
+                        split_start = Some(c as u32);
+                    }
+                    stmts.push(c as u32);
+                } else if split_start.is_some() {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && stmts.len() >= min_children {
+                return Some(partition_split(cur as u32, split_start.unwrap(), &stmts));
+            }
+        }
+        let mut best = None;
+        let mut best_sz = min_arena_nodes.saturating_sub(1);
+        for c in a.children(cur) {
+            let sz = a.size[c];
+            if sz > best_sz {
+                best_sz = sz;
+                best = Some(c);
+            }
+        }
+        cur = best?;
+    }
+    None
+}
+
+fn partition_split(container: u32, first_child: u32, children: &[u32]) -> SplitSpec {
+    let n_groups = (children.len() / SPLIT_GROUP_SIZE).clamp(2, SPLIT_MAX_GROUPS);
+    let per = children.len().div_ceil(n_groups);
+    let groups = children.chunks(per).map(|ch| ch.to_vec()).collect();
+    SplitSpec { container, first_child, groups }
+}
+
+/// Flattens one contiguous group of independent `E_MATCH` arms or `E_BLOCK` statements into a standalone [`SubFlat`].
+pub(super) fn flatten_child_group(ex: &Expander, def: u32, nodes: &[u32]) -> SubFlat {
+    let cap: usize = nodes.iter().map(|&n| ex.arena.size.get(n as usize).copied().unwrap_or(1) as usize).sum();
+    let mut f = Flattener::new(ex, body_with_cap(def, cap), false);
+    for &n in nodes {
+        f.emit(n as usize, NONE);
+    }
+    SubFlat { body: f.b, has_async_closure: f.has_async_closure, has_labeled: f.has_labeled }
+}
+
+/// Flattens a function body by splicing pre-flattened parallel child groups into `container` (bit-exact with
+/// [`flatten_fn`]).
+pub(super) fn flatten_fn_with_split(
+    ex: &Expander,
+    fnode: u32,
+    leaf: u32,
+    def: u32,
+    container: u32,
+    first_child: u32,
+    groups: &[SubFlat],
+) -> Option<Body> {
+    let root = *ex.body_root.get(&leaf)?;
+    let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
+    let extra = fn_header_nodes(ex, fnode);
+    let mut f = Flattener::new(ex, body_with_cap(def, s + extra), false);
+    f.pre_split = Some((container, first_child, groups));
+    emit_fn_header(&mut f, fnode);
+    let body = f.b.len() as u32;
+    f.emit(root as usize, 0);
+    finish_fn(ex, &ex.toks, fnode, body, f.has_async_closure, f.has_labeled, &mut f.b);
+    Some(f.b)
 }
 
 /// Flattens one function whose body was parsed on demand into a standalone [`LazyBody`] (`Options::lazy_std_bodies`).
@@ -1612,5 +1836,140 @@ pub fn user_macro_type_err() {
         assert_eq!(unescape_one(b"\\u{0041}"), (0x41, 8));
         assert_eq!(unescape_one(b"\\u{}"), (0, 4));
         assert_eq!(unescape_one(b"\\u{gggg}"), (0, 8));
+    }
+
+    #[test]
+    fn wave136_parallel_giant_match_and_block_split_bit_identical() {
+        let mut src_bytes = Vec::new();
+        let mut toks = Toks::default();
+        let mut push_tok = |kind: u8, s: &str| -> u32 {
+            let idx = toks.kind.len() as u32;
+            let lo = src_bytes.len() as u32;
+            src_bytes.extend_from_slice(s.as_bytes());
+            let hi = src_bytes.len() as u32;
+            toks.kind.push(kind);
+            toks.flags.push(0);
+            toks.lo.push(lo);
+            toks.hi.push(hi);
+            toks.aux.push(NONE);
+            toks.ctx.push(0);
+            idx
+        };
+
+        let mut a = Arena::default();
+        let fnode = push_arena(&mut a, k::FN, 0, NONE);
+        let ps = push_arena(&mut a, k::PARAMS, 0, fnode as u32);
+        close_arena(&mut a, ps);
+        let leaf = push_arena(&mut a, k::FN_BODY, 0, fnode as u32);
+        close_arena(&mut a, leaf);
+        close_arena(&mut a, fnode);
+
+        // Build a 96-arm `E_MATCH` with string literals (exercising `lits` + `litval` offset adjustment),
+        // integer literals, and `#[cfg]` dead arms.
+        let root = push_arena(&mut a, k::E_BLOCK, 0, NONE);
+        let st = push_arena(&mut a, k::STMT_EXPR, 0, root as u32);
+        let m = push_arena(&mut a, k::E_MATCH, 0, st as u32);
+        let scrut_tok = push_tok(4, "\"scrutinee\"");
+        let scrut = push_arena(&mut a, k::E_LIT, 0, m as u32);
+        a.payload[scrut] = scrut_tok;
+        a.tok_lo[scrut] = scrut_tok;
+        a.tok_hi[scrut] = scrut_tok + 1;
+        close_arena(&mut a, scrut);
+
+        let mut dead_nodes = Vec::new();
+        for i in 0..96usize {
+            let arm = push_arena(&mut a, k::ARM, 0, m as u32);
+            if i == 17 || i == 63 {
+                dead_nodes.push(arm);
+            }
+            let pat = push_arena(&mut a, k::PAT_LIT, 0, arm as u32);
+            let ptok = push_tok(2, &i.to_string());
+            a.tok_lo[pat] = ptok;
+            a.tok_hi[pat] = ptok + 1;
+            close_arena(&mut a, pat);
+
+            let body = push_arena(&mut a, k::E_LIT, 0, arm as u32);
+            let btok = push_tok(4, &format!("\"arm_str_{i}_payload\""));
+            a.payload[body] = btok;
+            a.tok_lo[body] = btok;
+            a.tok_hi[body] = btok + 1;
+            close_arena(&mut a, body);
+            close_arena(&mut a, arm);
+        }
+        close_arena(&mut a, m);
+        close_arena(&mut a, st);
+        close_arena(&mut a, root);
+
+        let mut dead = vec![0u8; a.len()];
+        for d in dead_nodes {
+            dead[d] = 1;
+        }
+        let mut ex = Expander::new(ExpandInput {
+            src: Source::new(src_bytes),
+            syms: Symbols::new(vec![], vec![]),
+            toks,
+            arena: a,
+            crates: vec![],
+        });
+        ex.dead = dead;
+        ex.body_root.insert(leaf as u32, root as u32);
+
+        let seq = flatten_fn(&ex, fnode as u32, leaf as u32, 42).expect("sequential flatten_fn");
+        let spec = find_giant_split_with_min(&ex, leaf as u32, SPLIT_MIN_CHILDREN, 256)
+            .expect("must find E_MATCH split");
+        assert_eq!(spec.container, m as u32);
+        assert!(spec.groups.len() >= 3, "96 arms must split into >= 3 groups, got {}", spec.groups.len());
+
+        let groups: Vec<SubFlat> = std::thread::scope(|sc| {
+            let hs: Vec<_> = spec.groups.iter().map(|g| sc.spawn(|| flatten_child_group(&ex, 42, g))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let par = flatten_fn_with_split(&ex, fnode as u32, leaf as u32, 42, spec.container, spec.first_child, &groups)
+            .expect("parallel flatten_fn_with_split");
+        assert!(super::super::preflat::same(&seq, &par), "parallel split flatten must be 100% bit-exact vs sequential");
+        assert_eq!(seq.lits, par.lits);
+        assert_eq!(seq.litval, par.litval);
+        assert_eq!(seq.parent, par.parent);
+        assert_eq!(seq.size, par.size);
+        assert_eq!(seq.old, par.old);
+
+        // Also verify giant `E_BLOCK` (>= 64 plain statements) splits and splices bit-identically.
+        let mut a2 = Arena::default();
+        let fnode2 = push_arena(&mut a2, k::FN, 0, NONE);
+        let ps2 = push_arena(&mut a2, k::PARAMS, 0, fnode2 as u32);
+        close_arena(&mut a2, ps2);
+        let leaf2 = push_arena(&mut a2, k::FN_BODY, 0, fnode2 as u32);
+        close_arena(&mut a2, leaf2);
+        close_arena(&mut a2, fnode2);
+        let blk2 = push_arena(&mut a2, k::E_BLOCK, 0, NONE);
+        for _ in 0..80 {
+            let st2 = push_arena(&mut a2, k::STMT_SEMI, 0, blk2 as u32);
+            let lit2 = push_arena(&mut a2, k::E_LIT, 0, st2 as u32);
+            a2.payload[lit2] = scrut_tok;
+            a2.tok_lo[lit2] = scrut_tok;
+            a2.tok_hi[lit2] = scrut_tok + 1;
+            close_arena(&mut a2, lit2);
+            close_arena(&mut a2, st2);
+        }
+        close_arena(&mut a2, blk2);
+        let mut ex2 = Expander::new(ExpandInput {
+            src: ex.src,
+            syms: Symbols::new(vec![], vec![]),
+            toks: ex.toks,
+            arena: a2,
+            crates: vec![],
+        });
+        ex2.body_root.insert(leaf2 as u32, blk2 as u32);
+        let seq2 = flatten_fn(&ex2, fnode2 as u32, leaf2 as u32, 43).expect("sequential block flatten");
+        let spec2 = find_giant_split_with_min(&ex2, leaf2 as u32, SPLIT_MIN_CHILDREN, 128)
+            .expect("must find E_BLOCK split");
+        assert_eq!(spec2.container, blk2 as u32);
+        let groups2: Vec<SubFlat> = spec2.groups.iter().map(|g| flatten_child_group(&ex2, 43, g)).collect();
+        let par2 =
+            flatten_fn_with_split(&ex2, fnode2 as u32, leaf2 as u32, 43, spec2.container, spec2.first_child, &groups2)
+                .expect("parallel block flatten");
+        assert!(super::super::preflat::same(&seq2, &par2), "parallel block split must be 100% bit-exact vs sequential");
+        assert_eq!(seq2.lits, par2.lits);
+        assert_eq!(seq2.litval, par2.litval);
     }
 }

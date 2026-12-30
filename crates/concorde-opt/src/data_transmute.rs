@@ -1890,7 +1890,7 @@ fn is_trivial_vec_dealloc_fn(
         for inst in &b.insts {
             match inst {
                 Inst::Load { ptr, off, .. } => {
-                    if !param_roots.contains(ptr) || (*off != 0 && *off != 8) {
+                    if !param_roots.contains(ptr) || !matches!(*off, 0 | 8 | 16) {
                         return false;
                     }
                 }
@@ -2022,12 +2022,15 @@ fn collect_local_black_box_passthroughs(f: &SsaFn) -> BTreeMap<Val, Val> {
 /// at `0` before the loop and increments by `+1` once per iteration (supports BOTH top-tested
 /// `SlotLoad(slot, 16)` loops AND bottom-tested rotated loops with SROA-promoted `len` `Phi`!).
 /// Returns `(guard_bb, promoted_len_next_opt)`.
+#[allow(clippy::too_many_arguments)]
 fn is_provably_dead_grow_block(
     f: &SsaFn,
     dom: &DomTree,
     preds: &[Vec<BlockId>],
     slot: SlotId,
     cap: u64,
+    cap_off: u32,
+    len_off: u32,
     init_block: BlockId,
     grow_bb: BlockId,
     consts: &[Option<u64>],
@@ -2037,16 +2040,26 @@ fn is_provably_dead_grow_block(
     }
     let guard_bb = preds[grow_bb.index()][0];
     let guard_term = &f.blocks[guard_bb.index()].term;
-    let (lhs_v, rhs_v, ok_bb) = match *guard_term {
+    let (lhs_v, rhs_opt, ok_bb) = match *guard_term {
         Terminator::BrICmp { op: ICmpOp::Ne, lhs, rhs, then_bb, else_bb, .. }
             if else_bb == grow_bb =>
         {
-            (lhs, rhs, then_bb)
+            (lhs, Some(rhs), then_bb)
         }
         Terminator::BrICmp { op: ICmpOp::Eq, lhs, rhs, then_bb, else_bb, .. }
             if then_bb == grow_bb =>
         {
-            (lhs, rhs, else_bb)
+            (lhs, Some(rhs), else_bb)
+        }
+        Terminator::BrICmpImm { op: ICmpOp::Ne, lhs, imm, then_bb, else_bb, .. }
+            if else_bb == grow_bb && imm == cap =>
+        {
+            (lhs, None, then_bb)
+        }
+        Terminator::BrICmpImm { op: ICmpOp::Eq, lhs, imm, then_bb, else_bb, .. }
+            if then_bb == grow_bb && imm == cap =>
+        {
+            (lhs, None, else_bb)
         }
         _ => return None,
     };
@@ -2061,18 +2074,17 @@ fn is_provably_dead_grow_block(
         })
     };
     let is_cap_val = |v: Val| -> bool {
-        is_slot_load_in(guard_bb, v, 0)
-            || is_slot_load_in(init_block, v, 0)
+        is_slot_load_in(guard_bb, v, cap_off)
+            || is_slot_load_in(init_block, v, cap_off)
             || consts.get(v.index()).copied().flatten() == Some(cap)
     };
 
-    // Pattern A: top-tested loop with `SlotLoad(slot, 16)` + `SlotLoad(slot, 0)`.
-    let slot_len_opt = if is_slot_load_in(guard_bb, lhs_v, 16) && is_cap_val(rhs_v) {
-        Some(lhs_v)
-    } else if is_slot_load_in(guard_bb, rhs_v, 16) && is_cap_val(lhs_v) {
-        Some(rhs_v)
-    } else {
-        None
+    // Pattern A: top-tested loop with `SlotLoad(slot, len_off)` + `cap` (either `SlotLoad(slot, cap_off)` or imm).
+    let slot_len_opt = match rhs_opt {
+        None if is_slot_load_in(guard_bb, lhs_v, len_off) => Some(lhs_v),
+        Some(rhs_v) if is_slot_load_in(guard_bb, lhs_v, len_off) && is_cap_val(rhs_v) => Some(lhs_v),
+        Some(rhs_v) if is_slot_load_in(guard_bb, rhs_v, len_off) && is_cap_val(lhs_v) => Some(rhs_v),
+        _ => None,
     };
 
     if let Some(len_load) = slot_len_opt {
@@ -2082,8 +2094,9 @@ fn is_provably_dead_grow_block(
         for (bi, b) in f.blocks.iter().enumerate() {
             let bid = BlockId(bi as u32);
             for inst in &b.insts {
-                if let Inst::SlotStore { slot: s, off: 16, val, .. } = *inst
+                if let Inst::SlotStore { slot: s, off, val, .. } = *inst
                     && s == slot
+                    && off == len_off
                 {
                     if bid == init_block && consts[val.index()] == Some(0) {
                         saw_init_zero = true;
@@ -2147,12 +2160,11 @@ fn is_provably_dead_grow_block(
     if !dom.dominates(init_block, pre_bb) {
         return None;
     }
-    let len_phi_v = if is_cap_val(rhs_v) {
-        lhs_v
-    } else if is_cap_val(lhs_v) {
-        rhs_v
-    } else {
-        return None;
+    let len_phi_v = match rhs_opt {
+        None => lhs_v,
+        Some(rhs_v) if is_cap_val(rhs_v) => lhs_v,
+        Some(rhs_v) if is_cap_val(lhs_v) => rhs_v,
+        Some(_) => return None,
     };
     let ok_blk = &f.blocks[ok_bb.index()];
     let find_zero_to_inc_phi = |phi_v: Val| -> Option<Val> {
@@ -2383,7 +2395,7 @@ struct OwnerRootInfo {
     ptr_loads: Vec<(BlockId, Val)>,
     len_loads: Vec<Val>,
     dead_grow_guards: Vec<(BlockId, BlockId)>,
-    vec_slot: Option<SlotId>,
+    vec_slot: Option<(SlotId, u32)>,
     box_slot: Option<SlotId>,
 }
 
@@ -2599,6 +2611,66 @@ fn analyze_closed_world_vec_callee(
                             return false;
                         }
                     }
+                    Inst::PtrIdx { base, idx, scale, .. } if origins[base.index()].is_some() => {
+                        if origins[idx.index()].is_some() {
+                            return false;
+                        }
+                        let o = origins[base.index()].unwrap();
+                        if let Some(c) = consts[idx.index()]
+                            && scale < 64
+                        {
+                            let delta = c.wrapping_shl(scale as u32);
+                            if o == VecPtrOrigin::Base && delta == cap.saturating_mul(stride_u64) {
+                                local_ends.push(VecEndPtrInfo {
+                                    fn_idx,
+                                    block: bid,
+                                    val: dst,
+                                    base_ptr: base,
+                                    len_val: None,
+                                    const_elems: cap,
+                                });
+                                Some(VecPtrOrigin::ConstElemOff { elem_idx: cap, field_off: 0 })
+                            } else {
+                                let Some(next) = o.add_const_off(delta as i64, stride_u64) else {
+                                    return false;
+                                };
+                                Some(next)
+                            }
+                        } else if o == VecPtrOrigin::Base
+                            && scale == 0
+                            && let Some(sc) = scaled[idx.index()]
+                            && sc.scale == stride_u64
+                        {
+                            if sc.idx == len_p {
+                                local_ends.push(VecEndPtrInfo {
+                                    fn_idx,
+                                    block: bid,
+                                    val: dst,
+                                    base_ptr: base,
+                                    len_val: Some(len_p),
+                                    const_elems: 0,
+                                });
+                            }
+                            Some(VecPtrOrigin::ElemAddr { idx: sc.idx, field_off: 0 })
+                        } else if o == VecPtrOrigin::Base
+                            && scale < 64
+                            && (1u64 << scale) == stride_u64
+                        {
+                            if idx == len_p {
+                                local_ends.push(VecEndPtrInfo {
+                                    fn_idx,
+                                    block: bid,
+                                    val: dst,
+                                    base_ptr: base,
+                                    len_val: Some(len_p),
+                                    const_elems: 0,
+                                });
+                            }
+                            Some(VecPtrOrigin::ElemAddr { idx, field_off: 0 })
+                        } else {
+                            return false;
+                        }
+                    }
                     _ => None,
                 };
                 if let Some(o) = new_o {
@@ -2685,10 +2757,73 @@ fn analyze_closed_world_vec_callee(
                         return false;
                     }
                 }
+                Inst::LoadIdx { ty, base, idx, scale, .. } if is_derived(base) || is_derived(idx) => {
+                    if is_derived(idx) || scale != 0 {
+                        return false;
+                    }
+                    let Some(sc) = scaled[idx.index()] else {
+                        return false;
+                    };
+                    if sc.scale != stride_u64 {
+                        return false;
+                    }
+                    let foff = match origins[base.index()].unwrap() {
+                        VecPtrOrigin::Base => 0u32,
+                        VecPtrOrigin::ConstElemOff { elem_idx: 0, field_off } if field_off >= 0 => {
+                            field_off as u32
+                        }
+                        _ => return false,
+                    };
+                    if foff + ty.bytes() > stride {
+                        return false;
+                    }
+                    accesses_out.push(VecAccessRecord {
+                        fn_idx,
+                        block: bid,
+                        inst_idx: ii,
+                        kind: VecElemAccessKind::Indexed { idx: sc.idx },
+                        op: VecAccessOp::Load { off: foff, size: ty.bytes() },
+                        is_init_store: false,
+                        weight: w,
+                    });
+                }
+                Inst::StoreIdx { ty, base, idx, scale, val }
+                    if is_derived(base) || is_derived(idx) || is_derived(val) =>
+                {
+                    if is_derived(idx) || is_derived(val) || scale != 0 {
+                        return false;
+                    }
+                    let Some(sc) = scaled[idx.index()] else {
+                        return false;
+                    };
+                    if sc.scale != stride_u64 {
+                        return false;
+                    }
+                    let foff = match origins[base.index()].unwrap() {
+                        VecPtrOrigin::Base => 0u32,
+                        VecPtrOrigin::ConstElemOff { elem_idx: 0, field_off } if field_off >= 0 => {
+                            field_off as u32
+                        }
+                        _ => return false,
+                    };
+                    if foff + ty.bytes() > stride {
+                        return false;
+                    }
+                    accesses_out.push(VecAccessRecord {
+                        fn_idx,
+                        block: bid,
+                        inst_idx: ii,
+                        kind: VecElemAccessKind::Indexed { idx: sc.idx },
+                        op: VecAccessOp::Store { off: foff, size: ty.bytes() },
+                        is_init_store: false,
+                        weight: w,
+                    });
+                }
                 Inst::Copy { .. }
                 | Inst::Bitcast { .. }
                 | Inst::IntBin { .. }
                 | Inst::IntBinImm { .. }
+                | Inst::PtrIdx { .. }
                 | Inst::Prefetch { .. } => {
                     let mut uses = false;
                     inst.for_each_use(|u| {
@@ -3171,52 +3306,70 @@ fn extract_owner_root(
     non_exclusive: &[bool],
 ) -> Option<OwnerRootInfo> {
     let f = fns[owner_fid].as_ref()?;
-    let find_alloc_bytes = |ptr_v: Val| -> Option<(BlockId, u64)> {
-        for (bi, b) in f.blocks.iter().enumerate() {
-            for inst in &b.insts {
-                if let Inst::Call(ci) = inst
-                    && alloc_syms.is_alloc(ci.target)
-                    && ci.rets.iter().any(|&(_, _, rv)| rv == ptr_v)
-                    && let Some(&(_, _, sz_v)) = ci.args.first()
-                    && let Some(sz) = consts[sz_v.index()]
-                {
-                    return Some((BlockId(bi as u32), sz));
+    let find_alloc_bytes = |mut ptr_v: Val| -> Option<(BlockId, u64)> {
+        for _ in 0..5 {
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for inst in &b.insts {
+                    if let Inst::Call(ci) = inst
+                        && alloc_syms.is_alloc(ci.target)
+                        && ci.rets.iter().any(|&(_, _, rv)| rv == ptr_v)
+                        && let Some(&(_, _, sz_v)) = ci.args.first()
+                        && let Some(sz) = consts[sz_v.index()]
+                    {
+                        return Some((BlockId(bi as u32), sz));
+                    }
                 }
             }
+            let mut stepped = None;
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    match *inst {
+                        Inst::Copy { dst, src, .. } if dst == ptr_v => stepped = Some(src),
+                        Inst::Bitcast { dst, dst_ty, src }
+                            if dst == ptr_v
+                                && matches!(dst_ty, Ty::Ptr | Ty::I64)
+                                && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64) =>
+                        {
+                            stepped = Some(src);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ptr_v = stepped?;
         }
         None
     };
 
     match root {
         OwnerContainerRoot::VecSlot(slot) => {
-            let mut ptr_store: Option<(BlockId, Val)> = None;
-            let mut cap_store: Option<(BlockId, Val)> = None;
-            let mut ptr_loads: Vec<(BlockId, Val)> = Vec::new();
-            let mut len_loads: Vec<Val> = Vec::new();
+            // Layout-order agnostic 24-byte `Vec<T>` slot discovery: supports any permutation of
+            // `(ptr_off, cap_off, len_off)` in `{0, 8, 16}` (e.g. `(8, 0, 16)` or `(0, 8, 16)`).
+            let mut stores_by_word: [Vec<(BlockId, Val)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            let mut loads_by_word: [Vec<(BlockId, Val)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             let mut stack_addrs: Vec<(BlockId, Val)> = Vec::new();
 
             for (bi, b) in f.blocks.iter().enumerate() {
                 let bid = BlockId(bi as u32);
                 for inst in &b.insts {
                     match *inst {
-                        Inst::SlotStore { slot: s, off: 8, val, .. } if s == slot => {
-                            if ptr_store.is_some() {
-                                return None;
-                            }
-                            ptr_store = Some((bid, val));
+                        Inst::SlotStore { slot: s, off, val, .. } if s == slot => {
+                            let wi = match off {
+                                0 => 0,
+                                8 => 1,
+                                16 => 2,
+                                _ => return None,
+                            };
+                            stores_by_word[wi].push((bid, val));
                         }
-                        Inst::SlotStore { slot: s, off: 0, val, .. } if s == slot => {
-                            if cap_store.is_some() {
-                                return None;
-                            }
-                            cap_store = Some((bid, val));
-                        }
-                        Inst::SlotStore { slot: s, off, .. } if s == slot && off != 16 => return None,
-                        Inst::SlotLoad { dst, slot: s, off: 8, .. } if s == slot => {
-                            ptr_loads.push((bid, dst));
-                        }
-                        Inst::SlotLoad { dst, slot: s, off: 16, .. } if s == slot => {
-                            len_loads.push(dst);
+                        Inst::SlotLoad { dst, slot: s, off, .. } if s == slot => {
+                            let wi = match off {
+                                0 => 0,
+                                8 => 1,
+                                16 => 2,
+                                _ => return None,
+                            };
+                            loads_by_word[wi].push((bid, dst));
                         }
                         Inst::SlotCopy { dst_slot, src_slot, .. }
                             if dst_slot == slot || src_slot == slot =>
@@ -3234,22 +3387,43 @@ fn extract_owner_root(
                 }
             }
 
-            let ((init_block, ptr_init_val), (cap_block, cap_val)) = (ptr_store?, cap_store?);
-            if init_block != cap_block {
-                return None;
+            let mut ptr_word: Option<(usize, BlockId, Val, u64)> = None;
+            for (wi, st) in stores_by_word.iter().enumerate() {
+                if st.len() == 1
+                    && let Some((_, alloc_bytes)) = find_alloc_bytes(st[0].1)
+                {
+                    if ptr_word.is_some() {
+                        return None;
+                    }
+                    ptr_word = Some((wi, st[0].0, st[0].1, alloc_bytes));
+                }
             }
-            let cap = consts[cap_val.index()]?;
-            if cap < MIN_VEC_SPLIT_CAP {
-                return None;
+            let (ptr_wi, init_block, ptr_init_val, alloc_bytes) = ptr_word?;
+            let mut cap_word: Option<(usize, u64, u32)> = None;
+            for (wi, st) in stores_by_word.iter().enumerate() {
+                if wi == ptr_wi || st.len() != 1 || st[0].0 != init_block {
+                    continue;
+                }
+                if let Some(c) = consts[st[0].1.index()]
+                    && c >= MIN_VEC_SPLIT_CAP
+                    && alloc_bytes > 0
+                    && alloc_bytes % c == 0
+                    && let Ok(st_u32) = u32::try_from(alloc_bytes / c)
+                    && (MIN_SPLIT_STRIDE..=MAX_VEC_SPLIT_STRIDE).contains(&st_u32)
+                {
+                    if cap_word.is_some() {
+                        return None;
+                    }
+                    cap_word = Some((wi, c, st_u32));
+                }
             }
-            let (_, alloc_bytes) = find_alloc_bytes(ptr_init_val)?;
-            if alloc_bytes == 0 || alloc_bytes % cap != 0 {
-                return None;
-            }
-            let stride = u32::try_from(alloc_bytes / cap).ok()?;
-            if !(MIN_SPLIT_STRIDE..=MAX_VEC_SPLIT_STRIDE).contains(&stride) {
-                return None;
-            }
+            let (cap_wi, cap, stride) = cap_word?;
+            let len_wi = 3 - ptr_wi - cap_wi;
+            let ptr_off = (ptr_wi as u32) * 8;
+            let cap_off = (cap_wi as u32) * 8;
+            let len_off = (len_wi as u32) * 8;
+            let ptr_loads = std::mem::take(&mut loads_by_word[ptr_wi]);
+            let mut len_loads: Vec<Val> = loads_by_word[len_wi].iter().map(|&(_, v)| v).collect();
 
             let (dead_grow_guards, promoted_lens) = verify_slot_addr_uses(
                 fns,
@@ -3257,7 +3431,7 @@ fn extract_owner_root(
                 dom,
                 preds,
                 slot,
-                Some((cap, init_block)),
+                Some((cap, cap_off, len_off, init_block)),
                 &stack_addrs,
                 consts,
                 alloc_syms,
@@ -3277,7 +3451,7 @@ fn extract_owner_root(
                 ptr_loads,
                 len_loads,
                 dead_grow_guards,
-                vec_slot: Some(slot),
+                vec_slot: Some((slot, ptr_off)),
                 box_slot: None,
             })
         }
@@ -3422,7 +3596,7 @@ fn verify_slot_addr_uses(
     dom: &DomTree,
     preds: &[Vec<BlockId>],
     slot: SlotId,
-    vec_grow_ctx: Option<(u64, BlockId)>,
+    vec_grow_ctx: Option<(u64, u32, u32, BlockId)>,
     stack_addrs: &[(BlockId, Val)],
     consts: &[Option<u64>],
     alloc_syms: &AllocSyms,
@@ -3460,9 +3634,9 @@ fn verify_slot_addr_uses(
                 Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. }
                     if slot_addr_vals.contains(src) && slot_addr_vals.contains(dst) => {}
                 Inst::Call(ci) if ci.args.iter().any(|&(_, _, v)| slot_addr_vals.contains(&v)) => {
-                    if let Some((cap, init_block)) = vec_grow_ctx
+                    if let Some((cap, cap_off, len_off, init_block)) = vec_grow_ctx
                         && let Some((guard_bb, len_next_opt)) = is_provably_dead_grow_block(
-                            f, dom, preds, slot, cap, init_block, bid, consts,
+                            f, dom, preds, slot, cap, cap_off, len_off, init_block, bid, consts,
                         )
                     {
                         if !dead_grow_guards.contains(&(guard_bb, bid)) {
@@ -3612,6 +3786,31 @@ fn infer_direct_alloc_stride(
                     };
                     if let Some(ov) = off_v
                         && let Some(sc) = scale_of[ov.index()]
+                        && let Some(s) = valid_stride(sc)
+                        && !record(s)
+                    {
+                        return None;
+                    }
+                }
+                Inst::PtrIdx { base, idx, scale, .. } if base_vals.contains(&base) => {
+                    let cand = if scale == 0 {
+                        scale_of[idx.index()]
+                    } else if scale < 32 {
+                        Some(1u64 << scale)
+                    } else {
+                        None
+                    };
+                    if let Some(sc) = cand
+                        && let Some(s) = valid_stride(sc)
+                        && !record(s)
+                    {
+                        return None;
+                    }
+                }
+                Inst::LoadIdx { base, idx, scale, .. } | Inst::StoreIdx { base, idx, scale, .. }
+                    if base_vals.contains(&base) && scale == 0 =>
+                {
+                    if let Some(sc) = scale_of[idx.index()]
                         && let Some(s) = valid_stride(sc)
                         && !record(s)
                     {
@@ -3837,6 +4036,63 @@ fn try_transmute_closed_world_container(
                             return None;
                         }
                     }
+                    Inst::PtrIdx { base, idx, scale, .. } if origins[base.index()].is_some() => {
+                        if origins[idx.index()].is_some() {
+                            return None;
+                        }
+                        let o = origins[base.index()].unwrap();
+                        if let Some(c) = consts[idx.index()]
+                            && scale < 64
+                        {
+                            let delta = c.wrapping_shl(scale as u32);
+                            if o == VecPtrOrigin::Base && delta == alloc_bytes {
+                                ends.push(VecEndPtrInfo {
+                                    fn_idx: owner_fid,
+                                    block: bid,
+                                    val: dst,
+                                    base_ptr: base,
+                                    len_val: None,
+                                    const_elems: cap,
+                                });
+                                Some(VecPtrOrigin::ConstElemOff { elem_idx: cap, field_off: 0 })
+                            } else {
+                                Some(o.add_const_off(delta as i64, stride_u64)?)
+                            }
+                        } else if o == VecPtrOrigin::Base
+                            && scale == 0
+                            && let Some(sc) = scaled[idx.index()]
+                            && sc.scale == stride_u64
+                        {
+                            if is_len_val[sc.idx.index()] {
+                                ends.push(VecEndPtrInfo {
+                                    fn_idx: owner_fid,
+                                    block: bid,
+                                    val: dst,
+                                    base_ptr: base,
+                                    len_val: Some(sc.idx),
+                                    const_elems: 0,
+                                });
+                            }
+                            Some(VecPtrOrigin::ElemAddr { idx: sc.idx, field_off: 0 })
+                        } else if o == VecPtrOrigin::Base
+                            && scale < 64
+                            && (1u64 << scale) == stride_u64
+                        {
+                            if is_len_val[idx.index()] {
+                                ends.push(VecEndPtrInfo {
+                                    fn_idx: owner_fid,
+                                    block: bid,
+                                    val: dst,
+                                    base_ptr: base,
+                                    len_val: Some(idx),
+                                    const_elems: 0,
+                                });
+                            }
+                            Some(VecPtrOrigin::ElemAddr { idx, field_off: 0 })
+                        } else {
+                            return None;
+                        }
+                    }
                     _ => None,
                 };
                 if let Some(o) = new_o {
@@ -3860,11 +4116,10 @@ fn try_transmute_closed_world_container(
     // from read-modify-write loops (container load + store -> hot weight!).
     let mut block_has_load = vec![false; f.blocks.len()];
     for &bid in &dom.rpo {
-        if f.blocks[bid.index()]
-            .insts
-            .iter()
-            .any(|i| matches!(*i, Inst::Load { ptr, .. } if is_derived(ptr)))
-        {
+        if f.blocks[bid.index()].insts.iter().any(|i| {
+            matches!(*i, Inst::Load { ptr, .. } if is_derived(ptr))
+                || matches!(*i, Inst::LoadIdx { base, .. } if is_derived(base))
+        }) {
             block_has_load[bid.index()] = true;
         }
     }
@@ -3879,8 +4134,8 @@ fn try_transmute_closed_world_container(
         let w = block_weights[bid.index()];
         for (ii, inst) in b.insts.iter().enumerate() {
             match *inst {
-                Inst::SlotStore { slot: s, off: 8, val, .. }
-                    if info.vec_slot == Some(s) && val == ptr_init_val => {}
+                Inst::SlotStore { slot: s, off, val, .. }
+                    if info.vec_slot == Some((s, off)) && val == ptr_init_val => {}
                 Inst::SlotStore { slot: s, off: 0, val, .. }
                     if info.box_slot == Some(s) && val == ptr_init_val => {}
                 Inst::SlotStore { val, .. }
@@ -4036,10 +4291,75 @@ fn try_transmute_closed_world_container(
                     entry.0 += 1;
                     entry.1 = entry.1.saturating_add(w);
                 }
+                Inst::LoadIdx { ty, base, idx, scale, .. } if is_derived(base) || is_derived(idx) => {
+                    if is_derived(idx) || scale != 0 {
+                        return None;
+                    }
+                    let sc = scaled[idx.index()]?;
+                    if sc.scale != stride_u64 {
+                        return None;
+                    }
+                    let foff = match origins[base.index()].unwrap() {
+                        VecPtrOrigin::Base => 0u32,
+                        VecPtrOrigin::ConstElemOff { elem_idx: 0, field_off } if field_off >= 0 => {
+                            field_off as u32
+                        }
+                        _ => return None,
+                    };
+                    if foff + ty.bytes() > stride {
+                        return None;
+                    }
+                    accesses.push(VecAccessRecord {
+                        fn_idx: owner_fid,
+                        block: bid,
+                        inst_idx: ii,
+                        kind: VecElemAccessKind::Indexed { idx: sc.idx },
+                        op: VecAccessOp::Load { off: foff, size: ty.bytes() },
+                        is_init_store: false,
+                        weight: w,
+                    });
+                    if let Some(base_v) = find_base_ptr_for_access(f, bid, ii, base, &origins) {
+                        owner_ptr_bases.entry(bid).or_default().push((ii, base_v));
+                    }
+                }
+                Inst::StoreIdx { ty, base, idx, scale, val }
+                    if is_derived(base) || is_derived(idx) || is_derived(val) =>
+                {
+                    if is_derived(idx) || is_derived(val) || scale != 0 {
+                        return None;
+                    }
+                    let sc = scaled[idx.index()]?;
+                    if sc.scale != stride_u64 {
+                        return None;
+                    }
+                    let foff = match origins[base.index()].unwrap() {
+                        VecPtrOrigin::Base => 0u32,
+                        VecPtrOrigin::ConstElemOff { elem_idx: 0, field_off } if field_off >= 0 => {
+                            field_off as u32
+                        }
+                        _ => return None,
+                    };
+                    if foff + ty.bytes() > stride {
+                        return None;
+                    }
+                    accesses.push(VecAccessRecord {
+                        fn_idx: owner_fid,
+                        block: bid,
+                        inst_idx: ii,
+                        kind: VecElemAccessKind::Indexed { idx: sc.idx },
+                        op: VecAccessOp::Store { off: foff, size: ty.bytes() },
+                        is_init_store: !block_has_load[bid.index()],
+                        weight: w,
+                    });
+                    if let Some(base_v) = find_base_ptr_for_access(f, bid, ii, base, &origins) {
+                        owner_ptr_bases.entry(bid).or_default().push((ii, base_v));
+                    }
+                }
                 Inst::Copy { .. }
                 | Inst::Bitcast { .. }
                 | Inst::IntBin { .. }
                 | Inst::IntBinImm { .. }
+                | Inst::PtrIdx { .. }
                 | Inst::Prefetch { .. } => {
                     let mut uses = false;
                     inst.for_each_use(|u| {
@@ -4133,10 +4453,16 @@ fn try_transmute_closed_world_container(
     if let Some(of) = fns[owner_fid].as_mut() {
         for &(guard_bb, grow_bb) in &info.dead_grow_guards {
             let new_term = match of.blocks[guard_bb.index()].term {
-                Terminator::BrICmp { then_bb, else_bb, .. } if else_bb == grow_bb => {
+                Terminator::BrICmp { then_bb, else_bb, .. }
+                | Terminator::BrICmpImm { then_bb, else_bb, .. }
+                    if else_bb == grow_bb =>
+                {
                     Some(Terminator::Jump(then_bb))
                 }
-                Terminator::BrICmp { then_bb, else_bb, .. } if then_bb == grow_bb => {
+                Terminator::BrICmp { then_bb, else_bb, .. }
+                | Terminator::BrICmpImm { then_bb, else_bb, .. }
+                    if then_bb == grow_bb =>
+                {
                     Some(Terminator::Jump(else_bb))
                 }
                 _ => None,
@@ -4211,6 +4537,7 @@ fn find_base_ptr_for_access(
             next = match *inst {
                 Inst::Copy { src, .. } | Inst::Bitcast { src, .. } => Some(src),
                 Inst::IntBinImm { lhs, .. } => Some(lhs),
+                Inst::PtrIdx { base, .. } => Some(base),
                 Inst::IntBin { lhs, rhs, .. } => {
                     if origins[lhs.index()].is_some() {
                         Some(lhs)
@@ -4428,6 +4755,16 @@ fn rewrite_vec_fn(
                     *off = new_off as i32;
                     rewritten += 1;
                 }
+                Inst::LoadIdx { dst, ty, .. } => {
+                    let (d, t) = (*dst, *ty);
+                    blk.insts[ii] = Inst::Load { dst: d, ty: t, ptr: final_ptr, off: new_off as i32 };
+                    rewritten += 1;
+                }
+                Inst::StoreIdx { ty, val, .. } => {
+                    let (t, v) = (*ty, *val);
+                    blk.insts[ii] = Inst::Store { ty: t, ptr: final_ptr, off: new_off as i32, val: v };
+                    rewritten += 1;
+                }
                 Inst::MemCpy { dst, .. } => {
                     *dst = final_ptr;
                     rewritten += 1;
@@ -4548,7 +4885,7 @@ pub fn run_module(
             for inst in &b.insts {
                 if let Inst::SlotStore { slot, off, val, .. } = *inst {
                     let sz = f.slots[slot.index()].size;
-                    if (sz == 24 && off == 8) || (sz == 16 && off == 0) {
+                    if (sz == 24 && matches!(off, 0 | 8 | 16)) || (sz == 16 && matches!(off, 0 | 8)) {
                         stored_in_container_slot.push(val);
                     }
                 }
@@ -6858,5 +7195,224 @@ mod tests {
             0,
             "escaped Vec pointer MUST be rejected!"
         );
+    }
+
+    #[test]
+    fn wave136_vec_br_icmp_imm_reordered_layout_and_ptridx_split() {
+        // Exercises Wave 136 `I-04b` widenings:
+        // 1. Reordered 24B `Vec<T>` layout `(ptr@0, cap@8, len@16)` (Rust niche-reordered `RawVec`).
+        // 2. Constant-folded `Terminator::BrICmpImm { op: Eq, lhs: len, imm: 256 }` dead-grow guard.
+        // 3. `Inst::PtrIdx` + `Inst::LoadIdx` hot scan in an exclusive closed-world callee!
+        let ctx = concorde_gpu::MetalContext::host_only();
+
+        let make_mod = |loop_bound: u64, bad_scale: bool| -> (Vec<Option<SsaFn>>, ModuleBuf) {
+            let mut f_alloc = SsaFn::new(0, "__rdl_alloc".into());
+            let ab0 = f_alloc.new_block();
+            let [asz, aal] = [f_alloc.new_val(Ty::I64), f_alloc.new_val(Ty::I64)];
+            let aret = f_alloc.new_val(Ty::Ptr);
+            f_alloc.params = vec![(AbiReg::Gpr(0), Ty::I64, asz), (AbiReg::Gpr(1), Ty::I64, aal)];
+            f_alloc.blocks[ab0.index()].insts = vec![
+                Inst::Param { dst: asz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: aal, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Bitcast { dst: aret, dst_ty: Ty::Ptr, src: asz },
+            ];
+            f_alloc.blocks[ab0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, aret)]);
+
+            let mut f_grow = SsaFn::new(1, "grow_one".into());
+            let gb0 = f_grow.new_block();
+            let gv = f_grow.new_val(Ty::Ptr);
+            f_grow.params = vec![(AbiReg::Gpr(0), Ty::Ptr, gv)];
+            f_grow.blocks[gb0.index()].insts = vec![Inst::Param { dst: gv, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }];
+            f_grow.blocks[gb0.index()].term = Terminator::Ret(vec![]);
+
+            // Exclusive callee scanning hot fields at +0 and +8 via `LoadIdx` + `PtrIdx`!
+            let mut f_scan = SsaFn::new(2, "scan_hot_ptridx".into());
+            let sb0 = f_scan.new_block();
+            let sb1 = f_scan.new_block();
+            let sb2 = f_scan.new_block();
+            let sbase = f_scan.new_val(Ty::Ptr);
+            let sbase_p8 = f_scan.new_val(Ty::Ptr);
+            let [slen, sc0, si, sacc, soff, sf0, sf1, s1, s2, si_next] = [
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+                f_scan.new_val(Ty::I64),
+            ];
+            f_scan.params = vec![(AbiReg::Gpr(0), Ty::Ptr, sbase), (AbiReg::Gpr(1), Ty::I64, slen)];
+            f_scan.blocks[sb0.index()].insts = vec![
+                Inst::Param { dst: sbase, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: slen, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: sc0, ty: Ty::I64, val: 0 },
+                Inst::IntBinImm { dst: sbase_p8, ty: Ty::Ptr, op: IntBinOp::Add, lhs: sbase, imm: 8 },
+            ];
+            f_scan.blocks[sb0.index()].term = Terminator::Jump(sb1);
+            f_scan.blocks[sb1.index()].phis = vec![
+                Phi { dst: si, ty: Ty::I64, args: vec![(sb0, sc0), (sb1, si_next)] },
+                Phi { dst: sacc, ty: Ty::I64, args: vec![(sb0, sc0), (sb1, s2)] },
+            ];
+            let scale = if bad_scale { 3 } else { 0 };
+            f_scan.blocks[sb1.index()].insts = vec![
+                Inst::IntBinImm { dst: soff, ty: Ty::I64, op: IntBinOp::Shl, lhs: si, imm: 7 },
+                Inst::LoadIdx { dst: sf0, ty: Ty::I64, base: sbase, idx: soff, scale },
+                Inst::LoadIdx { dst: sf1, ty: Ty::I64, base: sbase_p8, idx: soff, scale: 0 },
+                Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: sacc, rhs: sf0 },
+                Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: sf1 },
+                Inst::IntBinImm { dst: si_next, ty: Ty::I64, op: IntBinOp::Add, lhs: si, imm: 1 },
+            ];
+            f_scan.blocks[sb1.index()].term = Terminator::BrICmp {
+                ty: Ty::I64,
+                op: ICmpOp::ULt,
+                lhs: si_next,
+                rhs: slen,
+                then_bb: sb1,
+                else_bb: sb2,
+            };
+            f_scan.blocks[sb2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s2)]);
+
+            // Owner with reordered `(ptr@0, cap@8, len@16)` layout + `BrICmpImm(Eq, len, 256)` guard + `PtrIdx` init!
+            let mut f_own = SsaFn::new(3, "owner_w136_reordered_vec".into());
+            let b0 = f_own.new_block();
+            let b_guard = f_own.new_block();
+            let b_grow = f_own.new_block();
+            let b_ok = f_own.new_block();
+            let b_after = f_own.new_block();
+            let vec_slot = f_own.new_slot(24, 8, 0);
+            let [ptr, ptr_ld, vec_addr, elem_p, ptr_after, elem10_p] = [
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+                f_own.new_val(Ty::Ptr),
+            ];
+            let [c_bytes, c_align, c_cap, c_zero, len_phi, off_sh, len_next, hot_res, cold_v, total] = [
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+                f_own.new_val(Ty::I64),
+            ];
+            f_own.blocks[b0.index()].insts = vec![
+                Inst::Const { dst: c_bytes, ty: Ty::I64, val: 256 * 128 },
+                Inst::Const { dst: c_align, ty: Ty::I64, val: 8 },
+                Inst::Const { dst: c_cap, ty: Ty::I64, val: 256 },
+                Inst::Const { dst: c_zero, ty: Ty::I64, val: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, c_bytes), (AbiReg::Gpr(1), Ty::I64, c_align)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                // Reordered Vec layout: ptr @ 0, cap @ 8!
+                Inst::SlotStore { ty: Ty::Ptr, slot: vec_slot, off: 0, val: ptr },
+                Inst::SlotStore { ty: Ty::I64, slot: vec_slot, off: 8, val: c_cap },
+            ];
+            f_own.blocks[b0.index()].term = Terminator::Jump(b_guard);
+            f_own.blocks[b_guard.index()].phis = vec![Phi {
+                dst: len_phi,
+                ty: Ty::I64,
+                args: vec![(b0, c_zero), (b_ok, len_next)],
+            }];
+            f_own.blocks[b_guard.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: len_phi,
+                imm: 256,
+                then_bb: b_grow,
+                else_bb: b_ok,
+            };
+            f_own.blocks[b_grow.index()].insts = vec![
+                Inst::StackAddr { dst: vec_addr, slot: vec_slot, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, vec_addr)],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f_own.blocks[b_grow.index()].term = Terminator::Jump(b_ok);
+            f_own.blocks[b_ok.index()].insts = vec![
+                Inst::SlotLoad { dst: ptr_ld, ty: Ty::Ptr, slot: vec_slot, off: 0 },
+                Inst::IntBinImm { dst: off_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: len_phi, imm: 7 },
+                Inst::PtrIdx { dst: elem_p, base: ptr_ld, idx: off_sh, scale: 0 },
+                Inst::Store { ty: Ty::I64, ptr: elem_p, off: 0, val: len_phi },
+                Inst::Store { ty: Ty::I64, ptr: elem_p, off: 8, val: len_phi },
+                Inst::Store { ty: Ty::I64, ptr: elem_p, off: 120, val: len_phi },
+                Inst::IntBinImm { dst: len_next, ty: Ty::I64, op: IntBinOp::Add, lhs: len_phi, imm: 1 },
+            ];
+            f_own.blocks[b_ok.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::ULt,
+                lhs: len_next,
+                imm: loop_bound,
+                then_bb: b_guard,
+                else_bb: b_after,
+            };
+            f_own.blocks[b_after.index()].insts = vec![
+                Inst::SlotLoad { dst: ptr_after, ty: Ty::Ptr, slot: vec_slot, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr_after), (AbiReg::Gpr(1), Ty::I64, len_next)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, hot_res)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBinImm { dst: elem10_p, ty: Ty::Ptr, op: IntBinOp::Add, lhs: ptr_after, imm: 10 * 128 },
+                Inst::Load { dst: cold_v, ty: Ty::I64, ptr: elem10_p, off: 120 },
+                Inst::IntBin { dst: total, ty: Ty::I64, op: IntBinOp::Add, lhs: hot_res, rhs: cold_v },
+            ];
+            f_own.blocks[b_after.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, total)]);
+
+            let fns = vec![Some(f_alloc), Some(f_grow), Some(f_scan), Some(f_own)];
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 8 }).unwrap();
+            m.n_funcs = 4;
+            m.names = vec![
+                "__rdl_alloc".into(),
+                "grow_one".into(),
+                "scan_hot_ptridx".into(),
+                "owner_w136_reordered_vec".into(),
+            ];
+            (fns, m)
+        };
+
+        // 1. Positive: reordered `(ptr@0, cap@8)` + `BrICmpImm(256)` + `PtrIdx` + `LoadIdx` MUST split!
+        let (mut fns_ok, m_ok) = make_mod(256, false);
+        let st = run_module(&mut fns_ok, &m_ok, 3, None);
+        assert_eq!(st.certified_hot_cold, 1, "reordered Vec + BrICmpImm + PtrIdx/LoadIdx MUST certify & split!");
+        let scan_f = fns_ok[2].as_ref().unwrap();
+        assert!(
+            !scan_f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::LoadIdx { .. }))),
+            "callee LoadIdx must be rewritten to plane-dense Load with PtrIdx(scale=4)!"
+        );
+        assert!(
+            scan_f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::PtrIdx { scale: 4, .. }))),
+            "callee hot plane (16B stride) must use single-insn PtrIdx(scale=4)!"
+        );
+        let own_f = fns_ok[3].as_ref().unwrap();
+        assert!(
+            matches!(own_f.blocks[1].term, Terminator::Jump(_)),
+            "dead BrICmpImm(256) grow guard MUST be folded to unconditional Jump!"
+        );
+
+        // 2. Hostile negative #1: loop bound 512 > cap 256 -> MUST reject!
+        let (mut fns_over, m_over) = make_mod(512, false);
+        assert_eq!(run_module(&mut fns_over, &m_over, 3, None).certified_hot_cold, 0);
+
+        // 3. Hostile negative #2: LoadIdx with non-zero scale -> MUST reject!
+        let (mut fns_sc, m_sc) = make_mod(256, true);
+        assert_eq!(run_module(&mut fns_sc, &m_sc, 3, None).certified_hot_cold, 0);
     }
 }

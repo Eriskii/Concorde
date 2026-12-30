@@ -70,6 +70,8 @@ pub fn specs() -> Vec<LibrarySpec<'static>> {
                 "cg_unwind",
                 "cg_add_u32",
                 "cg_mark_far",
+                "cg_native_reloc_slab",
+                "cg_compact_unwind_slab",
             ],
         },
     ]
@@ -929,10 +931,28 @@ impl Backend {
         strip: bool,
     ) -> Result<CompileTimes, String> {
         if m.has_native_fns() || !m.func_order.is_empty() {
-            let ctm = crate::cpu::CpuBackend::new()
+            let cpu_be = crate::cpu::CpuBackend::new()
                 .dead_strip(strip)
-                .far_call_threshold(self.far_threshold)
-                .compile(m, path)?;
+                .far_call_threshold(self.far_threshold);
+            let ident = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
+            let ident: String = ident.chars().take(40).collect();
+            let reloc_hook = |tw: &mut [u32], recs: &[crate::native::NativeRelocSlabRec], tvm: u64| {
+                self.dispatch_native_reloc_slab_gpu(ctx, tw, recs, tvm)
+            };
+            let unwind_hook = |ents: &[crate::native::CompactUnwindInput], toff: u32, out_w: &mut [u32]| {
+                self.dispatch_compact_unwind_slab_gpu(ctx, ents, toff, out_w)
+            };
+            let hooks = ctx
+                .has_device()
+                .then_some(crate::native::NativeGpuSlabs { reloc: &reloc_hook, unwind: &unwind_hook });
+            let (_, ctm) = crate::native::compile_native_macho_with_gpu_slabs(
+                &cpu_be,
+                m,
+                &ident,
+                crate::cpu::Sink::File(Path::new(path)),
+                hooks,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             return Ok(CompileTimes {
                 total_ms: ctm.total_ms,
                 file_bytes: ctm.file_bytes,
@@ -1715,11 +1735,92 @@ impl Backend {
         tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         Ok(tm)
     }
+
+    /// W136-08 (`gpucc` D4): Dispatches `cg_native_reloc_slab` on Metal GPU to patch ARM64 text words in parallel
+    /// (bit-exact twin of `crate::native::apply_native_text_reloc_slab_cpu`).
+    pub(crate) fn dispatch_native_reloc_slab_gpu(
+        &self,
+        ctx: &MetalContext,
+        text_words: &mut [u32],
+        recs: &[crate::native::NativeRelocSlabRec],
+        text_vm: u64,
+    ) -> Result<(), String> {
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let g_text: GpuBuffer<u32> = ctx.upload_slice(text_words)?;
+        let g_recs: GpuBuffer<crate::native::NativeRelocSlabRec> = ctx.upload_slice(recs)?;
+        let g_err: GpuBuffer<u32> = ctx.upload_slice(&[0u32])?;
+
+        let chunk = stages::chunk_cap(self.chunk_target_ms, 8, 8).max(4096);
+        let mut off = 0usize;
+        while off < recs.len() {
+            let cnt = (recs.len() - off).min(chunk);
+            let b = ctx.begin_batch()?;
+            self.encode_native_reloc_slab(
+                ctx,
+                &g_text,
+                &g_recs,
+                &g_err,
+                text_vm,
+                recs.len(),
+                text_words.len(),
+                off,
+                cnt,
+                &b,
+            );
+            b.commit_and_wait()?;
+            off += cnt;
+        }
+        if g_err.as_slice()[0] != 0 {
+            return Err("cg_native_reloc_slab GPU detected out-of-range, unaligned, or OOB relocation".into());
+        }
+        text_words.copy_from_slice(g_text.as_slice());
+        Ok(())
+    }
+
+    /// W136-08 (`gpucc` D4): Dispatches `cg_compact_unwind_slab` on Metal GPU to emit Apple ARM64 second-level
+    /// regular compact-unwind pages in parallel (bit-exact twin of `crate::native::emit_compact_unwind_slab_cpu`).
+    pub(crate) fn dispatch_compact_unwind_slab_gpu(
+        &self,
+        ctx: &MetalContext,
+        entries: &[crate::native::CompactUnwindInput],
+        text_off: u32,
+        out_words: &mut [u32],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let need = crate::native::compact_unwind_slab_words(entries.len());
+        if out_words.len() < need {
+            return Err(format!("compact unwind GPU slab too small: {} < {need}", out_words.len()));
+        }
+        let g_ents: GpuBuffer<crate::native::CompactUnwindInput> = ctx.upload_slice(entries)?;
+        let g_out: GpuBuffer<u32> = ctx.alloc_buffer::<u32>(need)?;
+
+        let chunk = stages::chunk_cap(self.chunk_target_ms, 12, 12).max(4096);
+        let mut off = 0usize;
+        while off < entries.len() {
+            let cnt = (entries.len() - off).min(chunk);
+            let b = ctx.begin_batch()?;
+            self.encode_compact_unwind_slab(ctx, &g_ents, &g_out, entries.len(), text_off, off, cnt, 511, &b);
+            b.commit_and_wait()?;
+            off += cnt;
+        }
+        out_words[..need].copy_from_slice(g_out.as_slice());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::CompactMap;
+    use super::{Backend, CompactMap};
+    use crate::ir::NativeUnwind;
+    use crate::native::{
+        CompactUnwindInput, NATIVE_RELOC_ADRP_ADD, NATIVE_RELOC_ADRP_LDR64, NATIVE_RELOC_B26, NATIVE_RELOC_TLS_DESC,
+        NATIVE_RELOC_TLS_LE, NativeRelocSlabRec, apply_native_text_reloc_slab_cpu, compact_unwind_slab_words,
+        emit_compact_unwind_slab_cpu,
+    };
 
     #[test]
     fn compact_map_hint_matches_binary_search_for_all_offsets_and_hints() {
@@ -1739,5 +1840,113 @@ mod tests {
                 assert_eq!(cm.map_op_hint(orig, &mut h), cm.map_op(orig), "orig={orig} start_hint={start_hint}");
             }
         }
+    }
+
+    fn try_gpu_backend() -> Option<(concorde_gpu::MetalContext, Backend)> {
+        if std::env::var("CONCORDE_UNITS").is_ok_and(|v| v.contains("no-gpu")) {
+            return None;
+        }
+        let req = std::env::var("CONCORDE_REQUIRE_GPU").is_ok_and(|v| v != "0" && !v.is_empty());
+        let mut ctx = match concorde_gpu::MetalContext::empty() {
+            Ok(c) => c,
+            Err(e) if req => panic!("MetalContext::empty failed under CONCORDE_REQUIRE_GPU=1: {e}"),
+            Err(_) => return None,
+        };
+        if !ctx.has_device() {
+            assert!(!req, "Metal GPU device unavailable under CONCORDE_REQUIRE_GPU=1");
+            return None;
+        }
+        let (be, _) = match Backend::new(&mut ctx, None) {
+            Ok(b) => b,
+            Err(e) if req => panic!("Backend::new (MSL compile) failed under CONCORDE_REQUIRE_GPU=1: {e}"),
+            Err(_) => return None,
+        };
+        Some((ctx, be))
+    }
+
+    #[test]
+    fn wave136_gpu_vs_cpu_native_reloc_slab_bit_exact() {
+        let text_vm = 0x1_0000_4000u64;
+        let base_words: Vec<u32> = vec![
+            0x9400_0000, // 0: B26 forward
+            0x1400_0000, // 1: B26 backward
+            0x9000_0010, // 2: ADRP_LDR64
+            0xF940_0210, // 3
+            0x9000_0002, // 4: ADRP_ADD (forward page)
+            0x9100_0042, // 5
+            0x9000_0003, // 6: ADRP_ADD (backward page — negative pg!)
+            0x9100_0063, // 7
+            0, 0, 0, 0,  // 8..12: TLS_LE small (< 16 MiB)
+            0, 0, 0, 0,  // 12..16: TLS_LE large (>= 16 MiB)
+            0x9000_0000, // 16: TLS_DESC
+            0xF940_0001, // 17
+            0x9100_0000, // 18
+        ];
+        let recs = vec![
+            NativeRelocSlabRec::new(0, NATIVE_RELOC_B26, text_vm + 0x1000),
+            NativeRelocSlabRec::new(1, NATIVE_RELOC_B26, text_vm - 0x400),
+            NativeRelocSlabRec::new(2, NATIVE_RELOC_ADRP_LDR64, 0x1_0008_0028),
+            NativeRelocSlabRec::new(4, NATIVE_RELOC_ADRP_ADD, 0x1_0004_0345),
+            NativeRelocSlabRec::new(6, NATIVE_RELOC_ADRP_ADD, 0x1_0000_0123),
+            NativeRelocSlabRec::new(8, NATIVE_RELOC_TLS_LE, 0x1234),
+            NativeRelocSlabRec::new(12, NATIVE_RELOC_TLS_LE, 0x0234_5678),
+            NativeRelocSlabRec::new(16, NATIVE_RELOC_TLS_DESC, 0x1_0008_0040),
+        ];
+
+        let mut cpu_words = base_words.clone();
+        apply_native_text_reloc_slab_cpu(concorde_cpu::shared_pool(), &recs, text_vm, &mut cpu_words)
+            .expect("CPU reloc slab");
+
+        let Some((ctx, be)) = try_gpu_backend() else {
+            return;
+        };
+        let mut gpu_words = base_words.clone();
+        be.dispatch_native_reloc_slab_gpu(&ctx, &mut gpu_words, &recs, text_vm)
+            .expect("GPU reloc slab");
+        assert_eq!(gpu_words, cpu_words, "GPU cg_native_reloc_slab must match CPU twin bit-for-bit!");
+
+        // Negative test: misaligned GOT target must trip GPU err_flag just like CPU twin!
+        let bad_recs = vec![NativeRelocSlabRec::new(2, NATIVE_RELOC_ADRP_LDR64, 0x1_0008_0024)];
+        let mut bad_cpu = base_words.clone();
+        let mut bad_gpu = base_words;
+        let cpu_bad =
+            apply_native_text_reloc_slab_cpu(concorde_cpu::shared_pool(), &bad_recs, text_vm, &mut bad_cpu);
+        assert!(cpu_bad.is_err());
+        assert!(be.dispatch_native_reloc_slab_gpu(&ctx, &mut bad_gpu, &bad_recs, text_vm).is_err());
+    }
+
+    #[test]
+    fn wave136_gpu_vs_cpu_compact_unwind_slab_bit_exact() {
+        let n_ents = 1_250usize; // 3 pages (511 + 511 + 228)
+        let entries: Vec<CompactUnwindInput> = (0..n_ents)
+            .map(|i| {
+                let w_off = (i as u32) * 8;
+                if (i % 7) == 0 {
+                    CompactUnwindInput::from_precomputed(w_off, 0x0400_0003)
+                } else {
+                    let frameless = (i % 3) == 0;
+                    let u = NativeUnwind {
+                        frame_bytes: if frameless { ((i % 16) as u32) * 16 } else { 48 },
+                        saved_gpr_mask: if frameless { 0 } else { (1u16 << (i % 10)) | 0b11 },
+                        saved_fpr_mask: if (i % 4) == 0 && !frameless { 0b1100_0011 } else { 0 },
+                        has_fp_lr: !frameless,
+                        frameless,
+                    };
+                    CompactUnwindInput::from_native(w_off, u, (i % 19) == 0)
+                }
+            })
+            .collect();
+        let text_off = 0x4000u32;
+        let need = compact_unwind_slab_words(n_ents);
+        let mut cpu_out = vec![0u32; need];
+        emit_compact_unwind_slab_cpu(concorde_cpu::shared_pool(), &entries, text_off, &mut cpu_out);
+
+        let Some((ctx, be)) = try_gpu_backend() else {
+            return;
+        };
+        let mut gpu_out = vec![0u32; need];
+        be.dispatch_compact_unwind_slab_gpu(&ctx, &entries, text_off, &mut gpu_out)
+            .expect("GPU compact unwind slab");
+        assert_eq!(gpu_out, cpu_out, "GPU cg_compact_unwind_slab must match CPU twin bit-for-bit across 3 pages!");
     }
 }

@@ -318,3 +318,183 @@ kernel void cg_mark_far(
     }
     far_bits[wid] = mask;
 }
+
+// W136-08 (`gpucc` D4): Parallel ARM64 native text relocation slab kernel.
+// Each 16-byte (`uint4`) record `{word_idx, kind_flags, target_lo, target_hi}` patches a disjoint ARM64
+// instruction sequence inside `text_words`:
+//   kind 0 (`B26`):        1-word `b` / `bl` PC-relative branch
+//   kind 1 (`ADRP_LDR64`): 2-word `adrp` + 8B-scaled `ldr` GOT pair
+//   kind 2 (`ADRP_ADD`):   2-word `adrp` + byte-offset `add` pair
+//   kind 3 (`TLS_LE`):     4-word ELF AArch64 Local-Exec TLS (`mrs x0, tpidr_el0` + offset add)
+//   kind 4 (`TLS_DESC`):   3-word ELF AArch64 `.so` TLSDESC (`adrp` + `ldr` + `add`)
+// Bit-exact twin: `native::apply_native_text_reloc_slab_cpu`.
+inline uint slab_patch_b26(uint w, ulong target, ulong pc, thread bool& err) {
+    long diff = long(target) - long(pc);
+    if ((diff & 3l) != 0l) {
+        err = true;
+        return w;
+    }
+    long rel = diff >> 2;
+    if (rel < -(1l << 25) || rel >= (1l << 25)) {
+        err = true;
+        return w;
+    }
+    return (w & 0xFC000000u) | (uint(rel) & 0x03FFFFFFu);
+}
+
+inline uint slab_patch_adrp(uint w, ulong target, ulong pc, thread bool& err) {
+    long pg = long(target >> 12) - long(pc >> 12);
+    if (pg < -(1l << 20) || pg >= (1l << 20)) {
+        err = true;
+        return w;
+    }
+    uint pgu = uint(pg);
+    return (w & 0x9F00001Fu) | ((pgu & 3u) << 29u) | (((pgu >> 2u) & 0x7FFFFu) << 5u);
+}
+
+inline uint slab_patch_pageoff0(uint w, ulong target) {
+    return (w & ~0x003FFC00u) | (uint(target & 0xFFFul) << 10u);
+}
+
+inline uint slab_patch_pageoff3(uint w, ulong target, thread bool& err) {
+    if ((target & 7ul) != 0ul) {
+        err = true;
+        return w;
+    }
+    return (w & ~0x003FFC00u) | (uint((target & 0xFFFul) >> 3u) << 10u);
+}
+
+kernel void cg_native_reloc_slab(
+    device uint*        text_words [[buffer(0)]],
+    device const uint4* recs       [[buffer(1)]],
+    device atomic_uint* err_flag   [[buffer(2)]],
+    constant ulong&     text_vm    [[buffer(3)]],
+    constant uint4&     dims       [[buffer(4)]],   // x = n_recs, y = text_len_words, z = base_gid
+    uint tid [[thread_position_in_grid]]
+) {
+    uint gid = dims.z + tid;
+    if (gid >= dims.x) return;
+    uint4 r = recs[gid];
+    uint w = r.x;
+    uint kind = r.y & 0xFFu;
+    ulong target = ulong(r.z) | (ulong(r.w) << 32ul);
+    ulong pc = text_vm + 4ul * ulong(w);
+    uint nwords = dims.y;
+    bool err = false;
+
+    if (kind == 0u) {
+        if (w >= nwords) {
+            err = true;
+        } else {
+            text_words[w] = slab_patch_b26(text_words[w], target, pc, err);
+        }
+    } else if (kind == 1u) {
+        if (w + 1u >= nwords) {
+            err = true;
+        } else {
+            text_words[w] = slab_patch_adrp(text_words[w], target, pc, err);
+            text_words[w + 1u] = slab_patch_pageoff3(text_words[w + 1u], target, err);
+        }
+    } else if (kind == 2u) {
+        if (w + 1u >= nwords) {
+            err = true;
+        } else {
+            text_words[w] = slab_patch_adrp(text_words[w], target, pc, err);
+            text_words[w + 1u] = slab_patch_pageoff0(text_words[w + 1u], target);
+        }
+    } else if (kind == 3u) {
+        if (w + 3u >= nwords) {
+            err = true;
+        } else {
+            uint tp = r.z;
+            text_words[w] = 0xD53BD040u;
+            if (tp < (1u << 24u)) {
+                uint hi = (tp >> 12u) & 0xFFFu;
+                uint lo = tp & 0xFFFu;
+                text_words[w + 1u] = (hi != 0u) ? (0x91400000u | (hi << 10u)) : 0xD503201Fu;
+                text_words[w + 2u] = (lo != 0u) ? (0x91000000u | (lo << 10u)) : 0xD503201Fu;
+                text_words[w + 3u] = 0xD503201Fu;
+            } else {
+                text_words[w + 1u] = 0xD2800010u | ((tp & 0xFFFFu) << 5u);
+                text_words[w + 2u] = 0xF2A00010u | (((tp >> 16u) & 0xFFFFu) << 5u);
+                text_words[w + 3u] = 0x8B100000u;
+            }
+        }
+    } else if (kind == 4u) {
+        if (w + 2u >= nwords) {
+            err = true;
+        } else {
+            text_words[w] = slab_patch_adrp(text_words[w], target, pc, err);
+            text_words[w + 1u] = slab_patch_pageoff3(text_words[w + 1u], target, err);
+            text_words[w + 2u] = slab_patch_pageoff0(text_words[w + 2u], target);
+        }
+    } else {
+        err = true;
+    }
+
+    if (err) {
+        atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
+    }
+}
+
+// W136-08 (`gpucc` D4): Parallel ARM64 Apple `__unwind_info` second-level regular page slab emission.
+// Each 16-byte (`uint4`) input `{word_off, frame_bytes_or_enc, reg_masks, flags}` computes the exact ARM64
+// compact-unwind encoding and writes `(text_off + 4 * word_off, enc)` into its 4 KiB (`511`-entry = `1024`-word)
+// second-level page, with entry `k == 0` writing the 2-word page header `(2, 8 | page_len << 16)`.
+// Bit-exact twin: `native::emit_compact_unwind_slab_cpu`.
+inline uint encode_arm64_compact_unwind(uint frame_bytes_or_enc, uint reg_masks, uint flags) {
+    if ((flags & 8u) != 0u) {
+        return frame_bytes_or_enc;
+    }
+    bool has_fp_lr = (flags & 1u) != 0u;
+    bool frameless = (flags & 2u) != 0u;
+    bool has_lsda = (flags & 4u) != 0u;
+    uint enc;
+    if (frameless && !has_fp_lr) {
+        uint units = min(frame_bytes_or_enc >> 4u, 0xFFFu);
+        enc = 0x02000000u | (units << 12u);
+    } else {
+        enc = 0x04000000u;
+        uint gm = reg_masks & 0xFFFFu;
+        if ((gm & 0x0003u) != 0u) enc |= 0x0001u;
+        if ((gm & 0x000Cu) != 0u) enc |= 0x0002u;
+        if ((gm & 0x0030u) != 0u) enc |= 0x0004u;
+        if ((gm & 0x00C0u) != 0u) enc |= 0x0008u;
+        if ((gm & 0x0300u) != 0u) enc |= 0x0010u;
+        uint fm = reg_masks >> 16u;
+        if ((fm & 0x0003u) != 0u) enc |= 0x0100u;
+        if ((fm & 0x000Cu) != 0u) enc |= 0x0200u;
+        if ((fm & 0x0030u) != 0u) enc |= 0x0400u;
+        if ((fm & 0x00C0u) != 0u) enc |= 0x0800u;
+    }
+    if (has_lsda) {
+        enc |= 0x50000000u;
+    }
+    return enc;
+}
+
+kernel void cg_compact_unwind_slab(
+    device const uint4* entries   [[buffer(0)]],
+    device uint*        out_words [[buffer(1)]],
+    constant uint4&     dims      [[buffer(2)]],   // x = n_ents, y = text_off, z = base_gid, w = page_entries (511)
+    uint tid [[thread_position_in_grid]]
+) {
+    uint gid = dims.z + tid;
+    uint n_ents = dims.x;
+    if (gid >= n_ents) return;
+    uint pe = dims.w;
+    uint page = gid / pe;
+    uint k = gid - page * pe;
+    uint page_w0 = page * (2u + 2u * pe);
+    if (k == 0u) {
+        uint rem = n_ents - page * pe;
+        uint cnt = min(pe, rem);
+        out_words[page_w0] = 2u;
+        out_words[page_w0 + 1u] = 8u | (cnt << 16u);
+    }
+    uint4 e = entries[gid];
+    uint enc = encode_arm64_compact_unwind(e.y, e.z, e.w);
+    uint dst = page_w0 + 2u + 2u * k;
+    out_words[dst] = dims.y + 4u * e.x;
+    out_words[dst + 1u] = enc;
+}

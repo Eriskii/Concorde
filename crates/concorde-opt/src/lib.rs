@@ -1534,24 +1534,31 @@ where
             }
         }
     };
-    // Wave 132 (`P1-3` Phase 3): Batched Apple Silicon Metal GPU ARM64 leaf codegen for straight-line pure
-    // frameless leaf functions (publishes exact `x0..x16` clobber mask into IPRA; `CONCORDE_NO_GPU_CODEGEN=1` opt-out).
+    // Wave 132/136 (`P1-3` Phase 3 / `W136-04`): Batched Apple Silicon Metal GPU ARM64 codegen for
+    // `1..=32`-block leaf & tail-call functions (exact caller-saved clobber mask, or `RegSet::ALL`
+    // when `has_tail_call` is true; `CONCORDE_NO_GPU_CODEGEN=1` opt-out).
     let t_gpucg = time_back.then(Instant::now);
     let mut gpu_cg_done = vec![false; n_funcs];
     let mut gpu_cg_count = 0usize;
     if matches!(target, OptTarget::Arm64Macos | OptTarget::Arm64Linux) {
-        let gpu_cg = gpu_batch::codegen_small_leaf_fns_pipeline(&fns, |fid| {
+        let is_macos = target == OptTarget::Arm64Macos;
+        let gpu_cg = gpu_batch::codegen_small_leaf_fns_pipeline_for_target(&fns, is_macos, |fid| {
             bisect.allow_native_fid(fid)
                 && ctx_pin_state.as_ref().is_none_or(|(p, ..)| !ctx_pin_has_any_role(p, fid))
         });
         gpu_cg_count = gpu_cg.compiled.len();
-        for (fid, nf, clobber_gpr) in gpu_cg.compiled {
+        for (fid, nf, clobber_gpr, has_tail_call) in gpu_cg.compiled {
             if fid < n_funcs {
                 native[fid] = Some(nf);
                 gpu_cg_done[fid] = true;
                 native_cnt.fetch_add(1, Ordering::Relaxed);
                 if let Some(c) = clobbers {
-                    c.publish(fid as u32, ipra::RegSet { gpr: clobber_gpr, fpr: 0 });
+                    let set = if has_tail_call {
+                        ipra::RegSet::ALL
+                    } else {
+                        ipra::RegSet { gpr: clobber_gpr, fpr: 0 }
+                    };
+                    c.publish(fid as u32, set);
                 }
             }
         }

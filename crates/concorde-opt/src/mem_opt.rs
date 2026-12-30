@@ -81,8 +81,18 @@ fn lower_mem_intrinsics_pass(f: &mut SsaFn, ids: MemImportIds, opt_mode: u8) -> 
             )
         })
     });
-    if !has_cand {
+    let has_zero_bounce_cand = !f.slots.is_empty()
+        && (ids.memset.is_some() || ids.bzero.is_some())
+        && f.blocks.iter().any(|b| {
+            b.insts.iter().any(|inst| {
+                matches!(inst, Inst::MemCpy { len, .. } | Inst::SlotCopy { len, .. } if *len >= 64)
+            })
+        });
+    if !has_cand && !has_zero_bounce_cand {
         return false;
+    }
+    if !has_cand {
+        return collapse_zero_init_stack_bounces(f, ids, opt_mode);
     }
 
     // Fast 1-pass constant propagation over RPO (evaluates `n * size_of::<T>()` even before `sccp` runs!).
@@ -454,6 +464,895 @@ fn lower_mem_intrinsics_pass(f: &mut SsaFn, ids: MemImportIds, opt_mode: u8) -> 
             out.push(inst);
         }
         f.blocks[bi].insts = out;
+    }
+
+    if !f.slots.is_empty() && (ids.memset.is_some() || ids.bzero.is_some()) {
+        changed |= collapse_zero_init_stack_bounces(f, ids, opt_mode);
+    }
+
+    changed
+}
+
+fn zero_range_add(iv: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
+    if hi <= lo {
+        return;
+    }
+    iv.push((lo, hi));
+    iv.sort_unstable();
+    let mut out_len = 0usize;
+    for i in 0..iv.len() {
+        let (s, e) = iv[i];
+        if out_len > 0 && iv[out_len - 1].1 >= s {
+            iv[out_len - 1].1 = iv[out_len - 1].1.max(e);
+        } else {
+            iv[out_len] = (s, e);
+            out_len += 1;
+        }
+    }
+    iv.truncate(out_len);
+}
+
+fn zero_range_kill(iv: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
+    if hi <= lo || iv.is_empty() {
+        return;
+    }
+    let mut next: Vec<(u32, u32)> = Vec::with_capacity(iv.len() + 1);
+    for &(s, e) in iv.iter() {
+        if e <= lo || s >= hi {
+            next.push((s, e));
+        } else {
+            if s < lo {
+                next.push((s, lo));
+            }
+            if hi < e {
+                next.push((hi, e));
+            }
+        }
+    }
+    *iv = next;
+}
+
+#[inline]
+fn zero_range_covers(iv: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+    lo < hi && iv.iter().any(|&(s, e)| s <= lo && hi <= e)
+}
+
+#[inline]
+fn ranges_overlap_u32(a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u32) -> bool {
+    a_lo < b_hi && b_lo < a_hi
+}
+
+/// Emits a zero-fill of `n` bytes at `dst`: inline NEON `VecConst(0, 0) + VecStore` for `<= inline_cap`,
+/// or a single external `memset(dst, 0, n)` / `bzero(dst, n)` call for large buffers (`> inline_cap`).
+fn emit_zero_fill_insts(
+    f: &mut SsaFn,
+    out: &mut Vec<Inst>,
+    ids: MemImportIds,
+    dst: Val,
+    n: u32,
+    inline_cap: u32,
+    rets: &[(AbiReg, Ty, Val)],
+) -> bool {
+    let dst_ty = f.val_ty[dst.index()];
+    let dst_ptr = if dst_ty == Ty::Ptr {
+        dst
+    } else if dst_ty == Ty::I64 {
+        let p = f.new_val(Ty::Ptr);
+        out.push(Inst::Bitcast { dst: p, dst_ty: Ty::Ptr, src: dst });
+        p
+    } else {
+        return false;
+    };
+    if n <= inline_cap && n >= 16 {
+        let zv = f.new_val(Ty::V128);
+        out.push(Inst::VecConst { dst: zv, lo: 0, hi: 0 });
+        let mut off = 0u32;
+        while off + 16 <= n {
+            out.push(Inst::VecStore { ptr: dst_ptr, off: off as i32, val: zv });
+            off += 16;
+        }
+        if off < n {
+            out.push(Inst::VecStore { ptr: dst_ptr, off: (n - 16) as i32, val: zv });
+        }
+    } else if let Some(imp) = ids.memset {
+        let z = f.new_val(Ty::I32);
+        let k = f.new_val(Ty::I64);
+        out.push(Inst::Const { dst: z, ty: Ty::I32, val: 0 });
+        out.push(Inst::Const { dst: k, ty: Ty::I64, val: n as u64 });
+        out.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Ext(imp),
+            args: vec![
+                (AbiReg::Gpr(0), Ty::Ptr, dst_ptr),
+                (AbiReg::Gpr(1), Ty::I32, z),
+                (AbiReg::Gpr(2), Ty::I64, k),
+            ],
+            rets: Vec::new(),
+            lpad: None,
+            lpad_catch: false,
+        })));
+    } else if let Some(imp) = ids.bzero {
+        let k = f.new_val(Ty::I64);
+        out.push(Inst::Const { dst: k, ty: Ty::I64, val: n as u64 });
+        out.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Ext(imp),
+            args: vec![(AbiReg::Gpr(0), Ty::Ptr, dst_ptr), (AbiReg::Gpr(1), Ty::I64, k)],
+            rets: Vec::new(),
+            lpad: None,
+            lpad_catch: false,
+        })));
+    } else {
+        return false;
+    }
+    if let Some(&(_, rty, rval)) = rets.first() {
+        if rty == dst_ty {
+            out.push(Inst::Copy { dst: rval, ty: rty, src: dst });
+        } else {
+            out.push(Inst::Bitcast { dst: rval, dst_ty: rty, src: dst });
+        }
+    }
+    true
+}
+
+/// Wave 136: General zero-initialized stack-buffer copy collapsing & stack-bounce zero-init elision.
+///
+/// 1. Tracks proven-zero byte intervals `[lo, hi)` on each local `StackSlot` inside each basic block
+///    (seeded by `SlotStore(0)`, `Store(0)`, `VecStore(0)`, `memset(0)`, `bzero`, and propagated across
+///    proven-zero `MemCpy`/`SlotCopy`/`memcpy` copies).
+/// 2. Rewrites any `>= 64 B` `MemCpy`/`SlotCopy`/`Call(memcpy)` whose source is a proven-zero stack
+///    subrange directly into a zero-fill (inline NEON zero stores or `memset(dst, 0, len)`/`bzero`).
+/// 3. Deletes dead zero-writes (and marks `slot.dead = true`) on any unescaped private stack slot that
+///    has zero remaining reads across `f` (eliminating multi-KB `Box::new(Default)` stack bounces!).
+/// 4. Coalesces contiguous runs (`>= 2` ops, `>= 64 B`, including at least one `memset`/`bzero` or
+///    `> inline_cap`) of zero-writes to the same live slot into a single `memset`/`bzero` call!
+fn collapse_zero_init_stack_bounces(f: &mut SsaFn, ids: MemImportIds, opt_mode: u8) -> bool {
+    let ns = f.slots.len();
+    if ns == 0 || f.blocks.is_empty() || (ids.memset.is_none() && ids.bzero.is_none()) {
+        return false;
+    }
+    let has_relevant = f.blocks.iter().any(|b| {
+        b.insts.iter().any(|inst| match inst {
+            Inst::MemCpy { len, .. } | Inst::SlotCopy { len, .. } => *len >= 64,
+            Inst::Call(ci) => {
+                ci.lpad.is_none()
+                    && matches!(
+                        ci.target,
+                        CallTarget::Ext(imp)
+                            if ids.memcpy == Some(imp) || ids.memset == Some(imp) || ids.bzero == Some(imp)
+                    )
+            }
+            _ => false,
+        })
+    });
+    if !has_relevant {
+        return false;
+    }
+
+    let rpo = f.rpo();
+    let nv = f.val_ty.len();
+    let mut cval: Vec<Option<u64>> = vec![None; nv];
+    let mut is_zero_vec: Vec<bool> = vec![false; nv];
+    for &b in &rpo {
+        for inst in &f.blocks[b.index()].insts {
+            match *inst {
+                Inst::Const { dst, ty, val } => cval[dst.index()] = Some(val & ty.mask_u64()),
+                Inst::Copy { dst, src, .. } => {
+                    cval[dst.index()] = cval[src.index()];
+                    is_zero_vec[dst.index()] = is_zero_vec[src.index()];
+                }
+                Inst::ZExt { dst, src_ty, src, .. } => {
+                    cval[dst.index()] = cval[src.index()].map(|v| v & src_ty.mask_u64());
+                }
+                Inst::Trunc { dst, dst_ty, src, .. } => {
+                    cval[dst.index()] = cval[src.index()].map(|v| v & dst_ty.mask_u64());
+                }
+                Inst::Bitcast { dst, dst_ty, src }
+                    if dst_ty.is_int() && f.val_ty[src.index()].is_int() =>
+                {
+                    cval[dst.index()] = cval[src.index()];
+                }
+                Inst::VecConst { dst, lo: 0, hi: 0 } => is_zero_vec[dst.index()] = true,
+                Inst::VecSplat { dst, src, .. } if cval[src.index()] == Some(0) => {
+                    is_zero_vec[dst.index()] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (slot_ptr, _) = trace_slot_ptrs(f, &rpo);
+
+    let arg_gpr = |args: &[(AbiReg, Ty, Val)], r: u8| -> Option<Val> {
+        args.iter()
+            .find(|&&(reg, _, _)| reg == AbiReg::Gpr(r) || reg == AbiReg::GprSext(r))
+            .map(|&(_, _, v)| v)
+    };
+    let ret_ok = |rets: &[(AbiReg, Ty, Val)]| -> bool {
+        rets.is_empty()
+            || (rets.len() == 1 && rets[0].0 == AbiReg::Gpr(0) && matches!(rets[0].1, Ty::Ptr | Ty::I64))
+    };
+    let slot_range = |f: &SsaFn,
+                      slot_ptr: &[Option<(SlotId, i64)>],
+                      ptr: Val,
+                      off: i32,
+                      len: u64|
+     -> Option<(SlotId, u32, u32)> {
+        let (s, bo) = slot_ptr.get(ptr.index()).copied().flatten()?;
+        let lo = bo.checked_add(off as i64)?;
+        if lo < 0 {
+            return None;
+        }
+        let hi = (lo as u64).checked_add(len)?;
+        if hi > f.slots[s.index()].size as u64 {
+            return None;
+        }
+        Some((s, lo as u32, hi as u32))
+    };
+
+    // Determine which slots ever have an untracked/escaping address use.
+    let mut slot_unknown_addr = vec![false; ns];
+    let mark_unk = |v: Val, unk: &mut [bool]| {
+        if let Some((s, _)) = slot_ptr.get(v.index()).copied().flatten() {
+            unk[s.index()] = true;
+        }
+    };
+    for blk in &f.blocks {
+        for phi in &blk.phis {
+            for &(_, v) in &phi.args {
+                mark_unk(v, &mut slot_unknown_addr);
+            }
+        }
+        blk.term.for_each_use(|v| mark_unk(v, &mut slot_unknown_addr));
+        for inst in &blk.insts {
+            match *inst {
+                Inst::StackAddr { .. }
+                | Inst::Copy { .. }
+                | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, .. } => {}
+                Inst::Bitcast { dst_ty, src, .. }
+                    if matches!(dst_ty, Ty::Ptr | Ty::I64)
+                        && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64) => {}
+                Inst::SlotLoad { .. } | Inst::SlotCopy { .. } => {}
+                Inst::SlotStore { val, .. } => mark_unk(val, &mut slot_unknown_addr),
+                Inst::Load { ty, ptr, off, .. } => {
+                    if slot_ptr.get(ptr.index()).copied().flatten().is_some()
+                        && slot_range(f, &slot_ptr, ptr, off, ty.bytes() as u64).is_none()
+                    {
+                        mark_unk(ptr, &mut slot_unknown_addr);
+                    }
+                }
+                Inst::VecLoad { ptr, off, .. } => {
+                    if slot_ptr.get(ptr.index()).copied().flatten().is_some()
+                        && slot_range(f, &slot_ptr, ptr, off, 16).is_none()
+                    {
+                        mark_unk(ptr, &mut slot_unknown_addr);
+                    }
+                }
+                Inst::Store { ty, ptr, off, val } => {
+                    mark_unk(val, &mut slot_unknown_addr);
+                    if slot_ptr.get(ptr.index()).copied().flatten().is_some()
+                        && slot_range(f, &slot_ptr, ptr, off, ty.bytes() as u64).is_none()
+                    {
+                        mark_unk(ptr, &mut slot_unknown_addr);
+                    }
+                }
+                Inst::VecStore { ptr, off, val } => {
+                    mark_unk(val, &mut slot_unknown_addr);
+                    if slot_ptr.get(ptr.index()).copied().flatten().is_some()
+                        && slot_range(f, &slot_ptr, ptr, off, 16).is_none()
+                    {
+                        mark_unk(ptr, &mut slot_unknown_addr);
+                    }
+                }
+                Inst::MemCpy { dst, src, len } => {
+                    if slot_ptr.get(dst.index()).copied().flatten().is_some()
+                        && slot_range(f, &slot_ptr, dst, 0, len as u64).is_none()
+                    {
+                        mark_unk(dst, &mut slot_unknown_addr);
+                    }
+                    if slot_ptr.get(src.index()).copied().flatten().is_some()
+                        && slot_range(f, &slot_ptr, src, 0, len as u64).is_none()
+                    {
+                        mark_unk(src, &mut slot_unknown_addr);
+                    }
+                }
+                Inst::Call(ref ci) if ci.lpad.is_none() => {
+                    let known_mem = match ci.target {
+                        CallTarget::Ext(imp) if ids.memset == Some(imp) && ci.args.len() == 3 => {
+                            let ok = arg_gpr(&ci.args, 0)
+                                .zip(arg_gpr(&ci.args, 2))
+                                .is_some_and(|(d, l)| {
+                                    cval.get(l.index()).copied().flatten().is_some_and(|k| {
+                                        slot_ptr.get(d.index()).copied().flatten().is_none()
+                                            || slot_range(f, &slot_ptr, d, 0, k).is_some()
+                                    })
+                                });
+                            if ok {
+                                if let Some(b) = arg_gpr(&ci.args, 1) {
+                                    mark_unk(b, &mut slot_unknown_addr);
+                                }
+                                if let Some(l) = arg_gpr(&ci.args, 2) {
+                                    mark_unk(l, &mut slot_unknown_addr);
+                                }
+                            }
+                            ok
+                        }
+                        CallTarget::Ext(imp) if ids.bzero == Some(imp) && ci.args.len() == 2 => {
+                            let ok = arg_gpr(&ci.args, 0)
+                                .zip(arg_gpr(&ci.args, 1))
+                                .is_some_and(|(d, l)| {
+                                    cval.get(l.index()).copied().flatten().is_some_and(|k| {
+                                        slot_ptr.get(d.index()).copied().flatten().is_none()
+                                            || slot_range(f, &slot_ptr, d, 0, k).is_some()
+                                    })
+                                });
+                            if ok && let Some(l) = arg_gpr(&ci.args, 1) {
+                                mark_unk(l, &mut slot_unknown_addr);
+                            }
+                            ok
+                        }
+                        CallTarget::Ext(imp) if ids.memcpy == Some(imp) && ci.args.len() == 3 => {
+                            let ok = arg_gpr(&ci.args, 0)
+                                .zip(arg_gpr(&ci.args, 1))
+                                .zip(arg_gpr(&ci.args, 2))
+                                .is_some_and(|((d, s), l)| {
+                                    cval.get(l.index()).copied().flatten().is_some_and(|k| {
+                                        (slot_ptr.get(d.index()).copied().flatten().is_none()
+                                            || slot_range(f, &slot_ptr, d, 0, k).is_some())
+                                            && (slot_ptr.get(s.index()).copied().flatten().is_none()
+                                                || slot_range(f, &slot_ptr, s, 0, k).is_some())
+                                    })
+                                });
+                            if ok && let Some(l) = arg_gpr(&ci.args, 2) {
+                                mark_unk(l, &mut slot_unknown_addr);
+                            }
+                            ok
+                        }
+                        _ => false,
+                    };
+                    if !known_mem {
+                        inst.for_each_use(|v| mark_unk(v, &mut slot_unknown_addr));
+                    }
+                }
+                _ => {
+                    inst.for_each_use(|v| mark_unk(v, &mut slot_unknown_addr));
+                }
+            }
+        }
+    }
+
+    let size_opt = matches!(opt_mode, 5 | 6);
+    let inline_cap: u32 = if size_opt { 64 } else { 256 };
+    let mut changed = false;
+
+    // Sub-pass 1a: Propagate proven-zero stack byte ranges within each block and rewrite `>= 64 B`
+    // copies sourced from a proven-zero stack subrange directly into a zero-fill!
+    for bi in 0..f.blocks.len() {
+        let mut zranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
+        let clear_unknown = |zr: &mut [Vec<(u32, u32)>]| {
+            for si in 0..ns {
+                if slot_unknown_addr[si] {
+                    zr[si].clear();
+                }
+            }
+        };
+        let old = std::mem::take(&mut f.blocks[bi].insts);
+        let mut out = Vec::with_capacity(old.len() + 8);
+        for inst in old {
+            match inst {
+                Inst::SlotStore { ty, slot, off, val } => {
+                    let hi = off.saturating_add(ty.bytes());
+                    if cval.get(val.index()).copied().flatten() == Some(0) {
+                        zero_range_add(&mut zranges[slot.index()], off, hi);
+                    } else {
+                        zero_range_kill(&mut zranges[slot.index()], off, hi);
+                    }
+                    out.push(inst);
+                }
+                Inst::Store { ty, ptr, off, val } => {
+                    if let Some((s, lo, hi)) = slot_range(f, &slot_ptr, ptr, off, ty.bytes() as u64) {
+                        if cval.get(val.index()).copied().flatten() == Some(0) {
+                            zero_range_add(&mut zranges[s.index()], lo, hi);
+                        } else {
+                            zero_range_kill(&mut zranges[s.index()], lo, hi);
+                        }
+                    } else {
+                        clear_unknown(&mut zranges);
+                    }
+                    out.push(inst);
+                }
+                Inst::VecStore { ptr, off, val } => {
+                    if let Some((s, lo, hi)) = slot_range(f, &slot_ptr, ptr, off, 16) {
+                        if is_zero_vec.get(val.index()).copied().unwrap_or(false) {
+                            zero_range_add(&mut zranges[s.index()], lo, hi);
+                        } else {
+                            zero_range_kill(&mut zranges[s.index()], lo, hi);
+                        }
+                    } else {
+                        clear_unknown(&mut zranges);
+                    }
+                    out.push(inst);
+                }
+                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                    let s_hi = src_off.saturating_add(len);
+                    let d_hi = dst_off.saturating_add(len);
+                    let src_zero = len > 0 && zero_range_covers(&zranges[src_slot.index()], src_off, s_hi);
+                    let no_overlap =
+                        dst_slot != src_slot || !ranges_overlap_u32(dst_off, d_hi, src_off, s_hi);
+                    if src_zero && no_overlap {
+                        zero_range_add(&mut zranges[dst_slot.index()], dst_off, d_hi);
+                        if len >= 64 {
+                            let dp = f.new_val(Ty::Ptr);
+                            out.push(Inst::StackAddr { dst: dp, slot: dst_slot, off: dst_off as i32 });
+                            if emit_zero_fill_insts(f, &mut out, ids, dp, len, inline_cap, &[]) {
+                                f.slots[dst_slot.index()].escaped = true;
+                                changed = true;
+                                continue;
+                            }
+                            out.pop();
+                        }
+                    } else {
+                        zero_range_kill(&mut zranges[dst_slot.index()], dst_off, d_hi);
+                    }
+                    out.push(inst);
+                }
+                Inst::MemCpy { dst, src, len } => {
+                    let src_sr = slot_range(f, &slot_ptr, src, 0, len as u64);
+                    let dst_sr = slot_range(f, &slot_ptr, dst, 0, len as u64);
+                    let src_zero = len > 0
+                        && src_sr.is_some_and(|(ss, slo, shi)| zero_range_covers(&zranges[ss.index()], slo, shi));
+                    let self_overlap = match (dst_sr, src_sr) {
+                        (Some((ds, dlo, dhi)), Some((ss, slo, shi))) if ds == ss => {
+                            ranges_overlap_u32(dlo, dhi, slo, shi)
+                        }
+                        _ => false,
+                    };
+                    if src_zero && !self_overlap {
+                        if let Some((ds, dlo, dhi)) = dst_sr {
+                            zero_range_add(&mut zranges[ds.index()], dlo, dhi);
+                        } else {
+                            clear_unknown(&mut zranges);
+                        }
+                        if len >= 64 && emit_zero_fill_insts(f, &mut out, ids, dst, len, inline_cap, &[]) {
+                            changed = true;
+                            continue;
+                        }
+                    } else if let Some((ds, dlo, dhi)) = dst_sr {
+                        zero_range_kill(&mut zranges[ds.index()], dlo, dhi);
+                    } else {
+                        clear_unknown(&mut zranges);
+                    }
+                    out.push(inst);
+                }
+                Inst::Call(ref ci) if ci.lpad.is_none() => {
+                    let mut handled = false;
+                    if let CallTarget::Ext(imp) = ci.target {
+                        if ids.memset == Some(imp)
+                            && ci.args.len() == 3
+                            && let (Some(dst), Some(bv), Some(lv)) =
+                                (arg_gpr(&ci.args, 0), arg_gpr(&ci.args, 1), arg_gpr(&ci.args, 2))
+                            && let Some(k) = cval.get(lv.index()).copied().flatten()
+                        {
+                            handled = true;
+                            if let Some((ds, dlo, dhi)) = slot_range(f, &slot_ptr, dst, 0, k) {
+                                if cval.get(bv.index()).copied().flatten().map(|v| v & 0xFF) == Some(0) {
+                                    zero_range_add(&mut zranges[ds.index()], dlo, dhi);
+                                } else {
+                                    zero_range_kill(&mut zranges[ds.index()], dlo, dhi);
+                                }
+                            } else {
+                                clear_unknown(&mut zranges);
+                            }
+                        } else if ids.bzero == Some(imp)
+                            && ci.args.len() == 2
+                            && let (Some(dst), Some(lv)) = (arg_gpr(&ci.args, 0), arg_gpr(&ci.args, 1))
+                            && let Some(k) = cval.get(lv.index()).copied().flatten()
+                        {
+                            handled = true;
+                            if let Some((ds, dlo, dhi)) = slot_range(f, &slot_ptr, dst, 0, k) {
+                                zero_range_add(&mut zranges[ds.index()], dlo, dhi);
+                            } else {
+                                clear_unknown(&mut zranges);
+                            }
+                        } else if ids.memcpy == Some(imp)
+                            && ci.args.len() == 3
+                            && ret_ok(&ci.rets)
+                            && let (Some(dst), Some(src), Some(lv)) =
+                                (arg_gpr(&ci.args, 0), arg_gpr(&ci.args, 1), arg_gpr(&ci.args, 2))
+                            && let Some(k) = cval.get(lv.index()).copied().flatten()
+                        {
+                            handled = true;
+                            let src_sr = slot_range(f, &slot_ptr, src, 0, k);
+                            let dst_sr = slot_range(f, &slot_ptr, dst, 0, k);
+                            let src_zero = k > 0
+                                && src_sr.is_some_and(|(ss, slo, shi)| {
+                                    zero_range_covers(&zranges[ss.index()], slo, shi)
+                                });
+                            let self_overlap = match (dst_sr, src_sr) {
+                                (Some((ds, dlo, dhi)), Some((ss, slo, shi))) if ds == ss => {
+                                    ranges_overlap_u32(dlo, dhi, slo, shi)
+                                }
+                                _ => false,
+                            };
+                            if src_zero && !self_overlap {
+                                if let Some((ds, dlo, dhi)) = dst_sr {
+                                    zero_range_add(&mut zranges[ds.index()], dlo, dhi);
+                                } else {
+                                    clear_unknown(&mut zranges);
+                                }
+                                if let Ok(n) = u32::try_from(k)
+                                    && n >= 64
+                                    && emit_zero_fill_insts(f, &mut out, ids, dst, n, inline_cap, &ci.rets)
+                                {
+                                    changed = true;
+                                    continue;
+                                }
+                            } else if let Some((ds, dlo, dhi)) = dst_sr {
+                                zero_range_kill(&mut zranges[ds.index()], dlo, dhi);
+                            } else {
+                                clear_unknown(&mut zranges);
+                            }
+                        }
+                    }
+                    if !handled {
+                        clear_unknown(&mut zranges);
+                    }
+                    out.push(inst);
+                }
+                Inst::StoreIdx { .. }
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCas { .. }
+                | Inst::Call(_) => {
+                    clear_unknown(&mut zranges);
+                    out.push(inst);
+                }
+                _ => out.push(inst),
+            }
+        }
+        f.blocks[bi].insts = out;
+    }
+
+    // Refresh `slot_ptr` & `cval` after any Sub-pass 1a rewrites.
+    let (slot_ptr, _) = trace_slot_ptrs(f, &rpo);
+    let nv2 = f.val_ty.len();
+    cval.resize(nv2, None);
+    is_zero_vec.resize(nv2, false);
+    for &b in &rpo {
+        for inst in &f.blocks[b.index()].insts {
+            match *inst {
+                Inst::Const { dst, ty, val } => cval[dst.index()] = Some(val & ty.mask_u64()),
+                Inst::Copy { dst, src, .. } => {
+                    cval[dst.index()] = cval[src.index()];
+                    is_zero_vec[dst.index()] = is_zero_vec[src.index()];
+                }
+                Inst::VecConst { dst, lo: 0, hi: 0 } => is_zero_vec[dst.index()] = true,
+                Inst::VecSplat { dst, src, .. } if cval[src.index()] == Some(0) => {
+                    is_zero_vec[dst.index()] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Sub-pass 1b: Delete ALL writes to any private (`!slot_unknown_addr[si]`) stack slot that has
+    // ZERO remaining reads anywhere in `f`, and mark `f.slots[si].dead = true`!
+    let mut slot_read = vec![false; ns];
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            match *inst {
+                Inst::SlotLoad { slot, .. } => slot_read[slot.index()] = true,
+                Inst::SlotCopy { src_slot, .. } => slot_read[src_slot.index()] = true,
+                Inst::Load { ptr, .. } | Inst::VecLoad { ptr, .. } => {
+                    if let Some((s, _)) = slot_ptr.get(ptr.index()).copied().flatten() {
+                        slot_read[s.index()] = true;
+                    }
+                }
+                Inst::MemCpy { src, .. } => {
+                    if let Some((s, _)) = slot_ptr.get(src.index()).copied().flatten() {
+                        slot_read[s.index()] = true;
+                    }
+                }
+                Inst::Call(ref ci) => {
+                    if let CallTarget::Ext(imp) = ci.target
+                        && ids.memcpy == Some(imp)
+                        && let Some(src) = arg_gpr(&ci.args, 1)
+                        && let Some((s, _)) = slot_ptr.get(src.index()).copied().flatten()
+                    {
+                        slot_read[s.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let dead_private: Vec<bool> = (0..ns)
+        .map(|si| !f.slots[si].dead && !slot_unknown_addr[si] && !slot_read[si])
+        .collect();
+    if dead_private.iter().any(|&d| d) {
+        let mut killed_any = false;
+        for bi in 0..f.blocks.len() {
+            let old = std::mem::take(&mut f.blocks[bi].insts);
+            let mut out = Vec::with_capacity(old.len());
+            for inst in old {
+                let drop_inst = match &inst {
+                    Inst::SlotStore { slot, .. } => dead_private[slot.index()],
+                    Inst::SlotCopy { dst_slot, .. } => dead_private[dst_slot.index()],
+                    Inst::Store { ty, ptr, off, .. } => slot_range(f, &slot_ptr, *ptr, *off, ty.bytes() as u64)
+                        .is_some_and(|(s, _, _)| dead_private[s.index()]),
+                    Inst::VecStore { ptr, off, .. } => slot_range(f, &slot_ptr, *ptr, *off, 16)
+                        .is_some_and(|(s, _, _)| dead_private[s.index()]),
+                    Inst::Call(ci) if ci.lpad.is_none() => match ci.target {
+                        CallTarget::Ext(imp)
+                            if (ids.memset == Some(imp) && ci.args.len() == 3)
+                                || (ids.bzero == Some(imp) && ci.args.len() == 2) =>
+                        {
+                            let len_arg = if ids.memset == Some(imp) {
+                                arg_gpr(&ci.args, 2)
+                            } else {
+                                arg_gpr(&ci.args, 1)
+                            };
+                            if let Some(dst) = arg_gpr(&ci.args, 0)
+                                && let Some(lv) = len_arg
+                                && let Some(k) = cval.get(lv.index()).copied().flatten()
+                                && slot_range(f, &slot_ptr, dst, 0, k)
+                                    .is_some_and(|(s, _, _)| dead_private[s.index()])
+                                && ret_ok(&ci.rets)
+                            {
+                                if let Some(&(_, rty, rval)) = ci.rets.first() {
+                                    let dty = f.val_ty[dst.index()];
+                                    if rty == dty {
+                                        out.push(Inst::Copy { dst: rval, ty: rty, src: dst });
+                                    } else {
+                                        out.push(Inst::Bitcast { dst: rval, dst_ty: rty, src: dst });
+                                    }
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if drop_inst {
+                    killed_any = true;
+                } else {
+                    out.push(inst);
+                }
+            }
+            f.blocks[bi].insts = out;
+        }
+        if killed_any {
+            // Prune now-unused `StackAddr`/`Copy`/`Bitcast`/`IntBinImm` chains for `dead_private` slots
+            // before marking any unreferenced slot `dead = true` (keeps `f.verify()` 100% happy!).
+            for _ in 0..3 {
+                let mut uses = vec![0u32; f.val_ty.len()];
+                for blk in &f.blocks {
+                    for phi in &blk.phis {
+                        for &(_, v) in &phi.args {
+                            uses[v.index()] = uses[v.index()].saturating_add(1);
+                        }
+                    }
+                    for inst in &blk.insts {
+                        inst.for_each_use(|v| uses[v.index()] = uses[v.index()].saturating_add(1));
+                    }
+                    blk.term.for_each_use(|v| uses[v.index()] = uses[v.index()].saturating_add(1));
+                }
+                let mut pruned = false;
+                for blk in &mut f.blocks {
+                    let prev_len = blk.insts.len();
+                    blk.insts.retain(|inst| {
+                        let is_dead_addr = match *inst {
+                            Inst::StackAddr { dst, slot, .. } => {
+                                dead_private[slot.index()] && uses[dst.index()] == 0
+                            }
+                            Inst::Copy { dst, .. }
+                            | Inst::Bitcast { dst, .. }
+                            | Inst::IntBinImm { dst, op: IntBinOp::Add | IntBinOp::Sub, .. } => {
+                                uses[dst.index()] == 0
+                                    && slot_ptr
+                                        .get(dst.index())
+                                        .copied()
+                                        .flatten()
+                                        .is_some_and(|(s, _)| dead_private[s.index()])
+                            }
+                            _ => false,
+                        };
+                        !is_dead_addr
+                    });
+                    if blk.insts.len() != prev_len {
+                        pruned = true;
+                    }
+                }
+                if !pruned {
+                    break;
+                }
+            }
+            let mut still_ref = vec![false; ns];
+            for blk in &f.blocks {
+                for inst in &blk.insts {
+                    match *inst {
+                        Inst::StackAddr { slot, .. }
+                        | Inst::SlotLoad { slot, .. }
+                        | Inst::SlotStore { slot, .. } => still_ref[slot.index()] = true,
+                        Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                            still_ref[dst_slot.index()] = true;
+                            still_ref[src_slot.index()] = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for si in 0..ns {
+                if dead_private[si] && !still_ref[si] {
+                    f.slots[si].dead = true;
+                }
+            }
+            changed = true;
+        }
+    }
+
+    // Sub-pass 1c: Coalesce contiguous runs (`>= 2` ops, `>= 64 B`, and either containing a `memset`/`bzero`
+    // call or covering `> inline_cap` bytes) of zero-writes to the SAME live slot into ONE `memset`/`bzero`!
+    struct ZeroRunOp {
+        ii: usize,
+        lo: u32,
+        hi: u32,
+        is_call: bool,
+        ret_dst: Option<(Val, Ty, Val)>,
+    }
+    for bi in 0..f.blocks.len() {
+        let n = f.blocks[bi].insts.len();
+        if n < 2 {
+            continue;
+        }
+        let mut to_delete = vec![false; n];
+        let mut replace_at: Vec<(usize, Vec<Inst>)> = Vec::new();
+        let mut active_slot: Option<SlotId> = None;
+        let mut run: Vec<ZeroRunOp> = Vec::new();
+
+        let flush_run = |f: &mut SsaFn,
+                         slot_opt: &mut Option<SlotId>,
+                         run: &mut Vec<ZeroRunOp>,
+                         to_delete: &mut [bool],
+                         replace_at: &mut Vec<(usize, Vec<Inst>)>| {
+            let Some(slot) = slot_opt.take() else {
+                run.clear();
+                return;
+            };
+            if run.len() < 2 {
+                run.clear();
+                return;
+            }
+            let mut iv: Vec<(u32, u32)> = Vec::with_capacity(run.len());
+            let mut has_call = false;
+            for op in run.iter() {
+                zero_range_add(&mut iv, op.lo, op.hi);
+                has_call |= op.is_call;
+            }
+            if iv.len() != 1 {
+                run.clear();
+                return;
+            }
+            let (lo, hi) = iv[0];
+            let total = hi - lo;
+            if total < 64 || (!has_call && total <= inline_cap) {
+                run.clear();
+                return;
+            }
+            let last_ii = run.last().unwrap().ii;
+            let mut emit = Vec::with_capacity(run.len() + 6);
+            for op in run.iter() {
+                to_delete[op.ii] = true;
+                if let Some((dst, rty, rval)) = op.ret_dst {
+                    let dty = f.val_ty[dst.index()];
+                    if rty == dty {
+                        emit.push(Inst::Copy { dst: rval, ty: rty, src: dst });
+                    } else {
+                        emit.push(Inst::Bitcast { dst: rval, dst_ty: rty, src: dst });
+                    }
+                }
+            }
+            let dp = f.new_val(Ty::Ptr);
+            emit.push(Inst::StackAddr { dst: dp, slot, off: lo as i32 });
+            if emit_zero_fill_insts(f, &mut emit, ids, dp, total, 0, &[]) {
+                f.slots[slot.index()].escaped = true;
+                replace_at.push((last_ii, emit));
+            } else {
+                for op in run.iter() {
+                    to_delete[op.ii] = false;
+                }
+            }
+            run.clear();
+        };
+
+        for ii in 0..n {
+            let inst = &f.blocks[bi].insts[ii];
+            let zero_op: Option<(SlotId, ZeroRunOp)> = match *inst {
+                Inst::SlotStore { ty, slot, off, val }
+                    if cval.get(val.index()).copied().flatten() == Some(0) =>
+                {
+                    Some((
+                        slot,
+                        ZeroRunOp { ii, lo: off, hi: off.saturating_add(ty.bytes()), is_call: false, ret_dst: None },
+                    ))
+                }
+                Inst::Store { ty, ptr, off, val }
+                    if cval.get(val.index()).copied().flatten() == Some(0) =>
+                {
+                    slot_range(f, &slot_ptr, ptr, off, ty.bytes() as u64).map(|(s, lo, hi)| {
+                        (s, ZeroRunOp { ii, lo, hi, is_call: false, ret_dst: None })
+                    })
+                }
+                Inst::VecStore { ptr, off, val }
+                    if is_zero_vec.get(val.index()).copied().unwrap_or(false) =>
+                {
+                    slot_range(f, &slot_ptr, ptr, off, 16).map(|(s, lo, hi)| {
+                        (s, ZeroRunOp { ii, lo, hi, is_call: false, ret_dst: None })
+                    })
+                }
+                Inst::Call(ref ci) if ci.lpad.is_none() && ret_ok(&ci.rets) => match ci.target {
+                    CallTarget::Ext(imp)
+                        if ids.memset == Some(imp)
+                            && ci.args.len() == 3
+                            && let (Some(dst), Some(bv), Some(lv)) =
+                                (arg_gpr(&ci.args, 0), arg_gpr(&ci.args, 1), arg_gpr(&ci.args, 2))
+                            && cval.get(bv.index()).copied().flatten().map(|v| v & 0xFF) == Some(0)
+                            && let Some(k) = cval.get(lv.index()).copied().flatten() =>
+                    {
+                        slot_range(f, &slot_ptr, dst, 0, k).map(|(s, lo, hi)| {
+                            let ret_dst = ci.rets.first().map(|&(_, rty, rval)| (dst, rty, rval));
+                            (s, ZeroRunOp { ii, lo, hi, is_call: true, ret_dst })
+                        })
+                    }
+                    CallTarget::Ext(imp)
+                        if ids.bzero == Some(imp)
+                            && ci.args.len() == 2
+                            && let (Some(dst), Some(lv)) = (arg_gpr(&ci.args, 0), arg_gpr(&ci.args, 1))
+                            && let Some(k) = cval.get(lv.index()).copied().flatten() =>
+                    {
+                        slot_range(f, &slot_ptr, dst, 0, k).map(|(s, lo, hi)| {
+                            (s, ZeroRunOp { ii, lo, hi, is_call: true, ret_dst: None })
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((s, op)) = zero_op {
+                if active_slot != Some(s) {
+                    flush_run(f, &mut active_slot, &mut run, &mut to_delete, &mut replace_at);
+                    active_slot = Some(s);
+                }
+                run.push(op);
+            } else if !inst.has_side_effects()
+                && !matches!(
+                    *inst,
+                    Inst::Load { .. } | Inst::LoadIdx { .. } | Inst::VecLoad { .. } | Inst::SlotLoad { .. }
+                )
+            {
+                // Pure non-memory instruction (e.g. `Const(0)` / `StackAddr`): keep run open.
+            } else {
+                flush_run(f, &mut active_slot, &mut run, &mut to_delete, &mut replace_at);
+            }
+        }
+        flush_run(f, &mut active_slot, &mut run, &mut to_delete, &mut replace_at);
+
+        if !replace_at.is_empty() {
+            let old = std::mem::take(&mut f.blocks[bi].insts);
+            let mut out = Vec::with_capacity(old.len());
+            let mut r_idx = 0usize;
+            for (ii, inst) in old.into_iter().enumerate() {
+                if r_idx < replace_at.len() && replace_at[r_idx].0 == ii {
+                    out.extend(std::mem::take(&mut replace_at[r_idx].1));
+                    r_idx += 1;
+                } else if !to_delete[ii] {
+                    out.push(inst);
+                }
+            }
+            f.blocks[bi].insts = out;
+            changed = true;
+        }
     }
 
     changed
@@ -1779,6 +2678,7 @@ fn run_with_attrs_pass(
     changed |= dead_store_elim_with_rpo(f, attrs, rpo_hint);
     changed |= coalesce_adjacent_const_stores_with_rpo(f, rpo_hint);
     changed |= combine_vec_extract_stores(f);
+    changed |= combine_adjacent_vec_loads(f);
     changed |= combine_adjacent_le_loads(f);
     changed |= sink_branch_only_loads_cached(f, cfg_cache);
     changed
@@ -10859,6 +11759,7 @@ fn combine_vec_extract_stores_pass(f: &mut SsaFn) -> bool {
                                 None
                             };
                             if let Some(lo) = lo_off
+                                && f.val_ty[base.index()] == Ty::Ptr
                                 && let Ok(lo_i32) = i32::try_from(lo)
                             {
                                 kills.push(prev.idx);
@@ -10889,6 +11790,240 @@ fn combine_vec_extract_stores_pass(f: &mut SsaFn) -> bool {
                 | Inst::AtomicCas { .. }
                 | Inst::Fence { .. } => {
                     pending = None;
+                }
+                _ => {}
+            }
+        }
+
+        if !replacements.is_empty() {
+            changed = true;
+            let insts = &mut f.blocks[bi].insts;
+            for (ii, new_inst) in replacements {
+                insts[ii] = new_inst;
+            }
+            let mut kill_mask = vec![false; insts.len()];
+            for ki in kills {
+                kill_mask[ki] = true;
+            }
+            let mut idx = 0usize;
+            insts.retain(|_| {
+                let keep = !kill_mask[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+    changed
+}
+
+/// Wave 136: Combines two adjacent 64-bit little-endian loads (`Load(I64|F64, p, o)` + `Load(I64|F64, p, o+8)`)
+/// packed into a 128-bit vector via `VecSplat(I64|F64, lo) + VecInsert(1, hi)` (or `VecInsert(0, lo) +`
+/// `VecInsert(1, hi)`, in either lane order, same block, same memory epoch, single-use loads/intermediates)
+/// into a single `Inst::VecLoad { dst, ptr: p, off: o }`. Eliminates `2× ldr + dup + ins` cross-domain overhead!
+#[cfg(target_endian = "little")]
+fn combine_adjacent_vec_loads(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "mem_opt.combine_vec_loads", combine_adjacent_vec_loads_pass)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn combine_adjacent_vec_loads(_f: &mut SsaFn) -> bool {
+    false
+}
+
+#[cfg(target_endian = "little")]
+fn combine_adjacent_vec_loads_pass(f: &mut SsaFn) -> bool {
+    let mut has_pair = false;
+    for b in &f.blocks {
+        let mut loads64 = 0u32;
+        let mut has_ins = false;
+        for inst in &b.insts {
+            match *inst {
+                Inst::Load { ty: Ty::I64 | Ty::F64, .. } => loads64 += 1,
+                Inst::VecInsert { elem: VecElem::I64 | VecElem::F64, lane: 0 | 1, .. } => has_ins = true,
+                _ => {}
+            }
+        }
+        if loads64 >= 2 && has_ins {
+            has_pair = true;
+            break;
+        }
+    }
+    if !has_pair {
+        return false;
+    }
+
+    let nv = f.val_ty.len();
+    let mut use_cnt = vec![0u32; nv];
+    for b in &f.blocks {
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+            }
+        }
+        for inst in &b.insts {
+            inst.for_each_use(|v| use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1));
+        }
+        b.term.for_each_use(|v| use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1));
+    }
+
+    let rpo = f.rpo();
+    let mut ptr_off: FxMap<u32, (Val, i64)> = FxMap::default();
+    for &bid in &rpo {
+        for inst in &f.blocks[bid.index()].insts {
+            match *inst {
+                Inst::Copy { dst, ty, src } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                    let (base, off) = ptr_off.get(&src.0).copied().unwrap_or((src, 0));
+                    ptr_off.insert(dst.0, (base, off));
+                }
+                Inst::Bitcast { dst, dst_ty, src }
+                    if matches!(dst_ty, Ty::Ptr | Ty::I64)
+                        && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64) =>
+                {
+                    let (base, off) = ptr_off.get(&src.0).copied().unwrap_or((src, 0));
+                    ptr_off.insert(dst.0, (base, off));
+                }
+                Inst::IntBinImm { dst, ty, op: op @ (IntBinOp::Add | IntBinOp::Sub), lhs, imm }
+                    if matches!(ty, Ty::Ptr | Ty::I64) && imm <= 4096 =>
+                {
+                    let delta = if op == IntBinOp::Add { imm as i64 } else { -(imm as i64) };
+                    let (base, prev) = ptr_off.get(&lhs.0).copied().unwrap_or((lhs, 0));
+                    if let Some(sum) = prev.checked_add(delta) {
+                        ptr_off.insert(dst.0, (base, sum));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let resolve_ptr = |ptr: Val, off: i32| -> Option<(Val, i64)> {
+        let (base, po) = ptr_off.get(&ptr.0).copied().unwrap_or((ptr, 0));
+        if f.val_ty[base.index()] != Ty::Ptr {
+            return None;
+        }
+        po.checked_add(off as i64).map(|tot| (base, tot))
+    };
+
+    #[derive(Clone, Copy)]
+    struct LoadRec {
+        kill_iis: [usize; 3],
+        kill_len: u8,
+        base: Val,
+        off: i64,
+        epoch: u32,
+        single_chain: bool,
+    }
+
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        let mut epoch = 0u32;
+        let mut loads: FxMap<u32, LoadRec> = FxMap::default();
+        let mut splats: FxMap<u32, (usize, VecElem, Val)> = FxMap::default();
+        let mut inserts: FxMap<u32, (usize, VecElem, u8, Val)> = FxMap::default();
+        let mut kills: Vec<usize> = Vec::new();
+        let mut replacements: Vec<(usize, Inst)> = Vec::new();
+
+        for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
+            match *inst {
+                Inst::Load { dst, ty: Ty::I64 | Ty::F64, ptr, off } => {
+                    if let Some((base, eff_off)) = resolve_ptr(ptr, off) {
+                        loads.insert(
+                            dst.0,
+                            LoadRec {
+                                kill_iis: [ii, 0, 0],
+                                kill_len: 1,
+                                base,
+                                off: eff_off,
+                                epoch,
+                                single_chain: use_cnt[dst.index()] == 1,
+                            },
+                        );
+                    }
+                }
+                Inst::Copy { dst, src, .. } => {
+                    if let Some(&lr) = loads.get(&src.0)
+                        && (lr.kill_len as usize) < 3
+                    {
+                        let mut next = lr;
+                        next.kill_iis[next.kill_len as usize] = ii;
+                        next.kill_len += 1;
+                        next.single_chain = lr.single_chain && use_cnt[dst.index()] == 1;
+                        loads.insert(dst.0, next);
+                    }
+                }
+                Inst::Bitcast { dst, dst_ty: Ty::I64 | Ty::F64, src }
+                    if matches!(f.val_ty[src.index()], Ty::I64 | Ty::F64) =>
+                {
+                    if let Some(&lr) = loads.get(&src.0)
+                        && (lr.kill_len as usize) < 3
+                    {
+                        let mut next = lr;
+                        next.kill_iis[next.kill_len as usize] = ii;
+                        next.kill_len += 1;
+                        next.single_chain = lr.single_chain && use_cnt[dst.index()] == 1;
+                        loads.insert(dst.0, next);
+                    }
+                }
+                Inst::VecSplat { dst, elem: elem @ (VecElem::I64 | VecElem::F64), src } => {
+                    splats.insert(dst.0, (ii, elem, src));
+                }
+                Inst::VecInsert { dst, elem: elem @ (VecElem::I64 | VecElem::F64), vec, lane: lane @ (0 | 1), val } => {
+                    let prev_info = if use_cnt[vec.index()] == 1 {
+                        if let Some(&(s_ii, s_elem, s_src)) = splats.get(&vec.0)
+                            && s_elem == elem
+                        {
+                            Some((s_ii, s_src))
+                        } else if let Some(&(i_ii, i_elem, i_lane, i_val)) = inserts.get(&vec.0)
+                            && i_elem == elem
+                            && i_lane == (1 - lane)
+                        {
+                            Some((i_ii, i_val))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((mid_ii, other_val)) = prev_info {
+                        let (lo_v, hi_v) = if lane == 1 { (other_val, val) } else { (val, other_val) };
+                        if lo_v != hi_v
+                            && let (Some(&lo_r), Some(&hi_r)) = (loads.get(&lo_v.0), loads.get(&hi_v.0))
+                            && lo_r.single_chain
+                            && hi_r.single_chain
+                            && lo_r.epoch == epoch
+                            && hi_r.epoch == epoch
+                            && lo_r.base == hi_r.base
+                            && lo_r.off.checked_add(8) == Some(hi_r.off)
+                            && let Ok(lo_i32) = i32::try_from(lo_r.off)
+                        {
+                            for k in 0..(lo_r.kill_len as usize) {
+                                kills.push(lo_r.kill_iis[k]);
+                            }
+                            for k in 0..(hi_r.kill_len as usize) {
+                                kills.push(hi_r.kill_iis[k]);
+                            }
+                            kills.push(mid_ii);
+                            replacements.push((ii, Inst::VecLoad { dst, ptr: lo_r.base, off: lo_i32 }));
+                            continue;
+                        }
+                    }
+                    inserts.insert(dst.0, (ii, elem, lane, val));
+                }
+                Inst::Store { .. }
+                | Inst::StoreIdx { .. }
+                | Inst::VecStore { .. }
+                | Inst::SlotStore { .. }
+                | Inst::SlotCopy { .. }
+                | Inst::MemCpy { .. }
+                | Inst::Call(_)
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCas { .. }
+                | Inst::Fence { .. } => {
+                    epoch += 1;
+                }
+                Inst::IntBin { op, .. } | Inst::IntBinImm { op, .. } if op.divides() => {
+                    epoch += 1;
                 }
                 _ => {}
             }
@@ -15306,6 +16441,256 @@ mod tests {
             };
             // adjust(8..13, 6, 12) => 14..19, sum = 33 (NOT 8 + 13 = 21!)
             assert_eq!(fun(8, 13, 6, 12), 33);
+        }
+    }
+
+    #[test]
+    fn wave136_combine_adjacent_vec_loads_and_negative_guards() {
+        // Positive: `Load(I64, p, 0) + Load(I64, p, 8) -> VecSplat(lo) + VecInsert(1, hi) -> single VecLoad(p, 0)`.
+        let mut f = SsaFn::new(0, "_w136_comb_vec_load".into());
+        let b0 = f.new_block();
+        let [pin, pout] = new_vals(&mut f, Ty::Ptr);
+        let [lo, hi] = new_vals(&mut f, Ty::I64);
+        let [sp, vec] = new_vals(&mut f, Ty::V128);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pin), (AbiReg::Gpr(1), Ty::Ptr, pout)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: pin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: pout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Load { dst: lo, ty: Ty::I64, ptr: pin, off: 0 },
+            Inst::Load { dst: hi, ty: Ty::I64, ptr: pin, off: 8 },
+            Inst::VecSplat { dst: sp, elem: VecElem::I64, src: lo },
+            Inst::VecInsert { dst: vec, elem: VecElem::I64, vec: sp, lane: 1, val: hi },
+            Inst::VecStore { ptr: pout, off: 0, val: vec },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+        assert!(combine_adjacent_vec_loads(&mut f));
+        f.verify().unwrap();
+        assert_eq!(
+            f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VecLoad { off: 0, .. })).count(),
+            1,
+            "expected single VecLoad(p, 0): {:?}",
+            f.blocks[0].insts
+        );
+        assert!(
+            !f.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::Load { .. } | Inst::VecSplat { .. } | Inst::VecInsert { .. })),
+            "2x Load + VecSplat + VecInsert must be completely replaced!"
+        );
+
+        // Negative 1: intervening Store between lo and hi MUST prevent combining!
+        let mut f_st = SsaFn::new(1, "_w136_comb_vec_load_store_neg".into());
+        let sb0 = f_st.new_block();
+        let [spin, spout] = new_vals(&mut f_st, Ty::Ptr);
+        let [slo, shi, sc] = new_vals(&mut f_st, Ty::I64);
+        let [ssp, svec] = new_vals(&mut f_st, Ty::V128);
+        f_st.params = vec![(AbiReg::Gpr(0), Ty::Ptr, spin), (AbiReg::Gpr(1), Ty::Ptr, spout)];
+        f_st.blocks[sb0.index()].insts = vec![
+            Inst::Param { dst: spin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: spout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: sc, ty: Ty::I64, val: 99 },
+            Inst::Load { dst: slo, ty: Ty::I64, ptr: spin, off: 0 },
+            Inst::Store { ty: Ty::I64, ptr: spout, off: 0, val: sc },
+            Inst::Load { dst: shi, ty: Ty::I64, ptr: spin, off: 8 },
+            Inst::VecSplat { dst: ssp, elem: VecElem::I64, src: slo },
+            Inst::VecInsert { dst: svec, elem: VecElem::I64, vec: ssp, lane: 1, val: shi },
+            Inst::VecStore { ptr: spout, off: 0, val: svec },
+        ];
+        f_st.blocks[sb0.index()].term = Terminator::Ret(vec![]);
+        assert!(!combine_adjacent_vec_loads(&mut f_st), "intervening store must block VecLoad combining!");
+
+        // Negative 2: swapped lane order (`hi` in lane 0, `lo` in lane 1) MUST NOT combine!
+        let mut f_sw = SsaFn::new(2, "_w136_comb_vec_load_swap_neg".into());
+        let wb0 = f_sw.new_block();
+        let [wpin, wpout] = new_vals(&mut f_sw, Ty::Ptr);
+        let [wlo, whi] = new_vals(&mut f_sw, Ty::I64);
+        let [wsp, wvec] = new_vals(&mut f_sw, Ty::V128);
+        f_sw.params = vec![(AbiReg::Gpr(0), Ty::Ptr, wpin), (AbiReg::Gpr(1), Ty::Ptr, wpout)];
+        f_sw.blocks[wb0.index()].insts = vec![
+            Inst::Param { dst: wpin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: wpout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Load { dst: wlo, ty: Ty::I64, ptr: wpin, off: 0 },
+            Inst::Load { dst: whi, ty: Ty::I64, ptr: wpin, off: 8 },
+            Inst::VecSplat { dst: wsp, elem: VecElem::I64, src: whi },
+            Inst::VecInsert { dst: wvec, elem: VecElem::I64, vec: wsp, lane: 1, val: wlo },
+            Inst::VecStore { ptr: wpout, off: 0, val: wvec },
+        ];
+        f_sw.blocks[wb0.index()].term = Terminator::Ret(vec![]);
+        assert!(!combine_adjacent_vec_loads(&mut f_sw), "swapped lanes must NOT combine into VecLoad!");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile _w136_comb_vec_load");
+            let jit = jit_load_natives(vec![("_w136_comb_vec_load", nf)]);
+            let fun: extern "C" fn(*const u8, *mut u8) = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w136_comb_vec_load")).unwrap() as usize)
+            };
+            let inp: [u8; 16] = std::array::from_fn(|i| (i as u8) * 11 + 3);
+            let mut out = [0u8; 16];
+            fun(inp.as_ptr(), out.as_mut_ptr());
+            assert_eq!(out, inp);
+        }
+    }
+
+    #[test]
+    fn wave136_collapse_zero_init_stack_bounce_and_live_slot_coalesce() {
+        let ids = MemImportIds { memcpy: Some(0), memset: Some(1), ..MemImportIds::default() };
+
+        // 1. Stack-bounce zero-init (`Box::new([[0u16; 288]; 3])` pattern):
+        //    `SlotStore(0, 0)` + `memset(s+2, 0, 574)` + `2x MemCpy(576)` + `MemCpy(heap, s, 1728)`
+        //    MUST collapse to ONE `Call(memset, heap, 0, 1728)` with `s.dead == true` and ZERO `MemCpy`!
+        let make_bounce = |with_nonzero: bool| -> SsaFn {
+            let mut f = SsaFn::new(0, "_w136_zero_bounce".into());
+            let b0 = f.new_block();
+            let s = f.new_slot(1728, 16, 0);
+            let [heap, sp0, sp2, sp576, sp1152] = new_vals(&mut f, Ty::Ptr);
+            let z16 = f.new_val(Ty::I16);
+            let z32 = f.new_val(Ty::I32);
+            let [k574, nz64] = new_vals(&mut f, Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, heap)];
+            let mut insts = vec![
+                Inst::Param { dst: heap, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: z16, ty: Ty::I16, val: 0 },
+                Inst::Const { dst: z32, ty: Ty::I32, val: 0 },
+                Inst::Const { dst: k574, ty: Ty::I64, val: 574 },
+                Inst::StackAddr { dst: sp0, slot: s, off: 0 },
+                Inst::StackAddr { dst: sp2, slot: s, off: 2 },
+                Inst::StackAddr { dst: sp576, slot: s, off: 576 },
+                Inst::StackAddr { dst: sp1152, slot: s, off: 1152 },
+                Inst::SlotStore { ty: Ty::I16, slot: s, off: 0, val: z16 },
+                mk_call(
+                    CallTarget::Ext(1),
+                    vec![
+                        (AbiReg::Gpr(0), Ty::Ptr, sp2),
+                        (AbiReg::Gpr(1), Ty::I32, z32),
+                        (AbiReg::Gpr(2), Ty::I64, k574),
+                    ],
+                    vec![],
+                ),
+                Inst::MemCpy { dst: sp576, src: sp0, len: 576 },
+                Inst::MemCpy { dst: sp1152, src: sp0, len: 576 },
+            ];
+            if with_nonzero {
+                insts.push(Inst::Const { dst: nz64, ty: Ty::I64, val: 0xDEAD_BEEF });
+                insts.push(Inst::SlotStore { ty: Ty::I64, slot: s, off: 100, val: nz64 });
+            }
+            insts.push(Inst::MemCpy { dst: heap, src: sp0, len: 1728 });
+            f.blocks[b0.index()].insts = insts;
+            f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+            f
+        };
+
+        let mut f_ok = make_bounce(false);
+        assert!(lower_mem_intrinsics(&mut f_ok, ids, 3));
+        f_ok.verify().unwrap();
+        assert!(f_ok.slots[0].dead, "dead zero-init bounce slot MUST be marked dead!");
+        assert!(
+            !f_ok.blocks[0].insts.iter().any(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotStore { .. })),
+            "all intermediate MemCpys & stack stores must vanish: {:?}",
+            f_ok.blocks[0].insts
+        );
+        let calls: Vec<_> = f_ok.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match i {
+                Inst::Call(ci) => Some(ci),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "expected 1 final memset(heap, 0, 1728), got {}", calls.len());
+        assert_eq!(calls[0].target, CallTarget::Ext(1));
+        assert_eq!(calls[0].args[0].2, f_ok.params[0].2);
+
+        // 2. Hostile negative: non-zero store at offset 100 MUST preserve `MemCpy(heap, sp0, 1728)` & keep `s` live!
+        let mut f_nz = make_bounce(true);
+        lower_mem_intrinsics(&mut f_nz, ids, 3);
+        f_nz.verify().unwrap();
+        assert!(!f_nz.slots[0].dead, "slot with non-zero byte at +100 MUST stay live!");
+        assert!(
+            f_nz.blocks[0].insts.iter().any(|i| matches!(i, Inst::MemCpy { len: 1728, .. })),
+            "final MemCpy(1728) MUST be preserved when slot has a non-zero store!"
+        );
+
+        // 3. Live local slot coalescing: `strh 0 + memset(2, 574) + 2x MemCpy(576)` followed by a read of `s`
+        //    MUST coalesce into ONE single `Call(memset, &s, 0, 1728)`!
+        let mut f_live = SsaFn::new(2, "_w136_live_zero_coalesce".into());
+        let lb0 = f_live.new_block();
+        let ls = f_live.new_slot(1728, 16, 0);
+        let [lsp0, lsp2, lsp576, lsp1152] = new_vals(&mut f_live, Ty::Ptr);
+        let lz16 = f_live.new_val(Ty::I16);
+        let lz32 = f_live.new_val(Ty::I32);
+        let [lk574, lrd] = new_vals(&mut f_live, Ty::I64);
+        f_live.blocks[lb0.index()].insts = vec![
+            Inst::Const { dst: lz16, ty: Ty::I16, val: 0 },
+            Inst::Const { dst: lz32, ty: Ty::I32, val: 0 },
+            Inst::Const { dst: lk574, ty: Ty::I64, val: 574 },
+            Inst::StackAddr { dst: lsp0, slot: ls, off: 0 },
+            Inst::StackAddr { dst: lsp2, slot: ls, off: 2 },
+            Inst::StackAddr { dst: lsp576, slot: ls, off: 576 },
+            Inst::StackAddr { dst: lsp1152, slot: ls, off: 1152 },
+            Inst::SlotStore { ty: Ty::I16, slot: ls, off: 0, val: lz16 },
+            mk_call(
+                CallTarget::Ext(1),
+                vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, lsp2),
+                    (AbiReg::Gpr(1), Ty::I32, lz32),
+                    (AbiReg::Gpr(2), Ty::I64, lk574),
+                ],
+                vec![],
+            ),
+            Inst::MemCpy { dst: lsp576, src: lsp0, len: 576 },
+            Inst::MemCpy { dst: lsp1152, src: lsp0, len: 576 },
+            Inst::SlotLoad { dst: lrd, ty: Ty::I64, slot: ls, off: 1600 },
+        ];
+        f_live.blocks[lb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, lrd)]);
+        assert!(lower_mem_intrinsics(&mut f_live, ids, 3));
+        f_live.verify().unwrap();
+        assert!(!f_live.slots[0].dead);
+        let live_calls = f_live.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Call(_))).count();
+        assert_eq!(live_calls, 1, "live slot zero-init run must coalesce into 1 memset(0, 1728)!");
+        assert!(
+            !f_live.blocks[0].insts.iter().any(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotStore { .. })),
+            "strh + 2x MemCpy must all coalesce into the single memset!"
+        );
+
+        // 4. Inline `<= 256 B` stack-bounce zero-init with live ARM64 MAP_JIT verification!
+        let mut f_jit = SsaFn::new(3, "_w136_zero_bounce_128_jit".into());
+        let jb0 = f_jit.new_block();
+        let js = f_jit.new_slot(128, 16, 0);
+        let [jheap, jsp0, jsp64] = new_vals(&mut f_jit, Ty::Ptr);
+        let jz = f_jit.new_val(Ty::V128);
+        f_jit.params = vec![(AbiReg::Gpr(0), Ty::Ptr, jheap)];
+        f_jit.blocks[jb0.index()].insts = vec![
+            Inst::Param { dst: jheap, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::StackAddr { dst: jsp0, slot: js, off: 0 },
+            Inst::StackAddr { dst: jsp64, slot: js, off: 64 },
+            Inst::VecConst { dst: jz, lo: 0, hi: 0 },
+            Inst::VecStore { ptr: jsp0, off: 0, val: jz },
+            Inst::VecStore { ptr: jsp0, off: 16, val: jz },
+            Inst::VecStore { ptr: jsp0, off: 32, val: jz },
+            Inst::VecStore { ptr: jsp0, off: 48, val: jz },
+            Inst::MemCpy { dst: jsp64, src: jsp0, len: 64 },
+            Inst::MemCpy { dst: jheap, src: jsp0, len: 128 },
+        ];
+        f_jit.blocks[jb0.index()].term = Terminator::Ret(vec![]);
+        assert!(lower_mem_intrinsics(&mut f_jit, ids, 3));
+        f_jit.verify().unwrap();
+        assert!(f_jit.slots[0].dead, "128B zero bounce slot must be eliminated!");
+        assert!(!f_jit.blocks[0].insts.iter().any(|i| matches!(i, Inst::MemCpy { .. })));
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&f_jit).expect("compile _w136_zero_bounce_128_jit");
+            let jit = jit_load_natives(vec![("_w136_zero_bounce_128_jit", nf)]);
+            let fun: extern "C" fn(*mut u8) = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w136_zero_bounce_128_jit")).unwrap() as usize)
+            };
+            let mut buf = [0xAAu8; 128];
+            fun(buf.as_mut_ptr());
+            assert_eq!(buf, [0u8; 128]);
         }
     }
 }

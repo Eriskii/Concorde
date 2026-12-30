@@ -507,6 +507,8 @@ impl<'w> Chk<'w> {
             sc.cl_info, sc.cap_copy, sc.cl_expected, sc.cl_required, sc.coro, sc.cl_upvars, sc.never_to, sc.diverging,
             sc.never_scrut, sc.coerce_to, sc.expect_at, sc.opaque_vars, sc.opaque_opened, sc.auto_obligs, sc.errs, sc.err_msgs,
         );
+        sc.tmp.arm_wait.clear();
+        sc.tmp.arm_wait_epoch = 0;
         if !keep_solver_caches || !single_krate || sc.oblig_ok.len() > 32_768 {
             clear_all!(sc.oblig_ok, sc.deref_cache, sc.proj_cache, sc.trait_eval_cache);
             if !keep_solver_caches {
@@ -542,14 +544,21 @@ impl<'w> Chk<'w> {
             self.stats.max_pending = self.stats.max_pending.max(live);
             let mut fired = 0u32;
             let mut w = 0usize;
+            self.scratch_tmp.arm_wait_epoch = self.scratch_tmp.arm_wait_epoch.wrapping_add(1);
             for k in 0..alive_len {
                 let i = self.alive[k] as usize;
+                let before_alive = self.alive.len();
+                let before_drains = self.inf.own_drains;
                 if self.fire(i) == Fire::Done {
                     self.pend[i].alive = false;
                     fired += 1;
+                    self.scratch_tmp.arm_wait_epoch = self.scratch_tmp.arm_wait_epoch.wrapping_add(1);
                 } else {
                     self.alive[w] = i as u32;
                     w += 1;
+                    if self.alive.len() != before_alive || self.inf.own_drains != before_drains {
+                        self.scratch_tmp.arm_wait_epoch = self.scratch_tmp.arm_wait_epoch.wrapping_add(1);
+                    }
                 }
             }
             let total_alive = self.alive.len();

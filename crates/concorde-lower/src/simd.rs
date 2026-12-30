@@ -652,6 +652,18 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// ARM64 NEON size-field encoding (`bits 23..=22`) for 1-, 2-, 4-, and 8-byte integer lanes.
+    #[inline]
+    pub(crate) const fn neon_sz_bits_64(esz: u32) -> Option<u32> {
+        match esz {
+            1 => Some(0),
+            2 => Some(1 << 22),
+            4 => Some(2 << 22),
+            8 => Some(3 << 22),
+            _ => None,
+        }
+    }
+
     /// Emits an atomic 1-input 16B ARM64 NEON bundle (`OP_VLD(0) -> OP_INSN(word) -> OP_VST(0)`),
     /// lifted directly into SSA `Inst::VecUn` by `concorde-opt/src/lift.rs`.
     pub(crate) fn emit_neon_un16(&mut self, ap: Pl, word: u32, rtl: &crate::ty::TL) -> V {
@@ -1223,7 +1235,8 @@ impl Fx<'_, '_, '_> {
             }
             if vtl.size == 16 {
                 if self.cx.target.arch == concorde_load::Arch::Aarch64
-                    && let Some(sz) = Self::neon_sz_bits(esz)
+                    && !self.cx.ceval.mode
+                    && let Some(sz) = Self::neon_sz_bits_64(esz)
                 {
                     let base = if op == "add" { 0x4E21_8400 } else { 0x6E21_8400 };
                     let ap = self.v_place(vals[0].0, &vtl);
@@ -1384,6 +1397,34 @@ impl Fx<'_, '_, '_> {
             let (rt, _) = self.vec_shape(ret)?;
             let rl = self.tl(rt)?;
             let (rsz, rty) = (rl.size, rl.sc.ok_or("simd mask lane")?);
+            if self.cx.target.arch == concorde_load::Arch::Aarch64
+                && !self.cx.ceval.mode
+                && !float
+                && rsz == esz
+                && vtl.size == 16
+                && rtl.size == 16
+                && let Some(sz) = Self::neon_sz_bits_64(esz)
+            {
+                let ap = self.v_place(vals[0].0, &vtl);
+                let bp = self.v_place(vals[1].0, &vtl);
+                if cmp == "ne" {
+                    let eq = self.emit_neon_bin16(ap, bp, 0x6E21_8C00 | sz, &rtl);
+                    let eqp = self.v_place(eq, &rtl);
+                    return Ok(Some(self.emit_neon_un16(eqp, 0x6E20_5800, &rtl))); // mvn.16b
+                }
+                let (x, y, base) = match (cmp, signed) {
+                    ("eq", _) => (ap, bp, 0x6E21_8C00),     // cmeq
+                    ("gt", true) => (ap, bp, 0x4E21_3400),  // cmgt
+                    ("lt", true) => (bp, ap, 0x4E21_3400),  // cmgt(b, a)
+                    ("ge", true) => (ap, bp, 0x4E21_3C00),  // cmge
+                    (_, true) => (bp, ap, 0x4E21_3C00),     // cmge(b, a)
+                    ("gt", false) => (ap, bp, 0x6E21_3400), // cmhi
+                    ("lt", false) => (bp, ap, 0x6E21_3400), // cmhi(b, a)
+                    ("ge", false) => (ap, bp, 0x6E21_3C00), // cmhs
+                    (_, false) => (bp, ap, 0x6E21_3C00),    // cmhs(b, a)
+                };
+                return Ok(Some(self.emit_neon_bin16(x, y, base | sz, &rtl)));
+            }
             if !float && rsz == esz && swar_masks(esz).is_some() {
                 if self.cx.target.arch == concorde_load::Arch::X86_64
                     && !self.cx.ceval.mode
@@ -1414,29 +1455,6 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_u64(d, &rtl)));
                 }
                 if vtl.size == 16 && rtl.size == 16 {
-                    if self.cx.target.arch == concorde_load::Arch::Aarch64
-                        && let Some(sz) = Self::neon_sz_bits(esz)
-                    {
-                        let ap = self.v_place(vals[0].0, &vtl);
-                        let bp = self.v_place(vals[1].0, &vtl);
-                        if cmp == "ne" {
-                            let eq = self.emit_neon_bin16(ap, bp, 0x6E21_8C00 | sz, &rtl);
-                            let eqp = self.v_place(eq, &rtl);
-                            return Ok(Some(self.emit_neon_un16(eqp, 0x6E20_5800, &rtl))); // mvn.16b
-                        }
-                        let (x, y, base) = match (cmp, signed) {
-                            ("eq", _) => (ap, bp, 0x6E21_8C00),     // cmeq
-                            ("gt", true) => (ap, bp, 0x4E21_3400),  // cmgt
-                            ("lt", true) => (bp, ap, 0x4E21_3400),  // cmgt(b, a)
-                            ("ge", true) => (ap, bp, 0x4E21_3C00),  // cmge
-                            (_, true) => (bp, ap, 0x4E21_3C00),     // cmge(b, a)
-                            ("gt", false) => (ap, bp, 0x6E21_3400), // cmhi
-                            ("lt", false) => (bp, ap, 0x6E21_3400), // cmhi(b, a)
-                            ("ge", false) => (ap, bp, 0x6E21_3C00), // cmhs
-                            (_, false) => (bp, ap, 0x6E21_3C00),    // cmhs(b, a)
-                        };
-                        return Ok(Some(self.emit_neon_bin16(x, y, base | sz, &rtl)));
-                    }
                     let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                     let (b_lo, b_hi) = self.vec_load_2x64(vals[1].0, &vtl);
                     let d_lo = self.swar_cmp64(cmp, signed, a_lo, b_lo, esz);
@@ -1597,6 +1615,13 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_u64(d, &rtl)));
                 }
                 if vtl.size == 16 {
+                    if self.cx.target.arch == concorde_load::Arch::Aarch64
+                        && !self.cx.ceval.mode
+                        && let Some(sz) = Self::neon_sz_bits_64(esz)
+                    {
+                        let ap = self.v_place(vals[0].0, &vtl);
+                        return Ok(Some(self.emit_neon_un16(ap, 0x6E20_B800 | sz, &rtl))); // neg.{16b,8h,4s,2d}
+                    }
                     let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                     let d_lo = self.swar_neg64(a_lo, esz);
                     let d_hi = self.swar_neg64(a_hi, esz);
@@ -1622,6 +1647,12 @@ impl Fx<'_, '_, '_> {
                         return Ok(Some(self.vec_ret_u64(d, &rtl)));
                     }
                     if vtl.size == 16 {
+                        if self.cx.target.arch == concorde_load::Arch::Aarch64 && !self.cx.ceval.mode {
+                            let mp = self.v_place(vals[0].0, &vtl);
+                            let yp = self.v_place(vals[1].0, &ttl);
+                            let np = self.v_place(vals[2].0, &ttl);
+                            return Ok(Some(self.emit_neon_tri16(mp, yp, np, 0x6E62_1C20, &rtl))); // bsl.16b
+                        }
                         let (m_lo, m_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                         let (y_lo, y_hi) = self.vec_load_2x64(vals[1].0, &ttl);
                         let (n_lo, n_hi) = self.vec_load_2x64(vals[2].0, &ttl);
@@ -1982,10 +2013,11 @@ impl Fx<'_, '_, '_> {
                     // Native ARM64 16B NEON `uzp1`/`uzp2`/`zip1`/`zip2` fast paths (both int & float — `glam`,
                     // `base64-simd`, `uuid-simd`, `vsimd`!).
                     if self.cx.target.arch == concorde_load::Arch::Aarch64
+                        && !self.cx.ceval.mode
                         && vtl.size == 16
                         && rtl.size == 16
                         && rn == n
-                        && let Some(sz) = Self::neon_sz_bits(esz)
+                        && let Some(sz) = Self::neon_sz_bits_64(esz)
                     {
                         let half = (n as usize) / 2;
                         let is_uzp1 = idxs.iter().enumerate().all(|(i, &ix)| ix == (2 * i) as u32);
@@ -2139,6 +2171,12 @@ impl Fx<'_, '_, '_> {
                             let (src_pl, lane) = if k0 < n32 { (a, k0) } else { (b, k0 - n32) };
                             let imm5 = ((2 * lane + 1) << esz.trailing_zeros()) & 0x1F;
                             return Ok(Some(self.emit_neon_un16(src_pl, 0x4E00_0400 | (imm5 << 16), &rtl)));
+                        }
+                        // Contiguous cross-vector byte-slice extract (`vextq_*`, `simdutf8`/`encoding_rs`/`uuid-simd`):
+                        // emit 1-insn 0-constant `ext.16b v0, v0, v1, #byte_amt` instead of 16B `tbl2.16b`!
+                        if k0 > 0 && k0 < n32 && idxs.iter().enumerate().all(|(i, &ix)| ix == k0 + i as u32) {
+                            let byte_amt = (k0 * esz) & 15;
+                            return Ok(Some(self.emit_neon_bin16(a, b, 0x6E01_0000 | (byte_amt << 11), &rtl)));
                         }
                         let mut tbl = [0u8; 16];
                         for (i, &ix) in idxs.iter().enumerate() {
@@ -2369,6 +2407,26 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(V::Sc(self.b.cmp_new(OP_ICMP_NE, ety, acc, z), TY_I8)));
             }
             return Ok(Some(V::Sc(acc, ety)));
+        }
+        // Native ARM64 128-bit NEON saturating add/sub (`vqaddq_*`/`vqsubq_*` lower via `simd_saturating_{add,sub}`
+        // in Rust 1.99 — hot path of `vsimd::alsw` in `base64-simd` and `uuid-simd`!).
+        if self.cx.target.arch == concorde_load::Arch::Aarch64
+            && !self.cx.ceval.mode
+            && !float
+            && vtl.size == 16
+            && rtl.size == 16
+            && matches!(op, "saturating_add" | "saturating_sub")
+            && self.vec_shape(ret).is_ok_and(|(rt, rn)| rt == et && rn == n)
+            && let Some(sz) = Self::neon_sz_bits_64(esz)
+        {
+            let b = self.v_place(vals[1].0, &vtl);
+            let base = match (op == "saturating_sub", signed) {
+                (false, true) => 0x4E21_0C00,  // sqadd.{16b,8h,4s,2d}
+                (false, false) => 0x6E21_0C00, // uqadd.{16b,8h,4s,2d}
+                (true, true) => 0x4E21_2C00,   // sqsub.{16b,8h,4s,2d}
+                (true, false) => 0x6E21_2C00,  // uqsub.{16b,8h,4s,2d}
+            };
+            return Ok(Some(self.emit_neon_bin16(a, b, base | sz, &rtl)));
         }
         // Native x86_64 128/256-bit SSE2 saturating byte ops (`_mm{,256}_subs_epu8`, `_mm{,256}_adds_epu8`,
         // `_mm{,256}_subs_epi8` lower via `simd_saturating_{add,sub}` in Rust 1.99!).

@@ -375,6 +375,54 @@ impl Backend {
         }
         Ok(())
     }
+
+    /// W136-08 (`gpucc` D4): Encodes a `cg_native_reloc_slab` dispatch patching `count` 16-byte ARM64 text relocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_native_reloc_slab(
+        &self,
+        ctx: &MetalContext,
+        text_words: &GpuBuffer<u32>,
+        recs: &GpuBuffer<crate::native::NativeRelocSlabRec>,
+        err_flag: &GpuBuffer<u32>,
+        text_vm: u64,
+        n_recs: usize,
+        text_len_words: usize,
+        base_gid: usize,
+        count: usize,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_native_reloc_slab");
+        b.bind_pipeline(p);
+        b.set_buffer(0, text_words);
+        b.set_buffer(1, recs);
+        b.set_buffer(2, err_flag);
+        b.set_bytes(3, &text_vm);
+        b.set_bytes(4, &[n_recs as u32, text_len_words as u32, base_gid as u32, 0u32]);
+        b.dispatch_threads(count, tg(p));
+    }
+
+    /// W136-08 (`gpucc` D4): Encodes a `cg_compact_unwind_slab` dispatch emitting `count` ARM64 compact-unwind
+    /// second-level page entries (`511` entries / `1024` words per page) straight into `out_words`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_compact_unwind_slab(
+        &self,
+        ctx: &MetalContext,
+        entries: &GpuBuffer<crate::native::CompactUnwindInput>,
+        out_words: &GpuBuffer<u32>,
+        n_ents: usize,
+        text_off: u32,
+        base_gid: usize,
+        count: usize,
+        page_entries: u32,
+        b: &CommandBatch,
+    ) {
+        let p = ctx.pipeline("cg_compact_unwind_slab");
+        b.bind_pipeline(p);
+        b.set_buffer(0, entries);
+        b.set_buffer(1, out_words);
+        b.set_bytes(2, &[n_ents as u32, text_off, base_gid as u32, page_entries]);
+        b.dispatch_threads(count, tg(p));
+    }
 }
 
 /// The most loop steps one `cg_emit` thread takes for a stencil op: its words plus two dependent loads per hole, the

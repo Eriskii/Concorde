@@ -2863,6 +2863,223 @@ fn plan_vec_lit_fusions_a64(mf: &MFunc) -> Vec<Vec<VecLitAction>> {
     plan
 }
 
+#[derive(Clone, Copy)]
+enum AtomicAddrAction {
+    Keep,
+    Skip,
+    EmitMem { is_store: bool, reg: u32, size: MemSize, base: u32, off: i32 },
+}
+
+/// Wave 136 (`#4118`): Fuses dead `SlotAddr(ad, slot, soff)` / `AddSubImm(ad, base, ±imm12)` into an upcoming
+/// `AtomicLoad`/`AtomicStore` (`AtomicOrd::Relaxed`, e.g., `core::hint::black_box` and `Atomic*::load/store(Relaxed)`)
+/// as a single `[sp, #off]` / `[base, #off]` `ldr`/`str`, preserving 100% of load/store volatility while eliminating
+/// extra address ALU instructions and Apple M5 SP-base store-to-load forwarding stalls!
+fn plan_atomic_addr_fusions_a64(mf: &MFunc) -> Vec<Vec<AtomicAddrAction>> {
+    let has_relaxed = mf.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                *i,
+                MInst::AtomicLoad { ord: AtomicOrd::Relaxed, .. }
+                    | MInst::AtomicStore { ord: AtomicOrd::Relaxed, .. }
+            )
+        })
+    });
+    if !has_relaxed {
+        return Vec::new();
+    }
+
+    let live_in_gpr = crate::peep_a64::compute_live_in_gpr(mf);
+    let nb = mf.blocks.len();
+    let mut plan: Vec<Vec<AtomicAddrAction>> = Vec::with_capacity(nb);
+
+    for bi in 0..nb {
+        let insts = &mf.blocks[bi].insts;
+        let blk_has_relaxed = insts.iter().any(|i| {
+            matches!(
+                *i,
+                MInst::AtomicLoad { ord: AtomicOrd::Relaxed, .. }
+                    | MInst::AtomicStore { ord: AtomicOrd::Relaxed, .. }
+            )
+        });
+        if !blk_has_relaxed {
+            plan.push(Vec::new());
+            continue;
+        }
+
+        let n = insts.len();
+        let mut live_after_gpr = vec![0u32; n];
+        let mut lg: u32 = match insts.iter().rev().find(|i| !matches!(i, MInst::Nop)) {
+            Some(MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump(_) | MInst::Trap) => 0,
+            _ => live_in_gpr.get(bi + 1).copied().unwrap_or(0xFFFF_FFFF),
+        };
+        for ii in (0..n).rev() {
+            live_after_gpr[ii] = lg;
+            let inst = &insts[ii];
+            match *inst {
+                MInst::Nop => continue,
+                MInst::ParCopy(_) => {
+                    lg = 0xFFFF_FFFF;
+                    continue;
+                }
+                MInst::Ret { ret_gpr_mask, .. } => {
+                    lg = ret_gpr_mask as u32;
+                    continue;
+                }
+                MInst::TailCall { target, arg_gpr_mask, .. } => {
+                    lg = arg_gpr_mask;
+                    if let MCallTarget::Indirect(reg) = target
+                        && reg.is_phys()
+                        && reg.phys_num() < 31
+                    {
+                        lg |= 1u32 << reg.phys_num();
+                    }
+                    continue;
+                }
+                MInst::Trap => {
+                    lg = 0;
+                    continue;
+                }
+                MInst::Jump(t) => {
+                    lg = live_in_gpr.get(t as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    continue;
+                }
+                MInst::BCond { target, .. } => {
+                    lg |= live_in_gpr.get(target as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    continue;
+                }
+                MInst::Cbz { reg, target, .. } | MInst::Tbz { reg, target, .. } => {
+                    lg |= live_in_gpr.get(target as usize).copied().unwrap_or(0xFFFF_FFFF);
+                    if reg.is_phys() && reg.phys_num() < 31 {
+                        lg |= 1u32 << reg.phys_num();
+                    }
+                    continue;
+                }
+                MInst::Call { target, arg_gpr_mask, ret_gpr_mask, clobber_gpr, lpad, .. } => {
+                    let lp_g = lpad.map_or(0, |lp| {
+                        live_in_gpr.get(lp as usize).copied().unwrap_or(0xFFFF_FFFF) & 0x1FF8_0000
+                    });
+                    lg = (lg & !(clobber_gpr | (ret_gpr_mask as u32))) | lp_g | arg_gpr_mask;
+                    if let MCallTarget::Indirect(reg) = target
+                        && reg.is_phys()
+                        && reg.phys_num() < 31
+                    {
+                        lg |= 1u32 << reg.phys_num();
+                    }
+                    continue;
+                }
+                MInst::TlsAddr { dst, .. } => {
+                    if dst.is_phys() && dst.phys_num() < 31 {
+                        lg &= !(1u32 << dst.phys_num());
+                    }
+                    lg &= !((1u32 << 0) | (1u32 << 1) | (1u32 << 16) | (1u32 << 17));
+                    continue;
+                }
+                _ => {}
+            }
+            crate::peep_a64::for_each_phys_def(inst, |r, is_gpr| {
+                if is_gpr && r < 31 {
+                    lg &= !(1u32 << r);
+                }
+            });
+            crate::peep_a64::for_each_phys_gpr_use(inst, |r| {
+                if r < 31 {
+                    lg |= 1u32 << r;
+                }
+            });
+        }
+
+        let mut acts = vec![AtomicAddrAction::Keep; n];
+        let mut any = false;
+        for i in 0..n {
+            let (is_store, reg_v, ty, ptr) = match insts[i] {
+                MInst::AtomicLoad { dst, ty, ord: AtomicOrd::Relaxed, ptr } => (false, dst, ty, ptr),
+                MInst::AtomicStore { ty, ord: AtomicOrd::Relaxed, ptr, val } if val != ptr => (true, val, ty, ptr),
+                _ => continue,
+            };
+            if !ptr.is_phys() || ptr.phys_num() >= 31 || !reg_v.is_phys() {
+                continue;
+            }
+            let pnum = ptr.phys_num();
+            let ptr_dead = (live_after_gpr[i] & (1u32 << pnum)) == 0 || (!is_store && reg_v == ptr);
+            if !ptr_dead {
+                continue;
+            }
+            let size = MemSize::from_ty(ty);
+            let reg_n = (reg_v.phys_num() as u32) & 31;
+            let lo = i.saturating_sub(8);
+            let mut between_defs = 0u32;
+            for k in (lo..i).rev() {
+                match acts[k] {
+                    AtomicAddrAction::Skip => continue,
+                    AtomicAddrAction::EmitMem { is_store: ms, reg: mr, .. } => {
+                        if !ms && mr < 31 {
+                            between_defs |= 1u32 << mr;
+                            if mr as u8 == pnum {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    AtomicAddrAction::Keep => {}
+                }
+                let ki = &insts[k];
+                if matches!(ki, MInst::Nop) {
+                    continue;
+                }
+                if is_vec_lit_barrier(ki) {
+                    break;
+                }
+                if let MInst::SlotAddr { dst: ad, slot, off } = *ki
+                    && ad == ptr
+                {
+                    if let Some(&sb) = mf.slot_offs.get(slot.index())
+                        && let Some(total) = (sb as i32).checked_add(off)
+                        && !crate::peep_a64::mem_imm_needs_scratch(size, total)
+                    {
+                        acts[k] = AtomicAddrAction::Skip;
+                        acts[i] = AtomicAddrAction::EmitMem { is_store, reg: reg_n, size, base: SP, off: total };
+                        any = true;
+                    }
+                    break;
+                }
+                if let MInst::AddSubImm { dst: ad, is64: true, is_sub, lhs: base, imm12, shift12: false } = *ki
+                    && ad == ptr
+                    && base.is_phys()
+                {
+                    let bn = base.phys_num();
+                    let base_ok = bn == 31 || (bn < 31 && (between_defs & (1u32 << bn)) == 0);
+                    let delta = if is_sub { -(imm12 as i32) } else { imm12 as i32 };
+                    if base_ok
+                        && (bn != 31 || delta >= 0)
+                        && !crate::peep_a64::mem_imm_needs_scratch(size, delta)
+                    {
+                        acts[k] = AtomicAddrAction::Skip;
+                        acts[i] = AtomicAddrAction::EmitMem { is_store, reg: reg_n, size, base: bn as u32, off: delta };
+                        any = true;
+                    }
+                    break;
+                }
+                if inst_touches_gpr(ki, pnum) {
+                    break;
+                }
+                crate::peep_a64::for_each_phys_def(ki, |r, is_gpr| {
+                    if is_gpr && r < 31 {
+                        between_defs |= 1u32 << r;
+                    }
+                });
+                if crate::peep_a64::inst_clobbers_scratch_gpr(ki, &mf.slot_offs) {
+                    between_defs |= (1u32 << 15) | (1u32 << 16) | (1u32 << 17);
+                    if (15..=17).contains(&pnum) {
+                        break;
+                    }
+                }
+            }
+        }
+        plan.push(if any { acts } else { Vec::new() });
+    }
+    plan
+}
+
 fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut EmitScratch) -> Option<NativeFn> {
     let nb = mf.blocks.len();
     let est_words = mf.blocks.iter().map(|b| b.insts.len()).sum::<usize>() + 16;
@@ -3147,6 +3364,7 @@ fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut Em
     };
 
     let vec_lit_plan = plan_vec_lit_fusions_a64(mf);
+    let atomic_addr_plan = plan_atomic_addr_fusions_a64(mf);
 
     for _round in 0..4 {
         let mut em = Emitter::new(est_words + relaxed.len() * 3 + hot_to_cold_stubs.len() + cold_to_hot_stubs.len() + 4, target);
@@ -3269,6 +3487,22 @@ fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut Em
             while ii < blk.insts.len() {
                 let key = (bi as u32, ii as u32);
                 let is_rel = !relaxed.is_empty() && relaxed.binary_search(&key).is_ok();
+                if let Some(a_acts) = atomic_addr_plan.get(bi)
+                    && let Some(&a_act) = a_acts.get(ii)
+                {
+                    match a_act {
+                        AtomicAddrAction::Skip => {
+                            ii += 1;
+                            continue;
+                        }
+                        AtomicAddrAction::EmitMem { is_store, reg, size, base, off } => {
+                            em.emit_mem_imm(is_store, reg, size, base, off);
+                            ii += 1;
+                            continue;
+                        }
+                        AtomicAddrAction::Keep => {}
+                    }
+                }
                 if let Some(acts) = vec_lit_plan.get(bi)
                     && let Some(&act) = acts.get(ii)
                 {
@@ -10923,6 +11157,78 @@ pub(crate) mod tests {
             want[..8].copy_from_slice(&(lo_a ^ lo_b ^ 0 ^ lo_d).to_le_bytes());
             want[8..].copy_from_slice(&(hi_a ^ hi_b ^ hi_c ^ 0).to_le_bytes());
             assert_eq!(got, want, "interleaved + shared-movimm32 ldr q must execute bit-exact!");
+        }
+    }
+
+    #[test]
+    fn wave136_atomic_relaxed_slotaddr_and_addimm_sp_forwarding_live_jit() {
+        use crate::ir::{AtomicOrd, Ty};
+        use crate::isel::{MBlock, MemSize};
+        let (x0, x1, x9, x10, x16) =
+            (VReg::phys(0), VReg::phys(1), VReg::phys(9), VReg::phys(10), VReg::phys(16));
+
+        // 1. Exact `pgo_dispatch` `black_box(acc)` shape (`#4118`):
+        //    `str x0, [sp, #0x20]; add x16, sp, #0x20; ldr x0, [x16]` -> `str x0, [sp, #0x20]; ldr x0, [sp, #0x20]`!
+        // 2. Relaxed atomic field load/store:
+        //    `add x9, x1, #0x18; ldr x10, [x9]` -> `ldr x10, [x1, #0x18]`
+        //    `add x9, x1, #0x20; str x0, [x9]`  -> `str x0, [x1, #0x20]`
+        let mut mf = MFunc::test_new(vec![MBlock::test_new(
+            vec![
+                MInst::StrSlot { src: x0, size: MemSize::U64, slot: SlotId(0), off: 0 },
+                MInst::SlotAddr { dst: x16, slot: SlotId(0), off: 0 },
+                MInst::AtomicLoad { dst: x0, ty: Ty::I64, ord: AtomicOrd::Relaxed, ptr: x16 },
+                MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x1, imm12: 0x18, shift12: false },
+                MInst::AtomicLoad { dst: x10, ty: Ty::I64, ord: AtomicOrd::Relaxed, ptr: x9 },
+                MInst::AluShift {
+                    dst: x0,
+                    is64: true,
+                    op: crate::isel::AluOp::Add,
+                    lhs: x0,
+                    rhs: x10,
+                    shift: crate::isel::ShiftKind::Lsl,
+                    amt: 0,
+                },
+                MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x1, imm12: 0x20, shift12: false },
+                MInst::AtomicStore { ty: Ty::I64, ord: AtomicOrd::Relaxed, ptr: x9, val: x0 },
+                MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+            ],
+            vec![],
+        )]);
+        mf.slots = vec![(8, 8, false)];
+        mf.slot_offs = vec![32];
+        mf.local_bytes = 48;
+        mf.frame_bytes = 48;
+        let nf = emit_mfunc_for_target(&mf, A64Target::Macos).expect("emit atomic addr fusion");
+        // Verify ZERO `add x16, sp, #imm` (`0x9100_03F0`) or `add x9, x1, #imm` (`0x9100_0029`) remain!
+        let add_sp_t0 = nf.words.iter().filter(|&&w| (w & 0xFFC0_03FF) == 0x9100_03F0).count();
+        let add_x1_x9 = nf.words.iter().filter(|&&w| (w & 0xFFC0_03FF) == 0x9100_0029).count();
+        assert_eq!(add_sp_t0, 0, "SlotAddr(x16)+AtomicLoad must fuse to [sp, #32]: {:#x?}", nf.words);
+        assert_eq!(add_x1_x9, 0, "AddSubImm(x9)+AtomicLoad/Store must fuse to [x1, #off]: {:#x?}", nf.words);
+
+        // Negative guard: live-after `ptr` (`x9` returned in `x1`) MUST NOT drop `AddSubImm(x9, x0, 8)`!
+        let mf_neg = MFunc::test_new(vec![MBlock::test_new(
+            vec![
+                MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x0, imm12: 8, shift12: false },
+                MInst::AtomicLoad { dst: x10, ty: Ty::I64, ord: AtomicOrd::Relaxed, ptr: x9 },
+                MInst::Mov { dst: x0, src: x9, class: RegClass::Gpr },
+                MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+            ],
+            vec![],
+        )]);
+        let nf_neg = emit_mfunc_for_target(&mf_neg, A64Target::Macos).expect("emit neg guard");
+        let kept_add = nf_neg.words.iter().filter(|&&w| (w & 0xFFC0_03FF) == 0x9100_0009).count();
+        assert_eq!(kept_add, 1, "live-after ptr must preserve AddSubImm: {:#x?}", nf_neg.words);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let jit = load_native_jit(vec![("_w136_atomic_sp", nf)]);
+            let func: extern "C" fn(u64, *mut u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w136_atomic_sp")).unwrap() as usize) };
+            let mut buf = [0u64; 6];
+            buf[3] = 100; // offset 0x18
+            let got = func(42, buf.as_mut_ptr());
+            assert_eq!(got, 142, "fused SP-base black_box + relaxed atomic field load must be bit-exact!");
+            assert_eq!(buf[4], 142, "fused relaxed atomic field store [x1, #0x20] must write buf[4]!");
         }
     }
 }

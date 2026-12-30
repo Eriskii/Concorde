@@ -691,6 +691,7 @@ pub(crate) fn back(
     };
     let n_sig = sig.len() + sess.sig_consts.len();
     sess.check_sig_consts(&mut p.tcx, sig);
+    let inc_sig_consts = capture_inc.then(|| std::sync::Arc::clone(&sess.sig_consts));
     fingerprint("signature consts", &p.tcx, &p.sworld, std::iter::empty());
     // `std`/registry bodies the eager check skipped are checked when lowering first reaches them (`OnDemand`), over
     // the interner as lowering starts from it (frozen so every shard shares its prefix).
@@ -1087,6 +1088,8 @@ pub(crate) fn back(
             let cname = crate::inc::crate_name_for_cfg(cfg);
             let slim_in = inc_verdicts.take().map(|v| (std::mem::take(&mut keep_alive), v, prior.take()));
             let od_ref = inc_od.as_deref();
+            let empty_sig_consts = concorde_cpu::FxMap::default();
+            let sig_consts_ref = inc_sig_consts.as_deref().unwrap_or(&empty_sig_consts);
             struct SendSlimMod(ModuleBuf);
             // SAFETY: Constructed solely on `MetalContext::host_only()` (pure CPU `Vec` storage, no Metal pointers)
             // and moved whole into one scoped thread.
@@ -1154,7 +1157,7 @@ pub(crate) fn back(
                                     })
                                     .collect();
                                 let empty_tcx = concorde_ty::solve_cpu::Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
-                                if concorde_check::inc_pack::CheckedPack::save_parts(
+                                if concorde_check::inc_pack::CheckedPack::save_parts_with_sig_consts(
                                     &cp,
                                     target_triple,
                                     stamps_ref,
@@ -1162,6 +1165,7 @@ pub(crate) fn back(
                                     sworld_ref,
                                     &empty_tcx,
                                     &entries,
+                                    sig_consts_ref,
                                     next_cl,
                                 )
                                 .is_ok()
@@ -1280,7 +1284,8 @@ pub(crate) fn back(
                 pack_tcx,
                 typed_vec,
                 verdicts,
-            );
+            )
+            .with_sig_consts(inc_sig_consts.unwrap_or_default());
             checked_pack.next_closure_def = checked_pack.next_closure_def.max(max_cl);
             let jit = cfg.jit_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take()).map(|s| s.0);
             let patch_map =

@@ -1685,13 +1685,41 @@ pub fn estimate_branch_probs_with_profile_and_names(
             Terminator::Switch { cases, default, .. } => {
                 let mut hot_cnt = 0u32;
                 let mut cold_cnt = 0u32;
+                let mut pgo_hot_sum = 0u64;
+                let mut any_pgo_arm = false;
+                let arm_pgo_w = |ti: usize| -> u64 {
+                    if is_cold[ti] {
+                        return 0;
+                    }
+                    let explicit = fn_prof.and_then(|fp| fp.block_count(ti as u32)).unwrap_or(0);
+                    let inferred = inferred_prof
+                        .as_ref()
+                        .and_then(|inf| inf.block_weights.get(ti).copied())
+                        .unwrap_or(0);
+                    explicit.max(inferred)
+                };
                 if default.index() < n && rpo_pos[default.index()] > u_pos {
-                    if is_cold[default.index()] { cold_cnt += 1; } else { hot_cnt += 1; }
+                    let di = default.index();
+                    if is_cold[di] {
+                        cold_cnt += 1;
+                    } else {
+                        hot_cnt += 1;
+                        let w = arm_pgo_w(di);
+                        any_pgo_arm |= w > 0;
+                        pgo_hot_sum = pgo_hot_sum.saturating_add(w.max(1));
+                    }
                 }
                 for &(_, tb) in cases {
                     let ti = tb.index();
                     if ti < n && rpo_pos[ti] > u_pos {
-                        if is_cold[ti] { cold_cnt += 1; } else { hot_cnt += 1; }
+                        if is_cold[ti] {
+                            cold_cnt += 1;
+                        } else {
+                            hot_cnt += 1;
+                            let w = arm_pgo_w(ti);
+                            any_pgo_arm |= w > 0;
+                            pgo_hot_sum = pgo_hot_sum.saturating_add(w.max(1));
+                        }
                     }
                 }
                 let cold_share = if cold_cnt > 0 { (fu / 100).max(1) } else { 0 };
@@ -1700,7 +1728,14 @@ pub fn estimate_branch_probs_with_profile_and_names(
                 let add_sw = |dag: &mut [u32], tb: BlockId| {
                     let ti = tb.index();
                     if ti < n && rpo_pos[ti] > u_pos {
-                        let s = if is_cold[ti] { cold_share } else { hot_share };
+                        let s = if is_cold[ti] {
+                            cold_share
+                        } else if any_pgo_arm && pgo_hot_sum > 0 {
+                            let w = arm_pgo_w(ti).max(1);
+                            ((u64::from(rem) * w) / pgo_hot_sum).max(1) as u32
+                        } else {
+                            hot_share
+                        };
                         dag[ti] = dag[ti].saturating_add(s);
                     }
                 };
@@ -12513,5 +12548,66 @@ mod tests {
         assert!(with_pgo.pinned_callee_slot(4).is_some(), "hot cluster must win x28 under PGO");
         assert!(with_pgo.pinned_callee_slot(5).is_some(), "hot leaf must win x28 under PGO");
         assert!(with_pgo.pinned_callee_slot(1).is_none(), "cold cluster must yield x28 to hot cluster");
+    }
+
+    #[test]
+    fn wave136_pgo_switch_dag_freq_weights_hot_arm_over_cold_arms() {
+        use crate::ir::{AbiReg, CallInfo, CallTarget, Inst, SsaFn, Terminator, Ty};
+        use crate::pgo_profile::{CallEdgeProfile, FLAG_SAMPLE_BASED, FuncProfile, ProfileData};
+
+        let fn_names: Vec<Box<str>> = vec!["_switch_fn".into(), "_hot_case_callee".into()];
+        let mut f = SsaFn::new(0, fn_names[0].to_string());
+        let b0 = f.new_block();
+        let b_cold0 = f.new_block();
+        let b_hot = f.new_block();
+        let b_cold1 = f.new_block();
+        let tag = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        let rh = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::Switch {
+            ty: Ty::I64,
+            val: tag,
+            cases: vec![(0, b_cold0), (1, b_hot), (2, b_cold1)],
+            default: b_cold0,
+        };
+        f.blocks[b_cold0.index()].insts.push(Inst::Const { dst: c0, ty: Ty::I64, val: 0 });
+        f.blocks[b_cold0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        f.blocks[b_hot.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: Vec::new(),
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, rh)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_hot.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rh)]);
+        f.blocks[b_cold1.index()].insts.push(Inst::Const { dst: c1, ty: Ty::I64, val: 2 });
+        f.blocks[b_cold1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c1)]);
+        f.verify().unwrap();
+
+        let mut prof = ProfileData::new();
+        prof.flags = FLAG_SAMPLE_BASED;
+        let mut fp = FuncProfile::new("switch_fn");
+        fp.total_samples = 200;
+        fp.entry_count = 200;
+        fp.call_edges.push(CallEdgeProfile {
+            callsite_bb: u32::MAX,
+            callee_hash: crate::pgo_profile::fn_name_hash("hot_case_callee"),
+            callee_name: "hot_case_callee".into(),
+            count: 180,
+            is_indirect: false,
+        });
+        prof.add_func(fp);
+        prof.finalize();
+
+        let bpi = estimate_branch_probs_with_profile_and_names(&f, Some(&prof), &fn_names, &[]);
+        assert!(
+            bpi.block_freq(b_hot) > bpi.block_freq(b_cold0).saturating_mul(10),
+            "PGO Switch arm with 180 samples must have >10x freq of unprofiled arms (hot={}, cold0={}, cold1={})",
+            bpi.block_freq(b_hot),
+            bpi.block_freq(b_cold0),
+            bpi.block_freq(b_cold1)
+        );
     }
 }

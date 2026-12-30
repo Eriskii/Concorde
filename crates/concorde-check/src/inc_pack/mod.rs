@@ -16,6 +16,7 @@ mod reparse;
 #[cfg(test)]
 mod tests;
 
+pub use codec::{decode_sig_consts_blob, encode_sig_consts_blob};
 pub use reparse::closure_subtree_hash;
 
 use crate::ast::Body;
@@ -31,13 +32,13 @@ use concorde_ty::consts::ty;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// Binary magic bytes identifying a `CheckedPack` payload.
 pub const PACK_MAGIC: [u8; 6] = *b"CCKP\x00\x01";
-/// Binary schema version for [`CheckedPack`] (`v3`: parallel 4-section bulk-LE layout with explicit enum discriminants).
-pub const PACK_VERSION: u32 = 3;
+/// Binary schema version for [`CheckedPack`] (`v4`: parallel 5-section bulk-LE layout with `sig_consts` persistence).
+pub const PACK_VERSION: u32 = 4;
 
 /// Failure mode returned by [`CheckedPack::recheck_reparsed_body`].
 #[derive(Clone, Debug)]
@@ -81,6 +82,9 @@ pub struct CheckedPack {
     pub tcx: Tcx,
     pub entries: Vec<CheckedEntry>,
     pub by_def: FxMap<u32, usize>,
+    /// Checked anonymous consts of item signatures (`(owner_def, header_node) -> Arc<TypedBody>`), matching
+    /// [`crate::session::Session::sig_consts`].
+    pub sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>,
     lang: OnceLock<Lang>,
     sym_by_name: OnceLock<FxMap<String, u32>>,
 }
@@ -180,9 +184,35 @@ impl CheckedPack {
             tcx,
             entries,
             by_def,
+            sig_consts: Arc::default(),
             lang: OnceLock::new(),
             sym_by_name: OnceLock::new(),
         }
+    }
+
+    /// Attaches checked signature anonymous consts (`Session::sig_consts`) to this pack, updating
+    /// `next_closure_def` for any closure stand-in DefIds inside those const bodies.
+    pub fn with_sig_consts(mut self, sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>) -> Self {
+        self.set_sig_consts(sig_consts);
+        self
+    }
+
+    /// Replaces the checked signature anonymous consts stored in this pack, advancing `next_closure_def` past any
+    /// closure stand-in DefIds present inside them.
+    pub fn set_sig_consts(&mut self, sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>) {
+        let mut next = self.next_closure_def.max(self.prefix_defs);
+        for tb in sig_consts.values() {
+            for cl in &tb.closures {
+                if cl.def != crate::ast::NONE && cl.def >= next {
+                    next = cl.def + 1;
+                }
+            }
+        }
+        if next > self.prefix_defs {
+            crate::closure::note_closures_used(next - self.prefix_defs);
+        }
+        self.next_closure_def = next;
+        self.sig_consts = sig_consts;
     }
 
     /// Constructs a [`CheckedPack`] from already-decoded raw components (used by [`crate::world_store`]).
@@ -208,6 +238,7 @@ impl CheckedPack {
             tcx,
             entries,
             by_def,
+            sig_consts: Arc::default(),
             lang: OnceLock::new(),
             sym_by_name: OnceLock::new(),
         }
@@ -262,8 +293,34 @@ impl CheckedPack {
         entries: &[CheckedEntry],
         next_closure_def: u32,
     ) -> Result<(), String> {
+        let empty = FxMap::default();
+        Self::save_parts_with_sig_consts(path, target, crates, facts, world, tcx, entries, &empty, next_closure_def)
+    }
+
+    /// Atomically serializes and writes a pack directly from borrowed tables, entries, and checked signature consts
+    /// (`Session::sig_consts`) with zero cloning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_parts_with_sig_consts(
+        path: impl AsRef<Path>,
+        target: &str,
+        crates: &[CrateStamp],
+        facts: &Facts,
+        world: &World,
+        tcx: &Tcx,
+        entries: &[CheckedEntry],
+        sig_consts: &FxMap<(u32, u32), Arc<TypedBody>>,
+        next_closure_def: u32,
+    ) -> Result<(), String> {
         let prefix_defs = world.defs.len() as u32;
-        let bytes = codec::encode_pack_parts(target, crates, prefix_defs, next_closure_def, facts, world, tcx, entries);
+        let mut next = next_closure_def.max(prefix_defs);
+        for tb in sig_consts.values() {
+            for cl in &tb.closures {
+                if cl.def != crate::ast::NONE && cl.def >= next {
+                    next = cl.def + 1;
+                }
+            }
+        }
+        let bytes = codec::encode_pack_parts(target, crates, prefix_defs, next, facts, world, tcx, entries, sig_consts);
         Self::save_bytes(path.as_ref(), &bytes)
     }
 

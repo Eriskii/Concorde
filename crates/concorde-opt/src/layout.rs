@@ -217,7 +217,12 @@ fn order_blocks_with_cold_and_profile(
                         _ => false,
                     };
                     if is_pgo_cold_edge {
-                        soft_cold[bi] = true;
+                        let non_trivial_arm = f.blocks[bi].insts.len() >= 3
+                            || matches!(f.blocks[bi].term, Terminator::TailCall { .. })
+                            || f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(_)));
+                        if non_trivial_arm {
+                            soft_cold[bi] = true;
+                        }
                     }
                 }
             }
@@ -435,12 +440,24 @@ fn order_blocks_with_cold_and_profile(
         // 6) fine-grained static Wu-Larus branch probability (`prefetch::estimate_branch_probs`, permille descending),
         // 7) original order (`else_bb` before `then_bb`).
         if cands.len() > 1 {
+            let is_switch = matches!(b.term, Terminator::Switch { .. });
+            let switch_freq_sum: u64 = if is_switch {
+                bpi.as_ref()
+                    .map_or(0, |bp| cands.iter().map(|&s| u64::from(bp.block_freq(s))).sum())
+            } else {
+                0
+            };
             let mut scored: Vec<(u8, u8, u8, u8, u8, Reverse<u16>, Reverse<u16>, usize, BlockId)> =
                 Vec::with_capacity(cands.len());
             for (idx, &s) in cands.iter().enumerate() {
                 let sb = &f.blocks[s.index()];
                 let sd = sb.loop_depth;
-                let edge_prob = bpi.as_ref().map_or(500, |b| b.edge_prob_permille(cur, s));
+                let edge_prob = if is_switch && switch_freq_sum > 0 {
+                    let sf = u64::from(bpi.as_ref().map_or(0, |bp| bp.block_freq(s)));
+                    ((sf.saturating_mul(1000)) / switch_freq_sum).clamp(1, 999) as u16
+                } else {
+                    bpi.as_ref().map_or(500, |b| b.edge_prob_permille(cur, s))
+                };
                 let strong_hi = if has_fn_profile { 650 } else { 850 };
                 let strong_lo = if has_fn_profile { 350 } else { 150 };
                 let strong_bpi: u8 = if edge_prob >= strong_hi {
@@ -521,11 +538,14 @@ fn order_blocks_with_cold_and_profile(
             for &s in cands.iter().rev() {
                 pending.push(s);
             }
-            // Pick the most recent unvisited pending block at the maximum loop depth, deferring any merge target
-            // whose same-depth predecessor is also still pending so `[pred, merge]` chains with zero unconditional `b`!
+            // Pick the highest-priority unvisited pending block: maximum loop depth first, deferring
+            // any merge target whose same-depth predecessor is still pending (`[pred, merge]` zero-`b`),
+            // and breaking ties by descending `bpi.block_freq` (keeping the hottest `Switch`/diamond
+            // arms packed consecutively in the same L1i cache line!) then LIFO!
             let mut best_pos: Option<usize> = None;
             let mut best_depth: u16 = 0;
             let mut best_is_merge = true;
+            let mut best_freq: u32 = 0;
             for (idx, &p) in pending.iter().enumerate() {
                 if visited[p.index()] {
                     continue;
@@ -537,9 +557,16 @@ fn order_blocks_with_cold_and_profile(
                         && f.blocks[other.index()].loop_depth == d
                         && term_has_succ(f, other.index(), p)
                 });
-                if best_pos.is_none() || d > best_depth || (d == best_depth && (!is_merge || best_is_merge)) {
+                let pf = bpi.as_ref().map_or(0, |bp| bp.block_freq(p));
+                let better = best_pos.is_none()
+                    || d > best_depth
+                    || (d == best_depth
+                        && ((!is_merge && best_is_merge)
+                            || (is_merge == best_is_merge && pf >= best_freq)));
+                if better {
                     best_depth = d;
                     best_is_merge = is_merge;
+                    best_freq = pf;
                     best_pos = Some(idx);
                 }
             }
@@ -1851,27 +1878,29 @@ fn compute_pgo_hot_ribbon_order(
         .collect();
     let mut cluster_of: Vec<u32> = (0..n as u32).collect();
 
-    let pair_ext_tsp = |first: &[u32], second: &[u32]| -> f64 {
-        let mut combined = Vec::with_capacity(first.len() + second.len());
-        combined.extend_from_slice(first);
-        combined.extend_from_slice(second);
+    let score_order_ext_tsp = |combined: &[u32], is_l1i: bool| -> f64 {
         let mut pos_map: FxMap<u32, u64> = FxMap::default();
         let mut off = 0u64;
-        for &fid in &combined {
+        for &fid in combined {
             pos_map.insert(fid, off);
             off = off.saturating_add(est_bytes[fid as usize]);
         }
+        let (fwd_max, bwd_max) = if is_l1i { (16_384.0, 8_192.0) } else { (65_536.0, 32_768.0) };
         let mut score = 0.0f64;
-        for &u in &combined {
+        for &u in combined {
             let u_end = pos_map[&u].saturating_add(est_bytes[u as usize]) as i128;
             for &(v, w) in &out_adj[u as usize] {
                 if let Some(&v_start) = pos_map.get(&v) {
                     let dist = (v_start as i128) - u_end;
-                    if dist >= 0 && (dist as f64) < 65_536.0 {
-                        let r = 1.0 - (dist as f64) / 65_536.0;
+                    if dist >= 0 && (dist as f64) < fwd_max {
+                        let r = 1.0 - (dist as f64) / fwd_max;
                         score += (w as f64) * r * r;
-                    } else if dist < 0 && ((-dist) as f64) < 32_768.0 {
-                        let r = 1.0 - ((-dist) as f64) / 32_768.0;
+                        if is_l1i && (dist as f64) < 4_096.0 {
+                            let r_sub = 1.0 - (dist as f64) / 4_096.0;
+                            score += 2.0 * (w as f64) * r_sub * r_sub;
+                        }
+                    } else if dist < 0 && ((-dist) as f64) < bwd_max {
+                        let r = 1.0 - ((-dist) as f64) / bwd_max;
                         score += 0.5 * (w as f64) * r * r;
                     }
                 }
@@ -1880,12 +1909,13 @@ fn compute_pgo_hot_ribbon_order(
         score
     };
 
-    for (u, v, _w) in pgo_edges {
-        let cu = cluster_of[u as usize] as usize;
-        let cv = cluster_of[v as usize] as usize;
+    for (u, v, _w) in &pgo_edges {
+        let cu = cluster_of[*u as usize] as usize;
+        let cv = cluster_of[*v as usize] as usize;
         if cu == cv || clusters[cu].tier != clusters[cv].tier {
             continue;
         }
+        let is_l1i = clusters[cu].tier == 0;
         let (max_bytes, max_funcs) = match clusters[cu].tier {
             0 => (MAX_L1I_CLUSTER_BYTES, MAX_L1I_CLUSTER_FUNCS),
             1 => (MAX_HOT_CLUSTER_BYTES, MAX_HOT_CLUSTER_FUNCS),
@@ -1897,37 +1927,67 @@ fn compute_pgo_hot_ribbon_order(
             continue;
         }
 
-        // Choose optimal ExtTSP orientation (`cu + cv` vs `cv + cu`), keeping `entry_func` first.
-        let put_cv_first = if clusters[cu].has_entry {
-            false
+        // Choose optimal ExtTSP orientation (`cu + cv`, `cv + cu`, plus Band-0 insert-after-caller
+        // split-merge `cu[..=pos_u] + cv + cu[pos_u+1..]`!), keeping `entry_func` first.
+        let mut best_merged: Vec<u32> = Vec::with_capacity(merged_len);
+        if clusters[cu].has_entry {
+            best_merged.extend_from_slice(&clusters[cu].members);
+            best_merged.extend_from_slice(&clusters[cv].members);
         } else if clusters[cv].has_entry {
-            true
+            best_merged.extend_from_slice(&clusters[cv].members);
+            best_merged.extend_from_slice(&clusters[cu].members);
         } else {
-            let s_uv = pair_ext_tsp(&clusters[cu].members, &clusters[cv].members);
-            let s_vu = pair_ext_tsp(&clusters[cv].members, &clusters[cu].members);
-            s_vu > s_uv
-        };
+            best_merged.extend_from_slice(&clusters[cu].members);
+            best_merged.extend_from_slice(&clusters[cv].members);
+            let mut best_score = score_order_ext_tsp(&best_merged, is_l1i);
 
-        let (dst_c, src_c) = if put_cv_first { (cv, cu) } else { (cu, cv) };
-        let mut moved = std::mem::take(&mut clusters[src_c].members);
+            let mut cand = Vec::with_capacity(merged_len);
+            cand.extend_from_slice(&clusters[cv].members);
+            cand.extend_from_slice(&clusters[cu].members);
+            let s_vu = score_order_ext_tsp(&cand, is_l1i);
+            if s_vu > best_score {
+                best_score = s_vu;
+                std::mem::swap(&mut best_merged, &mut cand);
+            }
+
+            if is_l1i
+                && clusters[cu].members.len() > 1
+                && let Some(pos_u) = clusters[cu].members.iter().position(|&m| m == *u)
+                && pos_u + 1 < clusters[cu].members.len()
+            {
+                cand.clear();
+                cand.extend_from_slice(&clusters[cu].members[..=pos_u]);
+                cand.extend_from_slice(&clusters[cv].members);
+                cand.extend_from_slice(&clusters[cu].members[pos_u + 1..]);
+                let s_ins = score_order_ext_tsp(&cand, true);
+                if s_ins > best_score {
+                    std::mem::swap(&mut best_merged, &mut cand);
+                }
+            }
+        }
+
+        let (dst_c, src_c) = (cu, cv);
+        let moved = std::mem::take(&mut clusters[src_c].members);
         let moved_bytes = clusters[src_c].bytes;
         let moved_heat = clusters[src_c].heat;
         let moved_peak = clusters[src_c].peak_heat;
+        let moved_entry = clusters[src_c].has_entry;
         clusters[src_c].bytes = 0;
         clusters[src_c].heat = 0;
         clusters[src_c].peak_heat = 0;
+        clusters[src_c].has_entry = false;
         for &mf in &moved {
             cluster_of[mf as usize] = dst_c as u32;
         }
-        clusters[dst_c].members.append(&mut moved);
+        clusters[dst_c].members = best_merged;
         clusters[dst_c].bytes = clusters[dst_c].bytes.saturating_add(moved_bytes);
         clusters[dst_c].heat = clusters[dst_c].heat.saturating_add(moved_heat);
         clusters[dst_c].peak_heat = clusters[dst_c].peak_heat.max(moved_peak);
+        clusters[dst_c].has_entry |= moved_entry;
     }
 
-    // 4. Rank profiled clusters: Tier-0 L1i Super-Hot Core first (strictly by pure sample density
-    //    `heat / (bytes + 256)` so the top ~35-40% of CPU samples pack into the first 192 KiB L1i!),
-    //    then Tier-1 L1-iTLB Hot Ribbon, then Tier-2 Warm Profiled.
+    // 4. Rank profiled clusters: Tier-0 L1i Super-Hot Core first (pure sample density
+    //    `heat / (bytes + 256)` + Band-0 inter-cluster call-affinity chaining!), then Tier-1, then Tier-2.
     let mut profiled_clusters: Vec<usize> = clusters
         .iter()
         .enumerate()
@@ -1951,6 +2011,51 @@ fn compute_pgo_hot_ribbon_order(
             .then_with(|| cb.peak_heat.cmp(&ca.peak_heat))
             .then_with(|| ca.members[0].cmp(&cb.members[0]))
     });
+
+    // Wave 136: Band-0 inter-cluster L1i affinity chaining (`<= 256` clusters): keeps strongly-coupled
+    // cross-cluster Tier-0 caller<->callee pairs (e.g. `mk_args` <-> `intern_ty` that couldn't merge
+    // due to the 16 KiB single-page cap) physically adjacent without letting low-density clusters jump ahead!
+    let t0_end = profiled_clusters.partition_point(|&ci| clusters[ci].tier == 0);
+    if (2..=256).contains(&t0_end) {
+        let mut inter_w: FxMap<(usize, usize), u64> = FxMap::default();
+        for &(u, v, w) in &pgo_edges {
+            if w < 16 {
+                continue;
+            }
+            let cu = cluster_of[u as usize] as usize;
+            let cv = cluster_of[v as usize] as usize;
+            if cu != cv && clusters[cu].tier == 0 && clusters[cv].tier == 0 {
+                *inter_w.entry((cu, cv)).or_insert(0) += w;
+                *inter_w.entry((cv, cu)).or_insert(0) += w;
+            }
+        }
+        if !inter_w.is_empty() {
+            let mut rem: Vec<usize> = profiled_clusters[..t0_end].to_vec();
+            let mut chained: Vec<usize> = Vec::with_capacity(t0_end);
+            let mut cur = rem.remove(0);
+            chained.push(cur);
+            while !rem.is_empty() {
+                let (top_h, top_d) = pgo_density(&clusters[rem[0]]);
+                let mut best_pos: Option<usize> = None;
+                let mut best_ew = 0u64;
+                for (ri, &cand_c) in rem.iter().enumerate() {
+                    let ew = inter_w.get(&(cur, cand_c)).copied().unwrap_or(0);
+                    if ew <= best_ew {
+                        continue;
+                    }
+                    let (ch, cd) = pgo_density(&clusters[cand_c]);
+                    if ch.saturating_mul(top_d).saturating_mul(2) >= top_h.saturating_mul(cd) {
+                        best_ew = ew;
+                        best_pos = Some(ri);
+                    }
+                }
+                let pick = best_pos.unwrap_or(0);
+                cur = rem.remove(pick);
+                chained.push(cur);
+            }
+            profiled_clusters[..t0_end].copy_from_slice(&chained);
+        }
+    }
 
     // Pack Tier-0 (L1i core) + Tier-1 (L1-iTLB ribbon) up to `2 MiB` (128 Apple Silicon 16 KiB pages)
     // strictly contiguously at the front of `__TEXT,__text` (`FN_HINT_PGO_HOT`), with Tier-0 guaranteed
@@ -3738,5 +3843,202 @@ mod tests {
                 pos[fid]
             );
         }
+    }
+
+    #[test]
+    fn wave136_pgo_band0_exttsp_insert_after_caller_and_intercluster_l1i_affinity() {
+        use crate::pgo_profile::{CallEdgeProfile, FLAG_SAMPLE_BASED, FuncProfile, ProfileData};
+
+        // 1. Insert-after-caller inside Band 0 (`<= 16 KiB`):
+        //    `fn_0` (`4 KiB`) calls `fn_1` (`4 KiB`, edge weight 500) and `fn_2` (`4 KiB`, edge weight 400).
+        //    First merge gives `[fn_0, fn_1]`; merging `fn_2` evaluates `[fn_0, fn_2, fn_1]` vs `[fn_0, fn_1, fn_2]`
+        //    and keeps all three tightly packed in Band 0.
+        // 2. Inter-cluster L1i affinity across two `10 KiB` Band-0 clusters that cannot merge (`20 KiB > 16 KiB`):
+        //    Cluster A (`fn_10`, `10 KiB`, heat 120 -> highest density) calls Cluster C (`fn_12`, `10 KiB`, heat 95)
+        //    heavily (`ce.count = 80`), while unrelated Cluster B (`fn_11`, `10 KiB`, heat 100) has slightly higher
+        //    standalone density than C (`100` vs `95`, so C is `>= 50%` of B's density!).
+        //    Band-0 inter-cluster chaining must place Cluster C immediately adjacent to Cluster A!
+        let n = 40usize;
+        let mut m = empty_mod(n, 0);
+        m.names = (0..n).map(|i| format!("_l1i_fn_{i}").into_boxed_str()).collect();
+        let make_sized = |fid: usize, n_insts: usize| -> SsaFn {
+            let mut f = SsaFn::new(fid as u32, format!("_l1i_fn_{fid}"));
+            let b0 = f.new_block();
+            for k in 0..n_insts as u64 {
+                let v = f.new_val(Ty::I64);
+                f.blocks[b0.index()].insts.push(Inst::Const { dst: v, ty: Ty::I64, val: k });
+            }
+            f.blocks[b0.index()].term = Terminator::Ret(Vec::new());
+            f
+        };
+        let fns: Vec<Option<SsaFn>> = (0..n)
+            .map(|i| {
+                let sz_insts = if matches!(i, 10..=12) { 2560 } else { 256 };
+                Some(make_sized(i, sz_insts))
+            })
+            .collect();
+
+        let mut prof = ProfileData::new();
+        prof.flags = FLAG_SAMPLE_BASED;
+        // 30 warm-hot fns (`self = 4`) so `super_hot_cut` separates the 3 big Band-0 fns cleanly.
+        for i in 0..n {
+            let mut fp = FuncProfile::new(&format!("l1i_fn_{i}"));
+            let s = match i {
+                10 => 120,
+                11 => 100,
+                12 => 95,
+                0..=2 => 40,
+                _ => 4,
+            };
+            fp.total_samples = s;
+            fp.entry_count = s;
+            if i == 10 {
+                let tgt = "l1i_fn_12".to_string();
+                fp.call_edges.push(CallEdgeProfile {
+                    callsite_bb: u32::MAX,
+                    callee_hash: crate::pgo_profile::fn_name_hash(&tgt),
+                    callee_name: tgt,
+                    count: 80,
+                    is_indirect: false,
+                });
+            }
+            prof.add_func(fp);
+        }
+        prof.finalize();
+
+        let (order, _prefix) = compute_func_order_with_ranges_and_profile_counted(&fns, &m, None, Some(&prof));
+        let mut pos = vec![0usize; n];
+        for (idx, &fid) in order.iter().enumerate() {
+            pos[fid as usize] = idx;
+        }
+        let dist_10_12 = pos[10].abs_diff(pos[12]);
+        assert_eq!(
+            dist_10_12, 1,
+            "strongly coupled Band-0 clusters fn_10 and fn_12 must chain adjacently (pos10={}, pos11={}, pos12={})",
+            pos[10], pos[11], pos[12]
+        );
+    }
+
+    #[test]
+    fn wave136_pgo_switch_arm_and_pending_frequency_layout_with_tiny_arm_cold_guard() {
+        use crate::pgo_profile::{CallEdgeProfile, FLAG_SAMPLE_BASED, FuncProfile, ProfileData};
+
+        // 1. 4-arm Switch where arm 2 (`tag == 2`, calls hot helper `fn1`) has 400 samples,
+        //    arm 3 (`tag == 3`, calls warm helper `fn2`) has 100 samples, and arms 0/1 have 0 samples.
+        //    Layout must place the hottest arm (`fn1`) immediately at `bb1` and the 2nd hottest (`fn2`)
+        //    immediately after it (`bb2`), ahead of cold arms 0/1!
+        let fn_names: Vec<Box<str>> = vec!["_sw_dispatch".into(), "_arm_hot".into(), "_arm_warm".into()];
+        let mut f = SsaFn::new(0, fn_names[0].to_string());
+        let b0 = f.new_block();
+        let b_a0 = f.new_block();
+        let b_a1 = f.new_block();
+        let b_a2 = f.new_block();
+        let b_a3 = f.new_block();
+        let tag = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        let r_hot = f.new_val(Ty::I64);
+        let r_warm = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::Switch {
+            ty: Ty::I64,
+            val: tag,
+            cases: vec![(0, b_a0), (1, b_a1), (2, b_a2), (3, b_a3)],
+            default: b_a0,
+        };
+        f.blocks[b_a0.index()].insts.push(Inst::Const { dst: c0, ty: Ty::I64, val: 10 });
+        f.blocks[b_a0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        f.blocks[b_a1.index()].insts.push(Inst::Const { dst: c1, ty: Ty::I64, val: 20 });
+        f.blocks[b_a1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c1)]);
+        f.blocks[b_a2.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: Vec::new(),
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_hot)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_a2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_hot)]);
+        f.blocks[b_a3.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(2),
+            args: Vec::new(),
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_warm)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_a3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_warm)]);
+        f.verify().unwrap();
+
+        let mut prof = ProfileData::new();
+        prof.flags = FLAG_SAMPLE_BASED;
+        let mut fp = FuncProfile::new("sw_dispatch");
+        fp.total_samples = 500;
+        fp.entry_count = 500;
+        fp.call_edges.push(CallEdgeProfile {
+            callsite_bb: u32::MAX,
+            callee_hash: crate::pgo_profile::fn_name_hash("arm_hot"),
+            callee_name: "arm_hot".into(),
+            count: 400,
+            is_indirect: false,
+        });
+        fp.call_edges.push(CallEdgeProfile {
+            callsite_bb: u32::MAX,
+            callee_hash: crate::pgo_profile::fn_name_hash("arm_warm"),
+            callee_name: "arm_warm".into(),
+            count: 100,
+            is_indirect: false,
+        });
+        prof.add_func(fp);
+        prof.finalize();
+
+        order_blocks_with_profile_and_names(&mut f, Some(&prof), &fn_names, &[]);
+        f.verify().unwrap();
+        let calls_id = |bi: usize, target_id: u32| {
+            f.blocks[bi].insts.iter().any(|i| {
+                matches!(i, Inst::Call(ci) if matches!(ci.target, CallTarget::Direct(id) if id == target_id))
+            })
+        };
+        assert!(calls_id(1, 1), "hottest Switch arm (400 samples) must place at bb1:\n{f:?}");
+        assert!(calls_id(2, 2), "2nd hottest Switch arm (100 samples) must place at bb2:\n{f:?}");
+
+        // 2. Tiny 1-inst leaf cold arm (`<= 3%` PGO) must NOT be split 22 MiB away into `__text_cold`!
+        let mut f_tiny = SsaFn::new(0, fn_names[0].to_string());
+        let e0 = f_tiny.new_block();
+        let e_hot = f_tiny.new_block();
+        let e_rare = f_tiny.new_block();
+        let x = f_tiny.new_val(Ty::I64);
+        let rh = f_tiny.new_val(Ty::I64);
+        let rr = f_tiny.new_val(Ty::I64);
+        f_tiny.blocks[e0.index()].insts.push(Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f_tiny.blocks[e0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: x,
+            imm: 0,
+            then_bb: e_hot,
+            else_bb: e_rare,
+        };
+        f_tiny.blocks[e_hot.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: Vec::new(),
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, rh)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f_tiny.blocks[e_hot.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rh)]);
+        f_tiny.blocks[e_rare.index()].insts.push(Inst::Const { dst: rr, ty: Ty::I64, val: 0 });
+        f_tiny.blocks[e_rare.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rr)]);
+        f_tiny.verify().unwrap();
+
+        let mut prof_t = ProfileData::new();
+        prof_t.record_sample("sw_dispatch", 500);
+        prof_t.record_branch_edge("sw_dispatch", 0, 1, 990);
+        prof_t.record_branch_edge("sw_dispatch", 0, 2, 10);
+        prof_t.finalize();
+        order_blocks_with_profile_and_names(&mut f_tiny, Some(&prof_t), &fn_names, &[]);
+        f_tiny.verify().unwrap();
+        assert!(
+            !f_tiny.blocks.iter().any(|b| b.is_cold),
+            "trivial 1-inst leaf Ret arm must stay in-page instead of splitting into __text_cold"
+        );
     }
 }

@@ -1246,16 +1246,27 @@ impl ProfileData {
             } else if w_e >= 3 && w_t == 0 && call_t && !unres_ind_t {
                 let pe = ((w_e as u128 * 1000) / (w_e.saturating_add(1) as u128)) as u16;
                 Some(1000u16.saturating_sub(pe.clamp(500, 995)))
-            } else if bi == 0 && caller_inclusive >= 8 {
-                // `Vec::push`-style entry guard: one arm is a call-free fast leaf (`!call_arm && !cold_arm`)
-                // while the sibling arm calls a slow helper with `0` or tiny (`< 10%`) samples!
-                if call_e && !call_t && !cold_t && !loop_e && w_e.saturating_mul(10) <= caller_inclusive {
-                    let eff_t = caller_inclusive.saturating_sub(w_e).max(1);
+            } else if f.blocks[bi].loop_depth == 0
+                && ((bi == 0 && caller_inclusive >= 8) || block_weights[bi] >= 12)
+            {
+                // `Vec::push` / `Sharded::lock` fast-vs-slow guard (entry OR dominated loop-depth-0
+                // block after an empty-slice early return): one arm is a call-free fast leaf
+                // (`!call_arm && !cold_arm`) while the sibling arm calls a slow helper with `<= 10%`
+                // of this block's propagated weight!
+                let ref_w = if bi == 0 { caller_inclusive.max(block_weights[0]) } else { block_weights[bi] };
+                if call_e && !call_t && !cold_t && !loop_e && !unres_ind_e && w_e.saturating_mul(10) <= ref_w {
+                    let eff_t = ref_w.saturating_sub(w_e).max(1);
                     let denom = eff_t.saturating_add(w_e.max(1));
                     let p = ((eff_t as u128 * 1000) / denom as u128) as u16;
                     Some(p.clamp(900, 995))
-                } else if call_t && !call_e && !cold_e && !loop_t && w_t.saturating_mul(10) <= caller_inclusive {
-                    let eff_e = caller_inclusive.saturating_sub(w_t).max(1);
+                } else if call_t
+                    && !call_e
+                    && !cold_e
+                    && !loop_t
+                    && !unres_ind_t
+                    && w_t.saturating_mul(10) <= ref_w
+                {
+                    let eff_e = ref_w.saturating_sub(w_t).max(1);
                     let denom = eff_e.saturating_add(w_t.max(1));
                     let pe = ((eff_e as u128 * 1000) / denom as u128) as u16;
                     Some(1000u16.saturating_sub(pe.clamp(900, 995)))
@@ -2028,5 +2039,86 @@ mod tests {
         let inf = prof_ind.infer_cfg_profile(&f_ind, &fn_names, &[]).expect("inferred");
         let p_fast = inf.cond_then_probs[b0.index()].expect("entry guard prob");
         assert!(p_fast >= 850, "unresolved-indirect fast arm must be >= 850 pm, got {p_fast}");
+    }
+
+    #[test]
+    fn wave136_non_entry_loop_depth0_guard_conservation_of_flow_inference() {
+        use crate::ir::{AbiReg, CallInfo, CallTarget, ICmpOp, Inst, SsaFn, Terminator, Ty};
+
+        // Models `TyCtxt::mk_args` / `Sharded::lock`:
+        // `bb0`: entry empty check (`len == 0 -> bb_empty`, else `bb_work`).
+        // `bb_work` (NOT `bb0`, loop_depth == 0, dominates a hot callee `fn1` with 100 samples!):
+        // fast-vs-slow guard (`cached != 0 -> bb_fast_leaf` call-free, else `bb_slow` calling `fn2` 0 samples).
+        // Non-entry conservation-of-flow must infer `bb_fast_leaf >= 900` pm!
+        let fn_names: Vec<Box<str>> = vec![
+            "__RNvC4test7mk_args".into(),
+            "__RNvC4test10hot_lookup".into(),
+            "__RNvC4test10slow_alloc".into(),
+        ];
+        let mut f = SsaFn::new(0, fn_names[0].to_string());
+        let b0 = f.new_block();
+        let b_empty = f.new_block();
+        let b_work = f.new_block();
+        let b_fast = f.new_block();
+        let b_slow = f.new_block();
+        let len = f.new_val(Ty::I64);
+        let hit = f.new_val(Ty::I64);
+        let r_slow = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: len,
+            imm: 0,
+            then_bb: b_empty,
+            else_bb: b_work,
+        };
+        f.blocks[b_empty.index()].insts.push(Inst::Const { dst: c0, ty: Ty::I64, val: 0 });
+        f.blocks[b_empty.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        f.blocks[b_work.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, len)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, hit)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_work.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: hit,
+            imm: 0,
+            then_bb: b_fast,
+            else_bb: b_slow,
+        };
+        f.blocks[b_fast.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, hit)]);
+        f.blocks[b_slow.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(2),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, len)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_slow)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_slow.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_slow)]);
+        f.verify().unwrap();
+
+        let mut prof = ProfileData::new();
+        prof.flags = FLAG_SAMPLE_BASED;
+        let mut fp = FuncProfile::new(&fn_names[0]);
+        fp.total_samples = 40;
+        fp.entry_count = 140;
+        fp.call_edges.push(CallEdgeProfile {
+            callsite_bb: CALLSITE_BB_UNKNOWN,
+            callee_hash: fn_name_hash(canonical_symbol_name(&fn_names[1])),
+            callee_name: canonical_symbol_name(&fn_names[1]).to_string(),
+            count: 100,
+            is_indirect: false,
+        });
+        prof.add_func(fp);
+        prof.finalize();
+
+        let inf = prof.infer_cfg_profile(&f, &fn_names, &[]).expect("inferred");
+        let p_fast = inf.cond_then_probs[b_work.index()].expect("non-entry guard prob");
+        assert!(p_fast >= 900, "non-entry fast-leaf guard must infer >= 900 pm, got {p_fast}");
     }
 }

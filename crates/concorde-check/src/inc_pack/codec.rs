@@ -1,13 +1,14 @@
 //! Zero-dependency, parallel-section, bulk-LE deterministic binary codec for [`super::CheckedPack`].
 //!
-//! Layout (`PACK_VERSION = 2`):
+//! Layout (`PACK_VERSION = 4`):
 //! - Magic (`b"CCKP\x00\x01"`, 6 bytes) + schema version (`u32`, 4 bytes)
 //! - Header: target triple, `prefix_defs`, `next_closure_def`, crate stamps
-//! - 4-section byte-length table `[tcx_len, world_len, facts_len, entries_len]` (`4 * u32`)
+//! - 5-section byte-length table `[tcx_len, world_len, facts_len, entries_len, sig_consts_len]` (`5 * u32`)
 //! - Section 0: `Tcx` flat interner tables (`ents: [[u32; 4]]`, `pool: [u32]`)
 //! - Section 1: `World` solver tables (all 25 public fields, maps sorted by key for byte-exact determinism)
 //! - Section 2: `Facts` checker tables (all 35 fields including `DefPaths` raw parts with `LISTED_BIT` intact)
 //! - Section 3: `CheckedEntry` vector (`def`, `Verdict`, `TypedBody` + flat `Body`)
+//! - Section 4: `sig_consts` map (`(owner_def, header_node) -> TypedBody`, sorted by key for byte-exact determinism)
 //! - Trailing 64-bit integrity checksum over all preceding bytes (4-lane parallel word hash).
 
 use super::{CheckedEntry, CheckedPack, CrateStamp, PACK_MAGIC, PACK_VERSION};
@@ -25,7 +26,7 @@ use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, LangDefs, Pred};
 use concorde_ty::solve_cpu::{Tcx, World};
 use std::hash::Hash;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const K0: u64 = 0x517c_c1b7_2722_0a95;
 const K1: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -1001,6 +1002,41 @@ fn decode_entries(bytes: &[u8]) -> Result<(Vec<CheckedEntry>, FxMap<u32, usize>)
     Ok((entries, by_def))
 }
 
+/// Deterministically encodes a `sig_consts` map (`(owner_def, header_node) -> Arc<TypedBody>`) sorted by key.
+pub fn encode_sig_consts_blob(sig_consts: &FxMap<(u32, u32), Arc<TypedBody>>) -> Vec<u8> {
+    let mut e = Enc::new(4 + sig_consts.len() * 256);
+    e.map_sorted(sig_consts, |e, (owner, len), tb| {
+        e.u32(owner);
+        e.u32(len);
+        encode_typed_body(e, tb);
+    });
+    e.buf
+}
+
+/// Decodes a `sig_consts` blob produced by [`encode_sig_consts_blob`].
+pub fn decode_sig_consts_blob(bytes: &[u8]) -> Result<FxMap<(u32, u32), Arc<TypedBody>>, String> {
+    let mut d = Dec::new(bytes);
+    let n = d.u32()? as usize;
+    let mut out = FxMap::default();
+    out.reserve(n);
+    for _ in 0..n {
+        let owner = d.u32()?;
+        let len = d.u32()?;
+        let tb = decode_typed_body(&mut d)?;
+        out.insert((owner, len), Arc::new(tb));
+    }
+    d.finish("sig_consts")?;
+    Ok(out)
+}
+
+fn encode_sig_consts(sig_consts: &FxMap<(u32, u32), Arc<TypedBody>>) -> Vec<u8> {
+    encode_sig_consts_blob(sig_consts)
+}
+
+fn decode_sig_consts(bytes: &[u8]) -> Result<Arc<FxMap<(u32, u32), Arc<TypedBody>>>, String> {
+    decode_sig_consts_blob(bytes).map(Arc::new)
+}
+
 pub(super) fn encode_pack(pack: &CheckedPack) -> Vec<u8> {
     encode_pack_parts(
         &pack.target,
@@ -1011,6 +1047,7 @@ pub(super) fn encode_pack(pack: &CheckedPack) -> Vec<u8> {
         &pack.world,
         &pack.tcx,
         &pack.entries,
+        &pack.sig_consts,
     )
 }
 
@@ -1024,21 +1061,29 @@ pub(super) fn encode_pack_parts(
     world: &World,
     tcx: &Tcx,
     entries: &[CheckedEntry],
+    sig_consts: &FxMap<(u32, u32), Arc<TypedBody>>,
 ) -> Vec<u8> {
-    let (s_tcx, s_world, s_facts, s_entries) = if world.defs.len() >= 4096 {
+    let (s_tcx, s_world, s_facts, s_entries, s_sig) = if world.defs.len() >= 4096 {
         std::thread::scope(|sc| {
             let h_tcx = sc.spawn(|| encode_tcx(tcx));
             let h_world = sc.spawn(|| encode_world(world));
             let h_facts = sc.spawn(|| encode_facts(facts));
             let s_entries = encode_entries(entries);
-            (h_tcx.join().unwrap(), h_world.join().unwrap(), h_facts.join().unwrap(), s_entries)
+            let s_sig = encode_sig_consts(sig_consts);
+            (h_tcx.join().unwrap(), h_world.join().unwrap(), h_facts.join().unwrap(), s_entries, s_sig)
         })
     } else {
-        (encode_tcx(tcx), encode_world(world), encode_facts(facts), encode_entries(entries))
+        (
+            encode_tcx(tcx),
+            encode_world(world),
+            encode_facts(facts),
+            encode_entries(entries),
+            encode_sig_consts(sig_consts),
+        )
     };
 
     let header_est = 64 + target.len() + crates.len() * 32;
-    let total = header_est + 16 + s_tcx.len() + s_world.len() + s_facts.len() + s_entries.len() + 8;
+    let total = header_est + 20 + s_tcx.len() + s_world.len() + s_facts.len() + s_entries.len() + s_sig.len() + 8;
     let mut e = Enc::new(total);
     e.buf.extend_from_slice(&PACK_MAGIC);
     e.u32(PACK_VERSION);
@@ -1051,10 +1096,10 @@ pub(super) fn encode_pack_parts(
         e.u16(c.edition);
         e.u64(c.fingerprint);
     });
-    for s in [&s_tcx, &s_world, &s_facts, &s_entries] {
+    for s in [&s_tcx, &s_world, &s_facts, &s_entries, &s_sig] {
         e.u32(s.len() as u32);
     }
-    for s in [&s_tcx, &s_world, &s_facts, &s_entries] {
+    for s in [&s_tcx, &s_world, &s_facts, &s_entries, &s_sig] {
         e.buf.extend_from_slice(s);
     }
     let checksum = fast_checksum64(&e.buf);
@@ -1106,24 +1151,47 @@ fn decode_pack_opts(bytes: &[u8], verify_checksum: bool) -> Result<CheckedPack, 
     let l_world = d.u32()? as usize;
     let l_facts = d.u32()? as usize;
     let l_entries = d.u32()? as usize;
-    let (b_tcx, b_world, b_facts, b_entries) = (d.take(l_tcx)?, d.take(l_world)?, d.take(l_facts)?, d.take(l_entries)?);
+    let l_sig = d.u32()? as usize;
+    let (b_tcx, b_world, b_facts, b_entries, b_sig) =
+        (d.take(l_tcx)?, d.take(l_world)?, d.take(l_facts)?, d.take(l_entries)?, d.take(l_sig)?);
     if d.pos != payload_end {
         return Err(format!("CheckedPack: trailing garbage ({} unread bytes)", payload_end - d.pos));
     }
 
-    let (tcx, world, facts, (entries, by_def)) = if prefix_defs >= 4096 {
+    let (tcx, world, facts, (entries, by_def), sig_consts) = if prefix_defs >= 4096 {
         std::thread::scope(|sc| {
             let h_tcx = sc.spawn(|| decode_tcx(b_tcx));
             let h_world = sc.spawn(|| decode_world(b_world));
             let h_facts = sc.spawn(|| decode_facts(b_facts));
             let r_entries = decode_entries(b_entries);
-            Ok::<_, String>((h_tcx.join().unwrap()?, h_world.join().unwrap()?, h_facts.join().unwrap()?, r_entries?))
+            let r_sig = decode_sig_consts(b_sig);
+            Ok::<_, String>((
+                h_tcx.join().unwrap()?,
+                h_world.join().unwrap()?,
+                h_facts.join().unwrap()?,
+                r_entries?,
+                r_sig?,
+            ))
         })?
     } else {
-        (decode_tcx(b_tcx)?, decode_world(b_world)?, decode_facts(b_facts)?, decode_entries(b_entries)?)
+        (
+            decode_tcx(b_tcx)?,
+            decode_world(b_world)?,
+            decode_facts(b_facts)?,
+            decode_entries(b_entries)?,
+            decode_sig_consts(b_sig)?,
+        )
     };
 
     let n_defs = world.defs.len() as u32;
+    let mut next_closure_def = next_closure_def;
+    for tb in sig_consts.values() {
+        for cl in &tb.closures {
+            if cl.def != crate::ast::NONE && cl.def >= next_closure_def {
+                next_closure_def = cl.def + 1;
+            }
+        }
+    }
     if next_closure_def > n_defs {
         crate::closure::note_closures_used(next_closure_def - n_defs);
     }
@@ -1137,6 +1205,7 @@ fn decode_pack_opts(bytes: &[u8], verify_checksum: bool) -> Result<CheckedPack, 
         tcx,
         entries,
         by_def,
+        sig_consts,
         lang: OnceLock::new(),
         sym_by_name: OnceLock::new(),
     })

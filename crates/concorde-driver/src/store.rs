@@ -117,11 +117,17 @@ impl StoreKeyInput {
 pub struct StoreStats {
     pub root: PathBuf,
     pub world_count: u64,
+    pub world_bytes: u64,
     pub type_world_count: u64,
+    pub type_world_bytes: u64,
     pub ccs_count: u64,
+    pub ccs_bytes: u64,
     pub std_pack_count: u64,
+    pub std_pack_bytes: u64,
     pub pm_host_count: u64,
+    pub pm_host_bytes: u64,
     pub bs_count: u64,
+    pub bs_bytes: u64,
     pub total_bytes: u64,
 }
 
@@ -201,13 +207,20 @@ impl Store {
     /// Inspects store disk usage and object counts across `world/`, `tw/`, `ccs/`, `std/`, `pm/`, and `bs/`.
     pub fn stats(&self) -> StoreStats {
         let mut st = StoreStats { root: self.root.clone(), ..Default::default() };
-        walk_dir_stats(&self.root.join("world"), &mut st.world_count, &mut st.total_bytes);
-        walk_dir_stats(&self.tw_dir(), &mut st.type_world_count, &mut st.total_bytes);
-        walk_dir_stats(&self.root.join("typeworld"), &mut st.type_world_count, &mut st.total_bytes);
-        walk_dir_stats(&self.ccs_dir(), &mut st.ccs_count, &mut st.total_bytes);
-        walk_dir_stats(&self.std_dir(), &mut st.std_pack_count, &mut st.total_bytes);
-        walk_dir_stats(&self.pm_dir(), &mut st.pm_host_count, &mut st.total_bytes);
-        walk_dir_stats(&self.bs_dir(), &mut st.bs_count, &mut st.total_bytes);
+        walk_dir_stats(&self.root.join("world"), &mut st.world_count, &mut st.world_bytes);
+        walk_dir_stats(&self.tw_dir(), &mut st.type_world_count, &mut st.type_world_bytes);
+        walk_dir_stats(&self.root.join("typeworld"), &mut st.type_world_count, &mut st.type_world_bytes);
+        walk_dir_stats(&self.ccs_dir(), &mut st.ccs_count, &mut st.ccs_bytes);
+        walk_dir_stats(&self.std_dir(), &mut st.std_pack_count, &mut st.std_pack_bytes);
+        walk_dir_stats(&self.pm_dir(), &mut st.pm_host_count, &mut st.pm_host_bytes);
+        walk_dir_stats(&self.bs_dir(), &mut st.bs_count, &mut st.bs_bytes);
+        st.total_bytes = st
+            .world_bytes
+            .saturating_add(st.type_world_bytes)
+            .saturating_add(st.ccs_bytes)
+            .saturating_add(st.std_pack_bytes)
+            .saturating_add(st.pm_host_bytes)
+            .saturating_add(st.bs_bytes);
         st
     }
 
@@ -223,7 +236,7 @@ impl Store {
         Ok(before)
     }
 
-    /// Enforces the configured global LRU disk cap (`CONCORDE_STORE_MAX_MB`, default 4096 MiB = 4 GiB) across all
+    /// Enforces the configured global LRU disk cap (`CONCORDE_STORE_MAX_MB`, default 2048 MiB = 2 GiB) across all
     /// store subdirs while preserving every entry in `protect`. Non-blocking: skips if `.gc.lock` is held.
     pub(crate) fn enforce_budget(&self, protect: &[&Path]) {
         let Some(max_bytes) = store_max_bytes() else {
@@ -290,7 +303,7 @@ impl Store {
 const STORE_SUBDIRS: [&str; 7] = ["world", "tw", "typeworld", "ccs", "std", "pm", "bs"];
 
 /// Default global `~/.concorde/store` LRU disk cap in MiB (`CONCORDE_STORE_MAX_MB`, `0` disables).
-pub const DEFAULT_STORE_MAX_MB: u64 = 4096;
+pub const DEFAULT_STORE_MAX_MB: u64 = 2048;
 
 /// Default single-entry size cap in MiB for non-`.ccw` artifacts (`ccs`/`tw`/`std`/`bs`/`pm`;
 /// configurable via `CONCORDE_STORE_MAX_ENTRY_MB`, `0` disables).
@@ -1319,7 +1332,8 @@ pub(crate) fn publish_on_demand_type_world(
                     t0.elapsed().as_secs_f64() * 1e3
                 );
             }
-            store.enforce_budget(&[&tw_path]);
+            let active_ccw = store.front_world_store().image_path(&ctx.front_key);
+            store.enforce_budget(&[&tw_path, &active_ccw]);
         }
         Err(e) => {
             if debug {
@@ -1633,7 +1647,8 @@ pub(crate) fn publish_ccs_store(
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
-    store.enforce_budget(&[&ccs_path, &meta_path]);
+    let active_ccw = store.front_world_store().image_path(&ctx.front_key);
+    store.enforce_budget(&[&ccs_path, &meta_path, &active_ccw]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2062,44 +2077,105 @@ pub(crate) fn debug_log_crate_keys(cfg: &Cfg, graph: &Graph) {
     eprintln!("[store] crate graph: {immutable}/{} immutable store-keyed crates", graph.libs.len());
 }
 
-/// CLI handler for `concorde store [status | clear | hash <crate-root>]`.
+/// Formats the human-readable `concorde store status` breakdown (per-subdir counts/MiB + active LRU budget).
+pub(crate) fn format_store_status(
+    st: &StoreStats,
+    disabled: bool,
+    max_bytes: Option<u64>,
+    entry_cap_bytes: Option<u64>,
+) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let dis = if disabled { " (disabled via CONCORDE_NO_STORE)" } else { "" };
+    let cap_str = match max_bytes {
+        Some(b) => format!("{:.0} MiB (CONCORDE_STORE_MAX_MB)", b as f64 / MIB),
+        None => "unlimited (CONCORDE_STORE_MAX_MB=0)".to_string(),
+    };
+    let entry_str = match entry_cap_bytes {
+        Some(b) => format!("{:.0} MiB (CONCORDE_STORE_MAX_ENTRY_MB)", b as f64 / MIB),
+        None => "unlimited".to_string(),
+    };
+    format!(
+        "concorde store: {}{dis}\n\
+         \x20 world (.ccw):   {:>5} ({:.2} MiB)\n\
+         \x20 type (.cctw):   {:>5} ({:.2} MiB)\n\
+         \x20 code (.ccs):    {:>5} ({:.2} MiB)\n\
+         \x20 std packs:      {:>5} ({:.2} MiB)\n\
+         \x20 pm hosts:       {:>5} ({:.2} MiB)\n\
+         \x20 build scripts:  {:>5} ({:.2} MiB)\n\
+         \x20 total:          {:.2} MiB ({} bytes)\n\
+         \x20 budget cap:     {cap_str}\n\
+         \x20 entry cap:      {entry_str}",
+        st.root.display(),
+        st.world_count,
+        st.world_bytes as f64 / MIB,
+        st.type_world_count,
+        st.type_world_bytes as f64 / MIB,
+        st.ccs_count,
+        st.ccs_bytes as f64 / MIB,
+        st.std_pack_count,
+        st.std_pack_bytes as f64 / MIB,
+        st.pm_host_count,
+        st.pm_host_bytes as f64 / MIB,
+        st.bs_count,
+        st.bs_bytes as f64 / MIB,
+        st.total_bytes as f64 / MIB,
+        st.total_bytes,
+    )
+}
+
+/// CLI handler for `concorde store [status | clean [--max-mb <MB>] | clear | hash <crate-root>]`.
 pub fn run_store_cli(args: &[String]) -> Result<(), String> {
+    let store = Store::at(Store::default_root());
+    let out = run_store_cli_in(&store, args)?;
+    println!("{out}");
+    Ok(())
+}
+
+pub(crate) fn run_store_cli_in(store: &Store, args: &[String]) -> Result<String, String> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
-    let root = Store::default_root();
-    let store = Store::at(root);
     match sub {
         "status" => {
             let st = store.stats();
-            let disabled = if Store::is_disabled() { " (disabled via CONCORDE_NO_STORE)" } else { "" };
-            println!(
-                "concorde store: {}{disabled}\n\
-                 \x20 world (.ccw):   {}\n\
-                 \x20 type (.cctw):   {}\n\
-                 \x20 code (.ccs):    {}\n\
-                 \x20 std packs:      {}\n\
-                 \x20 pm hosts:       {}\n\
-                 \x20 build scripts:  {}\n\
-                 \x20 size:           {:.2} MiB ({} bytes)",
-                st.root.display(),
-                st.world_count,
-                st.type_world_count,
-                st.ccs_count,
-                st.std_pack_count,
-                st.pm_host_count,
-                st.bs_count,
-                (st.total_bytes as f64) / (1024.0 * 1024.0),
-                st.total_bytes
-            );
-            Ok(())
+            Ok(format_store_status(&st, Store::is_disabled(), store_max_bytes(), non_world_max_entry_bytes()))
+        }
+        "clean" => {
+            if let Some(flag) = args.get(1) {
+                let mb_str = if let Some(v) = flag.strip_prefix("--max-mb=") {
+                    v
+                } else if flag == "--max-mb" {
+                    args.get(2)
+                        .map(String::as_str)
+                        .ok_or_else(|| "usage: concorde store clean [--max-mb <MB>]".to_string())?
+                } else {
+                    return Err(format!("unknown `concorde store clean` flag `{flag}` (expected `--max-mb <MB>`)"));
+                };
+                let mb: u64 = mb_str
+                    .parse()
+                    .map_err(|_| format!("invalid `--max-mb` value `{mb_str}` (expected non-negative integer)"))?;
+                let (evicted, freed) = store.enforce_budget_bytes(mb.saturating_mul(1 << 20), &[]);
+                let after = store.stats().total_bytes;
+                return Ok(format!(
+                    "pruned concorde store at {}: evicted {evicted} unit(s), reclaimed {:.2} MiB \
+                     ({:.2} MiB remaining, cap {mb} MiB)",
+                    store.root().display(),
+                    (freed as f64) / (1024.0 * 1024.0),
+                    (after as f64) / (1024.0 * 1024.0),
+                ));
+            }
+            let freed = store.clear()?;
+            Ok(format!(
+                "cleaned concorde store at {} (reclaimed {:.2} MiB)",
+                store.root().display(),
+                (freed as f64) / (1024.0 * 1024.0)
+            ))
         }
         "clear" => {
             let freed = store.clear()?;
-            println!(
+            Ok(format!(
                 "cleared concorde store at {} (reclaimed {:.2} MiB)",
                 store.root().display(),
                 (freed as f64) / (1024.0 * 1024.0)
-            );
-            Ok(())
+            ))
         }
         "hash" => {
             let target_path = args
@@ -2122,16 +2198,15 @@ pub fn run_store_cli(args: &[String]) -> Result<(), String> {
                 dep_keys: Vec::new(),
             }
             .compute();
-            println!(
+            Ok(format!(
                 "path: {}\n  files:     {n_files}\n  immutable: {immutable}\n  tree_hash: {}\n  store_key: {}",
                 p.display(),
                 hex_encode(&tree_hash),
                 key.to_hex()
-            );
-            Ok(())
+            ))
         }
         other => Err(format!(
-            "unknown `concorde store` subcommand `{other}` (expected `status`, `clear`, or `hash`)"
+            "unknown `concorde store` subcommand `{other}` (expected `status`, `clean`, `clear`, or `hash`)"
         )),
     }
 }
@@ -2744,6 +2819,50 @@ mod tests {
         assert!(hot_ccs.is_file() && hot_meta.is_file(), "recently-hit unit + meta must survive");
         assert!(!old_world.exists(), "oldest world must be evicted");
         assert!(!mid_bs.exists() && !mid_meta.exists(), "companion meta must be evicted atomically with bin");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_cli_status_clean_and_max_mb_prune() {
+        let root = std::env::temp_dir().join(format!("concorde-store-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::at(root.clone());
+
+        let w1 = root.join("world/v1/aa/1111.ccw");
+        let w2 = root.join("world/v1/bb/2222.ccw");
+        let c1 = root.join("ccs/cc/3333.ccs");
+        let m1 = root.join("ccs/cc/3333.meta");
+        let blob_1m = vec![0x5Au8; 1024 * 1024];
+        write_file_atomic(&w1, &blob_1m).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_file_atomic(&c1, &blob_1m).unwrap();
+        write_file_atomic(&m1, b"meta").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_file_atomic(&w2, &blob_1m).unwrap();
+
+        let status = run_store_cli_in(&store, &["status".into()]).unwrap();
+        assert!(status.contains("world (.ccw):"), "{status}");
+        assert!(status.contains("code (.ccs):"), "{status}");
+        assert!(status.contains("budget cap:"), "{status}");
+        assert!(status.contains("entry cap:"), "{status}");
+        let st = store.stats();
+        assert_eq!(st.world_count, 2);
+        assert_eq!(st.world_bytes, 2 * 1024 * 1024);
+        assert_eq!(st.ccs_count, 2);
+
+        // `clean --max-mb 1` must keep only the newest 1 MiB unit (`w2`) and evict `w1` + `c1/m1`.
+        let pruned = run_store_cli_in(&store, &["clean".into(), "--max-mb".into(), "1".into()]).unwrap();
+        assert!(pruned.contains("evicted 2 unit(s)"), "{pruned}");
+        assert!(w2.is_file());
+        assert!(!w1.exists() && !c1.exists() && !m1.exists());
+        assert!(store.stats().total_bytes <= 1024 * 1024);
+
+        // Plain `clean` wipes the remaining unit completely.
+        let cleaned = run_store_cli_in(&store, &["clean".into()]).unwrap();
+        assert!(cleaned.contains("cleaned concorde store"), "{cleaned}");
+        assert_eq!(store.stats().total_bytes, 0);
+        assert_eq!(DEFAULT_STORE_MAX_MB, 2048);
 
         let _ = std::fs::remove_dir_all(&root);
     }

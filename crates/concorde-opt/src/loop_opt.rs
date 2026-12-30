@@ -5599,6 +5599,26 @@ fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, ctx: &LoopCtx) -> usize {
                 push_u(outer);
             }
         }
+        // 2b. Unconditional unsigned-shrinking upper bounds:
+        //     `(outer >> k) <=u outer`, `(outer & mask) <=u outer`, `(a & b) <=u a, b`,
+        //     and `(outer / k) <=u outer` for `k >= 1`!
+        match get_inst(limit) {
+            Some(&Inst::IntBinImm { ty: sty, op: IntBinOp::LShr | IntBinOp::And, lhs: outer, .. })
+                if sty == ty =>
+            {
+                push_u(outer);
+            }
+            Some(&Inst::IntBinImm { ty: sty, op: IntBinOp::UDiv, lhs: outer, imm, .. })
+                if sty == ty && (imm & ty.mask_u64()) >= 1 =>
+            {
+                push_u(outer);
+            }
+            Some(&Inst::IntBin { ty: sty, op: IntBinOp::And, lhs, rhs, .. }) if sty == ty => {
+                push_u(lhs);
+                push_u(rhs);
+            }
+            _ => {}
+        }
         // 3. Dominating `limit <=u outer` / `limit <u outer` guard on dominator chain.
         let mut cur = at_blk;
         for _ in 0..6 {
@@ -5768,16 +5788,76 @@ fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, ctx: &LoopCtx) -> usize {
             let b = BlockId(bi);
             let bi_u = bi as usize;
             let proved_ult = |ty: Ty, a: Val, c: Val| -> bool {
-                facts.iter().any(|&(dbb, fty, flo, fhi)| {
-                    if fty != ty || fhi != c || !dom.dominates(dbb, b) {
-                        return false;
-                    }
-                    if flo == a {
+                // Direct match or `is_bounded_by_mask` match at the same type `ty`.
+                let direct_hit = |cand_a: Val| -> bool {
+                    facts.iter().any(|&(dbb, fty, flo, fhi)| {
+                        if fty != ty || fhi != c || !dom.dominates(dbb, b) {
+                            return false;
+                        }
+                        if flo == cand_a {
+                            return true;
+                        }
+                        let mut bvis = [Val::INVALID; 8];
+                        is_bounded_by_mask(f, &def_loc, &phi_loc, ty, cand_a, UpperMask::Val(flo), 0, &mut bvis, 0)
+                    })
+                };
+                if direct_hit(a) {
+                    return true;
+                }
+                // Wave 136: Unsigned-shrinking `LShr`: `(x >> k) <=u x <u c => (x >> k) <u c`.
+                if let Some(&Inst::IntBinImm { ty: sty, op: IntBinOp::LShr, lhs: x, .. }) = get_inst(a)
+                    && sty == ty
+                    && direct_hit(x)
+                {
+                    return true;
+                }
+                // Wave 136: `ZExt` `newtype_index!` (`u32 -> usize`): if `a = ZExt(ty, a_narrow)`
+                // and dominating `a_narrow <u lim_narrow` where `c = ZExt(ty, lim_narrow)` OR
+                // `lim_narrow = Trunc(src_ty, c)` (always `<=u c` since `c mod 2^W <= c`!), then `a <u c`!
+                if let Some(&Inst::ZExt { dst_ty, src_ty, src: a_narrow, .. }) = get_inst(a)
+                    && dst_ty == ty
+                {
+                    let c_narrow = match get_inst(c) {
+                        Some(&Inst::ZExt { dst_ty: cd, src_ty: cs, src, .. })
+                            if cd == ty && cs == src_ty =>
+                        {
+                            Some(src)
+                        }
+                        _ => None,
+                    };
+                    if facts.iter().any(|&(dbb, fty, flo, fhi)| {
+                        if fty != src_ty || !dom.dominates(dbb, b) {
+                            return false;
+                        }
+                        let hi_ok = c_narrow == Some(fhi)
+                            || matches!(
+                                get_inst(fhi),
+                                Some(&Inst::Trunc { dst_ty: td, src_ty: ts, src, .. })
+                                    if td == src_ty && ts == ty && src == c
+                            );
+                        if !hi_ok {
+                            return false;
+                        }
+                        if flo == a_narrow {
+                            return true;
+                        }
+                        let mut bvis = [Val::INVALID; 8];
+                        is_bounded_by_mask(
+                            f,
+                            &def_loc,
+                            &phi_loc,
+                            src_ty,
+                            a_narrow,
+                            UpperMask::Val(flo),
+                            0,
+                            &mut bvis,
+                            0,
+                        )
+                    }) {
                         return true;
                     }
-                    let mut bvis = [Val::INVALID; 8];
-                    is_bounded_by_mask(f, &def_loc, &phi_loc, ty, a, UpperMask::Val(flo), 0, &mut bvis, 0)
-                })
+                }
+                false
             };
             for (ii, inst) in f.blocks[bi_u].insts.iter().enumerate() {
                 if rewritten_insts.contains(&(bi_u, ii)) {
@@ -8288,5 +8368,180 @@ mod tests {
                 f_o3.blocks.len()
             );
         }
+    }
+
+    #[test]
+    fn wave136_dom_loop_bce_zext_trunc_lshr_and_upper_bounds_live_jit() {
+        use crate::ir::{AbiReg, ICmpOp, IntBinOp, Phi};
+
+        // 1. Positive `newtype_index!` (`u32` IV bounded by `Trunc(I32, len)`) + `ZExt(I64, iv) <u len`
+        //    AND `LShr(ZExt(I64, iv), 1) <u len`: BOTH bounds checks must fold away completely!
+        let mut f = SsaFn::new(0, "_w136_bce_zext_lshr".into());
+        let b0 = f.new_block();
+        let hdr = f.new_block();
+        let body1 = f.new_block();
+        let body2 = f.new_block();
+        let trap = f.new_block();
+        let exit = f.new_block();
+
+        let p_ptr = f.new_val(Ty::Ptr);
+        let p_len = f.new_val(Ty::I64);
+        let lim32 = f.new_val(Ty::I32);
+        let z32 = f.new_val(Ty::I32);
+        let z64 = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I32);
+        let acc = f.new_val(Ty::I64);
+        let iv64 = f.new_val(Ty::I64);
+        let half = f.new_val(Ty::I64);
+        let v1 = f.new_val(Ty::I64);
+        let v2 = f.new_val(Ty::I64);
+        let s1 = f.new_val(Ty::I64);
+        let acc_next = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I32);
+
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_ptr), (AbiReg::Gpr(1), Ty::I64, p_len)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Trunc { dst: lim32, src_ty: Ty::I64, dst_ty: Ty::I32, src: p_len },
+            Inst::Const { dst: z32, ty: Ty::I32, val: 0 },
+            Inst::Const { dst: z64, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::Ne,
+            lhs: lim32,
+            imm: 0,
+            then_bb: hdr,
+            else_bb: exit,
+        };
+        f.blocks[hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I32, args: vec![(b0, z32), (body2, iv_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b0, z64), (body2, acc_next)] },
+        ];
+        f.blocks[hdr.index()].insts = vec![
+            Inst::ZExt { dst: iv64, src_ty: Ty::I32, dst_ty: Ty::I64, src: iv },
+            Inst::IntBinImm { dst: half, ty: Ty::I64, op: IntBinOp::LShr, lhs: iv64, imm: 1 },
+        ];
+        f.blocks[hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv64,
+            rhs: p_len,
+            then_bb: body1,
+            else_bb: trap,
+        };
+        f.blocks[body1.index()].insts = vec![Inst::LoadIdx { dst: v1, ty: Ty::I64, base: p_ptr, idx: iv64, scale: 3 }];
+        f.blocks[body1.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: half,
+            rhs: p_len,
+            then_bb: body2,
+            else_bb: trap,
+        };
+        f.blocks[body2.index()].insts = vec![
+            Inst::LoadIdx { dst: v2, ty: Ty::I64, base: p_ptr, idx: half, scale: 3 },
+            Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: v1 },
+            Inst::IntBin { dst: acc_next, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: v2 },
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I32, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[body2.index()].term = Terminator::BrICmp {
+            ty: Ty::I32,
+            op: ICmpOp::ULt,
+            lhs: iv_next,
+            rhs: lim32,
+            then_bb: hdr,
+            else_bb: exit,
+        };
+        f.blocks[trap.index()].is_cold = true;
+        f.blocks[trap.index()].term = Terminator::Trap;
+        let ret_phi = f.new_val(Ty::I64);
+        f.blocks[exit.index()].phis = vec![Phi { dst: ret_phi, ty: Ty::I64, args: vec![(b0, z64), (body2, acc_next)] }];
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_phi)]);
+        f.verify().unwrap();
+
+        let ctx = LoopCtx::compute(&mut f);
+        let removed = elim_dom_loop_bounds_checks_with_ctx(&mut f, &ctx);
+        assert_eq!(removed, 2, "must eliminate BOTH ZExt(u32)<u len AND LShr(ZExt(u32),1)<u len checks");
+        crate::sccp::simplify_cfg(&mut f);
+        f.verify().unwrap();
+        assert!(!f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)));
+
+        // Live ARM64 MAP_JIT verification!
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile_fn");
+            let jit = crate::emit_a64::tests::load_native_jit(vec![("_w136_bce_zext_lshr".into(), nf)]);
+            let fptr: extern "C" fn(*const u64, u64) -> u64 = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w136_bce_zext_lshr")).unwrap() as usize)
+            };
+            let data = [10u64, 20, 30, 40, 50, 60];
+            // sum(data[i] + data[i>>1]) = (10+10)+(20+10)+(30+20)+(40+20)+(50+30)+(60+30) = 330
+            assert_eq!(fptr(data.as_ptr(), data.len() as u64), 330);
+            assert_eq!(fptr(data.as_ptr(), 0), 0);
+        }
+
+        // 2. Positive upper-bound shrinking (`n = len & !3; for i in 0..n { check i <u len }`) +
+        //    Hostile negative guard (`SExt(I64, iv)` and `AShr` MUST NOT fold!).
+        let mut f_neg = SsaFn::new(0, "_w136_bce_neg_sext".into());
+        let nb0 = f_neg.new_block();
+        let nhdr = f_neg.new_block();
+        let nbody = f_neg.new_block();
+        let ntrap = f_neg.new_block();
+        let nexit = f_neg.new_block();
+        let n_len = f_neg.new_val(Ty::I64);
+        let n_lim32 = f_neg.new_val(Ty::I32);
+        let n_z32 = f_neg.new_val(Ty::I32);
+        let n_iv = f_neg.new_val(Ty::I32);
+        let n_sext = f_neg.new_val(Ty::I64);
+        let n_next = f_neg.new_val(Ty::I32);
+        f_neg.params = vec![(AbiReg::Gpr(0), Ty::I64, n_len)];
+        f_neg.blocks[nb0.index()].insts = vec![
+            Inst::Param { dst: n_len, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Trunc { dst: n_lim32, src_ty: Ty::I64, dst_ty: Ty::I32, src: n_len },
+            Inst::Const { dst: n_z32, ty: Ty::I32, val: 0 },
+        ];
+        f_neg.blocks[nb0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::Ne,
+            lhs: n_lim32,
+            imm: 0,
+            then_bb: nhdr,
+            else_bb: nexit,
+        };
+        f_neg.blocks[nhdr.index()].phis =
+            vec![Phi { dst: n_iv, ty: Ty::I32, args: vec![(nb0, n_z32), (nbody, n_next)] }];
+        f_neg.blocks[nhdr.index()].insts =
+            vec![Inst::SExt { dst: n_sext, src_ty: Ty::I32, dst_ty: Ty::I64, src: n_iv }];
+        f_neg.blocks[nhdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: n_sext,
+            rhs: n_len,
+            then_bb: nbody,
+            else_bb: ntrap,
+        };
+        f_neg.blocks[nbody.index()].insts =
+            vec![Inst::IntBinImm { dst: n_next, ty: Ty::I32, op: IntBinOp::Add, lhs: n_iv, imm: 1 }];
+        f_neg.blocks[nbody.index()].term = Terminator::BrICmp {
+            ty: Ty::I32,
+            op: ICmpOp::ULt,
+            lhs: n_next,
+            rhs: n_lim32,
+            then_bb: nhdr,
+            else_bb: nexit,
+        };
+        f_neg.blocks[ntrap.index()].term = Terminator::Trap;
+        f_neg.blocks[nexit.index()].term = Terminator::Ret(Vec::new());
+        f_neg.verify().unwrap();
+
+        let nctx = LoopCtx::compute(&mut f_neg);
+        assert_eq!(
+            elim_dom_loop_bounds_checks_with_ctx(&mut f_neg, &nctx),
+            0,
+            "hostile SExt(i32 -> i64) can sign-extend >=0x80000000 to u64::MAX and MUST NEVER fold!"
+        );
     }
 }

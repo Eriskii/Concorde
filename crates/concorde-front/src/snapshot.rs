@@ -27,7 +27,7 @@ use concorde_expand::driver::{
 use concorde_expand::hygiene::{CtxData, ExpnData, Hygiene};
 use concorde_expand::program::Program;
 use concorde_expand::syntax_glue::Syn;
-use concorde_expand::tok::{PrefixCol, SharedBytes, Source, Symbols, Toks};
+use concorde_expand::tok::{PrefixCol, Source, Symbols, Toks};
 use concorde_gpu::MetalContext;
 use concorde_load::output::{
     BranchRow, CrateRow, DataFile, Diag as LoadDiag, FileKind, FileRow, LoadedMeta, ModuleRow,
@@ -38,8 +38,9 @@ use std::time::Instant;
 
 /// Binary magic for front-end prefix snapshots (`CCPK\x00\x01`).
 pub const SNAPSHOT_MAGIC: [u8; 6] = *b"CCPK\x00\x01";
-/// Current binary schema version.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 7;
+/// Current binary schema version (v8: `CCZ1` parallel block LZ4 + column pre-filter compaction, derivable `sym_slots`
+/// omitted and rebuilt via `prepare_over_slices_par`).
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 8;
 
 const FLAG_BODIES: u32 = 1 << 0;
 const FLAG_LAZY_STD_BODIES: u32 = 1 << 1;
@@ -103,14 +104,6 @@ impl Backing {
         match self {
             Backing::Owned(a) => a.as_slice(),
             Backing::Mmap(m) => m.as_slice(),
-        }
-    }
-
-    #[inline]
-    fn as_shared(&self) -> SharedBytes {
-        match self {
-            Backing::Owned(a) => std::sync::Arc::clone(a) as SharedBytes,
-            Backing::Mmap(m) => std::sync::Arc::clone(m) as SharedBytes,
         }
     }
 }
@@ -222,8 +215,6 @@ impl FrontSnapshot {
         if concorde_cpu::boot_done() {
             concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
         }
-        // Ensure the symbol lookup index is built so `encode_payload` serializes it for O(1) snapshot restore.
-        ex.prepare_syms();
 
         Ok(Self::from_parts(&ld, &map, &ex, opts, opts.libs.len(), rounds))
     }
@@ -249,8 +240,7 @@ impl FrontSnapshot {
         concorde_cpu::note_boot_done();
         concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
         let extra = &opts.libs[base_p..];
-        let (ld, map, mut ex, rounds) = base.extend_and_expand_inner(extra, opts, true)?;
-        ex.prepare_syms();
+        let (ld, map, ex, rounds) = base.extend_and_expand_inner(extra, opts, true)?;
         Ok(Self::from_parts(&ld, &map, &ex, opts, opts.libs.len(), rounds))
     }
 
@@ -577,6 +567,7 @@ impl FrontSnapshot {
             self.header.target,
             &self.header.library,
             ExtraHeadroom::None,
+            false,
         )?;
         ex.mod_resolver = Some(ModResolver::new(adapt::mod_resolver(&ld)));
         Ok((ld, map, ex))
@@ -639,6 +630,7 @@ impl FrontSnapshot {
                 self.header.target,
                 &self.header.library,
                 headroom,
+                false,
             );
             let extra_ld = h_extra.join().map_err(|_| "extra loader thread panicked".to_string())?;
             let syn_res = h_syn.join().map_err(|_| "parser thread panicked".to_string())?;
@@ -797,6 +789,9 @@ pub fn run_from_snapshot_with<R: Send>(
 
     // Overlap Metal context boot/registration on the main thread with snapshot unpacking, loading ONLY the
     // extra/user crates (`std = false`), and grammar setup on scoped threads!
+    let prefix_bodies_ready =
+        snapshot.header.bodies && (!snapshot.header.lazy_std_bodies || user_opts.lazy_std_bodies);
+    let can_use_spliced_prefix = (!user_opts.bodies || prefix_bodies_ready) && user_opts.harness.is_none();
     let t_load = Instant::now();
     let (mut ctx, unpacked, extra_ld, syn_res, ctx_ms) = std::thread::scope(|s| {
         let h_syn = s.spawn(|| if threads == 0 { Syn::shared() } else { Syn::new(threads) });
@@ -814,6 +809,7 @@ pub fn run_from_snapshot_with<R: Send>(
                 snapshot.header.target,
                 &snapshot.header.library,
                 headroom,
+                can_use_spliced_prefix,
             )
         });
         let w = Instant::now();
@@ -857,8 +853,6 @@ pub fn run_from_snapshot_with<R: Send>(
     let awake =
         if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
 
-    let prefix_bodies_ready =
-        snapshot.header.bodies && (!snapshot.header.lazy_std_bodies || user_opts.lazy_std_bodies);
     let has_expand_work =
         ex.crates.len() > prefix_ex_crates || user_opts.harness.is_some() || (user_opts.bodies && !prefix_bodies_ready);
     // Overlap Metal buffer allocation, background page prefaulting, and GPU residency wiring with downstream
@@ -1010,8 +1004,30 @@ pub fn run_from_snapshot_with<R: Send>(
         Some(t) => t,
         None => Tail::fresh(&ctx, &ex)?,
     };
-    let can_use_spliced_prefix = (!user_opts.bodies || prefix_bodies_ready) && user_opts.harness.is_none();
-    let spliced_ref = if can_use_spliced_prefix { spliced_prefix.as_ref() } else { None };
+    #[cfg(target_endian = "little")]
+    let spliced_view = spliced_prefix.as_ref().map(|sp| splice::SplicedPrefixView {
+        meta: sp.meta.clone(),
+        cols: std::array::from_fn(|i| {
+            // SAFETY: `sp.cols[i]` is a valid `&[u32]` on little-endian matching `SplicedPrefixView` wire layout.
+            unsafe { std::slice::from_raw_parts(sp.cols[i].as_ptr().cast::<u8>(), sp.cols[i].len() * 4) }
+        }),
+    });
+    #[cfg(not(target_endian = "little"))]
+    let spliced_le: Option<[Vec<u8>; 8]> = spliced_prefix.as_ref().map(|sp| {
+        std::array::from_fn(|i| {
+            let mut b = Vec::with_capacity(sp.cols[i].len() * 4);
+            for &v in &sp.cols[i] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        })
+    });
+    #[cfg(not(target_endian = "little"))]
+    let spliced_view = spliced_prefix.as_ref().zip(spliced_le.as_ref()).map(|(sp, le)| splice::SplicedPrefixView {
+        meta: sp.meta.clone(),
+        cols: std::array::from_fn(|i| le[i].as_slice()),
+    });
+    let spliced_ref = if can_use_spliced_prefix { spliced_view.as_ref() } else { None };
     world_of(user_opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, None), awake, spliced_ref, &|e, _| side(e))
 }
 
@@ -1676,8 +1692,10 @@ impl<'a> BinReader<'a> {
     }
 }
 
+#[cfg(test)]
 const DECODE_COPY_CHUNK: usize = 4 << 20;
 
+#[cfg(test)]
 fn push_chunked_uninit_copy<'a>(
     jobs: &mut Vec<upload::Task<'a>>,
     dst: &'a mut [std::mem::MaybeUninit<u8>],
@@ -1691,6 +1709,7 @@ fn push_chunked_uninit_copy<'a>(
     }
 }
 
+#[cfg(test)]
 fn push_pod_copy_jobs<'a, T: Copy + Send>(
     jobs: &mut Vec<upload::Task<'a>>,
     dst: &'a mut Vec<T>,
@@ -1724,14 +1743,17 @@ fn push_pod_copy_jobs<'a, T: Copy + Send>(
     }
 }
 
+#[cfg(test)]
 fn push_u8_copy_jobs<'a>(jobs: &mut Vec<upload::Task<'a>>, dst: &'a mut Vec<u8>, src: &'a [u8]) {
     push_pod_copy_jobs(jobs, dst, src, src.len(), |c| c[0]);
 }
 
+#[cfg(test)]
 fn push_u32_copy_jobs<'a>(jobs: &mut Vec<upload::Task<'a>>, dst: &'a mut Vec<u32>, src: &'a [u8], n: usize) {
     push_pod_copy_jobs(jobs, dst, src, n, le_u32);
 }
 
+#[cfg(test)]
 fn push_u64_copy_jobs<'a>(jobs: &mut Vec<upload::Task<'a>>, dst: &'a mut Vec<u64>, src: &'a [u8], n: usize) {
     push_pod_copy_jobs(jobs, dst, src, n, |c| u64::from_le_bytes(c.try_into().unwrap()));
 }
@@ -1937,304 +1959,713 @@ fn decode_header(r: &mut BinReader<'_>) -> Result<SnapshotHeader, String> {
     })
 }
 
-/// Encodes `(LoadedMeta, CrateMap, Expander)` (plus optional pre-spliced prefix columns) into a flat buffer with an
-/// explicit bulk-section directory so both `encode_payload` and `decode_payload` process all large columns and tables
-/// in parallel across `shared_pool()`.
+const CCZ_MAGIC: [u8; 4] = *b"CCZ1";
+const CCZ_N_SECTIONS: usize = N_BULK_SECTIONS + 1; // 31 bulk sections + section 31 = metadata
+const CCZ_BLOCK_BYTES: usize = 256 << 10; // 256 KiB (multiple of 4)
+const CCZ_MAX_BLOCK_BYTES: usize = 4 << 20;
+const CCZ_HDR_BYTES: usize = 24;
+const CCZ_SEC_DESC_BYTES: usize = 24;
+const CCZ_BLK_DESC_BYTES: usize = 16;
+
+const CCZ_MODE_RAW: u8 = 0;
+const CCZ_MODE_LZ4: u8 = 1;
+const CCZ_MODE_SHUFFLE4_LZ4: u8 = 2;
+const CCZ_MODE_DELTA4_SHUFFLE4_LZ4: u8 = 3;
+
+const LZ4_HASH_BITS: usize = 13;
+const LZ4_HASH_SIZE: usize = 1 << LZ4_HASH_BITS;
+const LZ4_MAX_DIST: usize = 65_535;
+
+#[inline(always)]
+fn lz4_hash4(src: &[u8], pos: usize) -> usize {
+    let v = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+    (v.wrapping_mul(2_654_435_761) >> (32 - LZ4_HASH_BITS)) as usize
+}
+
+#[inline]
+fn lz4_push_len(dst: &mut Vec<u8>, mut extra: usize) {
+    while extra >= 255 {
+        dst.push(255);
+        extra -= 255;
+    }
+    dst.push(extra as u8);
+}
+
+/// Fast zero-dependency LZ4 block compressor (standard LZ4 block wire format, 32 KiB L1-resident hash table).
+fn lz4_compress_block(src: &[u8], dst: &mut Vec<u8>, table: &mut [u32; LZ4_HASH_SIZE]) {
+    dst.clear();
+    let len = src.len();
+    if len == 0 {
+        return;
+    }
+    if len < 13 {
+        let lit_tok = len.min(15) as u8;
+        dst.push(lit_tok << 4);
+        if len >= 15 {
+            lz4_push_len(dst, len - 15);
+        }
+        dst.extend_from_slice(src);
+        return;
+    }
+    table.fill(u32::MAX);
+    let mflimit = len - 12;
+    let matchlimit = len - 5;
+    let mut anchor = 0usize;
+    let mut ip = 0usize;
+    while ip < mflimit {
+        let mut step = 1usize;
+        let mut search_nb = 1usize << 6;
+        let mut found_cand = None;
+        while ip < mflimit {
+            let h = lz4_hash4(src, ip);
+            let prev = table[h];
+            table[h] = ip as u32;
+            if prev != u32::MAX {
+                let cand = prev as usize;
+                let dist = ip - cand;
+                if dist > 0
+                    && dist <= LZ4_MAX_DIST
+                    && src[cand] == src[ip]
+                    && src[cand + 1] == src[ip + 1]
+                    && src[cand + 2] == src[ip + 2]
+                    && src[cand + 3] == src[ip + 3]
+                {
+                    found_cand = Some((cand, dist));
+                    break;
+                }
+            }
+            ip += step;
+            search_nb += 1;
+            step = search_nb >> 6;
+        }
+        let Some((cand, dist)) = found_cand else { break };
+        let mut ml = 4usize;
+        while ip + ml + 8 <= matchlimit {
+            let a = u64::from_le_bytes(src[cand + ml..cand + ml + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(src[ip + ml..ip + ml + 8].try_into().unwrap());
+            let diff = a ^ b;
+            if diff != 0 {
+                ml += (diff.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            ml += 8;
+        }
+        while ip + ml < matchlimit && src[cand + ml] == src[ip + ml] {
+            ml += 1;
+        }
+        let lit_len = ip - anchor;
+        let ml_code = ml - 4;
+        dst.push(((lit_len.min(15) as u8) << 4) | (ml_code.min(15) as u8));
+        if lit_len >= 15 {
+            lz4_push_len(dst, lit_len - 15);
+        }
+        dst.extend_from_slice(&src[anchor..ip]);
+        dst.extend_from_slice(&(dist as u16).to_le_bytes());
+        if ml_code >= 15 {
+            lz4_push_len(dst, ml_code - 15);
+        }
+        ip += ml;
+        anchor = ip;
+        if ip < mflimit {
+            let h2 = lz4_hash4(src, ip - 2);
+            table[h2] = (ip - 2) as u32;
+        }
+    }
+    let last_lit = len - anchor;
+    dst.push((last_lit.min(15) as u8) << 4);
+    if last_lit >= 15 {
+        lz4_push_len(dst, last_lit - 15);
+    }
+    dst.extend_from_slice(&src[anchor..]);
+}
+
+/// Bounds-checked LZ4 block decompressor (rejects any truncated, overflowing, or corrupt input without panicking).
+fn lz4_decompress_block(src: &[u8], dst: &mut [u8]) -> Result<(), String> {
+    let slen = src.len();
+    let dlen = dst.len();
+    if dlen == 0 {
+        return if slen == 0 { Ok(()) } else { Err("corrupt LZ4 block: trailing bytes on empty output".into()) };
+    }
+    let mut si = 0usize;
+    let mut di = 0usize;
+    loop {
+        if si >= slen {
+            return Err("corrupt LZ4 block: unexpected EOF before token".into());
+        }
+        let tok = src[si];
+        si += 1;
+        let mut lit_len = (tok >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let b = *src.get(si).ok_or("corrupt LZ4 block: truncated literal length")?;
+                si += 1;
+                lit_len = lit_len.checked_add(b as usize).ok_or("corrupt LZ4 block: literal length overflow")?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let s_end = si.checked_add(lit_len).ok_or("corrupt LZ4 block: literal src overflow")?;
+        let d_end = di.checked_add(lit_len).ok_or("corrupt LZ4 block: literal dst overflow")?;
+        if s_end > slen || d_end > dlen {
+            return Err("corrupt LZ4 block: literal out of bounds".into());
+        }
+        dst[di..d_end].copy_from_slice(&src[si..s_end]);
+        si = s_end;
+        di = d_end;
+        if si == slen {
+            if di != dlen || (tok & 0x0F) != 0 {
+                return Err("corrupt LZ4 block: truncated output or stray match nibble".into());
+            }
+            return Ok(());
+        }
+        if si + 2 > slen {
+            return Err("corrupt LZ4 block: truncated match offset".into());
+        }
+        let off = u16::from_le_bytes([src[si], src[si + 1]]) as usize;
+        si += 2;
+        if off == 0 || off > di {
+            return Err("corrupt LZ4 block: invalid match offset".into());
+        }
+        let mut match_len = ((tok & 0x0F) as usize) + 4;
+        if (tok & 0x0F) == 15 {
+            loop {
+                let b = *src.get(si).ok_or("corrupt LZ4 block: truncated match length")?;
+                si += 1;
+                match_len = match_len.checked_add(b as usize).ok_or("corrupt LZ4 block: match length overflow")?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let m_end = di.checked_add(match_len).ok_or("corrupt LZ4 block: match dst overflow")?;
+        if m_end > dlen {
+            return Err("corrupt LZ4 block: match out of bounds".into());
+        }
+        if off >= match_len {
+            let start = di - off;
+            dst.copy_within(start..start + match_len, di);
+            di = m_end;
+        } else if off == 1 {
+            let fill = dst[di - 1];
+            dst[di..m_end].fill(fill);
+            di = m_end;
+        } else {
+            let start = di - off;
+            let mut rem = match_len;
+            while rem > 0 {
+                let step = (di - start).min(rem);
+                dst.copy_within(start..start + step, di);
+                di += step;
+                rem -= step;
+            }
+        }
+    }
+}
+
+fn shuffle4_encode(src: &[u8], dst: &mut [u8]) {
+    let n = src.len() / 4;
+    let (p0, r) = dst.split_at_mut(n);
+    let (p1, r) = r.split_at_mut(n);
+    let (p2, p3) = r.split_at_mut(n);
+    for i in 0..n {
+        let b = i * 4;
+        p0[i] = src[b];
+        p1[i] = src[b + 1];
+        p2[i] = src[b + 2];
+        p3[i] = src[b + 3];
+    }
+}
+
+fn delta4_shuffle4_encode(src: &[u8], dst: &mut [u8]) {
+    let n = src.len() / 4;
+    let (p0, r) = dst.split_at_mut(n);
+    let (p1, r) = r.split_at_mut(n);
+    let (p2, p3) = r.split_at_mut(n);
+    let mut prev = 0u32;
+    for i in 0..n {
+        let b = i * 4;
+        let v = u32::from_le_bytes([src[b], src[b + 1], src[b + 2], src[b + 3]]);
+        let d = v.wrapping_sub(prev).to_le_bytes();
+        prev = v;
+        p0[i] = d[0];
+        p1[i] = d[1];
+        p2[i] = d[2];
+        p3[i] = d[3];
+    }
+}
+
+fn unshuffle4_to_bytes(src: &[u8], dst: &mut [u8]) {
+    let n = src.len() / 4;
+    let (p0, r) = src.split_at(n);
+    let (p1, r) = r.split_at(n);
+    let (p2, p3) = r.split_at(n);
+    for i in 0..n {
+        let b = i * 4;
+        dst[b] = p0[i];
+        dst[b + 1] = p1[i];
+        dst[b + 2] = p2[i];
+        dst[b + 3] = p3[i];
+    }
+}
+
+fn unshuffle4_to_u32(src: &[u8], dst: &mut [u32]) {
+    let n = dst.len();
+    let (p0, r) = src.split_at(n);
+    let (p1, r) = r.split_at(n);
+    let (p2, p3) = r.split_at(n);
+    for i in 0..n {
+        dst[i] = u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+    }
+}
+
+fn undelta4_unshuffle4_to_u32(src: &[u8], dst: &mut [u32]) {
+    let n = dst.len();
+    let (p0, r) = src.split_at(n);
+    let (p1, r) = r.split_at(n);
+    let (p2, p3) = r.split_at(n);
+    let mut acc = 0u32;
+    for i in 0..n {
+        acc = acc.wrapping_add(u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]));
+        dst[i] = acc;
+    }
+}
+
+fn le_bytes_to_u32_slice(src: &[u8], dst: &mut [u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `dst` has length `src.len() / 4` and little-endian matches host `u32`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len()) };
+    }
+    #[cfg(not(target_endian = "little"))]
+    for (slot, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
+        *slot = le_u32(c);
+    }
+}
+
+#[inline]
+fn section_stride(sec: usize) -> usize {
+    match sec {
+        0 | 1 | 6 | 7 | 16 | 31 => 1,
+        17 => 8,
+        18 | 19 => 12,
+        20 => 36,
+        21 | 22 => 8,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn section_prefilter(sec: usize) -> u8 {
+    match sec {
+        0 | 1 | 6 | 7 | 16 | 31 => CCZ_MODE_LZ4,
+        2 | 3 | 8 | 9 | 11 | 13 | 14 | 24 | 26 | 27 | 29 => CCZ_MODE_DELTA4_SHUFFLE4_LZ4,
+        _ => CCZ_MODE_SHUFFLE4_LZ4,
+    }
+}
+
+/// Encodes `(LoadedMeta, CrateMap, Expander)` (plus optional pre-spliced prefix columns) into a compacted `CCZ1`
+/// payload: omits the derivable `sym_slots` hash table (rebuilt in parallel on decode) and compresses every section in
+/// independent 256 KiB blocks across `shared_pool()` with column-aware `Delta4`/`Shuffle4` + LZ4 pre-filtering.
 fn encode_payload_with_meta(
     ex: &Expander,
     spliced: Option<&splice::SplicedPrefix>,
     meta_bytes: &[u8],
 ) -> Vec<u8> {
-    let dir_bytes = N_BULK_SECTIONS * 16 + 16;
-    let mut dir = [(0u64, 0u64); N_BULK_SECTIONS];
-    let mut cursor = dir_bytes;
-
     #[derive(Clone, Copy)]
-    enum BulkSrc<'a> {
-        U8(&'a [u8]),
-        U8Pair(&'a [u8], &'a [u8]),
+    enum SrcSlice<'a> {
+        Bytes(&'a [u8]),
+        BytesPair(&'a [u8], &'a [u8]),
         U32(&'a [u32]),
         U32Pair(&'a [u32], &'a [u32]),
-        U64(&'a [u64]),
-        Ctx(&'a [CtxData]),
-        Expn(&'a [ExpnData]),
-        Exps(&'a [Exp]),
-        U32Map(&'a FxMap<u32, u32>),
     }
 
-    // Elide leading `0u32` hygiene contexts (all loaded source tokens have `ctx == 0`): shrinks `.cpack` on disk by
-    // ~15 MiB and lets `decode_payload` keep those pages on macOS's shared demand-zero `calloc` page!
+    // Serialize the 5 compact structured sections (`hyg.ctx`, `hyg.expn`, `expansions`, `exp_of`, `body_root`) once in
+    // parallel so every section presents a clean contiguous slice to the block compressor.
+    let mut hctx_bytes = Vec::new();
+    let mut hexpn_bytes = Vec::new();
+    let mut exps_bytes = Vec::new();
+    let mut expof_bytes = Vec::new();
+    let mut broot_bytes = Vec::new();
+    {
+        let mut jobs: Vec<upload::Task<'_>> = Vec::with_capacity(5);
+        jobs.push(Box::new(|| {
+            let s = &ex.hyg.ctx;
+            let mut b = Vec::with_capacity(s.len() * 12);
+            for c in s {
+                b.extend_from_slice(&c.parent.to_le_bytes());
+                b.extend_from_slice(&c.expn.to_le_bytes());
+                b.extend_from_slice(&c.transp.to_le_bytes());
+            }
+            hctx_bytes = b;
+        }));
+        jobs.push(Box::new(|| {
+            let s = &ex.hyg.expn;
+            let mut b = Vec::with_capacity(s.len() * 12);
+            for e in s {
+                b.extend_from_slice(&e.macro_id.to_le_bytes());
+                b.extend_from_slice(&e.call_tok.to_le_bytes());
+                b.extend_from_slice(&e.call_ctx.to_le_bytes());
+            }
+            hexpn_bytes = b;
+        }));
+        jobs.push(Box::new(|| {
+            let s = &ex.expansions;
+            let mut b = Vec::with_capacity(s.len() * 36);
+            for e in s {
+                for w in [e.node, e.macro_id, e.lo, e.hi, e.root, e.arm, e.ctx_base, e.args.0, e.args.1] {
+                    b.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            exps_bytes = b;
+        }));
+        jobs.push(Box::new(|| {
+            let mut v: Vec<(u32, u32)> = ex.exp_of.iter().map(|(&k, &val)| (k, val)).collect();
+            v.sort_unstable_by_key(|x| x.0);
+            let mut b = Vec::with_capacity(v.len() * 8);
+            for (k, val) in v {
+                b.extend_from_slice(&k.to_le_bytes());
+                b.extend_from_slice(&val.to_le_bytes());
+            }
+            expof_bytes = b;
+        }));
+        jobs.push(Box::new(|| {
+            let mut v: Vec<(u32, u32)> = ex.body_root.iter().map(|(&k, &val)| (k, val)).collect();
+            v.sort_unstable_by_key(|x| x.0);
+            let mut b = Vec::with_capacity(v.len() * 8);
+            for (k, val) in v {
+                b.extend_from_slice(&k.to_le_bytes());
+                b.extend_from_slice(&val.to_le_bytes());
+            }
+            broot_bytes = b;
+        }));
+        upload::par(jobs);
+    }
+
     let ctx_zero_prefix = upload::leading_zeros_u32(&ex.toks.ctx);
-    let sym_slots = ex.syms.index_slots().map_or(&[][..], |(s, _)| s);
     let sp_col = |i: usize| spliced.map_or(&[][..], |s| s.cols[i].as_slice());
     let (tlo_p, tlo_t) = ex.toks.lo.as_slices();
     let (thi_p, thi_t) = ex.toks.hi.as_slices();
     let (base_p, base_t) = ex.src.base.as_slices();
-    let sources: [BulkSrc<'_>; N_BULK_SECTIONS] = [
-        BulkSrc::U8(&ex.toks.kind),
-        BulkSrc::U8(&ex.toks.flags),
-        BulkSrc::U32Pair(tlo_p, tlo_t),
-        BulkSrc::U32Pair(thi_p, thi_t),
-        BulkSrc::U32(&ex.toks.aux),
-        BulkSrc::U32(&ex.toks.ctx[ctx_zero_prefix..]),
-        BulkSrc::U8Pair(base_p, base_t),
-        BulkSrc::U8(&ex.src.ext),
-        BulkSrc::U32(&ex.syms.lo),
-        BulkSrc::U32(&ex.syms.hi),
-        BulkSrc::U32(&ex.arena.head),
-        BulkSrc::U32(&ex.arena.parent),
-        BulkSrc::U32(&ex.arena.size),
-        BulkSrc::U32(&ex.arena.tok_lo),
-        BulkSrc::U32(&ex.arena.tok_hi),
-        BulkSrc::U32(&ex.arena.payload),
-        BulkSrc::U8(&ex.dead),
-        BulkSrc::U64(sym_slots),
-        BulkSrc::Ctx(&ex.hyg.ctx),
-        BulkSrc::Expn(&ex.hyg.expn),
-        BulkSrc::Exps(&ex.expansions),
-        BulkSrc::U32Map(&ex.exp_of),
-        BulkSrc::U32Map(&ex.body_root),
-        BulkSrc::U32(sp_col(0)),
-        BulkSrc::U32(sp_col(1)),
-        BulkSrc::U32(sp_col(2)),
-        BulkSrc::U32(sp_col(3)),
-        BulkSrc::U32(sp_col(4)),
-        BulkSrc::U32(sp_col(5)),
-        BulkSrc::U32(sp_col(6)),
-        BulkSrc::U32(sp_col(7)),
+    // Section 17 (`sym_slots`) is omitted (`&[]`) because `Symbols::prepare_over_slices_par` rebuilds it in ~2-3 ms.
+    let sources: [SrcSlice<'_>; CCZ_N_SECTIONS] = [
+        SrcSlice::Bytes(&ex.toks.kind),
+        SrcSlice::Bytes(&ex.toks.flags),
+        SrcSlice::U32Pair(tlo_p, tlo_t),
+        SrcSlice::U32Pair(thi_p, thi_t),
+        SrcSlice::U32(&ex.toks.aux),
+        SrcSlice::U32(&ex.toks.ctx[ctx_zero_prefix..]),
+        SrcSlice::BytesPair(base_p, base_t),
+        SrcSlice::Bytes(&ex.src.ext),
+        SrcSlice::U32(&ex.syms.lo),
+        SrcSlice::U32(&ex.syms.hi),
+        SrcSlice::U32(&ex.arena.head),
+        SrcSlice::U32(&ex.arena.parent),
+        SrcSlice::U32(&ex.arena.size),
+        SrcSlice::U32(&ex.arena.tok_lo),
+        SrcSlice::U32(&ex.arena.tok_hi),
+        SrcSlice::U32(&ex.arena.payload),
+        SrcSlice::Bytes(&ex.dead),
+        SrcSlice::Bytes(&[]),
+        SrcSlice::Bytes(&hctx_bytes),
+        SrcSlice::Bytes(&hexpn_bytes),
+        SrcSlice::Bytes(&exps_bytes),
+        SrcSlice::Bytes(&expof_bytes),
+        SrcSlice::Bytes(&broot_bytes),
+        SrcSlice::U32(sp_col(0)),
+        SrcSlice::U32(sp_col(1)),
+        SrcSlice::U32(sp_col(2)),
+        SrcSlice::U32(sp_col(3)),
+        SrcSlice::U32(sp_col(4)),
+        SrcSlice::U32(sp_col(5)),
+        SrcSlice::U32(sp_col(6)),
+        SrcSlice::U32(sp_col(7)),
+        SrcSlice::Bytes(meta_bytes),
     ];
 
-    let mut byte_lens = [0usize; N_BULK_SECTIONS];
-    let mut pad_lens = [0usize; N_BULK_SECTIONS];
-    for (i, &src) in sources.iter().enumerate() {
-        // Align every section offset to 8 bytes so `U32`/`U64` sections can be mounted zero-copy straight from `mmap`.
-        let pad = (8 - (cursor & 7)) & 7;
-        pad_lens[i] = pad;
-        cursor += pad;
-        let (cnt, bytes) = match src {
-            BulkSrc::U8(s) => (s.len(), s.len()),
-            BulkSrc::U8Pair(a, b) => (a.len() + b.len(), a.len() + b.len()),
-            BulkSrc::U32(s) => (s.len(), s.len() * 4),
-            BulkSrc::U32Pair(a, b) => (a.len() + b.len(), (a.len() + b.len()) * 4),
-            BulkSrc::U64(s) => (s.len(), s.len() * 8),
-            BulkSrc::Ctx(s) => (s.len(), s.len() * 12),
-            BulkSrc::Expn(s) => (s.len(), s.len() * 12),
-            BulkSrc::Exps(s) => (s.len(), s.len() * 36),
-            BulkSrc::U32Map(m) => (m.len(), m.len() * 8),
+    struct BlockJob {
+        sec: u8,
+        raw_off: usize,
+        raw_len: usize,
+    }
+    let mut sec_desc = [(0u64, 0u64, 0u32, 0u32); CCZ_N_SECTIONS];
+    let mut jobs: Vec<BlockJob> = Vec::new();
+    for (sec, &src) in sources.iter().enumerate() {
+        let stride = section_stride(sec);
+        let raw_bytes = match src {
+            SrcSlice::Bytes(s) => s.len(),
+            SrcSlice::BytesPair(a, b) => a.len() + b.len(),
+            SrcSlice::U32(s) => s.len() * 4,
+            SrcSlice::U32Pair(a, b) => (a.len() + b.len()) * 4,
         };
-        dir[i] = (cursor as u64, cnt as u64);
-        byte_lens[i] = bytes;
-        cursor += bytes;
-    }
-    let meta_off = cursor;
-    let total = meta_off + meta_bytes.len();
-
-    let mut out: Vec<u8> = Vec::with_capacity(total);
-    let spare = &mut out.spare_capacity_mut()[..total];
-    let (dir_dst, mut rest) = spare.split_at_mut(dir_bytes);
-
-    let mut dir_hdr = [0u8; N_BULK_SECTIONS * 16 + 16];
-    for (i, &(off, cnt)) in dir.iter().enumerate() {
-        let base = i * 16;
-        dir_hdr[base..base + 8].copy_from_slice(&off.to_le_bytes());
-        dir_hdr[base + 8..base + 16].copy_from_slice(&cnt.to_le_bytes());
-    }
-    dir_hdr[N_BULK_SECTIONS * 16..N_BULK_SECTIONS * 16 + 8].copy_from_slice(&(meta_off as u64).to_le_bytes());
-    dir_hdr[N_BULK_SECTIONS * 16 + 8..dir_bytes].copy_from_slice(&(ctx_zero_prefix as u64).to_le_bytes());
-    // SAFETY: `dir_hdr` and `dir_dst` have exact length `dir_bytes`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(dir_hdr.as_ptr(), dir_dst.as_mut_ptr().cast::<u8>(), dir_bytes);
+        let elem_cnt = raw_bytes / stride;
+        let first_blk = jobs.len() as u32;
+        let mut off = 0usize;
+        while off < raw_bytes {
+            let take = (raw_bytes - off).min(CCZ_BLOCK_BYTES);
+            jobs.push(BlockJob { sec: sec as u8, raw_off: off, raw_len: take });
+            off += take;
+        }
+        let n_blk = jobs.len() as u32 - first_blk;
+        sec_desc[sec] = (elem_cnt as u64, raw_bytes as u64, first_blk, n_blk);
     }
 
-    // LPT parallel chunked copy into uninitialized pages: schedule non-chunkable serial encoders (`U32Map` collect+sort,
-    // `Exps`, `Ctx`, `Expn`) FIRST so they overlap completely behind the 4 MiB bulk column copies instead of straggling.
-    fn push_le_slice<'a, T: Copy + Send>(
-        jobs: &mut Vec<upload::Task<'a>>,
-        dst: &'a mut [std::mem::MaybeUninit<u8>],
-        s: &'a [T],
-        write_be: fn(&T, &mut [u8]),
-    ) {
-        #[cfg(target_endian = "little")]
-        {
-            let _ = write_be;
-            // SAFETY: `T` is a plain little-endian POD type (`u8`/`u32`/`u64`/`#[repr(C)]` `CtxData`/`ExpnData`).
-            let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) };
-            push_chunked_uninit_copy(jobs, dst, bytes);
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let elem = std::mem::size_of::<T>();
-            jobs.push(Box::new(move || {
-                let mut tmp = [0u8; 16];
-                let out = dst.as_mut_ptr().cast::<u8>();
-                for (j, v) in s.iter().enumerate() {
-                    write_be(v, &mut tmp[..elem]);
-                    unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), out.add(j * elem), elem) };
-                }
-            }));
-        }
-    }
-    let mut serial_jobs: Vec<upload::Task<'_>> = Vec::with_capacity(8);
-    let mut bulk_jobs: Vec<upload::Task<'_>> = Vec::with_capacity(N_BULK_SECTIONS + 16);
-    for (i, &src) in sources.iter().enumerate() {
-        let pad = pad_lens[i];
-        if pad > 0 {
-            let (pad_dst, next_rest) = rest.split_at_mut(pad);
-            pad_dst.fill(std::mem::MaybeUninit::new(0));
-            rest = next_rest;
-        }
-        let len = byte_lens[i];
-        let (sec_dst, next_rest) = rest.split_at_mut(len);
-        rest = next_rest;
-        if len == 0 {
-            continue;
-        }
-        match src {
-            BulkSrc::U8(s) => push_chunked_uninit_copy(&mut bulk_jobs, sec_dst, s),
-            BulkSrc::U8Pair(a, b) => {
-                let (da, db) = sec_dst.split_at_mut(a.len());
-                push_chunked_uninit_copy(&mut bulk_jobs, da, a);
-                push_chunked_uninit_copy(&mut bulk_jobs, db, b);
-            }
-            BulkSrc::U32(s) => push_le_slice(&mut bulk_jobs, sec_dst, s, |v, o| o.copy_from_slice(&v.to_le_bytes())),
-            BulkSrc::U32Pair(a, b) => {
-                let (da, db) = sec_dst.split_at_mut(a.len() * 4);
-                push_le_slice(&mut bulk_jobs, da, a, |v, o| o.copy_from_slice(&v.to_le_bytes()));
-                push_le_slice(&mut bulk_jobs, db, b, |v, o| o.copy_from_slice(&v.to_le_bytes()));
-            }
-            BulkSrc::U64(s) => push_le_slice(&mut bulk_jobs, sec_dst, s, |v, o| o.copy_from_slice(&v.to_le_bytes())),
-            BulkSrc::Ctx(s) => push_le_slice(&mut bulk_jobs, sec_dst, s, |c, o| {
-                o[0..4].copy_from_slice(&c.parent.to_le_bytes());
-                o[4..8].copy_from_slice(&c.expn.to_le_bytes());
-                o[8..12].copy_from_slice(&c.transp.to_le_bytes());
-            }),
-            BulkSrc::Expn(s) => push_le_slice(&mut bulk_jobs, sec_dst, s, |e, o| {
-                o[0..4].copy_from_slice(&e.macro_id.to_le_bytes());
-                o[4..8].copy_from_slice(&e.call_tok.to_le_bytes());
-                o[8..12].copy_from_slice(&e.call_ctx.to_le_bytes());
-            }),
-            BulkSrc::Exps(s) => serial_jobs.push(Box::new(move || {
-                let dst = sec_dst.as_mut_ptr().cast::<u8>();
-                for (j, e) in s.iter().enumerate() {
-                    let words = [e.node, e.macro_id, e.lo, e.hi, e.root, e.arm, e.ctx_base, e.args.0, e.args.1];
-                    let mut b = [0u8; 36];
-                    for (w_i, &w) in words.iter().enumerate() {
-                        b[w_i * 4..w_i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    let n_blocks = jobs.len();
+    let mut comp_blocks: Vec<(Vec<u8>, u8)> = (0..n_blocks).map(|_| (Vec::new(), CCZ_MODE_RAW)).collect();
+    if n_blocks > 0 {
+        let out_ptr = comp_blocks.as_mut_ptr() as usize;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let copy_src = |src: SrcSlice<'_>, off: usize, dst: &mut [u8]| {
+            let len = dst.len();
+            match src {
+                SrcSlice::Bytes(s) => dst.copy_from_slice(&s[off..off + len]),
+                SrcSlice::BytesPair(a, b) => {
+                    let al = a.len();
+                    if off + len <= al {
+                        dst.copy_from_slice(&a[off..off + len]);
+                    } else if off >= al {
+                        dst.copy_from_slice(&b[off - al..off - al + len]);
+                    } else {
+                        let first = al - off;
+                        dst[..first].copy_from_slice(&a[off..al]);
+                        dst[first..].copy_from_slice(&b[..len - first]);
                     }
-                    // SAFETY: `j < s.len()` and `sec_dst` has exact length `s.len() * 36`.
-                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(j * 36), 36) };
                 }
-            })),
-            BulkSrc::U32Map(m) => serial_jobs.push(Box::new(move || {
-                let mut v: Vec<(u32, u32)> = m.iter().map(|(&k, &val)| (k, val)).collect();
-                v.sort_unstable_by_key(|x| x.0);
-                let dst = sec_dst.as_mut_ptr().cast::<u8>();
-                for (j, (k, val)) in v.into_iter().enumerate() {
-                    let mut b = [0u8; 8];
-                    b[0..4].copy_from_slice(&k.to_le_bytes());
-                    b[4..8].copy_from_slice(&val.to_le_bytes());
-                    // SAFETY: `j < m.len()` and `sec_dst` has exact length `m.len() * 8`.
-                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(j * 8), 8) };
+                SrcSlice::U32(s) => {
+                    let i0 = off / 4;
+                    #[cfg(target_endian = "little")]
+                    // SAFETY: `s[i0..i0 + len / 4]` is valid little-endian `u32` memory of length `len`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(s.as_ptr().add(i0).cast::<u8>(), dst.as_mut_ptr(), len);
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    for (j, &v) in s[i0..i0 + len / 4].iter().enumerate() {
+                        dst[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
                 }
-            })),
+                SrcSlice::U32Pair(a, b) => {
+                    let i0 = off / 4;
+                    let cnt = len / 4;
+                    let al = a.len();
+                    let write_u32s = |sl: &[u32], out: &mut [u8]| {
+                        #[cfg(target_endian = "little")]
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(sl.as_ptr().cast::<u8>(), out.as_mut_ptr(), sl.len() * 4);
+                        }
+                        #[cfg(not(target_endian = "little"))]
+                        for (j, &v) in sl.iter().enumerate() {
+                            out[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    };
+                    if i0 + cnt <= al {
+                        write_u32s(&a[i0..i0 + cnt], dst);
+                    } else if i0 >= al {
+                        write_u32s(&b[i0 - al..i0 - al + cnt], dst);
+                    } else {
+                        let first = al - i0;
+                        write_u32s(&a[i0..al], &mut dst[..first * 4]);
+                        write_u32s(&b[..cnt - first], &mut dst[first * 4..]);
+                    }
+                }
+            }
+        };
+        let work = |_: usize| {
+            let mut raw_buf = vec![0u8; CCZ_BLOCK_BYTES];
+            let mut filt_buf = vec![0u8; CCZ_BLOCK_BYTES];
+            let mut lz4_buf = Vec::with_capacity(CCZ_BLOCK_BYTES + (CCZ_BLOCK_BYTES >> 4) + 64);
+            let mut table = Box::new([u32::MAX; LZ4_HASH_SIZE]);
+            loop {
+                let bi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if bi >= n_blocks {
+                    break;
+                }
+                let job = &jobs[bi];
+                let raw = &mut raw_buf[..job.raw_len];
+                copy_src(sources[job.sec as usize], job.raw_off, raw);
+                let pref = section_prefilter(job.sec as usize);
+                let (input_slice, mode) = if pref == CCZ_MODE_DELTA4_SHUFFLE4_LZ4 && job.raw_len.is_multiple_of(4) {
+                    let filt = &mut filt_buf[..job.raw_len];
+                    delta4_shuffle4_encode(raw, filt);
+                    (&*filt, CCZ_MODE_DELTA4_SHUFFLE4_LZ4)
+                } else if pref == CCZ_MODE_SHUFFLE4_LZ4 && job.raw_len.is_multiple_of(4) {
+                    let filt = &mut filt_buf[..job.raw_len];
+                    shuffle4_encode(raw, filt);
+                    (&*filt, CCZ_MODE_SHUFFLE4_LZ4)
+                } else {
+                    (&*raw, CCZ_MODE_LZ4)
+                };
+                lz4_compress_block(input_slice, &mut lz4_buf, &mut table);
+                // Keep compressed form when it saves > ~3% bytes; else store raw uncompressed bytes.
+                let entry = if lz4_buf.len() + (job.raw_len >> 5) < job.raw_len {
+                    (lz4_buf.clone(), mode)
+                } else {
+                    (raw.to_vec(), CCZ_MODE_RAW)
+                };
+                // SAFETY: each `bi` in `0..n_blocks` is claimed strictly once via `fetch_add`.
+                unsafe { *(out_ptr as *mut (Vec<u8>, u8)).add(bi) = entry };
+            }
+        };
+        let pool = concorde_cpu::shared_pool();
+        if n_blocks >= 4 && pool.threads() > 1 {
+            pool.run_claimed(&work);
+        } else {
+            work(0);
         }
     }
-    debug_assert_eq!(rest.len(), meta_bytes.len());
-    push_chunked_uninit_copy(&mut bulk_jobs, rest, meta_bytes);
-    // Schedule `U32Map` (`body_root`, `exp_of`) + `Exps` first (reversed so the two maps start immediately).
-    serial_jobs.reverse();
-    serial_jobs.extend(bulk_jobs);
-    upload::par(serial_jobs);
-    // SAFETY: `0..dir_bytes`, every bulk section `byte_lens[i]`, and `meta_off..total` have been fully written.
-    unsafe { out.set_len(total) };
+
+    let hdr_total = CCZ_HDR_BYTES + CCZ_N_SECTIONS * CCZ_SEC_DESC_BYTES + n_blocks * CCZ_BLK_DESC_BYTES;
+    let data_total: usize = comp_blocks.iter().map(|(b, _)| b.len()).sum();
+    let mut out = Vec::with_capacity(hdr_total + data_total);
+    out.extend_from_slice(&CCZ_MAGIC);
+    out.extend_from_slice(&(ctx_zero_prefix as u64).to_le_bytes());
+    out.extend_from_slice(&(CCZ_N_SECTIONS as u32).to_le_bytes());
+    out.extend_from_slice(&(CCZ_BLOCK_BYTES as u32).to_le_bytes());
+    out.extend_from_slice(&(n_blocks as u32).to_le_bytes());
+    for &(elem_cnt, raw_bytes, first_blk, n_blk) in &sec_desc {
+        out.extend_from_slice(&elem_cnt.to_le_bytes());
+        out.extend_from_slice(&raw_bytes.to_le_bytes());
+        out.extend_from_slice(&first_blk.to_le_bytes());
+        out.extend_from_slice(&n_blk.to_le_bytes());
+    }
+    let mut comp_cursor = hdr_total as u64;
+    for (job, (bytes, mode)) in jobs.iter().zip(&comp_blocks) {
+        let len_mode = (job.raw_len as u32) | ((*mode as u32) << 30);
+        out.extend_from_slice(&comp_cursor.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&len_mode.to_le_bytes());
+        comp_cursor += bytes.len() as u64;
+    }
+    for (bytes, _) in comp_blocks {
+        out.extend_from_slice(&bytes);
+    }
     out
 }
 
-fn decode_payload<'a>(
-    backing: &'a Backing,
+fn decode_payload(
+    backing: &Backing,
     payload_range: std::ops::Range<usize>,
     target: TargetSpec,
     library: &Path,
     headroom: ExtraHeadroom,
-) -> Result<(Loaded, CrateMap, Expander, Option<splice::SplicedPrefixView<'a>>), String> {
-    let payload_base = payload_range.start;
+    want_spliced: bool,
+) -> Result<(Loaded, CrateMap, Expander, Option<splice::SplicedPrefix>), String> {
     let payload = &backing.as_slice()[payload_range];
-    let dir_bytes = N_BULK_SECTIONS * 16 + 16;
-    if payload.len() < dir_bytes {
-        return Err("truncated FrontSnapshot payload directory".into());
+    let min_hdr = CCZ_HDR_BYTES + CCZ_N_SECTIONS * CCZ_SEC_DESC_BYTES;
+    if payload.len() < min_hdr || payload[0..4] != CCZ_MAGIC {
+        return Err("invalid or truncated FrontSnapshot CCZ1 payload header".into());
     }
-    let mut dir = [(0usize, 0usize); N_BULK_SECTIONS];
-    for (i, slot) in dir.iter_mut().enumerate() {
-        let base = i * 16;
-        let off = u64::from_le_bytes(payload[base..base + 8].try_into().unwrap()) as usize;
-        let cnt = u64::from_le_bytes(payload[base + 8..base + 16].try_into().unwrap()) as usize;
-        *slot = (off, cnt);
+    let ctx_zero_prefix = u64::from_le_bytes(payload[4..12].try_into().unwrap()) as usize;
+    let n_sections = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+    let block_size = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+    let n_blocks = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
+    if n_sections != CCZ_N_SECTIONS
+        || block_size == 0
+        || block_size > CCZ_MAX_BLOCK_BYTES
+        || !block_size.is_multiple_of(4)
+    {
+        return Err(format!("invalid CCZ1 header: sections={n_sections}, block_size={block_size}"));
     }
-    let meta_off =
-        u64::from_le_bytes(payload[N_BULK_SECTIONS * 16..N_BULK_SECTIONS * 16 + 8].try_into().unwrap()) as usize;
-    let ctx_zero_prefix =
-        u64::from_le_bytes(payload[N_BULK_SECTIONS * 16 + 8..dir_bytes].try_into().unwrap()) as usize;
-    if meta_off > payload.len() {
-        return Err("invalid FrontSnapshot metadata offset".into());
+    let blk_tbl_off = min_hdr;
+    let blk_tbl_bytes = n_blocks.checked_mul(CCZ_BLK_DESC_BYTES).ok_or("CCZ1 block table overflow")?;
+    let data_start = blk_tbl_off.checked_add(blk_tbl_bytes).ok_or("CCZ1 header size overflow")?;
+    if data_start > payload.len() {
+        return Err("truncated FrontSnapshot CCZ1 block table".into());
     }
 
-    let stride_slice = |idx: usize, stride: usize| -> Result<(&'a [u8], usize), String> {
-        let (off, cnt) = dir[idx];
-        let bytes = cnt.checked_mul(stride).ok_or("bulk section overflow")?;
-        let end = off.checked_add(bytes).ok_or("bulk section overflow")?;
-        if end > payload.len() {
-            return Err("bulk section out of bounds".into());
+    #[derive(Clone, Copy)]
+    struct SecMeta {
+        elem_cnt: usize,
+        raw_bytes: usize,
+        first_blk: usize,
+        n_blk: usize,
+    }
+    let mut secs = [SecMeta { elem_cnt: 0, raw_bytes: 0, first_blk: 0, n_blk: 0 }; CCZ_N_SECTIONS];
+    for (s, slot) in secs.iter_mut().enumerate() {
+        let base = CCZ_HDR_BYTES + s * CCZ_SEC_DESC_BYTES;
+        let elem_cnt = u64::from_le_bytes(payload[base..base + 8].try_into().unwrap()) as usize;
+        let raw_bytes = u64::from_le_bytes(payload[base + 8..base + 16].try_into().unwrap()) as usize;
+        let first_blk = u32::from_le_bytes(payload[base + 16..base + 20].try_into().unwrap()) as usize;
+        let n_blk = u32::from_le_bytes(payload[base + 20..base + 24].try_into().unwrap()) as usize;
+        let expected_bytes = elem_cnt.checked_mul(section_stride(s)).ok_or("CCZ1 section byte length overflow")?;
+        if raw_bytes != expected_bytes {
+            return Err(format!("CCZ1 section {s} byte length mismatch ({raw_bytes} != {expected_bytes})"));
         }
-        Ok((&payload[off..end], cnt))
-    };
-    let u8_slice = |idx: usize| -> Result<&'a [u8], String> { Ok(stride_slice(idx, 1)?.0) };
-    let u32_slice = |idx: usize| -> Result<(&'a [u8], usize), String> { stride_slice(idx, 4) };
-    let u64_slice = |idx: usize| -> Result<(&'a [u8], usize), String> { stride_slice(idx, 8) };
-
-    // Validate all 31 bulk ranges up front.
-    let s_tk = u8_slice(0)?;
-    let s_tf = u8_slice(1)?;
-    let (s_tlo, n_tlo) = u32_slice(2)?;
-    let (s_thi, n_thi) = u32_slice(3)?;
-    let (s_taux, n_taux) = u32_slice(4)?;
-    let (s_tctx, n_tctx) = u32_slice(5)?;
-    let s_base = u8_slice(6)?;
-    let s_ext = u8_slice(7)?;
-    let (s_slo, n_slo) = u32_slice(8)?;
-    let (s_shi, n_shi) = u32_slice(9)?;
-    let (s_ah, n_ah) = u32_slice(10)?;
-    let (s_ap, n_ap) = u32_slice(11)?;
-    let (s_as, n_as) = u32_slice(12)?;
-    let (s_atlo, n_atlo) = u32_slice(13)?;
-    let (s_athi, n_athi) = u32_slice(14)?;
-    let (s_apl, n_apl) = u32_slice(15)?;
-    let s_dead = u8_slice(16)?;
-    let (s_six, n_six) = u64_slice(17)?;
-    let (s_hctx, n_hctx) = stride_slice(18, 12)?;
-    let (s_hexpn, n_hexpn) = stride_slice(19, 12)?;
-    let (s_exps, n_exps) = stride_slice(20, 36)?;
-    let (s_expof, n_expof) = stride_slice(21, 8)?;
-    let (s_broot, n_broot) = stride_slice(22, 8)?;
-    let mut sp_cols: [&'a [u8]; 8] = [&[]; 8];
-    let mut sp_lens = [0usize; 8];
-    for i in 0..8 {
-        let (sl, cnt) = u32_slice(23 + i)?;
-        sp_cols[i] = sl;
-        sp_lens[i] = cnt;
+        let blk_end = first_blk.checked_add(n_blk).ok_or("CCZ1 section block range overflow")?;
+        if blk_end > n_blocks {
+            return Err(format!("CCZ1 section {s} block range out of bounds"));
+        }
+        *slot = SecMeta { elem_cnt, raw_bytes, first_blk, n_blk };
     }
-    if n_slo != n_shi {
+    if secs[8].elem_cnt != secs[9].elem_cnt {
         return Err("FrontSnapshot mismatched symbol lo/hi section lengths".into());
     }
+    if secs[17].raw_bytes != 0 || secs[17].n_blk != 0 {
+        return Err("CCZ1 section 17 (sym_slots) must be empty".into());
+    }
+    if ctx_zero_prefix > secs[0].elem_cnt.max(secs[2].elem_cnt) {
+        return Err("CCZ1 ctx_zero_prefix exceeds token count".into());
+    }
 
-    // Virtual spare capacity when downstream crates will be merged on top: avoids 14 serial `Vec` reallocations
-    // inside `merge_extra_into_prefix`, while keeping single-crate `build.rs` (`Small`) virtual regions lean to
-    // minimize XNU `vm_map` churn across concurrent processes.
+    #[derive(Clone, Copy)]
+    struct DecodeTask {
+        sec: u8,
+        mode: u8,
+        comp_off: usize,
+        comp_len: usize,
+        raw_off: usize,
+        raw_len: usize,
+    }
+    let mut tasks: Vec<DecodeTask> = Vec::with_capacity(n_blocks);
+    for (s, sm) in secs.iter().enumerate() {
+        let active = s < 23 || s == 31 || want_spliced;
+        let is_u32_sec = matches!(s, 2..=5 | 8..=15 | 23..=30);
+        let mut raw_acc = 0usize;
+        for bi in sm.first_blk..sm.first_blk + sm.n_blk {
+            let b_off = blk_tbl_off + bi * CCZ_BLK_DESC_BYTES;
+            let comp_off = u64::from_le_bytes(payload[b_off..b_off + 8].try_into().unwrap()) as usize;
+            let comp_len = u32::from_le_bytes(payload[b_off + 8..b_off + 12].try_into().unwrap()) as usize;
+            let len_mode = u32::from_le_bytes(payload[b_off + 12..b_off + 16].try_into().unwrap());
+            let raw_len = (len_mode & 0x3FFF_FFFF) as usize;
+            let mode = (len_mode >> 30) as u8;
+            if raw_len == 0 || raw_len > block_size {
+                return Err(format!("CCZ1 block {bi} invalid raw_len={raw_len}"));
+            }
+            if (is_u32_sec || mode >= CCZ_MODE_SHUFFLE4_LZ4) && !raw_len.is_multiple_of(4) {
+                return Err(format!("CCZ1 block {bi} non-4B-aligned block"));
+            }
+            if mode == CCZ_MODE_RAW && comp_len != raw_len {
+                return Err(format!("CCZ1 block {bi} raw length mismatch ({comp_len} != {raw_len})"));
+            }
+            let comp_end = comp_off.checked_add(comp_len).ok_or("CCZ1 block offset overflow")?;
+            if comp_off < data_start || comp_end > payload.len() {
+                return Err(format!("CCZ1 block {bi} out of bounds"));
+            }
+            if active {
+                tasks.push(DecodeTask { sec: s as u8, mode, comp_off, comp_len, raw_off: raw_acc, raw_len });
+            }
+            raw_acc = raw_acc.checked_add(raw_len).ok_or("CCZ1 section raw length overflow")?;
+        }
+        if raw_acc != sm.raw_bytes {
+            return Err(format!("CCZ1 section {s} decoded length mismatch ({raw_acc} != {})", sm.raw_bytes));
+        }
+    }
+
+    let (n_tlo, n_thi, n_taux, n_tctx) = (secs[2].elem_cnt, secs[3].elem_cnt, secs[4].elem_cnt, secs[5].elem_cnt);
+    let (n_slo, n_shi) = (secs[8].elem_cnt, secs[9].elem_cnt);
+    let (n_ah, n_ap, n_as, n_atlo, n_athi, n_apl) = (
+        secs[10].elem_cnt,
+        secs[11].elem_cnt,
+        secs[12].elem_cnt,
+        secs[13].elem_cnt,
+        secs[14].elem_cnt,
+        secs[15].elem_cnt,
+    );
     let (tok_pad, node_pad, src_pad, ext_pad, sym_pad) = match headroom {
         ExtraHeadroom::Large => (
             (n_tlo / 4).max(262_144),
             (n_ah / 4).max(131_072),
-            (s_base.len() / 4).max(2 << 20),
-            (s_ext.len() / 4).max(65_536),
+            (secs[6].raw_bytes / 4).max(2 << 20),
+            (secs[7].raw_bytes / 4).max(65_536),
             (n_slo / 4).max(16_384),
         ),
         ExtraHeadroom::Small => (16_384, 8_192, 128 << 10, 8_192, 2_048),
@@ -2242,76 +2673,194 @@ fn decode_payload<'a>(
     };
     let need_sym_index = headroom != ExtraHeadroom::None;
 
-    // Zero-copy `mmap` prefix mounting for the ~65 MiB read-only bulk columns (`src.base`, `toks.lo`, `toks.hi`,
-    // `SymIndex`): 0 bytes copied, 0 private dirty pages per worker; falls back cleanly to owned copies if a legacy
-    // unaligned v7 buffer is loaded.
-    let shared = backing.as_shared();
-    let src_base_zc = PrefixCol::<u8>::from_shared(shared.clone(), payload_base + dir[6].0, s_base.len(), src_pad);
-    let tok_lo_zc = PrefixCol::<u32>::from_shared(shared.clone(), payload_base + dir[2].0, n_tlo, tok_pad);
-    let tok_hi_zc = PrefixCol::<u32>::from_shared(shared.clone(), payload_base + dir[3].0, n_thi, tok_pad);
-    let sym_idx_zc = need_sym_index
-        && n_six > 0
-        && cfg!(target_endian = "little")
-        && n_six.is_power_of_two()
-        && (s_six.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u64>());
-
-    // Parallel bulk unpack of remaining mutable columns & tables alongside compact metadata decoding: pre-reserve
-    // virtual capacity on the main thread (zero page faults) and fan out `>= 4 MiB` column copies in
-    // `DECODE_COPY_CHUNK` slices so no column straggles on 1 worker.
     let n_tctx_total = ctx_zero_prefix.checked_add(n_tctx).ok_or("tok_ctx length overflow")?;
-    let mut tok_kind = Vec::with_capacity(s_tk.len().saturating_add(tok_pad));
-    let mut tok_flags = Vec::with_capacity(s_tf.len().saturating_add(tok_pad));
-    let mut tok_lo_owned = if tok_lo_zc.is_none() { Vec::with_capacity(n_tlo.saturating_add(tok_pad)) } else { Vec::new() };
-    let mut tok_hi_owned = if tok_hi_zc.is_none() { Vec::with_capacity(n_thi.saturating_add(tok_pad)) } else { Vec::new() };
-    let mut tok_aux = Vec::with_capacity(n_taux.saturating_add(tok_pad));
-    // Demand-zero `calloc` (`vec![0u32; ...]`, truncated to `n_tctx_total`): keeps the `0..ctx_zero_prefix` loaded
-    // tokens on the shared OS zero page (0 page faults, 0 dirty RAM) and copies only the non-zero expansion suffix.
+    let mut tok_kind = Vec::<u8>::with_capacity(secs[0].elem_cnt.saturating_add(tok_pad));
+    let mut tok_flags = Vec::<u8>::with_capacity(secs[1].elem_cnt.saturating_add(tok_pad));
+    let mut tok_lo = Vec::<u32>::with_capacity(n_tlo.saturating_add(tok_pad));
+    let mut tok_hi = Vec::<u32>::with_capacity(n_thi.saturating_add(tok_pad));
+    let mut tok_aux = Vec::<u32>::with_capacity(n_taux.saturating_add(tok_pad));
     let mut tok_ctx = vec![0u32; n_tctx_total.saturating_add(tok_pad)];
     tok_ctx.truncate(n_tctx_total);
-    let mut src_base_owned =
-        if src_base_zc.is_none() { Vec::with_capacity(s_base.len().saturating_add(src_pad)) } else { Vec::new() };
-    let mut src_ext = Vec::with_capacity(s_ext.len().saturating_add(ext_pad));
-    let mut syms_out: Option<Symbols> = None;
-    let mut sym_idx_slots: Vec<u64> = Vec::with_capacity(if need_sym_index && !sym_idx_zc { n_six } else { 0 });
-    let mut a_head = Vec::with_capacity(n_ah.saturating_add(node_pad));
-    let mut a_parent = Vec::with_capacity(n_ap.saturating_add(node_pad));
-    let mut a_size = Vec::with_capacity(n_as.saturating_add(node_pad));
-    let mut a_tok_lo = Vec::with_capacity(n_atlo.saturating_add(node_pad));
-    let mut a_tok_hi = Vec::with_capacity(n_athi.saturating_add(node_pad));
-    let mut a_payload = Vec::with_capacity(n_apl.saturating_add(node_pad));
-    let mut dead = Vec::with_capacity(s_dead.len().saturating_add(node_pad));
+    let mut src_base = Vec::<u8>::with_capacity(secs[6].raw_bytes.saturating_add(src_pad));
+    let mut src_ext = Vec::<u8>::with_capacity(secs[7].raw_bytes.saturating_add(ext_pad));
+    let mut sym_lo = Vec::<u32>::with_capacity(n_slo.saturating_add(sym_pad));
+    let mut sym_hi = Vec::<u32>::with_capacity(n_shi.saturating_add(sym_pad));
+    let mut a_head = Vec::<u32>::with_capacity(n_ah.saturating_add(node_pad));
+    let mut a_parent = Vec::<u32>::with_capacity(n_ap.saturating_add(node_pad));
+    let mut a_size = Vec::<u32>::with_capacity(n_as.saturating_add(node_pad));
+    let mut a_tok_lo = Vec::<u32>::with_capacity(n_atlo.saturating_add(node_pad));
+    let mut a_tok_hi = Vec::<u32>::with_capacity(n_athi.saturating_add(node_pad));
+    let mut a_payload = Vec::<u32>::with_capacity(n_apl.saturating_add(node_pad));
+    let mut dead = Vec::<u8>::with_capacity(secs[16].elem_cnt.saturating_add(node_pad));
+    let mut hctx_bytes = Vec::<u8>::with_capacity(secs[18].raw_bytes);
+    let mut hexpn_bytes = Vec::<u8>::with_capacity(secs[19].raw_bytes);
+    let mut exps_bytes = Vec::<u8>::with_capacity(secs[20].raw_bytes);
+    let mut expof_bytes = Vec::<u8>::with_capacity(secs[21].raw_bytes);
+    let mut broot_bytes = Vec::<u8>::with_capacity(secs[22].raw_bytes);
+    let mut sp_cols: [Vec<u32>; 8] = std::array::from_fn(|i| {
+        if want_spliced { Vec::with_capacity(secs[23 + i].elem_cnt) } else { Vec::new() }
+    });
+    let mut meta_bytes = Vec::<u8>::with_capacity(secs[31].raw_bytes);
+
+    #[derive(Clone, Copy)]
+    enum DstBuf {
+        Bytes(usize),
+        U32(usize),
+    }
+    let dst_bufs: [DstBuf; CCZ_N_SECTIONS] = [
+        DstBuf::Bytes(tok_kind.as_mut_ptr() as usize),
+        DstBuf::Bytes(tok_flags.as_mut_ptr() as usize),
+        DstBuf::U32(tok_lo.as_mut_ptr() as usize),
+        DstBuf::U32(tok_hi.as_mut_ptr() as usize),
+        DstBuf::U32(tok_aux.as_mut_ptr() as usize),
+        // SAFETY: `ctx_zero_prefix <= tok_ctx.len()` and `n_tctx` elements follow.
+        DstBuf::U32(unsafe { tok_ctx.as_mut_ptr().add(ctx_zero_prefix) } as usize),
+        DstBuf::Bytes(src_base.as_mut_ptr() as usize),
+        DstBuf::Bytes(src_ext.as_mut_ptr() as usize),
+        DstBuf::U32(sym_lo.as_mut_ptr() as usize),
+        DstBuf::U32(sym_hi.as_mut_ptr() as usize),
+        DstBuf::U32(a_head.as_mut_ptr() as usize),
+        DstBuf::U32(a_parent.as_mut_ptr() as usize),
+        DstBuf::U32(a_size.as_mut_ptr() as usize),
+        DstBuf::U32(a_tok_lo.as_mut_ptr() as usize),
+        DstBuf::U32(a_tok_hi.as_mut_ptr() as usize),
+        DstBuf::U32(a_payload.as_mut_ptr() as usize),
+        DstBuf::Bytes(dead.as_mut_ptr() as usize),
+        DstBuf::Bytes(0),
+        DstBuf::Bytes(hctx_bytes.as_mut_ptr() as usize),
+        DstBuf::Bytes(hexpn_bytes.as_mut_ptr() as usize),
+        DstBuf::Bytes(exps_bytes.as_mut_ptr() as usize),
+        DstBuf::Bytes(expof_bytes.as_mut_ptr() as usize),
+        DstBuf::Bytes(broot_bytes.as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[0].as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[1].as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[2].as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[3].as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[4].as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[5].as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[6].as_mut_ptr() as usize),
+        DstBuf::U32(sp_cols[7].as_mut_ptr() as usize),
+        DstBuf::Bytes(meta_bytes.as_mut_ptr() as usize),
+    ];
+
+    let n_tasks = tasks.len();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let work = |_: usize| {
+        let mut scratch = vec![0u8; block_size];
+        loop {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let ti = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ti >= n_tasks {
+                break;
+            }
+            let t = tasks[ti];
+            let src = &payload[t.comp_off..t.comp_off + t.comp_len];
+            let res: Result<(), String> = match dst_bufs[t.sec as usize] {
+                DstBuf::Bytes(ptr) => {
+                    // SAFETY: each task owns disjoint `[raw_off..raw_off + raw_len)` inside the pre-allocated Vec.
+                    let dst = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(t.raw_off), t.raw_len) };
+                    match t.mode {
+                        CCZ_MODE_RAW => {
+                            dst.copy_from_slice(src);
+                            Ok(())
+                        }
+                        CCZ_MODE_LZ4 => lz4_decompress_block(src, dst),
+                        CCZ_MODE_SHUFFLE4_LZ4 => {
+                            let tmp = &mut scratch[..t.raw_len];
+                            lz4_decompress_block(src, tmp).map(|()| unshuffle4_to_bytes(tmp, dst))
+                        }
+                        _ => Err(format!("CCZ1 unsupported byte-section mode {}", t.mode)),
+                    }
+                }
+                DstBuf::U32(ptr) => {
+                    let elem_off = t.raw_off / 4;
+                    let elem_len = t.raw_len / 4;
+                    // SAFETY: each task owns disjoint `[elem_off..elem_off + elem_len)` inside the pre-allocated Vec.
+                    let dst = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u32).add(elem_off), elem_len) };
+                    match t.mode {
+                        CCZ_MODE_RAW => {
+                            le_bytes_to_u32_slice(src, dst);
+                            Ok(())
+                        }
+                        CCZ_MODE_LZ4 => {
+                            let tmp = &mut scratch[..t.raw_len];
+                            lz4_decompress_block(src, tmp).map(|()| le_bytes_to_u32_slice(tmp, dst))
+                        }
+                        CCZ_MODE_SHUFFLE4_LZ4 => {
+                            let tmp = &mut scratch[..t.raw_len];
+                            lz4_decompress_block(src, tmp).map(|()| unshuffle4_to_u32(tmp, dst))
+                        }
+                        CCZ_MODE_DELTA4_SHUFFLE4_LZ4 => {
+                            let tmp = &mut scratch[..t.raw_len];
+                            lz4_decompress_block(src, tmp).map(|()| undelta4_unshuffle4_to_u32(tmp, dst))
+                        }
+                        _ => Err(format!("CCZ1 unsupported u32-section mode {}", t.mode)),
+                    }
+                }
+            };
+            if let Err(e) = res {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                if g.is_none() {
+                    *g = Some(e);
+                }
+                break;
+            }
+        }
+    };
+    let pool = concorde_cpu::shared_pool();
+    if n_tasks >= 4 && pool.threads() > 1 {
+        pool.run_claimed(&work);
+    } else {
+        work(0);
+    }
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+        return Err(e);
+    }
+    // SAFETY: all active sections had their full `[0..raw_bytes)` initialized with zero errors above.
+    unsafe {
+        tok_kind.set_len(secs[0].elem_cnt);
+        tok_flags.set_len(secs[1].elem_cnt);
+        tok_lo.set_len(n_tlo);
+        tok_hi.set_len(n_thi);
+        tok_aux.set_len(n_taux);
+        src_base.set_len(secs[6].raw_bytes);
+        src_ext.set_len(secs[7].raw_bytes);
+        sym_lo.set_len(n_slo);
+        sym_hi.set_len(n_shi);
+        a_head.set_len(n_ah);
+        a_parent.set_len(n_ap);
+        a_size.set_len(n_as);
+        a_tok_lo.set_len(n_atlo);
+        a_tok_hi.set_len(n_athi);
+        a_payload.set_len(n_apl);
+        dead.set_len(secs[16].elem_cnt);
+        hctx_bytes.set_len(secs[18].raw_bytes);
+        hexpn_bytes.set_len(secs[19].raw_bytes);
+        exps_bytes.set_len(secs[20].raw_bytes);
+        expof_bytes.set_len(secs[21].raw_bytes);
+        broot_bytes.set_len(secs[22].raw_bytes);
+        if want_spliced {
+            for i in 0..8 {
+                sp_cols[i].set_len(secs[23 + i].elem_cnt);
+            }
+        }
+        meta_bytes.set_len(secs[31].raw_bytes);
+    }
+
+    let (n_hctx, n_hexpn, n_exps, n_expof, n_broot) =
+        (secs[18].elem_cnt, secs[19].elem_cnt, secs[20].elem_cnt, secs[21].elem_cnt, secs[22].elem_cnt);
     let mut hyg_ctx = Vec::new();
     let mut hyg_expn = Vec::new();
     let mut expansions = Vec::new();
     let mut exp_of = FxMap::default();
     let mut body_root = FxMap::default();
     let mut meta_res: Option<Result<DecodedMeta, String>> = None;
-
     {
-        // Schedule non-chunkable serial decoders (`decode_meta_section`, `exp_of`, `body_root`, `expansions`, `syms`)
-        // first (LPT) so they never become tail stragglers on 2-thread `build.rs` workers, then interleave the 4 MiB
-        // column copy chunks round-robin across distinct `Vec`s to eliminate XNU per-VM-object page-fault contention.
-        let mut jobs: Vec<upload::Task<'_>> = Vec::with_capacity(64);
-        jobs.push(Box::new(|| {
-            let mut r = BinReader::new(&payload[meta_off..]);
-            meta_res = Some(decode_meta_section(&mut r, target, library));
-        }));
-        jobs.push(Box::new(|| {
-            let mut v = Vec::with_capacity(n_exps);
-            for c in s_exps.chunks_exact(36) {
-                v.push(Exp {
-                    node: le_u32(&c[0..4]),
-                    macro_id: le_u32(&c[4..8]),
-                    lo: le_u32(&c[8..12]),
-                    hi: le_u32(&c[12..16]),
-                    root: le_u32(&c[16..20]),
-                    arm: le_u32(&c[20..24]),
-                    ctx_base: le_u32(&c[24..28]),
-                    args: (le_u32(&c[28..32]), le_u32(&c[32..36])),
-                });
-            }
-            expansions = v;
-        }));
         fn decode_u32_map(src: &[u8], n: usize) -> FxMap<u32, u32> {
             let mut m = FxMap::with_capacity_and_hasher(n.saturating_add(n >> 2), Default::default());
             for c in src.chunks_exact(8) {
@@ -2336,134 +2885,61 @@ fn decode_payload<'a>(
             }
             v
         }
-        jobs.push(Box::new(|| exp_of = decode_u32_map(s_expof, n_expof)));
-        jobs.push(Box::new(|| body_root = decode_u32_map(s_broot, n_broot)));
+        let mut jobs: Vec<upload::Task<'_>> = Vec::with_capacity(6);
         jobs.push(Box::new(|| {
-            let sym_lo = bytes_to_u32_vec_with_cap(s_slo, n_slo, sym_pad);
-            let sym_hi = bytes_to_u32_vec_with_cap(s_shi, n_shi, sym_pad);
-            let mut s = Symbols::new(sym_lo, sym_hi);
-            if need_sym_index && n_six == 0 {
-                s.prepare_over_slices(s_base, s_ext);
-            }
-            syms_out = Some(s);
+            let mut r = BinReader::new(&meta_bytes);
+            meta_res = Some(decode_meta_section(&mut r, target, library));
         }));
         jobs.push(Box::new(|| {
-            hyg_ctx = decode_pod_12(s_hctx, n_hctx, |c| CtxData {
+            let mut v = Vec::with_capacity(n_exps);
+            for c in exps_bytes.chunks_exact(36) {
+                v.push(Exp {
+                    node: le_u32(&c[0..4]),
+                    macro_id: le_u32(&c[4..8]),
+                    lo: le_u32(&c[8..12]),
+                    hi: le_u32(&c[12..16]),
+                    root: le_u32(&c[16..20]),
+                    arm: le_u32(&c[20..24]),
+                    ctx_base: le_u32(&c[24..28]),
+                    args: (le_u32(&c[28..32]), le_u32(&c[32..36])),
+                });
+            }
+            expansions = v;
+        }));
+        jobs.push(Box::new(|| exp_of = decode_u32_map(&expof_bytes, n_expof)));
+        jobs.push(Box::new(|| body_root = decode_u32_map(&broot_bytes, n_broot)));
+        jobs.push(Box::new(|| {
+            hyg_ctx = decode_pod_12(&hctx_bytes, n_hctx, |c| CtxData {
                 parent: le_u32(&c[0..4]),
                 expn: le_u32(&c[4..8]),
                 transp: le_u32(&c[8..12]),
             });
         }));
         jobs.push(Box::new(|| {
-            hyg_expn = decode_pod_12(s_hexpn, n_hexpn, |c| ExpnData {
+            hyg_expn = decode_pod_12(&hexpn_bytes, n_hexpn, |c| ExpnData {
                 macro_id: le_u32(&c[0..4]),
                 call_tok: le_u32(&c[4..8]),
                 call_ctx: le_u32(&c[8..12]),
             });
         }));
-        fn copy_group<'t>(
-            src_len: usize,
-            f: impl FnOnce(&mut Vec<upload::Task<'t>>),
-        ) -> (usize, Vec<upload::Task<'t>>) {
-            let mut v = Vec::new();
-            f(&mut v);
-            (src_len, v)
-        }
-        fn u32_slice_copy_group<'t>(dst: &'t mut [u32], src: &'t [u8], cnt: usize) -> (usize, Vec<upload::Task<'t>>) {
-            debug_assert_eq!((dst.len(), src.len()), (cnt, cnt * 4));
-            copy_group(src.len(), |v| {
-                if cnt == 0 {
-                    return;
-                }
-                #[cfg(target_endian = "little")]
-                {
-                    let dst_uninit = unsafe {
-                        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(), src.len())
-                    };
-                    push_chunked_uninit_copy(v, dst_uninit, src);
-                }
-                #[cfg(not(target_endian = "little"))]
-                v.push(Box::new(move || {
-                    for (slot, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
-                        *slot = le_u32(c);
-                    }
-                }));
-            })
-        }
-        let mut col_groups: Vec<(usize, Vec<upload::Task<'_>>)> = vec![
-            copy_group(s_taux.len(), |v| push_u32_copy_jobs(v, &mut tok_aux, s_taux, n_taux)),
-            u32_slice_copy_group(&mut tok_ctx[ctx_zero_prefix..], s_tctx, n_tctx),
-            copy_group(s_ah.len(), |v| push_u32_copy_jobs(v, &mut a_head, s_ah, n_ah)),
-            copy_group(s_ap.len(), |v| push_u32_copy_jobs(v, &mut a_parent, s_ap, n_ap)),
-            copy_group(s_as.len(), |v| push_u32_copy_jobs(v, &mut a_size, s_as, n_as)),
-            copy_group(s_atlo.len(), |v| push_u32_copy_jobs(v, &mut a_tok_lo, s_atlo, n_atlo)),
-            copy_group(s_athi.len(), |v| push_u32_copy_jobs(v, &mut a_tok_hi, s_athi, n_athi)),
-            copy_group(s_apl.len(), |v| push_u32_copy_jobs(v, &mut a_payload, s_apl, n_apl)),
-            copy_group(s_tk.len(), |v| push_u8_copy_jobs(v, &mut tok_kind, s_tk)),
-            copy_group(s_tf.len(), |v| push_u8_copy_jobs(v, &mut tok_flags, s_tf)),
-            copy_group(s_dead.len(), |v| push_u8_copy_jobs(v, &mut dead, s_dead)),
-            copy_group(s_ext.len(), |v| push_u8_copy_jobs(v, &mut src_ext, s_ext)),
-        ];
-        if src_base_zc.is_none() {
-            col_groups.push(copy_group(s_base.len(), |v| push_u8_copy_jobs(v, &mut src_base_owned, s_base)));
-        }
-        if tok_lo_zc.is_none() {
-            col_groups.push(copy_group(s_tlo.len(), |v| push_u32_copy_jobs(v, &mut tok_lo_owned, s_tlo, n_tlo)));
-        }
-        if tok_hi_zc.is_none() {
-            col_groups.push(copy_group(s_thi.len(), |v| push_u32_copy_jobs(v, &mut tok_hi_owned, s_thi, n_thi)));
-        }
-        if need_sym_index && n_six > 0 && !sym_idx_zc {
-            col_groups.push(copy_group(s_six.len(), |v| push_u64_copy_jobs(v, &mut sym_idx_slots, s_six, n_six)));
-        }
-        jobs.extend(upload::interleave(col_groups));
         upload::par(jobs);
-    }
-    // SAFETY: `upload::par` completed every chunk job covering `0..len` for each pre-allocated vector above.
-    unsafe {
-        tok_kind.set_len(s_tk.len());
-        tok_flags.set_len(s_tf.len());
-        if tok_lo_zc.is_none() {
-            tok_lo_owned.set_len(n_tlo);
-        }
-        if tok_hi_zc.is_none() {
-            tok_hi_owned.set_len(n_thi);
-        }
-        tok_aux.set_len(n_taux);
-        if src_base_zc.is_none() {
-            src_base_owned.set_len(s_base.len());
-        }
-        src_ext.set_len(s_ext.len());
-        a_head.set_len(n_ah);
-        a_parent.set_len(n_ap);
-        a_size.set_len(n_as);
-        a_tok_lo.set_len(n_atlo);
-        a_tok_hi.set_len(n_athi);
-        a_payload.set_len(n_apl);
-        dead.set_len(s_dead.len());
-        if need_sym_index && n_six > 0 && !sym_idx_zc {
-            sym_idx_slots.set_len(n_six);
-        }
     }
 
     let meta = meta_res.expect("meta decoded")?;
     let ld = Loaded::from_meta(meta.loaded)?;
-    let tok_lo = tok_lo_zc.unwrap_or_else(|| PrefixCol::from(tok_lo_owned));
-    let tok_hi = tok_hi_zc.unwrap_or_else(|| PrefixCol::from(tok_hi_owned));
-    let src_base = src_base_zc.unwrap_or_else(|| PrefixCol::from(src_base_owned));
-    let toks = Toks { kind: tok_kind, flags: tok_flags, lo: tok_lo, hi: tok_hi, aux: tok_aux, ctx: tok_ctx };
-    let src = Source { base: src_base, ext: src_ext };
-    let mut syms = syms_out.expect("syms decoded");
-    if need_sym_index && !syms.is_prepared() {
-        let installed = if sym_idx_zc {
-            syms.set_index_from_shared(shared, payload_base + dir[17].0, n_six, meta.sym_index_n)
-        } else {
-            syms.set_index_from_slots(sym_idx_slots, meta.sym_index_n)
-        };
-        if !installed {
-            syms.prepare_over_slices(s_base, &src.ext);
-        }
+    let mut syms = Symbols::new(sym_lo, sym_hi);
+    if need_sym_index {
+        syms.prepare_over_slices_par(&src_base, &src_ext, concorde_cpu::shared_pool());
     }
+    let toks = Toks {
+        kind: tok_kind,
+        flags: tok_flags,
+        lo: PrefixCol::from(tok_lo),
+        hi: PrefixCol::from(tok_hi),
+        aux: tok_aux,
+        ctx: tok_ctx,
+    };
+    let src = Source { base: PrefixCol::from(src_base), ext: src_ext };
     let arena = Arena {
         head: a_head,
         parent: a_parent,
@@ -2518,10 +2994,14 @@ fn decode_payload<'a>(
         quiescent_epoch: meta.quiescent_epoch,
         uses: meta.uses,
     });
-    let spliced_prefix = meta.spliced_meta.and_then(|smeta| {
-        let n = smeta.n as usize;
-        sp_lens.iter().all(|&l| l == n).then_some(splice::SplicedPrefixView { meta: smeta, cols: sp_cols })
-    });
+    let spliced_prefix = if want_spliced {
+        meta.spliced_meta.and_then(|smeta| {
+            let n = smeta.n as usize;
+            sp_cols.iter().all(|c| c.len() == n).then_some(splice::SplicedPrefix { meta: smeta, cols: sp_cols })
+        })
+    } else {
+        None
+    };
     Ok((ld, meta.map, ex, spliced_prefix))
 }
 
@@ -2563,7 +3043,6 @@ struct DecodedMeta {
     item_epoch: u64,
     quiescent_epoch: u64,
     uses: SavedUses,
-    sym_index_n: usize,
     spliced_meta: Option<splice::SplicedPrefixMeta>,
 }
 
@@ -2799,7 +3278,6 @@ fn encode_meta_section(
     for part in [&uses.nodes, &uses.ends, &uses.aliases, &uses.anchors] {
         w.write_u32_slice(part);
     }
-    w.write_u64(ex.syms.index_slots().map_or(0u64, |(_, n)| n as u64));
     match spliced_meta {
         Some(sm) => {
             w.write_u8(1);
@@ -3046,7 +3524,6 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         aliases: r.read_u32_vec()?,
         anchors: r.read_u32_vec()?,
     };
-    let sym_index_n = r.read_u64()? as usize;
     let spliced_meta = if r.read_u8()? != 0 {
         Some(splice::SplicedPrefixMeta {
             prefix_ex_crates: r.read_u32()?,
@@ -3121,7 +3598,6 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         item_epoch,
         quiescent_epoch,
         uses,
-        sym_index_n,
         spliced_meta,
     })
 }
@@ -3432,24 +3908,289 @@ mod tests {
         );
         let plen = payload.len();
         let backing = Backing::Owned(std::sync::Arc::new(payload));
-        let (_, _, mut dec_ex, _) =
-            decode_payload(&backing, 0..plen, TargetSpec::HOST, Path::new("/tmp/lib"), ExtraHeadroom::Small)
+        let (_, _, mut dec_ex, dec_sp) =
+            decode_payload(&backing, 0..plen, TargetSpec::HOST, Path::new("/tmp/lib"), ExtraHeadroom::Small, false)
                 .expect("decode_payload");
+        assert!(dec_sp.is_none());
         assert_eq!(dec_ex.toks.ctx, ctx_col);
         assert_eq!(dec_ex.toks.lo, ex.toks.lo);
         assert_eq!(dec_ex.toks.hi, ex.toks.hi);
         assert_eq!(dec_ex.hyg.ctx, ex.hyg.ctx);
         assert_eq!(dec_ex.hyg.expn, ex.hyg.expn);
-        // Zero-copy `mmap`/shared prefix must mount `toks.lo`, `toks.hi`, and `SymIndex` directly on little-endian.
-        #[cfg(target_endian = "little")]
-        {
-            assert_eq!(dec_ex.toks.lo.prefix_len(), n_tok);
-            assert_eq!(dec_ex.toks.hi.prefix_len(), n_tok);
-            assert_eq!(dec_ex.toks.lo.tail().len(), 0);
-            assert_eq!(dec_ex.toks.hi.tail().len(), 0);
-        }
-        // Verify appending a new symbol after zero-copy restore works cleanly.
+        assert_eq!(dec_ex.toks.lo.len(), n_tok);
+        assert_eq!(dec_ex.toks.hi.len(), n_tok);
+        // Verify appending a new symbol after CCZ1 restore works cleanly.
         let id = dec_ex.syms.intern(&mut dec_ex.src, b"wave122_post_snapshot_sym");
         assert_eq!(dec_ex.syms.peek(&dec_ex.src, b"wave122_post_snapshot_sym"), Some(id));
+    }
+
+    #[test]
+    fn wave136_ccz1_compaction_roundtrip_ratio_and_corruption_rejection() {
+        let n_tok = 100_000usize;
+        let n_node = 70_000usize;
+        let n_sp = 65_000usize;
+        // Build realistic repetitive Rust-like source (~600 KiB across multiple 256 KiB blocks).
+        let snippet = b"pub fn compute_step(acc: u32, idx: u32) -> u32 { acc.wrapping_add(idx ^ 0x5a) }\n";
+        let mut src_bytes = Vec::with_capacity(620_000);
+        while src_bytes.len() < 600_000 {
+            src_bytes.extend_from_slice(snippet);
+        }
+        let mut src = Source::new(src_bytes);
+        let mut syms = Symbols::new(vec![], vec![]);
+        let mut expected_syms: Vec<(Vec<u8>, u32)> = Vec::with_capacity(2_000);
+        for i in 0..2_000u32 {
+            let name = format!("w136_ident_{i:04}");
+            let id = syms.intern(&mut src, name.as_bytes());
+            expected_syms.push((name.into_bytes(), id));
+        }
+
+        let mut tok_kind = Vec::with_capacity(n_tok);
+        let mut tok_flags = Vec::with_capacity(n_tok);
+        let mut tok_lo = Vec::with_capacity(n_tok);
+        let mut tok_hi = Vec::with_capacity(n_tok);
+        let mut tok_aux = Vec::with_capacity(n_tok);
+        let mut tok_ctx = vec![0u32; n_tok];
+        let mut cursor = 0u32;
+        for i in 0..n_tok {
+            let kind = match i % 8 {
+                0 => 1u8,
+                1 => 2,
+                2 => 10,
+                3 => 1,
+                4 => 11,
+                5 => 3,
+                6 => 12,
+                _ => 4,
+            };
+            let len = (i as u32 % 7) + 1;
+            tok_kind.push(kind);
+            tok_flags.push((i % 3 == 0) as u8);
+            tok_lo.push(cursor);
+            tok_hi.push(cursor + len);
+            tok_aux.push(if kind == 1 { (i as u32) % 2_000 } else { 0 });
+            if i >= n_tok - 4_000 {
+                tok_ctx[i] = ((i - (n_tok - 4_000)) / 16) as u32 + 1;
+            }
+            cursor += len + 1;
+        }
+
+        let mut a_head = Vec::with_capacity(n_node);
+        let mut a_parent = Vec::with_capacity(n_node);
+        let mut a_size = Vec::with_capacity(n_node);
+        let mut a_tok_lo = Vec::with_capacity(n_node);
+        let mut a_tok_hi = Vec::with_capacity(n_node);
+        let mut a_payload = Vec::with_capacity(n_node);
+        let kinds = [k::FILE, k::FN, k::STRUCT, k::ENUM, k::IMPL, k::TRAIT, k::CONST, k::STATIC];
+        for i in 0..n_node as u32 {
+            a_head.push((kinds[(i as usize) % kinds.len()] as u32) | ((i % 3) << 16));
+            a_parent.push(if i == 0 { NONE } else { i - 1 });
+            a_size.push(if i % 5 == 0 { 4 } else { 1 });
+            a_tok_lo.push(i);
+            a_tok_hi.push(i + 2);
+            a_payload.push(if i % 4 == 0 { i % 2_000 } else { 0 });
+        }
+
+        let toks = Toks {
+            kind: tok_kind,
+            flags: tok_flags,
+            lo: PrefixCol::from(tok_lo),
+            hi: PrefixCol::from(tok_hi),
+            aux: tok_aux,
+            ctx: tok_ctx,
+        };
+        let arena = Arena {
+            head: a_head,
+            parent: a_parent,
+            size: a_size,
+            tok_lo: a_tok_lo,
+            tok_hi: a_tok_hi,
+            payload: a_payload,
+        };
+        let mut ex = Expander::new(concorde_expand::driver::ExpandInput { toks, src, syms, arena, crates: vec![] });
+        ex.dead = vec![0u8; n_node];
+        ex.dead[17] = 1;
+        ex.dead[n_node - 1] = 1;
+        ex.hyg.ctx.push(CtxData { parent: 0, expn: 0, transp: 1 });
+        ex.hyg.ctx.push(CtxData { parent: 1, expn: 1, transp: 2 });
+        ex.hyg.expn.push(ExpnData { macro_id: 3, call_tok: 55, call_ctx: 0 });
+        ex.expansions.push(Exp {
+            node: 10,
+            macro_id: 3,
+            lo: 100,
+            hi: 120,
+            root: 11,
+            arm: 0,
+            ctx_base: 1,
+            args: (101, 119),
+        });
+        ex.exp_of.insert(10, 0);
+        ex.body_root.insert(12, 13);
+
+        let sp_cols: [Vec<u32>; 8] = std::array::from_fn(|col| {
+            (0..n_sp as u32)
+                .map(|i| match col {
+                    0 => (i % 12) | 0x100,
+                    1 => if i == 0 { NONE } else { i - 1 },
+                    2 => 1 + (i % 3),
+                    3 => i * 2,
+                    4 => i * 2 + 2,
+                    5 => i % 512,
+                    6 => i,
+                    _ => if i % 64 == 0 { 1 } else { 0 },
+                })
+                .collect()
+        });
+        let spliced = splice::SplicedPrefix {
+            meta: splice::SplicedPrefixMeta {
+                prefix_ex_crates: 1,
+                prefix_arena_len: n_node as u32,
+                prefix_expansions_len: 1,
+                prefix_macros_len: 0,
+                prefix_mod_root_len: 0,
+                prefix_body_root_len: 1,
+                n: n_sp as u32,
+                n_dead_dropped: 2,
+                cfg_attr: crate::cfgattr::CfgAttrStats { seen: 5, applied: 3, dropped: 1, extra: 1 },
+                bodies: true,
+                head_cap: 64,
+                range: vec![(0, n_sp as u32)],
+                root: vec![0],
+                files: vec![(0, n_sp as u32)],
+                mod_files: vec![],
+                body_leaves: vec![12],
+                head_leaves: vec![1, 2],
+                opaque_defs: vec![],
+                local_rules: vec![],
+                local_rules_defs: vec![],
+            },
+            cols: sp_cols,
+        };
+
+        let ld = Loaded::from_meta(LoadedMeta {
+            library: PathBuf::from("/tmp/lib"),
+            target: TargetSpec::HOST,
+            src_len: ex.src.base.len(),
+            n_tokens: n_tok,
+            n_nodes: n_node,
+            files: vec![],
+            file_start: vec![0],
+            file_tok: vec![0],
+            file_node: vec![],
+            file_err: vec![],
+            crates: vec![],
+            modules: vec![],
+            branches: vec![],
+            data: vec![],
+            diags: vec![],
+            missing_mods: vec![],
+        })
+        .expect("from_meta");
+        let map = CrateMap { to_ex: vec![], to_load: vec![] };
+        let mut meta_w = BinWriter::with_capacity(4096);
+        encode_meta_section(&mut meta_w, &ld, &map, &ex, Some(&spliced.meta));
+        let payload = encode_payload_with_meta(&ex, Some(&spliced), &meta_w.buf);
+
+        // Compute raw uncompressed bytes (including the v7 `sym_slots` table now omitted).
+        let sym_slots_bytes = ex.syms.index_slots().map_or(0, |(s, _)| s.len() * 8);
+        let raw_total = ex.toks.kind.len()
+            + ex.toks.flags.len()
+            + (ex.toks.lo.len() + ex.toks.hi.len() + ex.toks.aux.len() + ex.toks.ctx.len()) * 4
+            + ex.src.base.len()
+            + ex.src.ext.len()
+            + (ex.syms.lo.len() + ex.syms.hi.len()) * 4
+            + (ex.arena.head.len() * 6) * 4
+            + ex.dead.len()
+            + sym_slots_bytes
+            + spliced.cols.iter().map(|c| c.len() * 4).sum::<usize>()
+            + meta_w.buf.len();
+        let ratio = raw_total as f64 / payload.len() as f64;
+        assert!(
+            ratio >= 5.0,
+            "expected >= 5.0x CCZ1 compaction ratio on realistic SoA data, got {ratio:.2}x ({} -> {} B)",
+            raw_total,
+            payload.len()
+        );
+
+        // Bit-exact roundtrip with `want_spliced = true`.
+        let plen = payload.len();
+        let backing = Backing::Owned(std::sync::Arc::new(payload.clone()));
+        let (_, _, mut dec_ex, dec_sp) =
+            decode_payload(&backing, 0..plen, TargetSpec::HOST, Path::new("/tmp/lib"), ExtraHeadroom::Small, true)
+                .expect("decode_payload want_spliced=true");
+        assert_eq!(dec_ex.toks.kind, ex.toks.kind);
+        assert_eq!(dec_ex.toks.flags, ex.toks.flags);
+        assert_eq!(dec_ex.toks.lo, ex.toks.lo);
+        assert_eq!(dec_ex.toks.hi, ex.toks.hi);
+        assert_eq!(dec_ex.toks.aux, ex.toks.aux);
+        assert_eq!(dec_ex.toks.ctx, ex.toks.ctx);
+        assert_eq!(dec_ex.src.base, ex.src.base);
+        assert_eq!(dec_ex.src.ext, ex.src.ext);
+        assert_eq!(dec_ex.syms.lo, ex.syms.lo);
+        assert_eq!(dec_ex.syms.hi, ex.syms.hi);
+        assert_eq!(dec_ex.arena.head, ex.arena.head);
+        assert_eq!(dec_ex.arena.parent, ex.arena.parent);
+        assert_eq!(dec_ex.arena.size, ex.arena.size);
+        assert_eq!(dec_ex.arena.tok_lo, ex.arena.tok_lo);
+        assert_eq!(dec_ex.arena.tok_hi, ex.arena.tok_hi);
+        assert_eq!(dec_ex.arena.payload, ex.arena.payload);
+        assert_eq!(dec_ex.dead, ex.dead);
+        assert_eq!(dec_ex.hyg.ctx, ex.hyg.ctx);
+        assert_eq!(dec_ex.hyg.expn, ex.hyg.expn);
+        assert_eq!(dec_ex.expansions.len(), 1);
+        assert_eq!(dec_ex.exp_of, ex.exp_of);
+        assert_eq!(dec_ex.body_root, ex.body_root);
+        let dec_sp = dec_sp.expect("expected SplicedPrefix when want_spliced=true");
+        assert_eq!(dec_sp.meta.n, spliced.meta.n);
+        assert_eq!(dec_sp.cols, spliced.cols);
+        // Verify omitted `sym_slots` was rebuilt accurately in parallel.
+        for (name, id) in &expected_syms {
+            assert_eq!(dec_ex.syms.peek(&dec_ex.src, name), Some(*id));
+        }
+        let fresh_id = dec_ex.syms.intern(&mut dec_ex.src, b"w136_after_restore_ident");
+        assert_eq!(dec_ex.syms.peek(&dec_ex.src, b"w136_after_restore_ident"), Some(fresh_id));
+
+        // Verify `want_spliced = false` skips spliced columns cleanly.
+        let (_, _, dec_no_sp, sp_none) =
+            decode_payload(&backing, 0..plen, TargetSpec::HOST, Path::new("/tmp/lib"), ExtraHeadroom::None, false)
+                .expect("decode_payload want_spliced=false");
+        assert!(sp_none.is_none());
+        assert_eq!(dec_no_sp.arena.parent, ex.arena.parent);
+
+        // Corrupt-blob rejection matrix (must return `Err`, never panic).
+        let expect_decode_err = |bad: Vec<u8>, label: &str| {
+            let len = bad.len();
+            let b = Backing::Owned(std::sync::Arc::new(bad));
+            let res = decode_payload(&b, 0..len, TargetSpec::HOST, Path::new("/tmp/lib"), ExtraHeadroom::None, true);
+            assert!(res.is_err(), "expected Err for corrupt payload: {label}");
+        };
+        let mut bad_magic = payload.clone();
+        bad_magic[0..4].copy_from_slice(b"BAD!");
+        expect_decode_err(bad_magic, "bad magic");
+        expect_decode_err(payload[..16].to_vec(), "truncated header");
+        expect_decode_err(payload[..CCZ_HDR_BYTES + CCZ_N_SECTIONS * CCZ_SEC_DESC_BYTES + 4].to_vec(), "trunc blk tbl");
+        let mut bad_ctx_z = payload.clone();
+        bad_ctx_z[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        expect_decode_err(bad_ctx_z, "overflow ctx_zero_prefix");
+        let mut bad_sec17 = payload.clone();
+        let s17 = CCZ_HDR_BYTES + 17 * CCZ_SEC_DESC_BYTES;
+        bad_sec17[s17..s17 + 8].copy_from_slice(&1u64.to_le_bytes());
+        bad_sec17[s17 + 8..s17 + 16].copy_from_slice(&8u64.to_le_bytes());
+        expect_decode_err(bad_sec17, "non-empty omitted sec17");
+        let mut bad_lz4_body = payload.clone();
+        let tail_start = bad_lz4_body.len() - 32;
+        for b in &mut bad_lz4_body[tail_start..] {
+            *b ^= 0xFF;
+        }
+        expect_decode_err(bad_lz4_body, "corrupted LZ4 payload tail");
+
+        // Direct `lz4_decompress_block` adversarial unit cases.
+        let mut out = [0u8; 32];
+        assert!(lz4_decompress_block(&[0x10, b'a', 0x00, 0x00], &mut out).is_err()); // offset == 0
+        assert!(lz4_decompress_block(&[0x10, b'a', 0x05, 0x00], &mut out).is_err()); // offset > di
+        assert!(lz4_decompress_block(&[0xF0, 0xFF, 0xFF], &mut out).is_err()); // truncated lit len
+        assert!(lz4_decompress_block(&[0x11, b'a'], &mut [0u8; 1]).is_err()); // stray match nibble at EOF
+        assert!(lz4_decompress_block(&[0x10, b'a'], &mut out).is_err()); // truncated output
+        assert!(lz4_decompress_block(&[0x00], &mut []).is_err()); // trailing bytes on empty dst
+        assert!(lz4_decompress_block(&[0x1F, b'a', 0x01, 0x00, 0xFF, 0xFF], &mut out).is_err()); // match overrun
     }
 }

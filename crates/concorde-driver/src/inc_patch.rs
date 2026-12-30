@@ -718,7 +718,8 @@ pub fn patch_body_only_resident(
         prior: None,
         ahead: None,
     };
-    let sess = Session::new(&cap.checked_pack.facts, &cap.checked_pack.world);
+    let mut sess = Session::new(&cap.checked_pack.facts, &cap.checked_pack.world);
+    sess.sig_consts = Arc::clone(&cap.checked_pack.sig_consts);
     match lower_dirty_fns(env, sess, prov, &cap.on_prior, &cap.base_mod, dirty_pairs, cfg.opt_mode) {
         Ok(fns) => PatchOutcome::Patched(fns),
         Err(why) => PatchOutcome::NeedFallback(why),
@@ -1008,6 +1009,7 @@ pub fn patch_disk_body_only(
             libs: lib_krates,
         };
         let mut check_sess = Session::new(&pack_ref.facts, &pack_ref.world);
+        check_sess.sig_consts = Arc::clone(&pack_ref.sig_consts);
         if !aux_bodies.is_empty() || !aux_closures.is_empty() {
             check_sess.fill_shared(aux_bodies, aux_closures);
         }
@@ -1284,5 +1286,49 @@ mod tests {
         assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(ErrorGuaranteed)#0::raise_fatal")), None);
         pack.tcx = full_tcx;
         assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(ErrorGuaranteed)#0::raise_fatal")), Some(3));
+    }
+
+    #[test]
+    fn checked_pack_sig_consts_roundtrip_into_dirty_session() {
+        use concorde_check::inc_pack::{CheckedPack, CrateStamp};
+        use concorde_check::typed::TypedBody;
+        use concorde_ty::solve_cpu::{Tcx, World};
+
+        let dir = std::env::temp_dir().join(format!("concorde-sig-consts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack_path = dir.join("checked-sig.cckp");
+
+        let mut sig_consts: FxMap<(u32, u32), Arc<TypedBody>> = FxMap::default();
+        let mut tb = TypedBody::default();
+        tb.def = 42;
+        tb.ty = vec![99];
+        tb.ret = 7;
+        sig_consts.insert((42, 99), Arc::new(tb));
+
+        let facts = concorde_check::facts::Facts::default();
+        let world = World::default();
+        let tcx = Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
+        let crates = vec![CrateStamp { krate: 0, name: "app".into(), edition: 2024, fingerprint: 1 }];
+        CheckedPack::save_parts_with_sig_consts(
+            &pack_path,
+            "aarch64-apple-darwin",
+            &crates,
+            &facts,
+            &world,
+            &tcx,
+            &[],
+            &sig_consts,
+            100,
+        )
+        .expect("save_parts_with_sig_consts");
+
+        let loaded = CheckedPack::load_trusted(&pack_path).expect("load_trusted");
+        let mut sess = Session::new(&loaded.facts, &loaded.world);
+        sess.sig_consts = Arc::clone(&loaded.sig_consts);
+        let got = sess.sig_consts.get(&(42, 99)).expect("restored sig_const entry");
+        assert_eq!((got.def, got.ty.as_slice(), got.ret), (42, [99].as_slice(), 7));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

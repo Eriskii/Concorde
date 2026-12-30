@@ -364,7 +364,7 @@ fn preserves_flags(inst: &X64Inst) -> bool {
             | X64Inst::Fma { .. }
             | X64Inst::FltMinMax { .. }
             | X64Inst::FltMinMaxMem { .. }
-            | X64Inst::FltUn { op: crate::ir::FltUnOp::FSqrt, .. }
+            | X64Inst::FltUn { .. }
             | X64Inst::FpCvt { .. }
             | X64Inst::VecConst { .. }
             | X64Inst::VecConst128 { .. }
@@ -376,6 +376,9 @@ fn preserves_flags(inst: &X64Inst) -> bool {
             | X64Inst::VecBlendv { .. }
             | X64Inst::VecExtract { .. }
             | X64Inst::VecInsert { .. }
+            | X64Inst::VecUnpackLo64 { .. }
+            | X64Inst::VecAndNot { .. }
+            | X64Inst::VecRot32Imm { .. }
             | X64Inst::GlobalAddr { .. }
             | X64Inst::TlsAddr { .. }
     ) || matches!(inst, X64Inst::MovImm { is64, val, .. } if *val != 0 && (*is64 || (*val as u32) != 0))
@@ -408,8 +411,9 @@ fn flags_live_after_x64(insts: &[X64Inst], idx: usize) -> bool {
     false
 }
 
-/// Restores hardware x86_64/Rosetta macro-op fusion (`cmp`/`test` + `jcc` -> 1 µop) by hoisting an intervening
-/// flag-preserving `Mov`/`Lea`/non-zero `MovImm` above `Cmp`/`Test` when it does not write `Cmp`/`Test`'s inputs.
+/// Restores hardware x86_64/Rosetta macro-op fusion (`cmp`/`test`/`ptest` + `jcc` -> 1 µop) by hoisting up to
+/// 2 intervening flag-preserving `Mov(Gpr|Xmm)`/`Lea`/non-zero `MovImm` ops above `Cmp`/`Test`/`PTest` when none
+/// of their GPR/XMM defs collide with the flag-setter's inputs.
 fn fuse_macro_op_jcc(insts: &mut [X64Inst]) {
     let n = insts.len();
     if n < 3 {
@@ -427,32 +431,44 @@ fn fuse_macro_op_jcc(insts: &mut [X64Inst]) {
     if jcc_idx < 2 {
         return;
     }
-    let mid = &insts[jcc_idx - 1];
-    let is_hoistable = matches!(
-        mid,
-        X64Inst::Mov { class: X64RegClass::Gpr, .. } | X64Inst::Lea { .. }
-    ) || matches!(mid, X64Inst::MovImm { is64, val, .. } if *val != 0 && (*is64 || (*val as u32) != 0));
-    if !is_hoistable {
+    let is_hoistable = |inst: &X64Inst| -> bool {
+        matches!(inst, X64Inst::Mov { .. } | X64Inst::Lea { .. })
+            || matches!(inst, X64Inst::MovImm { is64, val, .. } if *val != 0 && (*is64 || (*val as u32) != 0))
+    };
+    let is_cmp_test = |inst: &X64Inst| -> bool {
+        matches!(
+            inst,
+            X64Inst::Cmp { .. }
+                | X64Inst::CmpImm { .. }
+                | X64Inst::CmpImm8 { .. }
+                | X64Inst::CmpMem { .. }
+                | X64Inst::CmpMemImm { .. }
+                | X64Inst::Test { .. }
+                | X64Inst::TestImm { .. }
+                | X64Inst::TestMemImm { .. }
+                | X64Inst::PTest { .. }
+        )
+    };
+    if !is_hoistable(&insts[jcc_idx - 1]) {
         return;
     }
-    let flag_setter = &insts[jcc_idx - 2];
-    let is_cmp_test = matches!(
-        flag_setter,
-        X64Inst::Cmp { .. }
-            | X64Inst::CmpImm { .. }
-            | X64Inst::CmpImm8 { .. }
-            | X64Inst::CmpMem { .. }
-            | X64Inst::CmpMemImm { .. }
-            | X64Inst::Test { .. }
-            | X64Inst::TestImm { .. }
-            | X64Inst::TestMemImm { .. }
-    );
-    if !is_cmp_test {
+    let flag_idx = if is_cmp_test(&insts[jcc_idx - 2]) {
+        jcc_idx - 2
+    } else if jcc_idx >= 3 && is_hoistable(&insts[jcc_idx - 2]) && is_cmp_test(&insts[jcc_idx - 3]) {
+        jcc_idx - 3
+    } else {
         return;
-    }
-    // `Cmp`/`Test` defines no GPRs, so swapping is safe iff `mid`'s def does not collide with `flag_setter`'s uses.
-    if (x64_gpr_def_mask(mid) & x64_gpr_use_mask(flag_setter)) == 0 {
-        insts.swap(jcc_idx - 2, jcc_idx - 1);
+    };
+    let flag_setter = &insts[flag_idx];
+    let f_gpr_use = x64_gpr_use_mask(flag_setter);
+    let f_xmm_use = x64_xmm_use_mask(flag_setter);
+    // `Cmp`/`Test`/`PTest` defines no GPRs or XMMs, so sinking it right before `Jcc` is safe iff no hoisted
+    // instruction defines any GPR or XMM read by `flag_setter`.
+    let can_hoist = insts[flag_idx + 1..jcc_idx].iter().all(|mid| {
+        (x64_gpr_def_mask(mid) & f_gpr_use) == 0 && (x64_xmm_def_mask(mid) & f_xmm_use) == 0
+    });
+    if can_hoist {
+        insts[flag_idx..jcc_idx].rotate_left(1);
     }
 }
 
@@ -4817,6 +4833,7 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
             | X64Inst::VecUn { dst, .. }
             | X64Inst::VecInsert { dst, .. }
             | X64Inst::VecUnpackLo64 { dst, .. }
+            | X64Inst::VecAndNot { dst, .. }
             | X64Inst::VecRot32Imm { dst, .. }
             | X64Inst::MovGprXmm { dst, to_xmm: true, .. } = insts[i]
                 && dst.is_phys()
@@ -4851,7 +4868,7 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
                         | X64Inst::VecConst { dst: pd, .. }
                         | X64Inst::VecConst128 { dst: pd, .. }
                         | X64Inst::VecSplat { dst: pd, .. }
-                        | X64Inst::FltUn { dst: pd, op: crate::ir::FltUnOp::FSqrt, .. }
+                        | X64Inst::FltUn { dst: pd, .. }
                         | X64Inst::FpCvt { dst: pd, .. }
                         | X64Inst::IntToFlt { dst: pd, .. }
                         | X64Inst::MovGprXmm { dst: pd, to_xmm: true, .. }
@@ -4866,9 +4883,84 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
                             *pd = dst;
                             true
                         }
+                        X64Inst::VecRot32Imm { dst: pd, ror_amt, pshufb, .. }
+                            if *pd == src
+                                && (features.has(super::X64Features::AVX) || (!*pshufb && (*ror_amt & 31) == 16)) =>
+                        {
+                            *pd = dst;
+                            true
+                        }
                         _ => false,
                     };
                     if retargeted {
+                        insts[i] = X64Inst::Nop;
+                        *any_nop = true;
+                        continue;
+                    }
+                }
+                // (a2) 2-address XMM mini-chain coalescing:
+                //      `Mov(s, a)/Load(s, mem); TiedOp(s, s, [rhs]); Mov(d, s)` -> `Mov(d, a)/Load(d, mem); TiedOp(d)`
+                //      when `s` is dead after `i` and `TiedOp` does not read `d` (kills both `movaps` when `a == d`!).
+                if i >= 2
+                    && d < 16
+                    && s < 16
+                    && d != super::mir::SCRATCH_XMM
+                    && (live & (1u16 << s)) == 0
+                    && matches!(
+                        insts[i - 2],
+                        X64Inst::Mov { dst: p_d, class: X64RegClass::Xmm, .. }
+                            | X64Inst::Load {
+                                dst: p_d,
+                                size: X64MemSize::F32 | X64MemSize::F64 | X64MemSize::V128,
+                                ..
+                            }
+                            if p_d == src
+                    )
+                {
+                    let can_retarget_op = match insts[i - 1] {
+                        X64Inst::VecBin { dst: od, lhs, rhs, .. } => {
+                            od == src
+                                && lhs == src
+                                && rhs != dst
+                                && rhs != src
+                                && insts[i - 1].tied_operand() == Some((od, lhs))
+                        }
+                        X64Inst::VecBinMem { dst: od, lhs, .. } => od == src && lhs == src,
+                        X64Inst::VecUn { dst: od, src: os, .. }
+                        | X64Inst::VecRot32Imm { dst: od, src: os, .. } => od == src && os == src,
+                        X64Inst::FltBin { dst: od, lhs, rhs, .. } => {
+                            od == src && lhs == src && rhs != dst && rhs != src
+                        }
+                        X64Inst::FltBinMem { dst: od, lhs, .. } => od == src && lhs == src,
+                        _ => false,
+                    };
+                    if can_retarget_op {
+                        match &mut insts[i - 2] {
+                            X64Inst::Mov { dst: p_d, src: p_s, .. } => {
+                                if *p_s == dst {
+                                    insts[i - 2] = X64Inst::Nop;
+                                } else {
+                                    *p_d = dst;
+                                }
+                            }
+                            X64Inst::Load { dst: p_d, .. } => *p_d = dst,
+                            _ => unreachable!(),
+                        }
+                        match &mut insts[i - 1] {
+                            X64Inst::VecBin { dst: od, lhs, .. }
+                            | X64Inst::VecBinMem { dst: od, lhs, .. }
+                            | X64Inst::FltBin { dst: od, lhs, .. }
+                            | X64Inst::FltBinMem { dst: od, lhs, .. } => {
+                                *od = dst;
+                                *lhs = dst;
+                            }
+                            X64Inst::VecUn { dst: od, src: os, .. }
+                            | X64Inst::VecRot32Imm { dst: od, src: os, .. } => {
+                                *od = dst;
+                                *os = dst;
+                            }
+                            _ => unreachable!(),
+                        }
                         insts[i] = X64Inst::Nop;
                         *any_nop = true;
                         continue;
@@ -4913,38 +5005,114 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
                     *any_nop = true;
                 }
             }
-            // (c) Fold adjacent dead-XMM 16B-aligned `Load(V128, tmp, mem)` + `VecBin` -> `VecBinMem`!
+            // (c) Fold dead-XMM 16B-aligned `Load(V128, tmp, mem)` + `VecBin` -> `VecBinMem` (up to 4-inst lookback
+            //     so 4-way interleaved SIMD loads like `blake3`/`bstr`/`memchr` all fold cleanly!).
             if i > 0
-                && let X64Inst::Load { dst: ldst, size: X64MemSize::V128, mem } = insts[i - 1]
-                && ldst.is_phys()
-                && ldst.phys_num() < 16
-                && (live & (1u16 << ldst.phys_num())) == 0
-                && aligned16(mem)
                 && let X64Inst::VecBin { dst, elem, op, lhs, rhs } = insts[i]
             {
                 let comm = X64Inst::vec_bin_is_comm(op);
-                let folded_vec = if super::regalloc::can_fold_vec_bin_mem(features, elem, op) {
-                    if rhs == ldst && lhs != ldst {
-                        Some(X64Inst::VecBinMem { dst, elem, op, lhs, mem })
-                    } else if comm && lhs == ldst && rhs != ldst && dst == rhs {
-                        Some(X64Inst::VecBinMem { dst, elem, op, lhs: rhs, mem })
-                    } else {
-                        None
+                let lo_k = i.saturating_sub(4);
+                let mut betw_xmm_rw = 0u16;
+                let mut betw_gpr_def = 0u16;
+                let mut betw_heap_store = false;
+                let mut betw_spill_writes: [(i32, i32); 4] = [(0, 0); 4];
+                let mut n_spill_w = 0usize;
+                for k in (lo_k..i).rev() {
+                    if let X64Inst::Load { dst: ldst, size: X64MemSize::V128, mem } = insts[k]
+                        && ldst.is_phys()
+                        && ldst.phys_num() < 16
+                        && ((live | betw_xmm_rw) & (1u16 << ldst.phys_num())) == 0
+                        && aligned16(mem)
+                    {
+                        let mut addr_clob = false;
+                        mem.for_each_use(|r| {
+                            if !r.is_phys() || (betw_gpr_def & (1u16 << r.phys_num())) != 0 {
+                                addr_clob = true;
+                            }
+                        });
+                        let mem_clob = match mem {
+                            X64Mem::Spill { off } => {
+                                betw_spill_writes[..n_spill_w].iter().any(|&(o, e)| o < off + 16 && off < e)
+                            }
+                            _ => betw_heap_store,
+                        };
+                        if !addr_clob && !mem_clob {
+                            let folded_vec = if super::regalloc::can_fold_vec_bin_mem(features, elem, op) {
+                                if rhs == ldst && lhs != ldst {
+                                    Some(X64Inst::VecBinMem { dst, elem, op, lhs, mem })
+                                } else if comm && lhs == ldst && rhs != ldst && dst == rhs {
+                                    Some(X64Inst::VecBinMem { dst, elem, op, lhs: rhs, mem })
+                                } else {
+                                    None
+                                }
+                            } else if op == crate::ir::VecBinOp::CmLtS
+                                && lhs == ldst
+                                && rhs != ldst
+                                && dst == rhs
+                                && super::regalloc::can_fold_vec_bin_mem(features, elem, crate::ir::VecBinOp::CmGtS)
+                            {
+                                Some(X64Inst::VecBinMem {
+                                    dst,
+                                    elem,
+                                    op: crate::ir::VecBinOp::CmGtS,
+                                    lhs: rhs,
+                                    mem,
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(new_inst) = folded_vec {
+                                insts[k] = X64Inst::Nop;
+                                insts[i] = new_inst;
+                                *any_nop = true;
+                                break;
+                            }
+                        }
                     }
-                } else if op == crate::ir::VecBinOp::CmLtS
-                    && lhs == ldst
-                    && rhs != ldst
-                    && dst == rhs
-                    && super::regalloc::can_fold_vec_bin_mem(features, elem, crate::ir::VecBinOp::CmGtS)
-                {
-                    Some(X64Inst::VecBinMem { dst, elem, op: crate::ir::VecBinOp::CmGtS, lhs: rhs, mem })
-                } else {
-                    None
-                };
-                if let Some(new_inst) = folded_vec {
-                    insts[i - 1] = X64Inst::Nop;
-                    insts[i] = new_inst;
-                    *any_nop = true;
+                    let cur = &insts[k];
+                    if matches!(cur, X64Inst::Nop) {
+                        continue;
+                    }
+                    if cur.is_call_like()
+                        || cur.is_terminator()
+                        || matches!(
+                            cur,
+                            X64Inst::ParCopy(_)
+                                | X64Inst::SlotCopy { .. }
+                                | X64Inst::MemCpy { .. }
+                                | X64Inst::AtomicLoad { .. }
+                                | X64Inst::AtomicStore { .. }
+                                | X64Inst::AtomicRmw { .. }
+                                | X64Inst::AtomicCas { .. }
+                                | X64Inst::Fence { .. }
+                        )
+                    {
+                        break;
+                    }
+                    betw_xmm_rw |= x64_xmm_use_mask(cur) | x64_xmm_def_mask(cur);
+                    betw_gpr_def |= x64_gpr_def_mask(cur)
+                        | cur.clobber_gpr_mask()
+                        | if cur.scratch_use().0 { 1u16 << SCRATCH_GPR } else { 0 };
+                    match *cur {
+                        X64Inst::Store { size, mem: X64Mem::Spill { off }, .. }
+                        | X64Inst::StoreImm { size, mem: X64Mem::Spill { off }, .. }
+                        | X64Inst::AluToMem { size, mem: X64Mem::Spill { off }, .. }
+                        | X64Inst::AluToMemImm { size, mem: X64Mem::Spill { off }, .. } => {
+                            if n_spill_w < 4 {
+                                betw_spill_writes[n_spill_w] = (off, off + size.bytes() as i32);
+                                n_spill_w += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        X64Inst::Store { .. }
+                        | X64Inst::StoreImm { .. }
+                        | X64Inst::AluToMem { .. }
+                        | X64Inst::AluToMemImm { .. } => {
+                            betw_heap_store = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
             let def_m = x64_xmm_def_mask(&insts[i]);
@@ -5019,6 +5187,14 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
             if r.is_phys() {
                 let p = r.phys_num() as usize;
                 if p < 16 && copy_src[p] < 16 {
+                    *r = X64Reg::phys(copy_src[p]);
+                }
+            }
+        };
+        let sub_xmm_not = |r: &mut X64Reg, copy_src: &[u8; 16], forbid: X64Reg| {
+            if r.is_phys() {
+                let p = r.phys_num() as usize;
+                if p < 16 && copy_src[p] < 16 && (!forbid.is_phys() || copy_src[p] != forbid.phys_num()) {
                     *r = X64Reg::phys(copy_src[p]);
                 }
             }
@@ -5115,7 +5291,7 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
                 continue;
             }
 
-            // Rewrite safe untied XMM uses (never touch tied `dst == lhs` operands!).
+            // Rewrite safe untied XMM uses (never touch tied `dst == lhs` operands or create `dst == rhs` hazards!).
             match inst {
                 X64Inst::Store { src, size, .. } if size.class() == X64RegClass::Xmm => {
                     sub_xmm(src, &copy_src);
@@ -5126,12 +5302,54 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
                 }
                 X64Inst::UComiMem { lhs, .. } => sub_xmm(lhs, &copy_src),
                 X64Inst::FltBin { dst, rhs, .. } | X64Inst::FltMinMax { dst, rhs, .. } if *dst != *rhs => {
-                    sub_xmm(rhs, &copy_src);
+                    sub_xmm_not(rhs, &copy_src, *dst);
+                }
+                X64Inst::Fma { dst, a, b, .. } => {
+                    if *dst != *a {
+                        sub_xmm_not(a, &copy_src, *dst);
+                    }
+                    if *dst != *b {
+                        sub_xmm_not(b, &copy_src, *dst);
+                    }
                 }
                 X64Inst::FltUn { src, .. }
                 | X64Inst::FpCvt { src, .. }
                 | X64Inst::FltToInt { src, .. }
-                | X64Inst::MovGprXmm { src, to_xmm: false, .. } => sub_xmm(src, &copy_src),
+                | X64Inst::MovGprXmm { src, to_xmm: false, .. }
+                | X64Inst::VecSplat { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, src, .. } => {
+                    sub_xmm(src, &copy_src);
+                }
+                X64Inst::VecRot32Imm { dst, src, ror_amt, pshufb }
+                    if *dst != *src
+                        && (features.has(super::X64Features::AVX) || (!*pshufb && (*ror_amt & 31) == 16)) =>
+                {
+                    sub_xmm(src, &copy_src);
+                }
+                X64Inst::VecInsert { dst, elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, val, .. }
+                    if *dst != *val =>
+                {
+                    sub_xmm_not(val, &copy_src, *dst);
+                }
+                X64Inst::VecBlendv { dst, tval, .. } if *dst != *tval => {
+                    sub_xmm_not(tval, &copy_src, *dst);
+                }
+                X64Inst::VecTbl { dst, idx, .. } if *dst != *idx => {
+                    sub_xmm_not(idx, &copy_src, *dst);
+                }
+                X64Inst::VecUnpackLo64 { dst, hi, .. } if *dst != *hi => {
+                    sub_xmm_not(hi, &copy_src, *dst);
+                }
+                X64Inst::VecAndNot { dst, rhs, .. } if *dst != *rhs => {
+                    sub_xmm_not(rhs, &copy_src, *dst);
+                }
+                X64Inst::VecBsl { dst, mask, tval, .. } => {
+                    if *dst != *mask {
+                        sub_xmm_not(mask, &copy_src, *dst);
+                    }
+                    if *dst != *tval {
+                        sub_xmm_not(tval, &copy_src, *dst);
+                    }
+                }
                 X64Inst::PTest { vec }
                 | X64Inst::VecExtract { vec, .. }
                 | X64Inst::VecReduceAdd { vec, .. }
@@ -5159,9 +5377,9 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
                             || (*op == crate::ir::VecBinOp::CmGtS
                                 && matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64));
                         if !rhs_tied && *dst != *rhs {
-                            sub_xmm(rhs, &copy_src);
+                            sub_xmm_not(rhs, &copy_src, *dst);
                         } else if rhs_tied && *dst != *lhs {
-                            sub_xmm(lhs, &copy_src);
+                            sub_xmm_not(lhs, &copy_src, *dst);
                         }
                     }
                 }
@@ -5194,21 +5412,45 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
                         }
                     }
                 }
-                if matches!(
-                    inst,
+                match *inst {
+                    // Private `[rsp]` spill writes only invalidate overlapping `Spill` entries (never heap loads!).
+                    X64Inst::Store { size, mem: X64Mem::Spill { off }, .. }
+                    | X64Inst::StoreImm { size, mem: X64Mem::Spill { off }, .. }
+                    | X64Inst::AluToMem { size, mem: X64Mem::Spill { off }, .. }
+                    | X64Inst::AluToMemImm { size, mem: X64Mem::Spill { off }, .. } => {
+                        let hi = off + size.bytes() as i32;
+                        for slot in xmm_load.iter_mut() {
+                            if let Some((lsz, X64Mem::Spill { off: lo })) = *slot
+                                && lo < hi
+                                && off < lo + lsz.bytes() as i32
+                            {
+                                *slot = None;
+                            }
+                        }
+                    }
+                    // Non-spill writes invalidate non-spill entries (private `Spill` slots are non-aliasing!).
                     X64Inst::Store { .. }
-                        | X64Inst::StoreImm { .. }
-                        | X64Inst::AluToMem { .. }
-                        | X64Inst::AluToMemImm { .. }
-                        | X64Inst::SlotCopy { .. }
-                        | X64Inst::MemCpy { .. }
-                        | X64Inst::AtomicLoad { .. }
-                        | X64Inst::AtomicStore { .. }
-                        | X64Inst::AtomicRmw { .. }
-                        | X64Inst::AtomicCas { .. }
-                        | X64Inst::Fence { .. }
-                ) {
-                    xmm_load.fill(None);
+                    | X64Inst::StoreImm { .. }
+                    | X64Inst::AluToMem { .. }
+                    | X64Inst::AluToMemImm { .. } => {
+                        for slot in xmm_load.iter_mut() {
+                            if let Some((_, mem)) = *slot
+                                && !matches!(mem, X64Mem::Spill { .. })
+                            {
+                                *slot = None;
+                            }
+                        }
+                    }
+                    X64Inst::SlotCopy { .. }
+                    | X64Inst::MemCpy { .. }
+                    | X64Inst::AtomicLoad { .. }
+                    | X64Inst::AtomicStore { .. }
+                    | X64Inst::AtomicRmw { .. }
+                    | X64Inst::AtomicCas { .. }
+                    | X64Inst::Fence { .. } => {
+                        xmm_load.fill(None);
+                    }
+                    _ => {}
                 }
             }
         }

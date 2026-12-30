@@ -427,6 +427,11 @@ impl Chk<'_> {
                     && self.phase >= 1
                     && (self.in_array(p.node) || self.has_other_arm_source(i))))
         {
+            let epoch = self.scratch_tmp.arm_wait_epoch;
+            if self.scratch_tmp.arm_wait.get(&(to, p.c)) == Some(&epoch) {
+                return Fire::Wait;
+            }
+            let drains0 = self.inf.own_drains;
             match self.coerce_many(i) {
                 crate::lub::Many::Ty(m) => {
                     self.unify_now(to, m);
@@ -435,7 +440,14 @@ impl Chk<'_> {
                         return self.fire_coerce(i);
                     }
                 }
-                crate::lub::Many::Wait => return Fire::Wait,
+                crate::lub::Many::Wait => {
+                    if self.inf.own_drains != drains0 {
+                        self.scratch_tmp.arm_wait_epoch = self.scratch_tmp.arm_wait_epoch.wrapping_add(1);
+                    }
+                    let ep = self.scratch_tmp.arm_wait_epoch;
+                    self.scratch_tmp.arm_wait.insert((to, p.c), ep);
+                    return Fire::Wait;
+                }
                 crate::lub::Many::Open => {}
             }
         }

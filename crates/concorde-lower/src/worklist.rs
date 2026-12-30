@@ -788,7 +788,20 @@ fn lower_all_inner<'a>(
         // Every function lowered once, by the shards, without rounds (`shards::run`); on a prior lowering, the roots it
         // has not lowered.
         Some(ctx) if opts.shards > 1 => {
-            let (roots, prior_roots) = crate::prior::own_roots(&cx, &opts.roots);
+            let (mut roots, prior_roots) = crate::prior::own_roots(&cx, &opts.roots);
+            if !roots.is_empty() && !build_prior && !is_lib && let Some(main_def) = main {
+                let mut mandatory = Vec::with_capacity(4 + tls_defs.len() + used_cands.len());
+                mandatory.push(main_def);
+                if let Some(p) = ph {
+                    mandatory.push(p);
+                }
+                if let Some(ga) = global_alloc {
+                    mandatory.push(ga);
+                }
+                mandatory.extend_from_slice(&tls_defs);
+                mandatory.extend_from_slice(&used_cands);
+                roots = crate::reach_bfs::prune_unreachable_roots(&cx, Some(ctx), roots, &mandatory, &exported_defs);
+            }
             let o = Opts { roots, import_check: opts.import_check, keep: build_prior, ..*opts };
             let lw = crate::shards::run(&mut cx, &mut m, env.dump, ctx, &o, &mut st, shard_modules)?;
             if let Some(t) = taken.as_mut() {
@@ -913,7 +926,10 @@ fn lower_all_inner<'a>(
         };
         let adts = Some(cx.lc.tcx.table().clone());
         let attr_bits = cx.sh.snapshot_attr_bits();
-        st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings, adts, attr_bits)));
+        let sig_consts = std::sync::Arc::clone(&cx.sess.sig_consts);
+        st.prior = Some(Box::new(crate::prior::Prior::of(
+            k, tcx, &st, m.n_funcs, settings, adts, attr_bits, sig_consts,
+        )));
     }
     // Free heavy owned `Cx` tables (`Arc<Shared>`, `Tcx`, `LayoutCx` cache, `BaseMap`s, `ceval` scratch):
     // synchronously on large `-O1+` builds or `<= 24 GiB` hosts so memory is reclaimed before `concorde-opt` +

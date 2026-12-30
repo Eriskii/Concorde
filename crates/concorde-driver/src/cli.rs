@@ -967,7 +967,7 @@ Usage:
   concorde watch --in-memory <file.rs> [OPTIONS] [-- <args...>]
   concorde precompile-std [--target <triple>] [--out <path>] [--sysroot <dir>]
   concorde precompile <lib.rs> [--crate-type lib] [-o <path.cpack>] [OPTIONS]
-  concorde store [status | clear]
+  concorde store [status | clean | clear]
   concorde pgo-sample --out <file.ccprof> [--duration <sec>] [--repeat <N>] [--min-samples <M>] -- <cmd> [args...]
  concorde superopt-mine [--db <path>] [--generations <N>] [--population <N>] [--status]
   concorde cargo [--fast] [--incremental | --no-incremental] <cargo-args...>
@@ -1077,10 +1077,11 @@ Compiles and runs `<file.rs>`. With `--in-memory`, holds compiled code & compile
 
 const USAGE_STORE: &str = "\
 usage:
-  concorde store [status | clear]
+  concorde store [status | clean [--max-mb <MB>] | clear | hash <crate-root>]
 
-Inspects or clears the global content-addressed store (`$CONCORDE_STORE_DIR` or `~/.concorde/store`).
-Set `CONCORDE_NO_STORE=1` to bypass the global store completely.";
+Inspects, prunes, or clears the global content-addressed store (`$CONCORDE_STORE_DIR` or `~/.concorde/store`).
+Auto-LRU cap defaults to `2048` MiB (`CONCORDE_STORE_MAX_MB`, `0` disables); non-`.ccw` entry cap defaults
+to `512` MiB (`CONCORDE_STORE_MAX_ENTRY_MB`). Set `CONCORDE_NO_STORE=1` to bypass the global store.";
 
 const USAGE_PGO_SAMPLE: &str = "\
 usage:
